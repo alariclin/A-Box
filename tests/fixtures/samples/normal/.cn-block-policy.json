@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "cn_block": true,
+  "whitelist_tier": "full",
+  "suggested_enabled": true,
+  "block_hktwmo": false,
+  "ip_merge_apnic": true,
+  "optional_packs": [
+    "geetest"
+  ],
+  "source": "Loyalsoldier/v2ray-rules-dat",
+  "whitelist": [
+    "www.gstatic.com"
+  ],
+  "updated_at": 1765400000
+}

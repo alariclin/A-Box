@@ -1,0 +1,8 @@
+# Pinned to the locally verified toolchain (rustc 1.100.1).
+# Local builds may use RUSTUP_TOOLCHAIN=stable (same version) to avoid a
+# duplicate download; CI installs exactly this channel.
+[toolchain]
+channel = "1.100.1"
+components = ["rustfmt", "clippy"]
+targets = ["x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"]
+profile = "minimal"

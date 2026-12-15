@@ -1,0 +1,8 @@
+{
+  "inbounds": [
+    {"tag": "hy2-in", "type": "hysteria2", "listen_port": 443},
+    {"tag": "tuic-in", "type": "tuic", "listen_port": 10443}
+  ],
+  "outbounds": [{"tag": "direct", "type": "direct"}],
+  "route": {"rules": []}
+}

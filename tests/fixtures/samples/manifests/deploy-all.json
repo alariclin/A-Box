@@ -1,0 +1,1 @@
+{"version": 1, "deploy": {"core": "xray", "mode": "ALL", "cn_block": true, "ports": {"vless": 443, "ss": 8443}}}

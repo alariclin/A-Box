@@ -1,0 +1,12805 @@
+//! A-Box (Rust): proxy deployment and management binary -- the
+//! production successor of the Bash install.sh, with the same
+//! menus, state layout (/etc/ddr), CLI aliases and six languages.
+//!
+//! Safety gates (both must be opened explicitly, neither opens
+//! by environment alone):
+//! - Writing to the live host root (`--root /`, the default)
+//!   requires ABOX_RS_ALLOW_PROD_APPLY=1; `--root DIR` targets a
+//!   staging/test root instead and needs no approval.
+//! - Host actions (service control, firewall, downloads) run
+//!   for real only with `--live` AND ABOX_RS_ALLOW_LIVE=1;
+//!   otherwise the exact would-run argv is recorded/reported.
+//!
+//! CLI contract replicated from Bash fusion_cli (15-fusion):
+//!   deploy|policy|upgrade --manifest FILE --plan|--apply [--json]
+//!   emit {"ok":bool,"exit_code":n,"action":"plan","detail":"..."}
+//!   exit 0 ok / 2 argv-or-manifest invalid / 3 conflict.
+//! Globals: --root DIR, --state-dir DIR (default /etc/ddr),
+//! --lang zh|zh-tw|en|ja|ru|fa, --json, --live.
+
+mod apply;
+mod argo_cdn;
+mod autorecover;
+mod bootstrap_guard;
+mod cert;
+mod cn_whitelist;
+mod cnblock;
+mod core;
+mod dns;
+mod ed25519;
+mod envfile;
+mod health;
+mod i18n;
+mod i18n_data;
+mod inflate;
+mod jsonc;
+mod manifest;
+mod menu;
+mod menu_info;
+mod menu_pages;
+mod ops;
+mod ota_download;
+mod probe;
+mod proto;
+mod proto2;
+mod safe_open;
+mod schema;
+mod service;
+mod sni_library;
+mod state;
+mod toolbox;
+mod tx;
+mod uninstall;
+mod users;
+mod wallos_acme;
+
+use serde_json::{json, Value};
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+const LANGS: &[&str] = i18n::LANGS;
+/// 2193 keys x 6 languages (02-i18n + 15/16 inline tables), zero missing.
+/// Verified against baseline src/02-i18n.sh by scripts/check-i18n.py.
+const I18N_KEYS_PER_LANG: usize = i18n::KEYS_PER_LANG;
+
+/// Single now_epoch (ABOX_RS_NOW_EPOCH override) lives in
+/// bootstrap_guard; main reuses it instead of a second copy.
+use bootstrap_guard::now_epoch;
+
+struct Global {
+    root: PathBuf,
+    root_explicit: bool,
+    state_dir: PathBuf,
+    state_explicit: bool,
+    json: bool,
+    lang: String,
+    lang_explicit: bool,
+    force_fallback: bool,
+    allow_nonroot: bool,
+    live: bool,
+}
+
+impl Global {
+    fn load_state(&self) -> Result<state::State, String> {
+        // --root mapping: an explicit sandbox root implies state at
+        // <root>/etc/ddr (unless --state-dir overrides) and core
+        // configs/certs/binaries under <root>/usr/local/etc/xray,
+        // <root>/etc/sing-box, ... Without --root, /etc/ddr maps to
+        // fs root / (production paths); any other --state-dir is a
+        // shadow sample root mapped onto itself.
+        let state_dir = if self.root_explicit && !self.state_explicit {
+            self.root.join("etc/ddr")
+        } else {
+            self.state_dir.clone()
+        };
+        let fs_root = if self.root_explicit {
+            self.root.clone()
+        } else if state_dir.ends_with("etc/ddr") {
+            state_dir
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|p| {
+                    if p.as_os_str().is_empty() {
+                        PathBuf::from("/")
+                    } else {
+                        p.to_path_buf()
+                    }
+                })
+                .unwrap_or_else(|| PathBuf::from("/"))
+        } else {
+            state_dir.clone()
+        };
+        state::load(
+            &state_dir,
+            &state::LoadOpts {
+                force_fallback: self.force_fallback,
+                allow_nonroot_state: self.allow_nonroot,
+                now_epoch: now_epoch(),
+                fs_root,
+            },
+        )
+    }
+}
+
+fn emit(json_out: bool, rc: i32, action: &str, detail: &str) -> i32 {
+    if json_out {
+        println!(
+            "{}",
+            json!({"ok": rc == 0, "exit_code": rc, "action": action, "detail": detail})
+        );
+    } else {
+        println!("[{action}] {detail}");
+    }
+    rc
+}
+
+fn help() {
+    println!(
+        "A-Box -- proxy deployment and management (Rust)\n\
+         Usage:\n\
+         \x20 abox-rs deploy|policy|upgrade --manifest FILE --plan [--json] [--state-dir DIR]\n\
+         \x20 abox-rs status|inspect|audit [--json] [--state-dir DIR]  (alias: --status)\n\
+         \x20 abox-rs menu [--lang zh|zh-tw|en|ja|ru|fa] [--json]\n\
+         \x20 abox-rs --version | --help\n\
+         Writes go to --root DIR (default / = this host; writing to / needs ABOX_RS_ALLOW_PROD_APPLY=1).\n         abox-rs backup --dest DIR | restore --src DIR | service --cores xray,sing-box\n         abox-rs firewall --ports 443,8443 --allow 203.0.113.7/32 | ota check|update [--live] | ota --pkg F --meta F\n         abox-rs rollback-legacy | recover | --self-test | --start | --stop   (all with [--root DIR] [--json])\n         abox-rs core --name xray --version X.Y.Z [--archive F|--live] | svc --action start --unit NAME\n         firewall --backend iptables|nftables|ufw|firewalld [--remove]; live needs --live + ABOX_RS_ALLOW_LIVE=1\n\
+         abox-rs ownership record|verify --family xray [--init systemd|openrc]\n\
+         abox-rs uninstall --family xray|all|full [--force] [--force-family] [--keep-state]\n\
+         abox-rs core-rollback --name xray [--to SHA16|VERSION]\n\
+         abox-rs cn-block on|off|status|derive|sync [--tier full|essential|off] [--hktwmo on|off]\n\
+         abox-rs users list|add|remove|disable|enable|sync|links --core xray --tag vless-in --name alice\n\
+         abox-rs deploy-stack --core xray --mode ALL|XHTTP --server HOST [--sni D] [--xhttp-port N] [--init systemd|openrc]\n\
+         abox-rs tr --key KEY [--lang L] [args...] | lang [get|set L]\n\
+         abox-rs dns status|providers|auto [plain|dot|doh] [--apply]|set --provider cloudflare|google|quad9|adguard|opendns [--dot|--doh] | dns set --v4 A,B [--v6 C] [--dot --dot-name D] | dns off|rollback\n\
+         abox-rs trojan --core xray|sing-box --port N --sni D --server HOST [--password P] [--private-key K --public-key K] [--short-id HEX] | trojan remove --core xray\n\
+         abox-rs socks5 --core xray|sing-box --port N [--user U --pass P] [--proto socks|mixed] --server HOST | socks5 remove --core xray\n\
+         abox-rs backup [create] --dest DIR | backup list|verify --dest DIR | uninstall --family F --dry-run\n\
+         abox-rs tuic|anytls|shadowtls|snell|vless-enc [--port N --sni D --server HOST] | <proto> remove\n\
+         abox-rs --vless-enc enable|disable|status | --export-backup-key PATH | --convert-legacy-backup OLD [OUTDIR]\n\
+         abox-rs argo status|temp|fixed|remove|install|upa|register [--from-file F --version V --sha256 H] | xhttp-cdn status|on|off --domain D --cert F --key F\n\
+         abox-rs warp status|deploy|register [--yes] [--preset global|streaming] | warp preset NAME|split NAME|rule --match CSV --outbound TAG [--profile wgcf.conf]\n\
+         abox-rs guard tick|probe|geo|traffic|periodic|patrol [--force]|hy2-quota|autoupdate status|on|off|trial-begin|trial-confirm|trial-check|trial-rollback-now|ssh-key-only-trial\n\
+         abox-rs health diag|gate|sni-rank|traffic|speed | ops clash|qr|swap|audit|cron|notify\n\
+         abox-rs health probe-sni --domain D [--ip IP] [--timeout S] [--no-asn] | health sni-run [--mini] [--write] [--candidates FILE] [--limit N] [--concurrency N] [--timeout S] [--verify N] [--top N] [--no-asn]\n\
+         abox-rs inbound list | inbound remove --core xray|sing-box|hysteria --tag vless-in|xhttp|ss-in|hy2-in\n\
+         abox-rs wallos status|install|rollback|remove|backup-verify | acme plan|apply --domain D [--type dns --provider cloudflare --token T]\n\
+         (host actions -- service/firewall/downloads incl. ota check|update -- need --live + ABOX_RS_ALLOW_LIVE=1)"
+    );
+}
+
+/// Parse shadow-global flags out of argv; returns remaining positionals.
+/// Unknown flags are kept in `rest` so the fusion parser can reject them
+/// with rc 2 exactly like Bash.
+fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
+    let env_root = std::env::var("ABOX_RS_ROOT").ok().map(PathBuf::from);
+    let mut g = Global {
+        root_explicit: env_root.is_some(),
+        root: env_root.unwrap_or_else(|| PathBuf::from("/")),
+        state_dir: std::env::var("ABOX_RS_STATE_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/etc/ddr")),
+        json: false,
+        lang: "zh".to_string(),
+        lang_explicit: false,
+        force_fallback: std::env::var("ABOX_RS_FORCE_FALLBACK").is_ok_and(|v| v == "1"),
+        allow_nonroot: std::env::var("ABOX_RS_ALLOW_NONROOT_STATE").is_ok_and(|v| v == "1"),
+        // Live defaults OFF: the env alone must never open it.
+        // Only an explicit --live flag sets this; live_allowed()
+        // additionally requires ABOX_RS_ALLOW_LIVE=1 as second factor.
+        live: false,
+        state_explicit: std::env::var("ABOX_RS_STATE_DIR").is_ok(),
+    };
+    let mut rest = Vec::new();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--root" if i + 1 < args.len() => {
+                g.root = PathBuf::from(&args[i + 1]);
+                g.root_explicit = true;
+                i += 2;
+            }
+            "--state-dir" if i + 1 < args.len() => {
+                g.state_dir = PathBuf::from(&args[i + 1]);
+                g.state_explicit = true;
+                i += 2;
+            }
+            "--lang" if i + 1 < args.len() => {
+                g.lang = args[i + 1].clone();
+                g.lang_explicit = true;
+                i += 2;
+            }
+            a if a.starts_with("--lang=") => {
+                g.lang = a["--lang=".len()..].to_string();
+                g.lang_explicit = true;
+                i += 1;
+            }
+            "--live" => {
+                g.live = true;
+                i += 1;
+            }
+            "--force-fallback" => {
+                g.force_fallback = true;
+                i += 1;
+            }
+            _ => {
+                rest.push(args[i].clone());
+                i += 1;
+            }
+        }
+    }
+    (g, rest)
+}
+
+fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
+    // Exact fusion_cli argv grammar: --manifest FILE, --plan|--apply,
+    // --json, any order; duplicates/unknown/missing -> 2 (no emit in
+    // Bash for argv errors before ABOX_CLI_JSON is set; we mirror that:
+    // silent rc 2 unless --json was already seen... Bash sets json only
+    // after full parse, so argv errors print nothing. Mirror it.)
+    let mut manifest_path: Option<String> = None;
+    let mut mode: Option<String> = None;
+    let mut json_out = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--manifest" => {
+                if i + 1 >= args.len() {
+                    return 2;
+                }
+                manifest_path = Some(args[i + 1].clone());
+                i += 2;
+            }
+            "--plan" | "--apply" => {
+                if mode.is_some() {
+                    return 2;
+                }
+                mode = Some(args[i][2..].to_string());
+                i += 1;
+            }
+            "--json" => {
+                json_out = true;
+                i += 1;
+            }
+            _ => return 2,
+        }
+    }
+    let (Some(manifest_path), Some(mode)) = (manifest_path, mode) else {
+        return 2;
+    };
+    g.json = json_out;
+
+    let apply_mode = mode == "apply";
+    if apply_mode && !prod_apply_allowed(g) {
+        return emit(
+            json_out,
+            2,
+            "apply",
+            "writing to the live host root (/) requires ABOX_RS_ALLOW_PROD_APPLY=1 (or use --root DIR for a staging root)",
+        );
+    }
+
+    // Manifest: regular file, not a symlink (fusion_manifest_validate).
+    let mpath = PathBuf::from(&manifest_path);
+    let meta = match std::fs::symlink_metadata(&mpath) {
+        Ok(m) if m.file_type().is_file() => m,
+        _ => return emit(json_out, 2, "plan", "manifest invalid"),
+    };
+    if meta.len() > (4 << 20) {
+        return emit(json_out, 2, "plan", "manifest invalid");
+    }
+    let text =
+        match crate::safe_open::read_capped_string(&mpath, crate::safe_open::CAP_CONFIG_BYTES) {
+            Ok(t) => t,
+            Err(_) => return emit(json_out, 2, "plan", "manifest invalid"),
+        };
+    // Bash manifest is strict JSON via jq (no JSONC). Keep strict.
+    let m: Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(_) => return emit(json_out, 2, "plan", "manifest invalid"),
+    };
+    let (problems, unknown) = manifest::validate(&m);
+    if !problems.is_empty() {
+        if std::env::var("ABOX_RS_VERBOSE").is_ok_and(|v| v == "1") {
+            for p in &problems {
+                eprintln!("manifest: {p}");
+            }
+        }
+        return emit(json_out, 2, "plan", "manifest invalid");
+    }
+    // secrets_file: regular non-symlink 0600 JSON object (validate only;
+    // the shadow never reads the secret values into output).
+    if let Some(sf) = m.get("secrets_file").and_then(|v| v.as_str()) {
+        if !sf.is_empty() && !secrets_file_ok(sf) {
+            return emit(json_out, 2, "plan", "manifest invalid");
+        }
+    }
+
+    if apply_mode {
+        return do_apply(cmd, &m, g, json_out);
+    }
+    let st = match g.load_state() {
+        Ok(s) => s,
+        Err(e) => {
+            // Missing state dir = nothing deployed (Bash plan reads
+            // defaults). Other errors surface in detail via verbose.
+            if std::env::var("ABOX_RS_VERBOSE").is_ok_and(|v| v == "1") {
+                eprintln!("state: {e}");
+            }
+            return plan_with_empty(cmd, &m, json_out, &unknown);
+        }
+    };
+    let mut core_versions = Vec::new();
+    if let Some(cores) = m.pointer("/upgrade/cores").and_then(|v| v.as_array()) {
+        for c in cores.iter().filter_map(|v| v.as_str()) {
+            // Bash core_pin_get uses the name as given (singbox != sing-box
+            // pin file); version lookup maps to the canonical core.
+            let canon = match c {
+                "singbox" => "sing-box",
+                "ssserver" => "shadowsocks",
+                other => other,
+            };
+            let (ver, pin) = st
+                .cores
+                .iter()
+                .find(|e| e.get("core").and_then(|v| v.as_str()) == Some(canon))
+                .map(|e| {
+                    (
+                        e.get("version")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-")
+                            .to_string(),
+                        e.get("pin")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("-")
+                            .to_string(),
+                    )
+                })
+                .unwrap_or(("-".into(), "-".into()));
+            core_versions.push((c.to_string(), ver, pin));
+        }
+    }
+    let cur = manifest::PlanCurrent {
+        cn_block: st.cn_block_enabled(),
+        core: if st.env_problems.is_empty() {
+            st.env.get("CORE").to_string()
+        } else {
+            // Bash load_abox_env failure clears CORE/MODE.
+            String::new()
+        },
+        mode: if st.env_problems.is_empty() {
+            st.env.get("MODE").to_string()
+        } else {
+            String::new()
+        },
+        core_versions,
+    };
+    let (rc, mut detail) = manifest::plan(cmd, &m, &cur);
+    if !unknown.is_empty() && std::env::var("ABOX_RS_VERBOSE").is_ok_and(|v| v == "1") {
+        detail.push_str(&format!("; unknown_keys={}", unknown.join(",")));
+    }
+    emit(json_out, rc, "plan", &detail)
+}
+
+fn plan_with_empty(cmd: &str, m: &Value, json_out: bool, _unknown: &[String]) -> i32 {
+    let cores: Vec<(String, String, String)> = m
+        .pointer("/upgrade/cores")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|v| v.as_str())
+                .map(|c| (c.to_string(), "-".to_string(), "-".to_string()))
+                .collect()
+        })
+        .unwrap_or_default();
+    let cur = manifest::PlanCurrent {
+        cn_block: false,
+        core: String::new(),
+        mode: String::new(),
+        core_versions: cores,
+    };
+    let (rc, detail) = manifest::plan(cmd, m, &cur);
+    emit(json_out, rc, "plan", &detail)
+}
+
+fn secrets_file_ok(path: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let Ok(meta) = std::fs::symlink_metadata(path) else {
+        return false;
+    };
+    if !meta.file_type().is_file() || meta.mode() & 0o777 != 0o600 {
+        return false;
+    }
+    match crate::safe_open::read_capped_string(path, crate::safe_open::CAP_CONFIG_BYTES) {
+        Ok(text) => serde_json::from_str::<Value>(&text)
+            .map(|v| v.is_object())
+            .unwrap_or(false),
+        Err(_) => false,
+    }
+}
+
+fn prod_apply_allowed(g: &Global) -> bool {
+    // Path comparison (not PathBuf == str, which needs a newer
+    // std than the MSRV in Cargo.toml).
+    g.root.as_path() != std::path::Path::new("/")
+        || std::env::var("ABOX_RS_ALLOW_PROD_APPLY").ok().as_deref() == Some("1")
+}
+
+/// Live system actions (systemctl/firewall/curl) run for real only
+/// when BOTH --live AND ABOX_RS_ALLOW_LIVE=1 are set (the env alone
+/// never opens live: extract_globals defaults live=false); root=/ live
+/// additionally needs the prod-apply approval env. Default = record.
+fn live_allowed(g: &Global) -> bool {
+    g.live
+        && std::env::var("ABOX_RS_ALLOW_LIVE").ok().as_deref() == Some("1")
+        && prod_apply_allowed(g)
+}
+
+fn make_executor(g: &Global) -> Box<dyn apply::Executor> {
+    if live_allowed(g) {
+        Box::new(apply::RealExecutor::with_timeout(
+            std::time::Duration::from_secs(240),
+        ))
+    } else {
+        Box::new(apply::RecordExecutor(Vec::new()))
+    }
+}
+
+/// Live vnStat month query (`vnstat --json` through the Executor
+/// whitelist). This replaces the old cache-dump read: usage is
+/// either queried live under the dual gate or reported unknown --
+/// a stale etc/ddr/optbatch/vnstat.json is never presented as
+/// current usage.
+fn vnstat_live_month(
+    g: &Global,
+    iface: Option<&str>,
+    year: i64,
+    month: u32,
+) -> Result<health::MonthTraffic, String> {
+    if !live_allowed(g) {
+        return Err(
+            "vnstat live query needs --live + ABOX_RS_ALLOW_LIVE=1 (no cache fallback)".to_string(),
+        );
+    }
+    // Short timeout: vnstat is a local DB read; a hung daemon must
+    // not block the menu on the 240s download executor budget.
+    let mut exec = apply::RealExecutor::with_timeout(std::time::Duration::from_secs(15));
+    let out = apply::Executor::run_stdin(&mut exec, &["vnstat", "--json"], b"")
+        .map_err(|e| format!("vnstat live query failed: {e}"))?;
+    health::parse_vnstat_month(&out, iface, year, month).map_err(|e| e.to_string())
+}
+
+/// Generate X25519 reality keys in pure Rust (no openssl dependency,
+/// minimal containers lack it). Seed from /dev/urandom.
+fn gen_reality_keys(secrets: &mut core::Secrets) -> std::io::Result<()> {
+    use std::io::Read;
+    let mut seed = [0u8; 32];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut seed)?;
+    let b64url = |b: &[u8]| {
+        core::base64_encode(b)
+            .replace('+', "-")
+            .replace('/', "_")
+            .trim_end_matches('=')
+            .to_string()
+    };
+    secrets.reality_private_key = b64url(&seed);
+    secrets.reality_public_key = b64url(&ed25519::x25519_public(&seed));
+    Ok(())
+}
+
+/// Atomic deploy: state files (.env/policy/routing-state), core
+/// configs, subscription, secrets and cn-block artifacts are all
+/// computed in memory first, then written in ONE Tx. Any failure
+/// before commit leaves the tree untouched (the old flow committed
+/// .env/policy, then configs, then sync — a late failure left a
+/// half-applied deploy while claiming "rolled back"). Sole
+/// exception, same as core::apply_configs: the hy2 self-signed
+/// pair is ensured (its own atomic pair-write) after a pure
+/// generation preflight and before the Tx, so the subscription
+/// link can embed pinSHA256; a reused pair is untouched and a
+/// regenerated one only replaces a missing/expired/mismatched
+/// pair whose pin was already unusable.
+/// Ownership recording and SS unit --acl wiring run after commit
+/// and are reported as notes, never as rollback.
+/// Bash .env CORE vocabulary: singbox, never sing-box (the unit /
+/// binary name). Every manifest entering a deploy is normalized
+/// here so .env, envfile validation and the orphan check agree.
+fn env_core_name(core: &str) -> &str {
+    match core {
+        "sing-box" => "singbox",
+        other => other,
+    }
+}
+
+fn normalize_deploy_manifest(m: &Value) -> Value {
+    let mut m = m.clone();
+    if let Some(core) = m
+        .pointer("/deploy/core")
+        .and_then(|v| v.as_str())
+        .map(|c| env_core_name(c).to_string())
+    {
+        m["deploy"]["core"] = json!(core);
+    }
+    m
+}
+
+fn deploy_atomic(g: &Global, m: &Value) -> std::io::Result<Vec<String>> {
+    deploy_converge(g, m, None, false, schema::Init::detect(&g.root))
+}
+
+/// The one deploy path (manifest deploy and deploy-stack/menu):
+/// atomic Tx for state+configs, then units, prune of other core
+/// families, firewall openings, restart, Reality e2e verification.
+/// `password_override` is the menu/CLI SS/Hy2 secret (never echoed);
+/// `sni_explicit` forbids auto SNI swap on handshake failure.
+fn deploy_converge(
+    g: &Global,
+    m: &Value,
+    password_override: Option<&str>,
+    sni_explicit: bool,
+    init: schema::Init,
+) -> std::io::Result<Vec<String>> {
+    let m_owned = normalize_deploy_manifest(m);
+    let m = &m_owned;
+    let root: &std::path::Path = &g.root;
+    let mut changed: Vec<String> = Vec::new();
+    let mut spec = core::DeploySpec::from_manifest(m)?;
+    // Hy2 bandwidth/masquerade persist in .env (Bash HY2_UP /
+    // HY2_DOWN / HY2_MASQ_URL); a redeploy without manifest
+    // overrides must keep the operator's values, not defaults.
+    {
+        let dep = m.get("deploy");
+        let env = crate::envfile::parse_env(
+            &crate::safe_open::read_capped_string(
+                root.join("etc/ddr/.env"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .unwrap_or_default(),
+        );
+        if dep.and_then(|d| d.get("hy2_up_mbps")).is_none() {
+            if let Ok(n) = env.get("HY2_UP").parse::<u32>() {
+                if n > 0 {
+                    spec.hy2_up_mbps = n;
+                }
+            }
+        }
+        if dep.and_then(|d| d.get("hy2_down_mbps")).is_none() {
+            if let Ok(n) = env.get("HY2_DOWN").parse::<u32>() {
+                if n > 0 {
+                    spec.hy2_down_mbps = n;
+                }
+            }
+        }
+        if dep.and_then(|d| d.get("hy2_masq_url")).is_none() && !env.get("HY2_MASQ_URL").is_empty()
+        {
+            spec.hy2_masq_url = env.get("HY2_MASQ_URL").to_string();
+        }
+        spec.validate()?;
+    }
+    // Xray API port resolution (leg4 10085 conflict): explicit
+    // manifest port wins; otherwise preserve the existing
+    // config's api port (redeploy must not move it); otherwise,
+    // on a live deploy where 10085 is already bound by another
+    // process (second xray / sandbox on a host running xray),
+    // pick a free loopback port and say so. Offline generation
+    // stays deterministic at 10085.
+    if spec.core == core::CoreKind::Xray
+        && m.get("deploy")
+            .and_then(|d| d.get("ports"))
+            .and_then(|p| p.get("api"))
+            .is_none()
+    {
+        let existing = core::xray_api_port(root);
+        let cfg_exists = root.join("usr/local/etc/xray/config.json").is_file();
+        if cfg_exists && existing != core::XRAY_API_PORT {
+            spec.api_port = existing;
+            changed.push(format!(
+                "note:xray api port preserved at {existing} (existing config)"
+            ));
+        } else if live_allowed(g)
+            && std::net::TcpListener::bind(("127.0.0.1", core::XRAY_API_PORT)).is_err()
+            && !cfg_exists
+        {
+            match std::net::TcpListener::bind(("127.0.0.1", 0)).and_then(|l| l.local_addr()) {
+                Ok(addr) => {
+                    spec.api_port = addr.port();
+                    changed.push(format!(
+                        "note:xray api port {} already in use on this host; \
+                         using free loopback port {} for this deployment \
+                         (override with --api-port)",
+                        core::XRAY_API_PORT,
+                        spec.api_port
+                    ));
+                }
+                Err(e) => {
+                    changed.push(format!(
+                        "note:xray api port {} in use and no free port probe ({e}); \
+                         keeping {} (bind may fail)",
+                        core::XRAY_API_PORT,
+                        core::XRAY_API_PORT
+                    ));
+                }
+            }
+        }
+        spec.validate()?;
+    }
+    if spec.server.is_empty() {
+        spec.server =
+            std::env::var("ABOX_RS_SERVER").unwrap_or_else(|_| "server.example.invalid".into());
+        changed.push("note:deploy.server unset, subscription links use placeholder".into());
+    }
+    let mut secrets = core::load_secrets(root);
+    if let Some(sf) = m.get("secrets_file").and_then(|v| v.as_str()) {
+        if let Ok(t) = crate::safe_open::read_capped_string(sf, crate::safe_open::CAP_CONFIG_BYTES)
+        {
+            if let Ok(v) = serde_json::from_str::<Value>(&t) {
+                let from_file = core::Secrets::from_json(&v);
+                if secrets.uuid.is_empty() {
+                    secrets.uuid = from_file.uuid;
+                }
+                if secrets.password.is_empty() {
+                    secrets.password = from_file.password;
+                }
+                if secrets.hy2_password.is_empty() {
+                    secrets.hy2_password = from_file.hy2_password;
+                }
+                if secrets.hy2_obfs.is_empty() {
+                    secrets.hy2_obfs = from_file.hy2_obfs;
+                }
+                if secrets.reality_private_key.is_empty() {
+                    secrets.reality_private_key = from_file.reality_private_key;
+                    secrets.reality_public_key = from_file.reality_public_key;
+                }
+                if secrets.reality_short_id.is_empty() {
+                    secrets.reality_short_id = from_file.reality_short_id;
+                }
+            }
+        }
+    }
+    if let Some(pw) = password_override.filter(|p| !p.trim().is_empty()) {
+        // Menu prompt is the SS-2022 PSK when SS is served, else
+        // the Hy2 password; never one value for both (Bash keeps
+        // SS_PASS and HY2_PASS independent).
+        if spec.wants_ss() {
+            secrets.password = pw.trim().to_string();
+        } else if spec.wants_hy2() {
+            secrets.hy2_password = pw.trim().to_string();
+        }
+    }
+    let want_vless = spec.wants_vless() || spec.wants_xhttp();
+    if want_vless && secrets.reality_private_key.is_empty() {
+        let _ = gen_reality_keys(&mut secrets);
+    }
+    let filled = secrets.fill_missing_for(want_vless, spec.wants_ss(), spec.wants_hy2())?;
+    // --- compute the whole file set before any write ---
+    let (mut files, policy_out) = apply::config_state_files(root, "deploy", m)?;
+    let policy = policy_out.unwrap_or_else(|| schema::load_policy(root));
+    let cn_on = schema::policy_enabled(&policy);
+    // Pure preflight first: spec/secrets/link generation failures
+    // must surface before the hy2 cert pair is touched.
+    core::config_files(&spec, &secrets)?;
+    let cert_before = crate::safe_open::read_capped(
+        root.join(core::HY2_CERT_REL),
+        crate::safe_open::CAP_LARGE_BYTES,
+    )
+    .ok();
+    let hy2_pin = core::ensure_hy2_self_signed_cert(root, &spec)?;
+    if hy2_pin.is_some()
+        && cert_before.as_deref()
+            != crate::safe_open::read_capped(
+                root.join(core::HY2_CERT_REL),
+                crate::safe_open::CAP_LARGE_BYTES,
+            )
+            .ok()
+            .as_deref()
+    {
+        changed.push(core::HY2_KEY_REL.to_string());
+        changed.push(core::HY2_CERT_REL.to_string());
+    }
+    let mut cfg_files = core::config_files_with_pin(&spec, &secrets, hy2_pin.as_deref())?;
+    // Shared-state preservation: add-on inbounds, registry users,
+    // hy2 acme/auth blocks and every non-main subscription link
+    // survive the redeploy (same rules as core::apply_configs).
+    changed.extend(core::preserve_existing(root, &mut cfg_files)?);
+    if spec.acme_active() {
+        cfg_files.extend(core::acme_timer_files());
+    }
+    if let Some(rel) = core::ensure_acme_dir(root, &spec)? {
+        // 0700 + chown to the reading core's abox-* account in
+        // production; a root-owned 0700 dir locks the service out
+        // of its own ACME storage.
+        let owned = apply::ensure_acme_dir_owned(root, &rel)?;
+        changed.push(format!(
+            "acme {} {} dir={owned} (issuance on service start; verify with `acme status`)",
+            spec.acme_challenge(),
+            spec.hy2_domain
+        ));
+    }
+    if !filled.is_empty()
+        || password_override.is_some_and(|p| !p.trim().is_empty())
+        || root.join("etc/ddr/.env").exists()
+    {
+        // Bash truth: secrets persist as .env keys (UUID /
+        // PUBLIC_KEY / SHORT_ID / SS_PASS / HY2_PASS), merged
+        // losslessly over the deploy .env set computed above;
+        // never a Rust-only .secrets.json.
+        let cur_env = files
+            .iter()
+            .find(|(r, _, _)| r == "etc/ddr/.env")
+            .map(|(_, d, _)| String::from_utf8_lossy(d).into_owned())
+            .unwrap_or_else(|| {
+                crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/.env"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .unwrap_or_default()
+            });
+        let mut pairs = core::secrets_env_pairs(&secrets);
+        if spec.wants_hy2() {
+            pairs.push(("HY2_UP".into(), spec.hy2_up_mbps.to_string()));
+            pairs.push(("HY2_DOWN".into(), spec.hy2_down_mbps.to_string()));
+            pairs.push(("HY2_MASQ_URL".into(), spec.hy2_masq_url.clone()));
+        }
+        cfg_files.push((
+            "etc/ddr/.env".to_string(),
+            apply::env_lossless_edit_checked(&cur_env, &pairs)?.into_bytes(),
+        ));
+    }
+    // Pre-existing core configs outside the generated set also sync
+    // (old sync_configs behavior), inside the same Tx.
+    for rel in [
+        "usr/local/etc/xray/config.json",
+        "etc/sing-box/config.json",
+        "etc/hysteria/config.yaml",
+        "etc/shadowsocks/config.json",
+    ] {
+        if !cfg_files.iter().any(|(r, _)| r == rel) && root.join(rel).is_file() {
+            cfg_files.push((
+                rel.to_string(),
+                crate::safe_open::read_capped(root.join(rel), crate::safe_open::CAP_LARGE_BYTES)?,
+            ));
+        }
+    }
+    // cn-block injection in memory.
+    let mut need_artifacts = false;
+    for (rel, data) in cfg_files.iter_mut() {
+        match rel.as_str() {
+            "usr/local/etc/xray/config.json" => {
+                let text = String::from_utf8_lossy(data).into_owned();
+                let mut cfg = jsonc::parse_jsonc(&text)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                cnblock::inject_xray(&mut cfg, cn_on, &policy)?;
+                *data = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&cfg).map_err(std::io::Error::other)?
+                )
+                .into_bytes();
+            }
+            "etc/sing-box/config.json" => {
+                if cn_on && !root.join("etc/ddr/cn-block/abox-cn.json").is_file() {
+                    need_artifacts = true;
+                }
+                let text = String::from_utf8_lossy(data).into_owned();
+                let mut cfg = jsonc::parse_jsonc(&text)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                cnblock::inject_singbox(&mut cfg, cn_on, &policy, "/etc/ddr/cn-block")?;
+                *data = format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&cfg).map_err(std::io::Error::other)?
+                )
+                .into_bytes();
+            }
+            "etc/hysteria/config.yaml" => {
+                let text = String::from_utf8_lossy(data).into_owned();
+                *data = cnblock::inject_hy2_yaml(&text, cn_on, &policy)?.into_bytes();
+            }
+            "etc/shadowsocks/config.json"
+                if cn_on && !root.join(cnblock::ss_acl_rel(&policy)).is_file() =>
+            {
+                need_artifacts = true;
+            }
+            _ => {}
+        }
+    }
+    if need_artifacts {
+        let derived = cnblock::derived_files(root, "usr/local/share/xray").map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "cn_block is on but its derived artifacts are unavailable ({e}); deploy aborted before commit, cn_block policy preserved -- install geo data / run cn-block derive, or turn cn_block off explicitly"
+                ),
+            )
+        })?;
+        for (rel, data) in derived.0 {
+            files.push((rel, data, 0o644));
+        }
+    }
+    for (rel, data) in cfg_files {
+        files.retain(|(r, _, _)| r != &rel);
+        files.push((rel, data, 0o600));
+    }
+    // --- one Tx for everything ---
+    let mut tx = tx::Tx::begin(root)?;
+    let r = (|| -> std::io::Result<()> {
+        for (rel, data, mode) in &files {
+            tx.write_owned(rel, data, *mode, tx::owned_for_rel(root, rel))?;
+            changed.push(rel.clone());
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => tx.commit()?,
+        Err(e) => {
+            let _ = tx.rollback();
+            return Err(e);
+        }
+    }
+    for (rel, _, _) in &files {
+        let _ = tx::chown_service_config(root, rel);
+    }
+    // Post-commit: SS unit --acl wiring (idempotent sync) and
+    // ownership records. Failures are notes; the deploy itself is
+    // already committed and must not be reported as rolled back.
+    match cnblock::sync_configs(root) {
+        Ok(notes) => changed.extend(notes),
+        Err(e) => changed.push(format!("cn-block sync after commit: {e}")),
+    }
+    // Registry users (incl. legacy Bash tags) must have live
+    // subscription links after a deploy, not only links that
+    // happened to survive in the old uri-list.
+    if root.join("etc/ddr/users.d").is_dir()
+        && !users::list_registries(root)
+            .map(|r| r.is_empty())
+            .unwrap_or(false)
+    {
+        match toolbox::rebuild_subscription(root, &spec.server) {
+            Ok(notes) => changed.extend(notes),
+            Err(e) => changed.push(format!("subscription rebuild after deploy: {e}")),
+        }
+    }
+    if spec.core == core::CoreKind::Xray && !root.join("usr/local/share/xray/geosite.dat").is_file()
+    {
+        changed.push(
+            "note: usr/local/share/xray/geosite.dat missing; geosite: routing rules \
+             (ads/cn-block) need geo data -- run geo-update"
+                .into(),
+        );
+    }
+    let mut cores = vec![spec.core.name()];
+    if spec.core == core::CoreKind::Xray && matches!(spec.mode.as_str(), "ALL" | "HY2") {
+        cores.push("hysteria");
+    }
+    // Bash fusion deploy converges through deploy_xray/deploy_singbox:
+    // unit write + service_manager start on the merged config, not
+    // config files alone. apply_units also records ownership.
+    changed.extend(service::apply_units(root, &cores, init)?);
+    if root.join("etc/ddr/cn-block").is_dir() {
+        match schema::record_family(root, "cn-block", init) {
+            Ok(notes) => changed.extend(notes),
+            Err(e) => changed.push(format!("ownership cn-block: {e}")),
+        }
+    }
+    // The hy2 self-signed cert pair lives under /etc/hysteria
+    // whichever core serves hy2. Record exactly those rows under
+    // hysteria (never the whole family: a sing-box deploy must not
+    // claim a native config/unit/binary), and preserve them
+    // through the prune below so a xray->sing-box switch does not
+    // delete the cert the new hy2-in references (Sydney
+    // 2026-12-14 bugs 1+3).
+    let hy2_cert_paths: &[&str] = if hy2_pin.is_some() {
+        &[
+            "/etc/hysteria",
+            "/etc/hysteria/server.crt",
+            "/etc/hysteria/server.key",
+        ]
+    } else {
+        &[]
+    };
+    if !hy2_cert_paths.is_empty() {
+        match schema::record_specific_paths(root, "hysteria", hy2_cert_paths) {
+            Ok(notes) => changed.extend(notes),
+            Err(e) => changed.push(format!("ownership hy2 cert: {e}")),
+        }
+    }
+    // Mode/core switch: prune every other recorded core family
+    // (Bash prune_owned_core_families_except) so the old core does
+    // not keep serving the previous stack alongside the new one.
+    {
+        let mut exec = make_executor(g);
+        changed.extend(
+            uninstall::prune_families_except(root, &cores, hy2_cert_paths, init, &mut *exec)
+                .map_err(|e| {
+                    std::io::Error::new(
+                        e.kind(),
+                        format!("deploy configs committed but prune failed: {e}"),
+                    )
+                })?,
+        );
+    }
+    // Open the deploy ports on the host firewall (Bash allowPort).
+    // Live-gated; offline the exact openings are named.
+    {
+        let allows = spec.deploy_port_allows();
+        if live_allowed(g) {
+            let mut exec = make_executor(g);
+            let detect = apply::live::detect_backend(&mut *exec);
+            match detect.backend {
+                Some(backend) => {
+                    changed.extend(
+                        apply::live::allow_ports_live(root, backend, &allows, &mut *exec).map_err(
+                            |e| {
+                                std::io::Error::new(
+                                    e.kind(),
+                                    format!(
+                                        "deploy configs committed but firewall allow failed: {e}"
+                                    ),
+                                )
+                            },
+                        )?,
+                    );
+                }
+                None => {
+                    return Err(std::io::Error::other(format!(
+                        "deploy configs committed but no firewall backend detected to open {}; open them manually",
+                        allows
+                            .iter()
+                            .map(|(s, p)| format!("{s}/{p}"))
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    )));
+                }
+            }
+        } else if !allows.is_empty() {
+            changed.push(format!(
+                "live skipped (firewall allowPort): needs --live + ABOX_RS_ALLOW_LIVE=1; would open {}",
+                allows
+                    .iter()
+                    .map(|(s, p)| format!("{s}/{p}"))
+                    .collect::<Vec<_>>()
+                    .join(",")
+            ));
+        }
+    }
+    restart_deployed_services(g, &cores, init, &mut changed)?;
+    // Reality end-to-end verification (Bash FAIL-1): real handshake
+    // through the deployed inbound. The inbound tag is vless-in /
+    // xhttp (core.rs), never the menu word "vision". A failed or
+    // unverifiable handshake is a deploy failure, not a note riding
+    // an Ok (reality_verify_deploy returns notes only, so the
+    // verdict is read back from them here).
+    if spec.wants_vless() || spec.wants_xhttp() {
+        let (tag, transport, port) = if spec.wants_xhttp() && !spec.wants_vless() {
+            ("xhttp", "xhttp", spec.xhttp_port)
+        } else {
+            ("vless-in", "tcp", spec.vless_port)
+        };
+        if live_allowed(g) {
+            let mut exec = make_executor(g);
+            let notes = bootstrap_guard::reality_verify_deploy(
+                root,
+                &mut *exec,
+                init == schema::Init::Systemd,
+                spec.core.name(),
+                tag,
+                transport,
+                port,
+                &spec.sni,
+                sni_explicit,
+                &secrets.reality_public_key,
+                &secrets.reality_short_id,
+                &secrets.uuid,
+            )
+            .map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("deploy configs committed but reality verification failed: {e}"),
+                )
+            })?;
+            let failed = notes
+                .iter()
+                .any(|n| n.contains("reality NOT ready") || n.contains("reality UNVERIFIED"));
+            changed.extend(notes);
+            if failed {
+                return Err(std::io::Error::other(format!(
+                    "deploy configs committed but reality verification did not pass: {}",
+                    changed
+                        .iter()
+                        .filter(|n| n.contains("reality"))
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("; ")
+                )));
+            }
+        } else {
+            changed.push(format!(
+                "live skipped (reality e2e verification SNI {}): needs --live + ABOX_RS_ALLOW_LIVE=1; not claimed verified",
+                spec.sni
+            ));
+        }
+    }
+    if spec.core == core::CoreKind::Xray && !autorecover::publish_desired_best_effort(root) {
+        changed.push("note:desired-config publish pending (guard will retry)".into());
+    }
+    Ok(changed)
+}
+
+fn do_apply(cmd: &str, m: &Value, g: &Global, json_out: bool) -> i32 {
+    let _lock = match tx::acquire_lock(&g.root) {
+        Ok(l) => l,
+        Err(e) => return emit(json_out, 4, "apply", &format!("lock: {e}")),
+    };
+    // Conflict check first (rc3), same as plan.
+    let cur = manifest::PlanCurrent {
+        cn_block: false,
+        core: String::new(),
+        mode: String::new(),
+        core_versions: Vec::new(),
+    };
+    let (prc, pdetail) = manifest::plan(cmd, m, &cur);
+    if prc == 3 {
+        return emit(json_out, 3, "apply", &pdetail);
+    }
+    let result = match cmd {
+        "deploy" => deploy_atomic(g, m),
+        "policy" | "upgrade" => apply::apply_config(&g.root, cmd, m),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "cmd")),
+    };
+    match result {
+        Ok(changed) => emit(
+            json_out,
+            0,
+            "apply",
+            &format!("applied {} file(s): {}", changed.len(), changed.join(",")),
+        ),
+        Err(e) => emit(
+            json_out,
+            4,
+            "apply",
+            // Post-commit unit/restart failures must not claim a
+            // rollback that never happened.
+            &if e.to_string().contains("committed") {
+                format!("apply failed: {e}")
+            } else {
+                format!("apply failed, rolled back: {e}")
+            },
+        ),
+    }
+}
+
+/// Backup creation with the empty-bundle refusal on the main
+/// side: apply::backup_create happily writes a manifest-only
+/// bundle when no source file exists, which then "restores"
+/// nothing while looking like a real backup. An empty entries
+/// list is an error here, and the manifest-only bundle just
+/// written is removed (a pre-existing dest with other files is
+/// left untouched).
+fn backup_create_nonempty(
+    root: &std::path::Path,
+    dest: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
+    let files = apply::backup_create(root, dest)?;
+    if files.is_empty() {
+        let only_manifest = std::fs::read_dir(dest)
+            .map(|rd| {
+                rd.flatten()
+                    .all(|e| e.file_name().to_string_lossy().starts_with("manifest.json"))
+            })
+            .unwrap_or(false);
+        if only_manifest {
+            let _ = std::fs::remove_dir_all(dest);
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "backup refused: no backup source files found (empty bundle not created)",
+        ));
+    }
+    Ok(files)
+}
+
+/// Rollback generation content guard: the retained generation
+/// apply::rollback_to_legacy would restore into
+/// usr/local/bin/abox-rs must be an ELF binary. A legacy
+/// generation seeded from the Bash era can hold A-Box.sh script
+/// text; writing that over abox-rs would brick every cron /
+/// shortcut / timer entry point. Candidate selection mirrors
+/// apply::rollback_to_legacy exactly; no candidate delegates so
+/// its NotFound error is preserved.
+fn rollback_legacy_guarded(root: &std::path::Path) -> std::io::Result<Vec<String>> {
+    let hist = root.join("etc/ddr/core-history/abox");
+    let mut gens: Vec<i64> = std::fs::read_dir(&hist)
+        .map(|rd| {
+            rd.flatten()
+                .filter_map(|e| e.file_name().to_string_lossy().parse::<i64>().ok())
+                .filter(|g| hist.join(g.to_string()).join("binary").is_file())
+                .collect()
+        })
+        .unwrap_or_default();
+    gens.sort();
+    let cur_seq: i64 = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.ota-seq"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .ok()
+    .and_then(|t| t.trim().parse().ok())
+    .unwrap_or(0);
+    let cursor: Option<i64> = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.ota-rollback-gen"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .ok()
+    .and_then(|t| t.trim().parse().ok());
+    let gen = gens
+        .iter()
+        .rev()
+        .find(|&&g| cursor.is_none_or(|c| g < c) && (cur_seq == 0 || g < cur_seq))
+        .copied();
+    if let Some(gen) = gen {
+        let bin = hist.join(gen.to_string()).join("binary");
+        let is_symlink = std::fs::symlink_metadata(&bin)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false);
+        let head = crate::safe_open::read_capped(&bin, crate::safe_open::CAP_LARGE_BYTES)
+            .unwrap_or_default();
+        if is_symlink || !head.starts_with(b"\x7fELF") {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "rollback refused: retained generation {gen} is not an ELF binary \
+                     (legacy script content must not be written into usr/local/bin/abox-rs)"
+                ),
+            ));
+        }
+    }
+    apply::rollback_to_legacy(root)
+}
+
+fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
+    if !prod_apply_allowed(g) {
+        return emit(
+            g.json,
+            2,
+            cmd,
+            "writing to the live host root (/) requires ABOX_RS_ALLOW_PROD_APPLY=1 (or use --root DIR for a staging root)",
+        );
+    }
+    let _lock = match tx::acquire_lock(&g.root) {
+        Ok(l) => l,
+        Err(e) => return emit(g.json, 4, cmd, &format!("lock: {e}")),
+    };
+    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    let mut exec = make_executor(g);
+    let result: std::io::Result<Vec<String>> = match cmd {
+        "recover" => tx::recover(&g.root).map(|n| vec![format!("recovered {n} journal(s)")]),
+        "backup" => match arg("--dest") {
+            Some(d) if matches!(args.first().map(|s| s.as_str()), Some("list" | "verify")) => {
+                apply::backup_verify_with_root(&g.root, &PathBuf::from(d))
+            }
+            Some(d) => backup_create_nonempty(&g.root, &PathBuf::from(d)),
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "--dest required",
+            )),
+        },
+        "restore" => match arg("--src") {
+            Some(d) => {
+                let src = PathBuf::from(d);
+                let opts = apply::BackupAuthOpts {
+                    confirm_import: args.iter().any(|a| a == "--import-recovery-key"),
+                    allowlist: None,
+                };
+                match apply::backup_restore_with_auth(&g.root, &src, &opts) {
+                    Err(e)
+                        if e.kind() == std::io::ErrorKind::PermissionDenied
+                            && !g.json
+                            && std::io::IsTerminal::is_terminal(&std::io::stdin()) =>
+                    {
+                        // Bash prepare_backup_auth_for_manual_restore:
+                        // show fingerprint, require the exact phrase.
+                        eprintln!("[!] {e}");
+                        eprint!("Type IMPORT-RECOVERY-KEY to import this recovery key: ");
+                        use std::io::Write;
+                        let _ = std::io::stderr().flush();
+                        let mut answer = String::new();
+                        match std::io::stdin().read_line(&mut answer) {
+                            Ok(n) if n > 0 && answer.trim() == "IMPORT-RECOVERY-KEY" => {
+                                apply::backup_restore_with_auth(
+                                    &g.root,
+                                    &src,
+                                    &apply::BackupAuthOpts {
+                                        confirm_import: true,
+                                        allowlist: None,
+                                    },
+                                )
+                            }
+                            _ => Err(e),
+                        }
+                    }
+                    other => other,
+                }
+            }
+            None => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "--src required",
+            )),
+        },
+        "service" => {
+            let cores: Vec<&str> = arg("--cores")
+                .map(|s| Box::leak(s.into_boxed_str()) as &str)
+                .map(|s| s.split(',').collect())
+                .unwrap_or_else(|| vec!["xray"]);
+            let init = match arg("--init") {
+                Some(v) => match schema::Init::parse(&v) {
+                    Ok(i) => i,
+                    Err(e) => return emit(g.json, 2, cmd, &e.to_string()),
+                },
+                None => schema::Init::detect(&g.root),
+            };
+            apply::apply_service_units_init(&g.root, &cores, init, &mut *exec).and_then(|changed| {
+                if live_allowed(g) {
+                    let mut notes = Vec::new();
+                    for c in &cores {
+                        for action in ["enable", "start", "is-active"] {
+                            // Route by init family: OpenRC hosts have
+                            // no systemctl to call.
+                            let rep = match init {
+                                schema::Init::Systemd => {
+                                    apply::live::systemctl(&g.root, &mut *exec, action, Some(c))
+                                }
+                                schema::Init::OpenRc => {
+                                    apply::live::openrc(&g.root, &mut *exec, action, c)
+                                }
+                            };
+                            match rep {
+                                Ok(rep)
+                                    if matches!(
+                                        rep.outcome,
+                                        apply::live::SvcOutcome::Skipped(_)
+                                    ) =>
+                                {
+                                    return Err(std::io::Error::other(format!(
+                                        "{c}:{action} skipped: {:?} (not claimed done)",
+                                        rep.outcome
+                                    )))
+                                }
+                                Ok(rep) => notes.push(format!("{c}:{action}={:?}", rep.outcome)),
+                                Err(e) => return Err(e),
+                            }
+                        }
+                    }
+                    Ok([changed, notes].concat())
+                } else {
+                    Ok(changed)
+                }
+            })
+        }
+        "firewall" => {
+            // Illegal ports are argv errors (rc2), never silently
+            // dropped: 443,abc must not become just 443.
+            let ports: Vec<u16> = match arg("--ports") {
+                None => Vec::new(),
+                Some(raw) => {
+                    let mut v = Vec::new();
+                    for tok in raw.split(',') {
+                        match tok.trim().parse::<u32>() {
+                            Ok(n) if (1..=65535).contains(&n) => v.push(n as u16),
+                            _ => {
+                                return emit(
+                                    g.json,
+                                    2,
+                                    cmd,
+                                    &format!("bad --ports entry {tok:?} (want 1-65535)"),
+                                )
+                            }
+                        }
+                    }
+                    v
+                }
+            };
+            let srcs: Vec<String> = arg("--allow")
+                .unwrap_or_default()
+                .split(',')
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .collect();
+            (|| -> std::io::Result<Vec<String>> {
+                let backend = match arg("--backend") {
+                    Some(b) => apply::live::FwBackend::parse(&b).ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("bad backend {b}"),
+                        )
+                    })?,
+                    // Removal must target the backend that was
+                    // actually applied (registry), not whatever
+                    // detection guesses today.
+                    None if args.iter().any(|a| a == "--remove") => {
+                        match apply::live::registry_backend(&g.root) {
+                            Some(b) => b,
+                            None if live_allowed(g) => {
+                                apply::live::detect_backend(&mut *exec).backend.ok_or_else(
+                                    || std::io::Error::other("no firewall backend detected"),
+                                )?
+                            }
+                            None => apply::live::FwBackend::Iptables(
+                                apply::live::IptablesVariant::Unknown,
+                            ),
+                        }
+                    }
+                    None if live_allowed(g) => apply::live::detect_backend(&mut *exec)
+                        .backend
+                        .ok_or_else(|| std::io::Error::other("no firewall backend detected"))?,
+                    None => apply::live::FwBackend::Iptables(apply::live::IptablesVariant::Unknown),
+                };
+                let spec = apply::live::FwSpec::new(&ports, &srcs)?;
+                if args.iter().any(|a| a == "--remove") {
+                    apply::live::remove_firewall_live(&g.root, backend, &spec, &mut *exec)
+                } else {
+                    apply::live::apply_firewall_live(&g.root, backend, &spec, &mut *exec)
+                }
+            })()
+        }
+        "ota" if matches!(args.first().map(|s| s.as_str()), Some("check" | "update")) => {
+            // Signed OTA downloader (ota_download.rs): meta +
+            // package come from the fixed abox-ota release over
+            // https; network actions share the --live dual gate
+            // with every other download (core/geo/toolbox).
+            if !live_allowed(g) {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "ota check/update downloads require --live + ABOX_RS_ALLOW_LIVE=1 (or use ota --pkg F --meta F offline)",
+                ))
+            } else if args[0] == "check" {
+                ota_download::ota_check(&g.root, &mut *exec, now_epoch())
+            } else {
+                ota_download::ota_update(&g.root, &mut *exec, now_epoch())
+            }
+        }
+        "ota" => match (arg("--pkg"), arg("--meta")) {
+            (Some(p), Some(mf)) => {
+                let meta: Value =
+                    crate::safe_open::read_capped_string(&mf, crate::safe_open::CAP_CONFIG_BYTES)
+                        .ok()
+                        .and_then(|t| serde_json::from_str(&t).ok())
+                        .unwrap_or(Value::Null);
+                // Signature is mandatory, enforced inside
+                // apply::apply_ota itself (Ed25519 over the
+                // canonical meta, compiled-in trust root, plus
+                // seq>0 / expires>0): there is no staged warning
+                // path and no caller flag can admit an unsigned
+                // package. --require-sig is accepted for CLI
+                // compatibility and is now a no-op.
+                apply::apply_ota(&g.root, &PathBuf::from(p), &meta, now_epoch())
+            }
+            _ => Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "usage: ota check|update [--live] | ota --pkg F --meta F",
+            )),
+        },
+        "core" => {
+            let name = arg("--name").unwrap_or_else(|| "xray".into());
+            let version = arg("--version").unwrap_or_default();
+            let arch = match arg("--arch") {
+                Some(a) => match core::Arch::parse(&a) {
+                    Ok(v) => v,
+                    Err(e) => return emit(g.json, 2, cmd, &e.to_string()),
+                },
+                None => core::Arch::detect().unwrap_or(core::Arch::X86_64),
+            };
+            (|| -> std::io::Result<Vec<String>> {
+                let kind = core::CoreKind::parse(&name)?;
+                let spec = core::asset_spec(kind, &version, arch)?;
+                let archive = match arg("--archive") {
+                    Some(a) => PathBuf::from(a),
+                    None => {
+                        if !live_allowed(g) {
+                            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
+                                "core download requires --live + ABOX_RS_ALLOW_LIVE=1 (or --archive FILE)"));
+                        }
+                        let dest = g.root.join("etc/ddr/.core-download").join(&spec.asset_name);
+                        if let Some(parent) = dest.parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        core::download(&mut *exec, &spec, &dest)?;
+                        dest
+                    }
+                };
+                let sha = arg("--sha256");
+                let rep = core::install_core(&g.root, &spec, &archive, sha.as_deref())?;
+                Ok(vec![format!(
+                    "{} {} ({}) -> {} sha256={} unchanged={} history={} registry={}",
+                    rep.core.name(),
+                    rep.version,
+                    spec.tag,
+                    rep.bin_rel,
+                    rep.sha256,
+                    rep.unchanged,
+                    rep.history_rel.as_deref().unwrap_or("-"),
+                    rep.registry_rel
+                )])
+            })()
+        }
+        "svc" => {
+            let action = arg("--action").unwrap_or_else(|| "is-active".into());
+            let unit = arg("--unit");
+            let init = match arg("--init") {
+                Some(v) => match schema::Init::parse(&v) {
+                    Ok(i) => i,
+                    Err(e) => return emit(g.json, 2, cmd, &e.to_string()),
+                },
+                None => schema::Init::detect(&g.root),
+            };
+            match init {
+                schema::Init::Systemd => apply::live::systemctl(
+                    &g.root,
+                    &mut *exec,
+                    &action,
+                    if action == "daemon-reload" {
+                        None
+                    } else {
+                        unit.as_deref()
+                    },
+                )
+                .and_then(|rep| {
+                    if matches!(rep.outcome, apply::live::SvcOutcome::Skipped(_)) {
+                        Err(std::io::Error::other(format!(
+                            "{}:{} skipped: {:?} (not claimed done)",
+                            rep.unit, rep.action, rep.outcome
+                        )))
+                    } else {
+                        Ok(vec![format!(
+                            "{}:{}={:?}",
+                            rep.unit, rep.action, rep.outcome
+                        )])
+                    }
+                }),
+                schema::Init::OpenRc => {
+                    if action == "daemon-reload" {
+                        Ok(vec![
+                            "openrc:daemon-reload=Skipped(no daemon to reload)".into()
+                        ])
+                    } else {
+                        match unit.as_deref() {
+                            Some(u) => apply::live::openrc(&g.root, &mut *exec, &action, u)
+                                .and_then(|rep| {
+                                    if matches!(rep.outcome, apply::live::SvcOutcome::Skipped(_)) {
+                                        Err(std::io::Error::other(format!(
+                                            "{}:{} skipped: {:?} (not claimed done)",
+                                            rep.unit, rep.action, rep.outcome
+                                        )))
+                                    } else {
+                                        Ok(vec![format!(
+                                            "{}:{}={:?}",
+                                            rep.unit, rep.action, rep.outcome
+                                        )])
+                                    }
+                                }),
+                            None => Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "--unit required",
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+        "rollback-legacy" => rollback_legacy_guarded(&g.root),
+        _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "cmd")),
+    };
+    match result {
+        Ok(changed) => emit(
+            g.json,
+            0,
+            cmd,
+            &format!(
+                "{}: {}{}",
+                cmd,
+                changed.join(","),
+                if exec.log().is_empty() {
+                    String::new()
+                } else {
+                    format!("; exec=[{}]", exec.log().join("; "))
+                }
+            ),
+        ),
+        Err(e) => emit(g.json, 4, cmd, &format!("{cmd} failed, rolled back: {e}")),
+    }
+}
+
+/// Phase5A/5B domain commands. All mutating ones share the domain
+/// gates: --root sandbox (or prod approval env) + dual-version lock.
+// ---- Wiring leg 1: argo_cdn / health / ops / proto2 / wallos_acme ----
+// Those modules are pure judgement/render layers; this section is
+// their IO shell: sandbox --root writes via Tx, external processes
+// only through live_step (dual gate --live + ABOX_RS_ALLOW_LIVE=1,
+// otherwise the exact would-run argv is reported, never executed).
+fn werr(msg: impl Into<String>) -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.into())
+}
+fn wwrite(
+    root: &std::path::Path,
+    files: &[(String, Vec<u8>, u32)],
+) -> std::io::Result<Vec<String>> {
+    let mut tx = tx::Tx::begin(root)?;
+    let r = (|| -> std::io::Result<()> {
+        for (rel, data, mode) in files {
+            tx.write_owned(rel, data, *mode, tx::owned_for_rel(root, rel))?;
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => tx.commit()?,
+        Err(e) => {
+            let _ = tx.rollback();
+            return Err(e);
+        }
+    }
+    Ok(files.iter().map(|(rel, _, _)| rel.clone()).collect())
+}
+fn wdelete(root: &std::path::Path, rels: &[&str]) -> std::io::Result<()> {
+    let mut tx = tx::Tx::begin(root)?;
+    let r = (|| -> std::io::Result<()> {
+        for rel in rels {
+            tx.delete(rel)?;
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => tx.commit(),
+        Err(e) => {
+            let _ = tx.rollback();
+            Err(e)
+        }
+    }
+}
+fn wcfg(root: &std::path::Path, rel: &str, singbox: bool) -> std::io::Result<Value> {
+    match crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES) {
+        Ok(t) if !t.trim().is_empty() => {
+            let cfg = jsonc::parse_jsonc(&t).map_err(|e| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{rel}: {e}"))
+            })?;
+            // A core config is a JSON object; an array/string/number
+            // file is malformed input, not a reason to panic in the
+            // callers that splice into it via as_object_mut().
+            if cfg.is_object() {
+                Ok(cfg)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{rel}: config is not a JSON object"),
+                ))
+            }
+        }
+        _ if singbox => Ok(
+            json!({"log":{"level":"warn","timestamp":true},"inbounds":[],
+            "outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
+            "route":{"final":"direct","auto_detect_interface":true,"rules":[]}}),
+        ),
+        _ => Ok(json!({"log":{"loglevel":"warning"},"inbounds":[],
+            "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],
+            "routing":{"domainStrategy":"AsIs","rules":[]}})),
+    }
+}
+/// Subscription text with only the named link identities
+/// (scheme, fragment) stripped/replaced; every other protocol's
+/// and every registry user's link is preserved verbatim.
+fn wsub(root: &std::path::Path, strip: &[(&str, &str)], links: &[String]) -> String {
+    core::subscription::merge(&core::subscription::read_existing(root), strip, links)
+}
+fn wlive(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    argv: &[&str],
+    what: &str,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    if live_allowed(g) {
+        exec.run(argv)?;
+        notes.push(format!("live: {what} done"));
+    } else {
+        notes.push(format!(
+            "live skipped ({what}): needs --live + ABOX_RS_ALLOW_LIVE=1; would run: {}",
+            argv.join(" ")
+        ));
+    }
+    Ok(())
+}
+/// Service action routed by init family (OpenRC hosts have no
+/// systemctl): restart / enable-now / disable-now. Offline the
+/// exact would-run argv for THIS init is reported.
+fn wsvc(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    action: &str,
+    unit: &str,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    if init == schema::Init::OpenRc && unit.ends_with(".timer") {
+        // systemd timers have no OpenRC equivalent in the rendered
+        // file set (core::acme_timer_files is systemd-only): say so,
+        // never rc-update a .timer name and claim renewal is armed.
+        notes.push(format!(
+            "{unit} is a systemd timer; OpenRC renewal NOT installed (add a periodic job manually)"
+        ));
+        if live_allowed(g) {
+            return Err(werr(format!(
+                "{unit}: systemd timer cannot be enabled on OpenRC; renewal not armed"
+            )));
+        }
+        return Ok(());
+    }
+    let argvs: Vec<Vec<String>> = match (init, action) {
+        (schema::Init::Systemd, "restart") => {
+            vec![vec!["systemctl".into(), "restart".into(), unit.into()]]
+        }
+        (schema::Init::Systemd, "enable-now") => vec![vec![
+            "systemctl".into(),
+            "enable".into(),
+            "--now".into(),
+            unit.into(),
+        ]],
+        (schema::Init::Systemd, "disable-now") => vec![vec![
+            "systemctl".into(),
+            "disable".into(),
+            "--now".into(),
+            unit.into(),
+        ]],
+        (schema::Init::OpenRc, "restart") => {
+            vec![vec!["rc-service".into(), unit.into(), "restart".into()]]
+        }
+        (schema::Init::OpenRc, "enable-now") => vec![
+            vec![
+                "rc-update".into(),
+                "add".into(),
+                unit.into(),
+                "default".into(),
+            ],
+            vec!["rc-service".into(), unit.into(), "start".into()],
+        ],
+        (schema::Init::OpenRc, "disable-now") => vec![
+            vec!["rc-service".into(), unit.into(), "stop".into()],
+            vec![
+                "rc-update".into(),
+                "del".into(),
+                unit.into(),
+                "default".into(),
+            ],
+        ],
+        _ => return Err(werr(format!("bad service action {action}"))),
+    };
+    for argv in &argvs {
+        let refs: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
+        wlive(g, exec, &refs, &format!("{action} {unit}"), notes)?;
+    }
+    Ok(())
+}
+
+// ---- N23/N24/N25/N29 guarded menu legs (main.rs only) ----
+// Each helper is executor-injected so fixtures can prove the
+// argv/order/rollback behaviour with a RecordExecutor; the menu
+// pages pass make_executor(g) + live_allowed(g).
+
+fn valid_sha256_hex(s: &str) -> bool {
+    let s = s.trim();
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn core_restart_argv(init: schema::Init, unit: &str) -> Vec<String> {
+    match init {
+        schema::Init::Systemd => vec!["systemctl".into(), "restart".into(), unit.into()],
+        schema::Init::OpenRc => vec!["rc-service".into(), unit.into(), "restart".into()],
+    }
+}
+
+/// Inbound ports from the core's own config under root (health
+/// ports leg). Empty = unknown, never a pass.
+fn core_config_ports(root: &std::path::Path, kind: core::CoreKind) -> Vec<u16> {
+    let rel = kind.config_rel();
+    let Ok(text) =
+        crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
+    else {
+        return Vec::new();
+    };
+    let mut ports: Vec<u16> = Vec::new();
+    let mut push = |p: u64| {
+        if (1..=65535).contains(&p) && !ports.contains(&(p as u16)) {
+            ports.push(p as u16);
+        }
+    };
+    match kind {
+        core::CoreKind::Hysteria => {
+            for line in text.lines() {
+                let line = line.trim();
+                if let Some(rest) = line.strip_prefix("listen:") {
+                    if let Some(p) = rest
+                        .trim()
+                        .trim_matches(|c| c == '"' || c == '\'')
+                        .rsplit(':')
+                        .next()
+                        .and_then(|v| v.trim().parse::<u64>().ok())
+                    {
+                        push(p);
+                    }
+                }
+            }
+        }
+        core::CoreKind::Shadowsocks => {
+            if let Ok(cfg) = jsonc::parse_jsonc(&text) {
+                if let Some(p) = cfg.get("server_port").and_then(|v| v.as_u64()) {
+                    push(p);
+                }
+            }
+        }
+        _ => {
+            if let Ok(cfg) = jsonc::parse_jsonc(&text) {
+                if let Some(arr) = cfg.get("inbounds").and_then(|v| v.as_array()) {
+                    for ib in arr {
+                        if let Some(p) = ib
+                            .get("port")
+                            .or_else(|| ib.get("listen_port"))
+                            .and_then(|v| v.as_u64())
+                        {
+                            push(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+
+/// Health-gate observations for one core after a restart:
+/// config parses, service active, inbound ports listening
+/// (TCP connect; Hysteria is UDP-only so `ss -uln`). The TLS
+/// smoke leg is skipped by design (health gate = config /
+/// service / ports, never proxy traffic). Service+ports retry
+/// briefly: a just-restarted core needs a moment to bind.
+fn core_health_input(
+    root: &std::path::Path,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    kind: core::CoreKind,
+) -> health::HealthGateInput {
+    let rel = kind.config_rel();
+    let config_ok = Some(match kind {
+        core::CoreKind::Hysteria => {
+            crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
+                .map(|t| !t.trim().is_empty())
+                .unwrap_or(false)
+        }
+        _ => wcfg(root, rel, kind == core::CoreKind::SingBox).is_ok() && root.join(rel).is_file(),
+    });
+    let unit = service::unit_name(kind.name()).unwrap_or(kind.name());
+    let ports = core_config_ports(root, kind);
+    let mut service_running = None;
+    let mut ports_listening = None;
+    for attempt in 0..5 {
+        service_running = match init {
+            schema::Init::Systemd => exec.run_status(&["systemctl", "is-active", unit], b""),
+            schema::Init::OpenRc => exec.run_status(&["rc-service", unit, "status"], b""),
+        }
+        .map(|(ok, _)| ok)
+        .ok();
+        ports_listening = if ports.is_empty() {
+            None
+        } else if kind == core::CoreKind::Hysteria {
+            exec.run_status(&["ss", "-uln"], b"").ok().map(|(_, out)| {
+                ports.iter().all(|p| {
+                    out.split_whitespace()
+                        .any(|tok| tok.ends_with(&format!(":{p}")))
+                })
+            })
+        } else {
+            Some(ports.iter().all(|p| {
+                std::net::TcpStream::connect_timeout(
+                    &std::net::SocketAddr::from(([127, 0, 0, 1], *p)),
+                    std::time::Duration::from_millis(300),
+                )
+                .is_ok()
+            }))
+        };
+        if service_running == Some(true) && ports_listening == Some(true) {
+            break;
+        }
+        if attempt < 4 {
+            std::thread::sleep(std::time::Duration::from_millis(200));
+        }
+    }
+    health::HealthGateInput {
+        config_ok,
+        service_running,
+        ports_listening,
+        tls_smoke_ok: None,
+        skip_tls_probe: true,
+    }
+}
+
+/// N23: core upgrade / try-latest, fail-closed end to end.
+/// The expected archive SHA-256 is mandatory (no digest, no
+/// install -- an unverified download must never become the
+/// running core); the archive is digest-verified before any
+/// write, the core is restarted, and health_gate must go
+/// green or the retained previous generation is rolled back
+/// (service::rollback_core) and restarted. Live is required:
+/// offline there is no download, no restart and no health
+/// observation, so claiming an upgrade would be fake success.
+/// `archive` is the offline-fixture seam (menu passes None and
+/// the asset is downloaded through the executor).
+#[allow(clippy::too_many_arguments)]
+fn core_upgrade_guarded(
+    root: &std::path::Path,
+    exec: &mut dyn apply::Executor,
+    live: bool,
+    init: schema::Init,
+    core_name: &str,
+    version: &str,
+    sha256: &str,
+    archive: Option<&std::path::Path>,
+) -> std::io::Result<Vec<String>> {
+    if !valid_sha256_hex(sha256) {
+        return Err(werr(
+            "core upgrade refused: expected archive SHA-256 (64 hex, from the upstream release) is required",
+        ));
+    }
+    if !live {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "core upgrade requires --live + ABOX_RS_ALLOW_LIVE=1 (download + restart + health gate cannot run offline)",
+        ));
+    }
+    let kind = core::CoreKind::parse(core_name)?;
+    let arch = core::Arch::detect().unwrap_or(core::Arch::X86_64);
+    let spec = core::asset_spec(kind, version, arch)?;
+    let archive_path: PathBuf = match archive {
+        Some(a) => a.to_path_buf(),
+        None => {
+            let dest = root.join("etc/ddr/.core-download").join(&spec.asset_name);
+            if let Some(parent) = dest.parent() {
+                std::fs::create_dir_all(parent)?;
+            }
+            core::download(exec, &spec, &dest)?;
+            dest
+        }
+    };
+    // Digest gate before any write (install_core re-checks).
+    core::verify_sha256(&archive_path, Some(sha256.trim()))?;
+    let rep = core::install_core(root, &spec, &archive_path, Some(sha256.trim()))?;
+    let unit = service::unit_name(kind.name()).unwrap_or(kind.name());
+    let restart_argv = core_restart_argv(init, unit);
+    let restart_refs: Vec<&str> = restart_argv.iter().map(|s| s.as_str()).collect();
+    // Failure after the swap: roll back to the retained
+    // generation and restart it; report both legs honestly.
+    let rollback = |exec: &mut dyn apply::Executor, why: String| -> std::io::Error {
+        if rep.unchanged {
+            return werr(format!(
+                "{why}; binary unchanged (identical to previous), nothing to roll back"
+            ));
+        }
+        let selector = rep
+            .history_rel
+            .as_deref()
+            .and_then(|h| h.split('/').nth(4))
+            .map(String::from);
+        match service::rollback_core(root, kind.name(), selector.as_deref(), init) {
+            Ok(notes) => {
+                let re = exec
+                    .run(&restart_refs)
+                    .map(|_| "restarted".to_string())
+                    .unwrap_or_else(|e| format!("restart of rolled-back core FAILED: {e}"));
+                werr(format!(
+                    "{why}; rolled back {} ({}) and {re}",
+                    kind.name(),
+                    notes.join("; ")
+                ))
+            }
+            Err(e) => werr(format!(
+                "{why}; ROLLBACK FAILED ({e}) -- new {} binary is still installed, manual recovery required",
+                kind.name()
+            )),
+        }
+    };
+    if let Err(e) = exec.run(&restart_refs) {
+        return Err(rollback(
+            exec,
+            format!("restart {unit} after upgrade failed: {e}"),
+        ));
+    }
+    let input = core_health_input(root, exec, init, kind);
+    match health::health_gate(&input) {
+        health::HealthVerdict::Green => Ok(vec![format!(
+            "{} {} ({}) -> {} sha256={} unchanged={} history={}; restarted {unit}; health gate green (config/service/ports)",
+            rep.core.name(),
+            rep.version,
+            spec.tag,
+            rep.bin_rel,
+            rep.sha256,
+            rep.unchanged,
+            rep.history_rel.as_deref().unwrap_or("-"),
+        )]),
+        health::HealthVerdict::Red { failed, unknown } => Err(rollback(
+            exec,
+            format!(
+                "health gate {} red after upgrade failed={failed:?} unknown={unknown:?}",
+                kind.name()
+            ),
+        )),
+    }
+}
+
+/// N24: specified-IP commit. FwSpec pre-validates the exact
+/// port+sources BEFORE .env is touched (a malformed CIDR can
+/// no longer be persisted and only fail at firewall time);
+/// if the firewall leg then fails, .env is rolled back to its
+/// previous bytes so the saved list never claims a state the
+/// firewall does not enforce. `run_fw` returns the firewall
+/// command rc (menu: domain_cmd("firewall", ..)).
+fn specip_commit(
+    root: &std::path::Path,
+    port: u64,
+    prev_allow: &[String],
+    allow: &[String],
+    enabled: bool,
+    live: bool,
+    run_fw: &mut dyn FnMut(&[String]) -> i32,
+) -> std::io::Result<Vec<String>> {
+    let port16 = u16::try_from(port)
+        .ok()
+        .filter(|p| *p != 0)
+        .ok_or_else(|| werr(format!("specified-IP: bad port {port}")))?;
+    // Pre-validate BOTH directions before any write: enabling
+    // validates the new list, disabling validates the old list
+    // that the --remove leg must parse.
+    if enabled {
+        if allow.is_empty() {
+            return Err(werr(
+                "名单为空，不能启用指定 IP 模式（先添加 IP，否则会把自己锁在外面）",
+            ));
+        }
+        apply::live::FwSpec::new(&[port16], allow)
+            .map_err(|e| werr(format!("指定 IP 名单不合法，未保存：{e}")))?;
+    } else if !prev_allow.is_empty() {
+        apply::live::FwSpec::new(&[port16], prev_allow)
+            .map_err(|e| werr(format!("旧指定 IP 名单不合法，未清空：{e}")))?;
+    }
+    let env_path = root.join("etc/ddr/.env");
+    let env_existed = env_path.exists();
+    let cur_env =
+        crate::safe_open::read_capped_string(&env_path, crate::safe_open::CAP_CONFIG_BYTES)
+            .unwrap_or_default();
+    let whitelist = if enabled {
+        allow.join(" ")
+    } else {
+        String::new()
+    };
+    let out_env =
+        apply::env_lossless_edit_checked(&cur_env, &[("SS_WHITELIST_IP".to_string(), whitelist)])?;
+    tx::atomic_write(&env_path, out_env.as_bytes(), 0o600)?;
+    let port_s = port.to_string();
+    let (argv, ok_note, offline_note): (Option<Vec<String>>, &str, &str) = if enabled {
+        (
+            Some(vec![
+                "--ports".into(),
+                port_s,
+                "--allow".into(),
+                allow.join(","),
+            ]),
+            "指定 IP 名单已保存并下发防火墙规则",
+            "指定 IP 名单已保存；防火墙规则未下发（需 live 双门）",
+        )
+    } else if prev_allow.is_empty() {
+        (
+            None,
+            "指定 IP 模式已关闭（名单本为空）",
+            "指定 IP 模式已关闭（名单本为空）",
+        )
+    } else {
+        (
+            Some(vec![
+                "--ports".into(),
+                port_s,
+                "--allow".into(),
+                prev_allow.join(","),
+                "--remove".into(),
+            ]),
+            "已全开放：名单清空且防火墙限制规则已移除",
+            "名单已清空；防火墙旧规则未移除（需 live 双门），端口仍可能受限",
+        )
+    };
+    if let Some(argv) = argv {
+        let rc = run_fw(&argv);
+        if rc != 0 {
+            // Roll .env back: saved state must match enforced
+            // state. A rollback failure is reported, not hidden.
+            let rb = if env_existed {
+                tx::atomic_write(&env_path, cur_env.as_bytes(), 0o600)
+            } else {
+                std::fs::remove_file(&env_path)
+            };
+            return Err(werr(match rb {
+                Ok(()) => format!(
+                    "防火墙下发失败（rc={rc}），.env 已回滚到变更前，名单未生效"
+                ),
+                Err(e) => format!(
+                    "防火墙下发失败（rc={rc}）且 .env 回滚失败（{e}），名单与防火墙可能不一致，须人工核对"
+                ),
+            }));
+        }
+    }
+    let _ = std::fs::remove_file(root.join("etc/ddr/specified-ip.json"));
+    Ok(vec![if live {
+        ok_note.to_string()
+    } else {
+        offline_note.to_string()
+    }])
+}
+
+const TUNE_REL: &str = "etc/sysctl.d/99-A-Box-tune.conf";
+const TUNE_SNAP_REL: &str = "etc/ddr/tune-backup/sysctl.conf";
+const TUNE_BODY: &str = "# A-Box tuning\nnet.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv4.tcp_fastopen=3\nfs.file-max=1048576\n";
+
+/// N25 (optimize): apply tuning. The pre-tuning snapshot is
+/// written ONCE -- re-applying must never overwrite it with
+/// the already-tuned body, or restore would restore tuning.
+/// Live, `sysctl --system` actually loads it (argv whitelist
+/// for `sysctl` lives in live.rs; until integration adds the
+/// exact `sysctl --system` shape this fails closed here and
+/// the tune file is rolled back, never claimed applied).
+fn optimize_apply(
+    root: &std::path::Path,
+    exec: &mut dyn apply::Executor,
+    live: bool,
+) -> std::io::Result<Vec<String>> {
+    let path = root.join(TUNE_REL);
+    let prev_existed = path.exists();
+    let prev = crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
+        .unwrap_or_default();
+    let snap_path = root.join(TUNE_SNAP_REL);
+    if !snap_path.exists() {
+        // If the current file already IS our tuning (snapshot
+        // lost / old version), the pre-tuning state is "no
+        // file", not the tuned body.
+        let snap_body = if prev == TUNE_BODY { "" } else { &prev };
+        tx::atomic_write(&snap_path, snap_body.as_bytes(), 0o600)?;
+    }
+    tx::atomic_write(&path, TUNE_BODY.as_bytes(), 0o644)?;
+    if live {
+        if let Err(e) = exec.run(&["sysctl", "--system"]) {
+            let rb = if prev_existed {
+                tx::atomic_write(&path, prev.as_bytes(), 0o644)
+            } else {
+                std::fs::remove_file(&path)
+            };
+            return Err(werr(match rb {
+                Ok(()) => format!("sysctl --system 失败（{e}），调优文件已回滚，未生效"),
+                Err(re) => format!(
+                    "sysctl --system 失败（{e}）且调优文件回滚失败（{re}），须人工核对 {TUNE_REL}"
+                ),
+            }));
+        }
+        Ok(vec![format!(
+            "已写入 {TUNE_REL}（BBR/FQ）并已执行 sysctl --system 生效"
+        )])
+    } else {
+        Ok(vec![format!(
+            "已写入 {TUNE_REL}（BBR/FQ）；未执行 sysctl --system（需 live 双门），宿主机尚未生效"
+        )])
+    }
+}
+
+/// N25 (optimize): restore the pre-tuning snapshot (kept, so
+/// a later re-apply still cannot overwrite the original).
+/// Live, sysctl --system reloads; a reload failure is an
+/// error even though the file was restored.
+fn optimize_restore(
+    root: &std::path::Path,
+    exec: &mut dyn apply::Executor,
+    live: bool,
+) -> std::io::Result<Vec<String>> {
+    let snap_path = root.join(TUNE_SNAP_REL);
+    let prev = crate::safe_open::read_capped_string(&snap_path, crate::safe_open::CAP_CONFIG_BYTES)
+        .map_err(|_| werr("没有调优前快照可恢复（先在本页选 1 应用调优）"))?;
+    let path = root.join(TUNE_REL);
+    if prev.is_empty() {
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    } else {
+        tx::atomic_write(&path, prev.as_bytes(), 0o644)?;
+    }
+    if live {
+        exec.run(&["sysctl", "--system"]).map_err(|e| {
+            werr(format!(
+                "调优文件已恢复快照，但 sysctl --system 失败（{e}），运行中内核参数尚未恢复"
+            ))
+        })?;
+        Ok(vec!["已恢复调优前快照并已执行 sysctl --system".into()])
+    } else {
+        Ok(vec![
+            "已恢复调优前快照；未执行 sysctl --system（需 live 双门），运行中内核参数尚未恢复"
+                .into(),
+        ])
+    }
+}
+
+/// N25 (swap): delete the managed swapfile. Live, swapoff
+/// runs BEFORE the file/fstab/marker are touched and its
+/// failure aborts the delete (deleting an active swapfile
+/// and claiming removal is fake success). The managed
+/// marker (etc/ddr/.swapfile.managed) is cleared with the
+/// file; fstab rewrite errors propagate instead of being
+/// swallowed.
+fn swap_delete(
+    root: &std::path::Path,
+    exec: &mut dyn apply::Executor,
+    live: bool,
+) -> std::io::Result<Vec<String>> {
+    let f = root.join("swapfile");
+    let existed = f.exists();
+    if live && existed {
+        exec.run(&["swapoff", "/swapfile"])
+            .map_err(|e| werr(format!("swapoff 失败，未删除 swapfile/fstab/标记：{e}")))?;
+    }
+    let fstab_path = root.join("etc/fstab");
+    if fstab_path.exists() {
+        let fstab =
+            crate::safe_open::read_capped_string(&fstab_path, crate::safe_open::CAP_CONFIG_BYTES)?;
+        let kept: Vec<&str> = fstab
+            .lines()
+            .filter(|l| !l.starts_with("/swapfile") && !l.contains("A-Box swap"))
+            .collect();
+        let body = if kept.is_empty() {
+            String::new()
+        } else {
+            format!("{}\n", kept.join("\n"))
+        };
+        tx::atomic_write(&fstab_path, body.as_bytes(), 0o644)?;
+    }
+    if existed {
+        std::fs::remove_file(&f)?;
+    }
+    // Clear the managed marker last; a marker left behind
+    // would keep claiming a swapfile that no longer exists.
+    match std::fs::remove_file(root.join("etc/ddr/.swapfile.managed")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(werr(format!(
+                "swapfile/fstab 已删除，但管理标记清除失败：{e}"
+            )))
+        }
+    }
+    if !existed {
+        return Ok(vec!["无磁盘 swapfile（标记已清理）".into()]);
+    }
+    Ok(vec![if live {
+        "swapfile 已 swapoff 并删除，fstab 与管理标记已清理".into()
+    } else {
+        "swapfile 文件已删除，fstab 与管理标记已清理（离线：宿主机 swap 未实际停用，需 live 双门 swapoff）"
+            .into()
+    }])
+}
+
+/// N29: quota GB -- finite, >= 0 (0 = unlimited). Illegal
+/// input is rejected, never silently coerced to 0/unlimited.
+fn parse_quota_gb(value: &str) -> std::io::Result<f64> {
+    let q: f64 = value
+        .trim()
+        .parse()
+        .map_err(|_| werr(format!("配额不合法：{value:?}（须为 >=0 的数字，0=不限）")))?;
+    if !q.is_finite() || q < 0.0 {
+        return Err(werr(format!(
+            "配额不合法：{value:?}（须为 >=0 的有限数字，0=不限）"
+        )));
+    }
+    Ok(q)
+}
+
+/// N29: valid days -> expire_at epoch (0 days = forever ->
+/// 0). Negative / non-numeric / overflowing input rejected,
+/// never coerced to forever.
+fn parse_valid_days(value: &str, now: i64) -> std::io::Result<i64> {
+    let days: i64 = value.trim().parse().map_err(|_| {
+        werr(format!(
+            "天数不合法：{value:?}（须为 0-36500 的整数，0=永久）"
+        ))
+    })?;
+    if !(0..=36500).contains(&days) {
+        return Err(werr(format!(
+            "天数不合法：{value:?}（须为 0-36500 的整数，0=永久）"
+        )));
+    }
+    if days == 0 {
+        return Ok(0);
+    }
+    days.checked_mul(86400)
+        .and_then(|s| now.checked_add(s))
+        .ok_or_else(|| werr(format!("天数不合法：{value:?}（到期时间溢出）")))
+}
+
+/// N29: allowed window -- empty (all day) or HH:MM-HH:MM
+/// with real clock values and start != end (an equal or
+/// malformed window is never-inside in the guard, i.e. it
+/// would silently block the user around the clock).
+fn parse_user_window(value: &str) -> std::io::Result<String> {
+    let v = value.trim();
+    if v.is_empty() {
+        return Ok(String::new());
+    }
+    let valid_hhmm = |s: &str| {
+        s.len() == 5
+            && s.as_bytes()[2] == b':'
+            && s[..2].parse::<u32>().map(|h| h < 24).unwrap_or(false)
+            && s[3..].parse::<u32>().map(|m| m < 60).unwrap_or(false)
+    };
+    let mut parts = v.split('-');
+    let ok = match (parts.next(), parts.next(), parts.next()) {
+        (Some(a), Some(b), None) => valid_hhmm(a) && valid_hhmm(b) && a != b,
+        _ => false,
+    };
+    if !ok {
+        return Err(werr(format!(
+            "时段不合法：{value:?}（须为 HH:MM-HH:MM 且起止不同，空=全天）"
+        )));
+    }
+    Ok(v.to_string())
+}
+
+/// ACME live steps through apply::acme_live_steps: HTTP-01 opens
+/// 80/tcp via the detected firewall backend (never a hardcoded
+/// `ufw allow`), the renew timer is armed only under systemd,
+/// and hysteria restarts via the detected init. Offline the
+/// exact step set is reported, never executed.
+fn acme_live(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    root: &std::path::Path,
+    http01: bool,
+    enable_timer: bool,
+    restart_hysteria: bool,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    if live_allowed(g) {
+        notes.extend(apply::acme_live_steps(
+            root,
+            exec,
+            http01,
+            enable_timer,
+            restart_hysteria,
+        )?);
+    } else {
+        notes.push(format!(
+            "live skipped (acme steps http01={http01} timer={enable_timer} \
+             restart_hysteria={restart_hysteria}): needs --live + ABOX_RS_ALLOW_LIVE=1; \
+             would run via detected firewall backend / init"
+        ));
+    }
+    Ok(())
+}
+
+/// Wallos previous-generation layout (rollback source): the
+/// install leg saves the outgoing state/compose plus a db/logos
+/// data snapshot here before overwriting, Bash
+/// `wallos_rollback_to_version`'s pre-upgrade backup in Rust
+/// form. Rollback swaps current <-> previous, so it is itself
+/// reversible.
+const WALLOS_PREV_STATE: &str = "opt/wallos/.abox-state.prev";
+const WALLOS_PREV_COMPOSE: &str = "opt/wallos/docker-compose.yml.prev";
+const WALLOS_PREV_DATA: &str = "opt/wallos/.prev-data";
+
+/// The exact hardened `docker run` argv for a Wallos spec
+/// (shared by install and rollback; live.rs whitelists only
+/// this shape).
+/// Host data dir for Wallos under this root (leg4): production
+/// root=/ gives /opt/wallos exactly as Bash; a sandbox root
+/// gives <root>/opt/wallos so docker volumes never leak onto
+/// the host /opt/wallos during sandbox/test/multi-instance
+/// runs. Always absolute (docker volume source).
+fn wallos_dir_for_root(root: &std::path::Path) -> String {
+    let dir = root.join("opt/wallos");
+    let abs = if dir.is_absolute() {
+        dir
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(&dir))
+            .unwrap_or(dir)
+    };
+    abs.to_string_lossy().into_owned()
+}
+
+fn wallos_run_argv(spec: &wallos_acme::WallosSpec) -> Vec<String> {
+    let mut argv: Vec<String> = vec![
+        "docker".into(),
+        "run".into(),
+        "-d".into(),
+        "--name".into(),
+        wallos_acme::WALLOS_CONTAINER.into(),
+        "--restart".into(),
+        "unless-stopped".into(),
+        "--label".into(),
+        wallos_acme::WALLOS_LABEL.into(),
+    ];
+    for cap in wallos_acme::WALLOS_CAP_DROP {
+        argv.push("--cap-drop".into());
+        argv.push(cap.to_string());
+    }
+    for opt in wallos_acme::WALLOS_SECURITY_OPT {
+        argv.push("--security-opt".into());
+        argv.push(opt.to_string());
+    }
+    argv.push("-e".into());
+    argv.push(format!("TZ={}", spec.tz));
+    for p in spec.port_specs() {
+        argv.push("-p".into());
+        argv.push(p);
+    }
+    argv.push("-v".into());
+    argv.push(format!("{}/db:{}", spec.dir, wallos_acme::WALLOS_DB_VOLUME));
+    argv.push("-v".into());
+    argv.push(format!(
+        "{}/logos:{}",
+        spec.dir,
+        wallos_acme::WALLOS_LOGOS_VOLUME
+    ));
+    argv.push(spec.image.clone());
+    argv
+}
+
+/// Copy a data tree for the Wallos previous-generation snapshot.
+/// Symlinks and special files refuse the whole snapshot
+/// (fail-closed, Bash backup validation口径); member/byte caps
+/// are wallos_acme's backup caps. Modes are preserved.
+fn wallos_copy_tree(
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    members: &mut usize,
+    total: &mut u64,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(werr(format!(
+            "wallos data snapshot refuses symlink {}",
+            src.display()
+        )));
+    }
+    *members += 1;
+    if *members > wallos_acme::WALLOS_BACKUP_MAX_MEMBERS {
+        return Err(werr("wallos data snapshot exceeds member cap"));
+    }
+    if meta.is_dir() {
+        std::fs::create_dir_all(dst)?;
+        std::fs::set_permissions(
+            dst,
+            std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777),
+        )?;
+        for entry in std::fs::read_dir(src)? {
+            let entry = entry?;
+            wallos_copy_tree(&entry.path(), &dst.join(entry.file_name()), members, total)?;
+        }
+        Ok(())
+    } else if meta.is_file() {
+        if meta.len() > wallos_acme::WALLOS_BACKUP_MAX_FILE_BYTES {
+            return Err(werr("wallos data snapshot file exceeds size cap"));
+        }
+        *total += meta.len();
+        if *total > wallos_acme::WALLOS_BACKUP_MAX_TOTAL_BYTES {
+            return Err(werr("wallos data snapshot exceeds total size cap"));
+        }
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::copy(src, dst)?;
+        std::fs::set_permissions(
+            dst,
+            std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777),
+        )?;
+        Ok(())
+    } else {
+        Err(werr(format!(
+            "wallos data snapshot refuses special file {}",
+            src.display()
+        )))
+    }
+}
+
+/// Save the outgoing Wallos generation before install overwrites
+/// it. No-op (Ok(false)) when there is no current state or the
+/// new state is identical (idempotent reinstall keeps the older
+/// rollback point). Data snapshot lands via a staging dir +
+/// rename so a failed copy never destroys the previous one.
+fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Result<bool> {
+    let cur_state_path = root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE);
+    let Ok(cur_state) =
+        crate::safe_open::read_capped_string(&cur_state_path, crate::safe_open::CAP_CONFIG_BYTES)
+    else {
+        return Ok(false);
+    };
+    if cur_state == new_state {
+        return Ok(false);
+    }
+    // Validate the outgoing generation before trusting it as a
+    // rollback target later.
+    wallos_acme::wallos_spec_from_state(&wallos_acme::wallos_parse_state(&cur_state)).map_err(
+        |e| {
+            werr(format!(
+                "current wallos state invalid, refusing overwrite: {e}"
+            ))
+        },
+    )?;
+    let cur_compose = crate::safe_open::read_capped(
+        root.join("opt/wallos/docker-compose.yml"),
+        crate::safe_open::CAP_LARGE_BYTES,
+    )
+    .ok();
+    // Data snapshot first: if it fails, nothing has changed yet.
+    let staging = root.join(format!("opt/wallos/.prev-data.tmp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&staging);
+    let mut members = 0usize;
+    let mut total = 0u64;
+    let snap = (|| -> std::io::Result<()> {
+        for leaf in ["db", "logos"] {
+            let src = root.join("opt/wallos").join(leaf);
+            if src.exists() {
+                wallos_copy_tree(&src, &staging.join(leaf), &mut members, &mut total)?;
+            } else {
+                std::fs::create_dir_all(staging.join(leaf))?;
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = snap {
+        let _ = std::fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    let prev_data = root.join(WALLOS_PREV_DATA);
+    let _ = std::fs::remove_dir_all(&prev_data);
+    std::fs::rename(&staging, &prev_data)?;
+    tx::atomic_write(&root.join(WALLOS_PREV_STATE), cur_state.as_bytes(), 0o600)?;
+    match cur_compose {
+        Some(bytes) => {
+            tx::atomic_write(&root.join(WALLOS_PREV_COMPOSE), &bytes, 0o600)?;
+        }
+        None => {
+            let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
+        }
+    }
+    Ok(true)
+}
+
+/// Swap one data leaf (db/logos) with its previous-generation
+/// copy. Missing dirs are created empty first so both sides
+/// always exist; the swap is three renames on one filesystem.
+fn wallos_swap_data_leaf(root: &std::path::Path, leaf: &str) -> std::io::Result<()> {
+    let cur = root.join("opt/wallos").join(leaf);
+    let prev = root.join(WALLOS_PREV_DATA).join(leaf);
+    std::fs::create_dir_all(&cur)?;
+    std::fs::create_dir_all(&prev)?;
+    if cur.is_symlink() || prev.is_symlink() {
+        return Err(werr(format!(
+            "wallos rollback refuses symlinked data dir {leaf}"
+        )));
+    }
+    let swap = root.join(format!("opt/wallos/.rollback-swap-{leaf}"));
+    let _ = std::fs::remove_dir_all(&swap);
+    std::fs::rename(&cur, &swap)?;
+    if let Err(e) = std::fs::rename(&prev, &cur) {
+        let _ = std::fs::rename(&swap, &cur);
+        return Err(e);
+    }
+    std::fs::rename(&swap, &prev)?;
+    Ok(())
+}
+
+fn wport(v: Option<String>, default: u16) -> std::io::Result<u16> {
+    match v {
+        None => Ok(default),
+        Some(s) => s
+            .parse::<u16>()
+            .ok()
+            .filter(|p| *p > 0)
+            .ok_or_else(|| werr(format!("bad port {s:?} (1-65535)"))),
+    }
+}
+fn wgen_password() -> std::io::Result<String> {
+    use std::io::Read;
+    const A: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+    let mut pw = String::new();
+    while pw.len() < 16 {
+        let mut b = [0u8; 32];
+        std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+        for x in b {
+            if x < 248 && pw.len() < 16 {
+                pw.push(A[(x % 62) as usize] as char);
+            }
+        }
+    }
+    Ok(pw)
+}
+fn wuuid(root: &std::path::Path, given: Option<String>) -> std::io::Result<String> {
+    if let Some(u) = given.filter(|s| !s.is_empty()) {
+        return Ok(u);
+    }
+    let saved = core::load_secrets(root).uuid;
+    if !saved.is_empty() {
+        return Ok(saved);
+    }
+    let mut s = core::Secrets::default();
+    s.fill_missing()?;
+    Ok(s.uuid)
+}
+/// (private, public, short_id): supplied pair, else saved secrets,
+/// else fresh X25519 (same policy as trojan).
+fn wreality(
+    root: &std::path::Path,
+    arg: &dyn Fn(&str) -> Option<String>,
+) -> std::io::Result<(String, String, String)> {
+    let saved = core::load_secrets(root);
+    let (priv_k, pub_k) = match (arg("--private-key"), arg("--public-key")) {
+        (Some(a), Some(b)) => (a, b),
+        (None, None)
+            if !saved.reality_private_key.is_empty() && !saved.reality_public_key.is_empty() =>
+        {
+            (
+                saved.reality_private_key.clone(),
+                saved.reality_public_key.clone(),
+            )
+        }
+        (None, None) => {
+            let mut s = core::Secrets::default();
+            gen_reality_keys(&mut s)?;
+            (s.reality_private_key, s.reality_public_key)
+        }
+        _ => {
+            return Err(werr(
+                "--private-key and --public-key must be given together",
+            ))
+        }
+    };
+    let short = arg("--short-id")
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            if saved.reality_short_id.is_empty() {
+                "0123abcd".into()
+            } else {
+                saved.reality_short_id.clone()
+            }
+        });
+    Ok((priv_k, pub_k, short))
+}
+/// Merge/remove inbounds in one core config + subscription, one Tx.
+#[allow(clippy::too_many_arguments)]
+fn winbounds(
+    root: &std::path::Path,
+    rel: &str,
+    singbox: bool,
+    add: Vec<Value>,
+    remove_tags: &[&str],
+    strip: &[(&str, &str)],
+    links: &[String],
+    extra: &[(String, Vec<u8>, u32)],
+) -> std::io::Result<Vec<String>> {
+    let mut cfg = wcfg(root, rel, singbox)?;
+    for tag in remove_tags {
+        proto::remove_inbound(&mut cfg, tag);
+    }
+    let target = if singbox {
+        core::CoreKind::SingBox
+    } else {
+        core::CoreKind::Xray
+    };
+    let mut replaced = 0;
+    for ib in add {
+        // Cross-core bind collision gate (Sydney 2026-12-14 bug
+        // 2): the other core's config is invisible to merge_inbound.
+        proto::check_cross_core_collision(root, target, &ib)?;
+        if proto::merge_inbound(&mut cfg, ib)? {
+            replaced += 1;
+        }
+    }
+    let mut files = vec![
+        (
+            rel.to_string(),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&cfg).map_err(std::io::Error::other)?
+            )
+            .into_bytes(),
+            0o600,
+        ),
+        (
+            core::subscription::TXT_REL.to_string(),
+            wsub(root, strip, links).into_bytes(),
+            0o600,
+        ),
+        (
+            core::subscription::B64_REL.to_string(),
+            format!(
+                "{}\n",
+                core::base64_encode(wsub(root, strip, links).as_bytes())
+            )
+            .into_bytes(),
+            0o600,
+        ),
+    ];
+    files.extend(extra.iter().cloned());
+    let mut notes = wwrite(root, &files)?;
+    notes.push(format!("inbounds replaced={replaced}"));
+    let _ = tx::chown_service_config(root, rel);
+    Ok(notes)
+}
+fn wcert_inventory(root: &std::path::Path) -> Vec<(String, Option<i64>)> {
+    let mut out = Vec::new();
+    for pat in ops::CERT_INVENTORY_ROOTS {
+        let rel = pat.trim_start_matches('/');
+        if let Some((dir, file)) = rel.rsplit_once('/') {
+            if let Some((pre, suf)) = file.split_once('*') {
+                if let Ok(rd) = std::fs::read_dir(root.join(dir)) {
+                    for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if name.starts_with(pre) && name.ends_with(suf) {
+                            let p = e.path();
+                            let days = crate::safe_open::read_capped(
+                                &p,
+                                crate::safe_open::CAP_LARGE_BYTES,
+                            )
+                            .ok()
+                            .and_then(|b| cert::cert_days_remaining(&b, now_epoch()));
+                            out.push((format!("/{dir}/{name}"), days));
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        let p = root.join(rel);
+        if p.is_file() {
+            let days = crate::safe_open::read_capped(&p, crate::safe_open::CAP_LARGE_BYTES)
+                .ok()
+                .and_then(|b| cert::cert_days_remaining(&b, now_epoch()));
+            out.push((pat.to_string(), days));
+        }
+    }
+    out.sort();
+    out
+}
+fn wdisk(root: &std::path::Path) -> Option<(u64, u64)> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(root.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut st) != 0 {
+            return None;
+        }
+        let fr = st.f_frsize as u64;
+        Some((st.f_blocks as u64 * fr, st.f_bavail as u64 * fr))
+    }
+}
+fn wmeminfo(root: &std::path::Path) -> (u64, u64) {
+    // Sandbox root may carry proc/meminfo fixture; prod root=/ reads host.
+    let text = crate::safe_open::read_capped_string(
+        root.join("proc/meminfo"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .or_else(|_| {
+        if root == std::path::Path::new("/") {
+            crate::safe_open::read_capped_string(
+                "/proc/meminfo",
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+        } else {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "no meminfo",
+            ))
+        }
+    })
+    .unwrap_or_default();
+    let get = |k: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(k))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(0)
+    };
+    (get("MemTotal:"), get("SwapTotal:"))
+}
+
+/// Bootstrap opts from CLI seams (offline fixtures stay digest-gated).
+fn bootstrap_opts(args: &[String], g: &Global) -> bootstrap_guard::BootstrapOpts {
+    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    bootstrap_guard::BootstrapOpts {
+        arch: arg("--arch"),
+        live: live_allowed(g),
+        from_file: arg("--from-file").map(PathBuf::from),
+        version: arg("--version"),
+        sha256: arg("--sha256"),
+        release_json: arg("--release-json").and_then(|f| {
+            crate::safe_open::read_capped_string(f, crate::safe_open::CAP_CONFIG_BYTES).ok()
+        }),
+        exact_release_json: arg("--exact-release-json").and_then(|f| {
+            crate::safe_open::read_capped_string(f, crate::safe_open::CAP_CONFIG_BYTES).ok()
+        }),
+        consent: args.iter().any(|a| a == "--yes"),
+    }
+}
+
+/// Cron guard runner bodies (guard tick|probe|geo|traffic|...).
+/// Cron lines invoke this binary itself with the dual env gates.
+fn guard_cmd(
+    args: &[String],
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+) -> std::io::Result<Vec<String>> {
+    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    let root = &g.root;
+    let live = live_allowed(g);
+    let now = now_epoch();
+    let systemd = init == schema::Init::Systemd;
+    let path_arg = |flag: &str| arg(flag).map(PathBuf::from);
+    match sub {
+        "tick" | "user-guard" => bootstrap_guard::guard_tick(
+            root,
+            exec,
+            live,
+            now,
+            systemd,
+            arg("--period").as_deref(),
+            arg("--hhmm").as_deref(),
+            path_arg("--stats-fixture").as_deref(),
+            path_arg("--hy2-fixture").as_deref(),
+        ),
+        "probe" => bootstrap_guard::probe_tick(root, exec, live, systemd),
+        "geo" => bootstrap_guard::geo_tick(root, exec, live),
+        "traffic" => bootstrap_guard::traffic_tick(
+            root,
+            exec,
+            live,
+            now,
+            systemd,
+            path_arg("--traffic-fixture").as_deref(),
+        ),
+        "periodic" => Ok(bootstrap_guard::periodic_checks(
+            root,
+            exec,
+            live,
+            now,
+            systemd,
+            path_arg("--hy2-fixture").as_deref(),
+        )),
+        "patrol" => {
+            let mut tiers = std::collections::BTreeMap::new();
+            if let Some(spec) = arg("--tier") {
+                for pair in spec.split(',') {
+                    if let Some((d, t)) = pair.split_once('=') {
+                        tiers.insert(d.to_string(), t.to_string());
+                    }
+                }
+            }
+            bootstrap_guard::reality_patrol(
+                root,
+                exec,
+                live,
+                now,
+                has("--force"),
+                &tiers,
+                systemd,
+            )
+        }
+        "hy2-quota" => bootstrap_guard::hy2_quota_reconcile(
+            root,
+            exec,
+            live,
+            now,
+            path_arg("--hy2-fixture").as_deref(),
+        ),
+        "autoupdate" => {
+            let distro = bootstrap_guard::detect_distro(root);
+            match args.get(1).map(|s| s.as_str()) {
+                Some("status") | None => Ok(vec![format!(
+                    "autoupdate distro={distro:?} enabled={}",
+                    match bootstrap_guard::autoupdate_status(root, exec, live, distro) {
+                        Some(true) => "on",
+                        Some(false) => "off",
+                        None => "unknown (needs live timer check)",
+                    }
+                )]),
+                Some("on") => bootstrap_guard::autoupdate_set(root, exec, live, distro, true),
+                Some("off") => {
+                    bootstrap_guard::autoupdate_set(root, exec, live, distro, false)
+                }
+                _ => Err(werr("guard autoupdate status|on|off")),
+            }
+        }
+        "trial-begin" => bootstrap_guard::trial_begin(
+            root,
+            exec,
+            live,
+            now,
+            &arg("--label").unwrap_or_else(|| "trial".into()),
+            &arg("--file").ok_or_else(|| werr("guard trial-begin --file /abs/path"))?,
+            arg("--minutes").and_then(|v| v.parse().ok()).unwrap_or(10),
+        ),
+        "trial-confirm" => bootstrap_guard::trial_confirm(root),
+        "trial-check" => bootstrap_guard::trial_check(root, exec, live, now),
+        "trial-rollback-now" => {
+            bootstrap_guard::trial_rollback_now(root, exec, live, now)
+        }
+        "ssh-key-only-trial" => {
+            bootstrap_guard::ssh_key_only_trial(root, exec, live, now)
+        }
+        _ => Err(werr(
+            "guard tick|probe|geo|traffic|periodic|patrol|hy2-quota|autoupdate|trial-begin|trial-confirm|trial-check|trial-rollback-now|ssh-key-only-trial",
+        )),
+    }
+}
+
+/// Find the issued ACME cert for `domain` under the CertMagic
+/// storage dirs (hysteria / sing-box layouts), newest valid first.
+/// Returns (rel path, assessment, covers_domain).
+fn acme_find_cert(
+    root: &std::path::Path,
+    domain: &str,
+) -> Option<(String, wallos_acme::CertAssessment, bool)> {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, out);
+                } else if p.extension().is_some_and(|x| x == "crt") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for rel in ["etc/hysteria/acme", "etc/sing-box/acme"] {
+        walk(&root.join(rel), &mut files);
+    }
+    files.sort();
+    let mut best: Option<(String, wallos_acme::CertAssessment, bool)> = None;
+    for p in files {
+        let Ok(bytes) = crate::safe_open::read_capped(&p, crate::safe_open::CAP_LARGE_BYTES) else {
+            continue;
+        };
+        let der = match std::str::from_utf8(&bytes) {
+            Ok(text) if text.contains("BEGIN CERTIFICATE") => match cert::pem_to_der(text) {
+                Some(d) => d,
+                None => continue,
+            },
+            _ => bytes.clone(),
+        };
+        let Some((nb, na)) = cert::validity_epochs(&der) else {
+            continue;
+        };
+        let assessment = wallos_acme::assess_cert(Some(nb), Some(na), now_epoch());
+        let covers = cert::cert_name_facts(&bytes)
+            .map(|f| {
+                let names: Vec<String> = if f.san_present {
+                    f.san_dns.clone()
+                } else {
+                    vec![f.cn.clone()]
+                };
+                names.iter().any(|n| {
+                    n == domain
+                        || n.strip_prefix("*.").is_some_and(|suffix| {
+                            domain.strip_suffix(suffix).is_some_and(|pre| {
+                                pre.ends_with('.') && !pre.trim_end_matches('.').contains('.')
+                            })
+                        })
+                })
+            })
+            .unwrap_or(false);
+        let rel = p
+            .strip_prefix(root)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| p.to_string_lossy().into_owned());
+        let better = match &best {
+            None => true,
+            Some((_, _, best_covers)) => covers && !best_covers,
+        };
+        if better {
+            best = Some((rel, assessment, covers));
+        }
+    }
+    best
+}
+
+/// Verify issuance after a live restart: poll for a cert covering
+/// the domain, valid now. Sandbox (not live) reports pending
+/// instead of claiming issuance.
+fn acme_verify(
+    root: &std::path::Path,
+    domain: &str,
+    live: bool,
+    wait_secs: u64,
+) -> std::io::Result<Vec<String>> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
+    loop {
+        if let Some((path, a, covers)) = acme_find_cert(root, domain) {
+            if covers
+                && matches!(
+                    a.status,
+                    wallos_acme::CertStatus::Valid | wallos_acme::CertStatus::RenewalDue
+                )
+            {
+                return Ok(vec![format!(
+                    "acme verified: cert {path} covers {domain}, days_remaining={}",
+                    a.days_remaining.unwrap_or(0)
+                )]);
+            }
+        }
+        if !live {
+            return Ok(vec![format!(
+                "acme issuance pending: restart hysteria live, then `acme status` must show a valid cert covering {domain}"
+            )]);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(werr(format!(
+                "acme issuance not verified within {wait_secs}s: no valid cert covering {domain} (check 80/tcp reachability / DNS-01 token, then `acme status`)"
+            )));
+        }
+        std::thread::sleep(std::time::Duration::from_secs(2));
+    }
+}
+
+/// Full XHTTP-CDN origin-cert gate (N12): one cert::cert_cdn_facts
+/// parse (SAN/CN/issuer/subject/validity/EKU/CA/SPKI hash) judged
+/// by argo_cdn::validate_cdn_cert_facts. The pubkey-hash pair is
+/// only filled after key_matches_cert has proven the pair, so the
+/// equality check inside the validator rests on that proof, not
+/// on two copies of one hash.
+fn xhttp_cdn_validate_cert(
+    domain: &str,
+    cert_pem: &str,
+    cert_path: &std::path::Path,
+    key_path: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
+    let facts = cert::cert_cdn_facts(cert_pem.as_bytes())
+        .ok_or_else(|| werr("xhttp-cdn: cannot parse certificate facts"))?;
+    if !cert::key_matches_cert(key_path, cert_path) {
+        return Err(werr("xhttp-cdn: certificate and key do not match"));
+    }
+    argo_cdn::validate_cdn_cert_facts(&argo_cdn::CdnCertFacts {
+        domain: domain.to_string(),
+        san_dns: facts.san_dns.clone(),
+        cn: facts.cn.clone(),
+        san_present: facts.san_present,
+        outside_san_dns: facts.outside_san_dns.clone(),
+        not_before_epoch: facts.not_before_epoch,
+        not_after_epoch: facts.not_after_epoch,
+        now_epoch: now_epoch(),
+        ssl_server_yes: facts.ssl_server_yes,
+        is_ca: facts.is_ca,
+        issuer: facts.issuer.clone(),
+        subject: facts.subject.clone(),
+        cert_pubkey_sha256: facts.cert_pubkey_sha256.clone(),
+        key_pubkey_sha256: facts.cert_pubkey_sha256.clone(),
+    })
+    .map_err(werr)?;
+    Ok(vec![
+        format!(
+            "cert validated (SAN coverage, validity, EKU, non-CA, key match) san={:?}",
+            facts.san_dns
+        ),
+        format!(
+            "cert days_remaining={}",
+            health::cert_days_left(facts.not_after_epoch, now_epoch())
+        ),
+    ])
+}
+
+/// Splice a new managed routing-rule set into the live xray +
+/// sing-box configs (foreign rules preserved, absorbed sets
+/// persisted), write .routing-state + applied records in one Tx,
+/// restart the cores that have configs. This is the same splice
+/// the warp preset path uses; split-rule delete/move and WARP
+/// removal must go through it too or the live cores keep routing
+/// by the old rules while the menu claims success.
+fn routing_sync(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    new_rules: Vec<Value>,
+    retired_outbounds: &[&str],
+    drop_warp_outbound: bool,
+) -> std::io::Result<Vec<String>> {
+    let root = &g.root;
+    let xr = "usr/local/etc/xray/config.json";
+    let sb = "etc/sing-box/config.json";
+    let routing_state = schema::load_routing_state(root);
+    let prev_state = schema::routing_rules(&routing_state);
+    let prev_x: Vec<Value> = prev_state
+        .iter()
+        .filter_map(|r| r.get("xray_rule").cloned())
+        .collect();
+    let prev_s: Vec<Value> = prev_state
+        .iter()
+        .filter_map(|r| r.get("singbox_rule").cloned())
+        .collect();
+    let new_x: Vec<Value> = new_rules
+        .iter()
+        .filter_map(|r| r.get("xray_rule").cloned())
+        .collect();
+    let new_s: Vec<Value> = new_rules
+        .iter()
+        .filter_map(|r| r.get("singbox_rule").cloned())
+        .collect();
+    let mut xcfg = wcfg(root, xr, false)?;
+    let mut scfg = wcfg(root, sb, true)?;
+    if drop_warp_outbound {
+        for cfg in [&mut xcfg, &mut scfg] {
+            if let Some(arr) = cfg.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
+                arr.retain(|o| o.get("tag").and_then(|v| v.as_str()) != Some("warp-out"));
+            }
+        }
+    }
+    let (abs_x, abs_s) = schema::load_absorbed(root);
+    let cur_x: Vec<Value> = xcfg
+        .get("routing")
+        .and_then(|r| r.get("rules"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let cur_s: Vec<Value> = scfg
+        .get("route")
+        .and_then(|r| r.get("rules"))
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let mx = proto2::merge_managed_config_rules(
+        &cur_x,
+        &prev_x,
+        &new_x,
+        &abs_x,
+        retired_outbounds,
+        "outboundTag",
+    );
+    let ms = proto2::merge_managed_config_rules(
+        &cur_s,
+        &prev_s,
+        &new_s,
+        &abs_s,
+        retired_outbounds,
+        "outbound",
+    );
+    xcfg.as_object_mut()
+        .ok_or_else(|| werr("xray config not object"))?
+        .entry("routing")
+        .or_insert_with(|| json!({"domainStrategy":"AsIs","rules":[]}))
+        .as_object_mut()
+        .ok_or_else(|| werr("routing not object"))?
+        .insert("rules".into(), json!(mx.rules));
+    scfg.as_object_mut()
+        .ok_or_else(|| werr("sing-box config not object"))?
+        .entry("route")
+        .or_insert_with(|| json!({"final":"direct","rules":[]}))
+        .as_object_mut()
+        .ok_or_else(|| werr("route not object"))?
+        .insert("rules".into(), json!(ms.rules));
+    let new_state = schema::routing_state_with_rules(routing_state, new_rules);
+    let mut write_set: Vec<(String, Vec<u8>, u32)> = Vec::new();
+    let mut restart: Vec<&str> = Vec::new();
+    if root.join(xr).exists() {
+        write_set.push((
+            xr.into(),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&xcfg).map_err(std::io::Error::other)?
+            )
+            .into_bytes(),
+            0o600,
+        ));
+        restart.push("xray");
+    }
+    if root.join(sb).exists() {
+        write_set.push((
+            sb.into(),
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&scfg).map_err(std::io::Error::other)?
+            )
+            .into_bytes(),
+            0o600,
+        ));
+        restart.push("sing-box");
+    }
+    write_set.push((
+        schema::ROUTING_REL.into(),
+        format!(
+            "{}\n",
+            serde_json::to_string_pretty(&new_state).map_err(std::io::Error::other)?
+        )
+        .into_bytes(),
+        0o600,
+    ));
+    for (rel, bytes) in schema::applied_records(&new_state, &mx.absorbed, &ms.absorbed) {
+        write_set.push((rel, bytes, 0o600));
+    }
+    let mut notes = wwrite(root, &write_set)?;
+    if restart.is_empty() {
+        notes.push("routing state saved; no core config present to splice into".into());
+    }
+    for unit in restart {
+        wsvc(g, exec, init, "restart", unit, &mut notes)?;
+    }
+    Ok(notes)
+}
+
+/// ipinfo.io ASN lookup with per-run cache + 429 short-circuit
+/// (Bash `asn_lookup_ip`). Any failure reads unknown, never a
+/// fabricated ASN/country.
+fn sni_asn_lookup(
+    ip: std::net::IpAddr,
+    cache: &mut std::collections::HashMap<String, (String, String, String)>,
+    rate_limited: &mut bool,
+) -> (String, String, String) {
+    let unknown = || {
+        (
+            "unknown".to_string(),
+            "unknown".to_string(),
+            "unknown".to_string(),
+        )
+    };
+    if *rate_limited {
+        return unknown();
+    }
+    if let Some(hit) = cache.get(&ip.to_string()) {
+        return hit.clone();
+    }
+    let url = format!("https://ipinfo.io/{ip}/json");
+    let out = crate::safe_open::run_bounded(
+        "curl",
+        &[
+            "-sS",
+            "-w",
+            "\n%{http_code}",
+            "--connect-timeout",
+            "2",
+            "-m",
+            "4",
+            "--max-filesize",
+            "65536",
+            &url,
+        ],
+        None,
+        std::time::Duration::from_secs(10),
+        128 << 10,
+        64 << 10,
+    );
+    let result = match out {
+        Ok((_code, stdout, _stderr)) => {
+            let text = String::from_utf8_lossy(&stdout).into_owned();
+            let (body, code) = match text.rsplit_once('\n') {
+                Some((b, c)) => (b.to_string(), c.trim().to_string()),
+                None => (text, String::new()),
+            };
+            if code == "429" {
+                *rate_limited = true;
+                unknown()
+            } else if code == "200" {
+                probe::parse_ipinfo_json(&body)
+            } else {
+                unknown()
+            }
+        }
+        Err(_) => unknown(),
+    };
+    cache.insert(ip.to_string(), result.clone());
+    result
+}
+
+fn sni_check_of(v: Option<bool>) -> health::Check {
+    match v {
+        Some(true) => health::Check::Yes,
+        Some(false) => health::Check::No,
+        None => health::Check::Unknown,
+    }
+}
+
+struct SniRadarOpts {
+    mini: bool,
+    write: bool,
+    candidates_file: Option<String>,
+    limit: Option<usize>,
+    concurrency: usize,
+    timeout_s: u64,
+    verify_limit: usize,
+    topn: usize,
+    no_asn: bool,
+}
+
+/// Built-in SNI radar (Bash `run_builtin_sni_radar`): stage 1
+/// curl-probes the candidate library concurrently (pinned,
+/// all-public-screened), stage 2 openssl-verifies the fastest
+/// `verify_limit` (TLS1.3 + ALPN + SAN) with ASN/topology
+/// scoring, ranks by adjusted score, and with `write` persists
+/// the 17-column TSV record the records page reads. Real
+/// network probes throughout; a run with zero stage-1 results
+/// is an error, never an empty success.
+fn sni_radar(root: &std::path::Path, opts: &SniRadarOpts) -> std::io::Result<Vec<String>> {
+    let profile = if opts.mini { "mini" } else { "full" };
+    // Candidate seed: operator file, else on-disk cache(s) plus
+    // the embedded library (Bash seed load order).
+    let mut seed: Vec<String> = Vec::new();
+    if let Some(file) = &opts.candidates_file {
+        let text = crate::safe_open::read_capped_string(file, crate::safe_open::CAP_CONFIG_BYTES)?;
+        seed.extend(text.lines().map(|s| s.to_string()));
+    } else {
+        for rel in [
+            "etc/ddr/A-Box-sni-candidates.txt",
+            "etc/ddr/sni-candidates.txt",
+        ] {
+            if let Ok(text) = crate::safe_open::read_capped_string(
+                root.join(rel),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            ) {
+                seed.extend(text.lines().map(|s| s.to_string()));
+            }
+        }
+        seed.extend(sni_library::SNI_LIBRARY.iter().map(|s| s.to_string()));
+    }
+    let cap_env = if opts.mini {
+        "ABOX_SNI_MINI_MAX"
+    } else {
+        "ABOX_SNI_FULL_MAX"
+    };
+    let cap = match std::env::var(cap_env)
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+    {
+        Some(0) | None if std::env::var(cap_env).is_ok_and(|v| v == "0") => 16384,
+        Some(n) => n.min(16384),
+        None => 8192,
+    };
+    let mut candidates = probe::sni_candidate_library(seed.iter().map(|s| s.as_str()), cap);
+    if let Some(limit) = opts.limit {
+        candidates.truncate(limit);
+    }
+    if candidates.is_empty() {
+        return Err(werr("sni-run: candidate library is empty"));
+    }
+    let (tls13_flag, http2_flag) = probe::sni_curl_features();
+    let total = candidates.len();
+    eprintln!(
+        "[*] SNI {profile}: {total} candidates | concurrency={} | timeout={}s | deep-check={} | display={}",
+        opts.concurrency, opts.timeout_s, opts.verify_limit, opts.topn
+    );
+    // Stage 1: batched concurrency, Bash wait-per-batch shape.
+    struct Stage1 {
+        domain: String,
+        ip: std::net::IpAddr,
+        metrics: probe::SniMetrics,
+        raw_score: i64,
+    }
+    let mut stage1: Vec<Stage1> = Vec::new();
+    let mut processed = 0usize;
+    for chunk in candidates.chunks(opts.concurrency.max(1)) {
+        let results: Vec<Option<Stage1>> = std::thread::scope(|scope| {
+            let handles: Vec<_> = chunk
+                .iter()
+                .map(|domain| {
+                    scope.spawn(move || {
+                        let (ip, metrics) = probe::sni_stage1_probe(
+                            domain,
+                            opts.timeout_s,
+                            tls13_flag,
+                            http2_flag,
+                            None,
+                            &|ip| health::valid_public_ip(&ip.to_string()),
+                        )?;
+                        let penalty = health::sni_probe_penalty(
+                            domain,
+                            &metrics.http_version,
+                            metrics.http_code,
+                        );
+                        let raw_score = health::sni_raw_score(
+                            metrics.app_s,
+                            metrics.start_s,
+                            metrics.total_s,
+                            penalty,
+                        )?;
+                        Some(Stage1 {
+                            domain: domain.clone(),
+                            ip,
+                            metrics,
+                            raw_score,
+                        })
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(None))
+                .collect()
+        });
+        processed += chunk.len();
+        stage1.extend(results.into_iter().flatten());
+        eprintln!(
+            "\r[*] Stage 1 progress: {processed}/{total} tested | valid={}",
+            stage1.len()
+        );
+    }
+    if stage1.is_empty() {
+        return Err(werr(format!(
+            "sni-run {profile}: no valid HTTPS/TLS results from {total} candidates (check DNS, routing, firewall, curl/OpenSSL)"
+        )));
+    }
+    stage1.sort_by(|a, b| a.raw_score.cmp(&b.raw_score).then(a.domain.cmp(&b.domain)));
+    // Stage 2: openssl + ASN, sequential like Bash.
+    let mut cache = std::collections::HashMap::new();
+    let mut rate_limited = false;
+    let (vps_asn, vps_country) = if opts.no_asn {
+        ("unknown".to_string(), "unknown".to_string())
+    } else {
+        match toolbox::read_cached_public_ip(root, toolbox::read_ip_pref(root), now_epoch()) {
+            Some(ip) => {
+                let (asn, country, _) = sni_asn_lookup(ip, &mut cache, &mut rate_limited);
+                (asn, country)
+            }
+            None => ("unknown".to_string(), "unknown".to_string()),
+        }
+    };
+    eprintln!(
+        "[*] Stage 2: OpenSSL verification + ASN/topology scoring. VPS {vps_asn}/{vps_country}"
+    );
+    struct Row {
+        cand: health::SniCandidate,
+        stage1: Stage1,
+        asn: String,
+        country: String,
+        org: String,
+    }
+    let mut rows: Vec<Row> = Vec::new();
+    for (i, s1) in stage1.into_iter().take(opts.verify_limit).enumerate() {
+        if i == 0 || (i + 1) % 20 == 0 {
+            eprintln!("\r[*] Stage 2 progress: {}/{}", i + 1, opts.verify_limit);
+        }
+        let check = probe::sni_openssl_check(&s1.domain, s1.ip, opts.timeout_s);
+        let (asn, country, org) = if opts.no_asn {
+            (
+                "unknown".to_string(),
+                "unknown".to_string(),
+                "unknown".to_string(),
+            )
+        } else {
+            sni_asn_lookup(s1.ip, &mut cache, &mut rate_limited)
+        };
+        let cand = health::SniCandidate {
+            domain: s1.domain.clone(),
+            raw_score: s1.raw_score,
+            tls13: sni_check_of(check.tls13),
+            alpn: check.alpn.clone(),
+            san: sni_check_of(check.san),
+            asn_match: vps_asn != "unknown" && asn == vps_asn,
+            same_country: vps_country != "unknown" && country == vps_country,
+            cdn_penalty: health::sni_org_cdn_penalty(&s1.domain, &org),
+        };
+        rows.push(Row {
+            cand,
+            stage1: s1,
+            asn,
+            country,
+            org,
+        });
+    }
+    rows.sort_by(|a, b| {
+        a.cand
+            .adjusted_score()
+            .cmp(&b.cand.adjusted_score())
+            .then(a.cand.domain.cmp(&b.cand.domain))
+    });
+    // 17-column Bash TSV: adj domain app= ttfb= total= http=
+    // code= ip= tls13= alpn= san= asn= country= asnmatch=
+    // samecountry= org= cdnpenalty=
+    let tsv: String = rows
+        .iter()
+        .map(|r| {
+            format!(
+                "{}\t{}\tapp={}s\tttfb={}s\ttotal={}s\thttp={}\tcode={}\tip={}\ttls13={}\talpn={}\tsan={}\tasn={}\tcountry={}\tasnmatch={}\tsamecountry={}\torg={}\tcdnpenalty={}\n",
+                r.cand.adjusted_score(),
+                r.cand.domain,
+                r.stage1.metrics.app_s,
+                r.stage1.metrics.start_s,
+                r.stage1.metrics.total_s,
+                r.stage1.metrics.http_version,
+                r.stage1.metrics.http_code,
+                r.stage1.ip,
+                r.cand.tls13.as_str(),
+                r.cand.alpn,
+                r.cand.san.as_str(),
+                r.asn,
+                r.country,
+                r.cand.asn_match as u8,
+                r.cand.same_country as u8,
+                r.org,
+                r.cand.cdn_penalty,
+            )
+        })
+        .collect();
+    let mut notes = vec![format!(
+        "sni-run {profile}: {total} candidates, {} verified (stage1+stage2)",
+        rows.len()
+    )];
+    for (i, r) in rows.iter().take(opts.topn).enumerate() {
+        notes.push(format!(
+            "{}. [{} score={}] {} app={}s ttfb={}s total={}s http={} code={} tls13={} alpn={} san={} asn={} country={} cdnpenalty={} ip={}",
+            i + 1,
+            r.cand.tier().as_char(),
+            r.cand.adjusted_score(),
+            r.cand.domain,
+            r.stage1.metrics.app_s,
+            r.stage1.metrics.start_s,
+            r.stage1.metrics.total_s,
+            r.stage1.metrics.http_version,
+            r.stage1.metrics.http_code,
+            r.cand.tls13.as_str(),
+            r.cand.alpn,
+            r.cand.san.as_str(),
+            r.asn,
+            r.country,
+            r.cand.cdn_penalty,
+            r.stage1.ip,
+        ));
+    }
+    match rows.iter().find(|r| r.cand.tier().is_safe_fit()) {
+        Some(r) => notes.push(format!(
+            "selected={} tier={} (first A/B/C safe fit)",
+            r.cand.domain,
+            r.cand.tier().as_char()
+        )),
+        None => notes.push(
+            "selected=none (no A/B/C safe-fit candidate; R/U/D rows are not recommendations)"
+                .into(),
+        ),
+    }
+    if opts.write {
+        let rel = format!("etc/ddr/A-Box-sni-{profile}.tsv");
+        tx::atomic_write(&root.join(&rel), tsv.as_bytes(), 0o600)?;
+        notes.push(format!("saved: {rel} ({} rows)", rows.len()));
+    }
+    Ok(notes)
+}
+
+fn wired_cmd(
+    cmd: &str,
+    args: &[String],
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+) -> std::io::Result<Vec<String>> {
+    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let sub = args.first().map(|s| s.as_str()).unwrap_or("");
+    let root = &g.root;
+    let sb = "etc/sing-box/config.json";
+    let xr = "usr/local/etc/xray/config.json";
+    match cmd {
+        // ---------- proto2 ----------
+        "tuic" | "anytls" | "shadowtls" | "snell" | "vless-enc" => {
+            let server = arg("--server").unwrap_or_default();
+            let sni = arg("--sni").unwrap_or_else(|| "www.microsoft.com".into());
+            let password = match arg("--password").filter(|p| !p.is_empty()) {
+                Some(p) => p,
+                None => {
+                    let saved = core::load_secrets(root).password;
+                    if saved.is_empty() {
+                        wgen_password()?
+                    } else {
+                        saved
+                    }
+                }
+            };
+            if sub == "remove" {
+                let (rel, singbox, tags, strip): (&str, bool, Vec<&str>, Vec<(&str, &str)>) =
+                    match cmd {
+                        "tuic" => (sb, true, vec![proto2::TUIC_TAG], vec![("tuic", "TUIC")]),
+                        "anytls" => (
+                            sb,
+                            true,
+                            vec![proto2::ANYTLS_TAG],
+                            vec![("anytls", "AnyTLS-Reality")],
+                        ),
+                        "shadowtls" => (
+                            sb,
+                            true,
+                            vec![proto2::SHADOWTLS_TAG, "shadowtls-ss"],
+                            vec![("ss", "ShadowTLS")],
+                        ),
+                        "snell" => (
+                            sb,
+                            true,
+                            vec![proto2::SNELL_TAG],
+                            vec![("snell", "Snell-V6")],
+                        ),
+                        _ => (
+                            xr,
+                            false,
+                            vec!["vision-enc", "xhttp-enc"],
+                            vec![("vless", "vision-enc-main"), ("vless", "xhttp-enc-main")],
+                        ),
+                    };
+                let mut notes = winbounds(root, rel, singbox, vec![], &tags, &strip, &[], &[])?;
+                notes.push(format!("{cmd} removed (ENC pair file kept for vless-enc)"));
+                return Ok(notes);
+            }
+            match cmd {
+                "tuic" => {
+                    let mut spec = proto2::TuicSpec::new(
+                        wport(arg("--port"), 443)?,
+                        wuuid(root, arg("--uuid"))?,
+                        password,
+                        sni,
+                    );
+                    spec.server = server;
+                    if let Some(cc) = arg("--congestion") {
+                        spec.congestion_control = cc;
+                    }
+                    spec.validate()?;
+                    let (key_rel, crt_rel) = (
+                        spec.key_path.trim_start_matches('/').to_string(),
+                        spec.certificate_path.trim_start_matches('/').to_string(),
+                    );
+                    let mut notes = Vec::new();
+                    if cert::existing_pair_pin(
+                        &root.join(&key_rel),
+                        &root.join(&crt_rel),
+                        now_epoch(),
+                    )
+                    .is_none()
+                    {
+                        let pin = cert::generate_self_signed_cert_atomically(
+                            &root.join(&key_rel),
+                            &root.join(&crt_rel),
+                            &spec.sni,
+                            "",
+                        )?;
+                        notes.push(format!("tuic self-signed cert generated pin={pin}"));
+                    }
+                    let link = spec.link()?.into_iter().collect::<Vec<_>>();
+                    notes.extend(winbounds(
+                        root,
+                        sb,
+                        true,
+                        vec![spec.inbound()?],
+                        &[],
+                        &[("tuic", "TUIC")],
+                        &link,
+                        &[],
+                    )?);
+                    wsvc(g, exec, init, "restart", "sing-box", &mut notes)?;
+                    Ok(notes)
+                }
+                "anytls" => {
+                    let (priv_k, pub_k, short) = wreality(root, &arg)?;
+                    let spec = proto2::AnyTlsSpec {
+                        tag: proto2::ANYTLS_TAG.into(),
+                        port: wport(arg("--port"), 443)?,
+                        password,
+                        sni,
+                        reality_private_key: priv_k,
+                        reality_public_key: pub_k,
+                        short_id: short,
+                        listen: arg("--listen").unwrap_or_else(|| "::".into()),
+                        server,
+                    };
+                    let link = spec.link()?.into_iter().collect::<Vec<_>>();
+                    let mut notes = winbounds(
+                        root,
+                        sb,
+                        true,
+                        vec![spec.inbound()?],
+                        &[],
+                        &[("anytls", "AnyTLS-Reality")],
+                        &link,
+                        &[],
+                    )?;
+                    wsvc(g, exec, init, "restart", "sing-box", &mut notes)?;
+                    Ok(notes)
+                }
+                "shadowtls" => {
+                    let inner = match arg("--inner-password").filter(|p| !p.is_empty()) {
+                        Some(p) => p,
+                        None => {
+                            use std::io::Read;
+                            let mut b = [0u8; 16];
+                            std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+                            core::base64_encode(&b)
+                        }
+                    };
+                    let spec = proto2::ShadowTlsSpec {
+                        tag: proto2::SHADOWTLS_TAG.into(),
+                        port: wport(arg("--port"), 443)?,
+                        password,
+                        inner_password: inner,
+                        sni,
+                        listen: arg("--listen").unwrap_or_else(|| "::".into()),
+                        server,
+                    };
+                    let link = spec.link()?.into_iter().collect::<Vec<_>>();
+                    let mut notes = winbounds(
+                        root,
+                        sb,
+                        true,
+                        spec.inbounds()?,
+                        &[],
+                        &[("ss", "ShadowTLS")],
+                        &link,
+                        &[],
+                    )?;
+                    if let Some(cl) = spec.clash_line()? {
+                        notes.push(cl);
+                    }
+                    wsvc(g, exec, init, "restart", "sing-box", &mut notes)?;
+                    Ok(notes)
+                }
+                "snell" => {
+                    let spec = proto2::SnellSpec {
+                        tag: proto2::SNELL_TAG.into(),
+                        port: wport(arg("--port"), 0).and_then(|p| {
+                            if p == 0 {
+                                Err(werr("--port required for snell"))
+                            } else {
+                                Ok(p)
+                            }
+                        })?,
+                        psk: arg("--psk").filter(|p| !p.is_empty()).unwrap_or(password),
+                        listen: arg("--listen").unwrap_or_else(|| "::".into()),
+                        server,
+                    };
+                    let links = spec.links()?.map(|a| a.to_vec()).unwrap_or_default();
+                    let mut notes = winbounds(
+                        root,
+                        sb,
+                        true,
+                        vec![spec.inbound()?],
+                        &[],
+                        &[("snell", "Snell-V6")],
+                        &links,
+                        &[],
+                    )?;
+                    notes.push(format!(
+                        "snell v6 needs sing-box >= {}",
+                        proto2::SNELL_MIN_SINGBOX
+                    ));
+                    wsvc(g, exec, init, "restart", "sing-box", &mut notes)?;
+                    Ok(notes)
+                }
+                _ => {
+                    // vless-enc: explicit opt-in, separate inbounds.
+                    let pair = if let (Some(d), Some(e)) =
+                        (arg("--decryption"), arg("--encryption"))
+                    {
+                        proto2::EncPair {
+                            decryption: d,
+                            encryption: e,
+                        }
+                    } else if let Ok(t) = crate::safe_open::read_capped_string(
+                        root.join("etc/ddr/.vless-enc-pair"),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    ) {
+                        proto2::EncPair::parse_pair_file(&t)?
+                    } else if live_allowed(g) {
+                        let out = exec.run_stdin(&["xray", "vlessenc"], b"")?;
+                        proto2::EncPair::pick_from_vlessenc_output(&out)?
+                    } else {
+                        return Err(werr("vless-enc pair missing: pass --decryption/--encryption, or generate live (--live + ABOX_RS_ALLOW_LIVE=1 runs xray vlessenc)"));
+                    };
+                    pair.validate()?;
+                    let (priv_k, pub_k, short) = wreality(root, &arg)?;
+                    let vision = match arg("--vision-port") {
+                        Some(v) => Some(wport(Some(v), 0)?),
+                        None if has("--xhttp-port") => None,
+                        None => Some(8444),
+                    };
+                    let xhttp = match arg("--xhttp-port") {
+                        Some(v) => Some(wport(Some(v), 0)?),
+                        None => None,
+                    };
+                    let spec = proto2::VlessEncSpec {
+                        uuid: wuuid(root, arg("--uuid"))?,
+                        sni,
+                        reality_private_key: priv_k,
+                        reality_public_key: pub_k,
+                        short_id: short,
+                        listen: arg("--listen").unwrap_or_else(|| "::".into()),
+                        server,
+                        pair: pair.clone(),
+                        vision_port: vision,
+                        xhttp_port: xhttp,
+                        xhttp_path: arg("--xhttp-path").unwrap_or_else(|| "/xhttp".into()),
+                    };
+                    let links = spec.links("main")?.unwrap_or_default();
+                    let extra = vec![(
+                        "etc/ddr/.vless-enc-pair".to_string(),
+                        pair.render_pair_file()?.into_bytes(),
+                        0o600,
+                    )];
+                    // Bash clones the live vision/xhttp inbounds
+                    // (exact Reality keypair/SNI/short-id) when
+                    // they exist and carry the same client uuid
+                    // as the links; otherwise build from spec so
+                    // standalone vless-enc still deploys.
+                    let want_legs = usize::from(spec.vision_port.is_some())
+                        + usize::from(spec.xhttp_port.is_some());
+                    let cloned = wcfg(root, xr, false).ok().and_then(|cfg| {
+                        let uuid_ok = cfg
+                            .get("inbounds")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter(|ib| {
+                                        matches!(
+                                            ib.get("tag").and_then(|v| v.as_str()),
+                                            Some("vision" | "vless-in" | "xhttp")
+                                        )
+                                    })
+                                    .all(|ib| {
+                                        ib.pointer("/settings/clients/0/id")
+                                            .and_then(|v| v.as_str())
+                                            == Some(spec.uuid.as_str())
+                                    })
+                            })
+                            .unwrap_or(false);
+                        if !uuid_ok {
+                            return None;
+                        }
+                        proto2::build_enc_inbounds_from_templates(
+                            &cfg,
+                            &pair,
+                            spec.vision_port,
+                            spec.xhttp_port,
+                        )
+                        .ok()
+                        .filter(|v| v.len() == want_legs)
+                    });
+                    let enc_inbounds = match cloned {
+                        Some(v) => v,
+                        None => spec.inbounds()?,
+                    };
+                    let mut notes = winbounds(
+                        root,
+                        xr,
+                        false,
+                        enc_inbounds,
+                        &[],
+                        &[("vless", "vision-enc-main"), ("vless", "xhttp-enc-main")],
+                        &links,
+                        &extra,
+                    )?;
+                    wsvc(g, exec, init, "restart", "xray", &mut notes)?;
+                    Ok(notes)
+                }
+            }
+        }
+        // ---------- argo_cdn: argo / xhttp-cdn / warp ----------
+        "argo" => match sub {
+            "status" | "" => {
+                // Status of an unconfigured feature is a state
+                // report (rc 0), not a failure -- same as Bash
+                // wallos_status and the cn-block/dns status legs.
+                let text = match crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/.argo-state"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(vec!["argo not configured (no etc/ddr/.argo-state)".into()]);
+                    }
+                    Err(e) => return Err(werr(e.to_string())),
+                };
+                let proto = argo_cdn::CfProtocol::parse_persisted(
+                    &crate::safe_open::read_capped_string(
+                        root.join("etc/ddr/.abox-cf-protocol"),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    )
+                    .unwrap_or_default(),
+                );
+                let cfg = argo_cdn::ArgoConfig::parse_state(&text, proto).map_err(werr)?;
+                let (vm, vl) = match cfg.mode {
+                    argo_cdn::ArgoMode::Temp => (
+                        cfg.vmess_domain.clone().unwrap_or_default(),
+                        cfg.vless_domain.clone().unwrap_or_default(),
+                    ),
+                    argo_cdn::ArgoMode::Fixed => {
+                        let d = cfg.fixed_domain.clone().unwrap_or_default();
+                        (d.clone(), d)
+                    }
+                };
+                let (a, b) = argo_cdn::build_argo_links(&vm, &vl, &cfg.uuid).map_err(werr)?;
+                let mut notes = vec![
+                    format!(
+                        "argo mode={} protocol={} vmess_port={} vless_port={}",
+                        cfg.mode.as_str(),
+                        proto.as_str(),
+                        cfg.vmess_port,
+                        cfg.vless_port
+                    ),
+                    a,
+                    b,
+                ];
+                // Tunnel readiness from the cloudflared logs when
+                // present: a stale log (previous run) must not
+                // read as ready, hence the fresh-since anchor.
+                for (label, rel) in [
+                    ("vmess", "etc/ddr/argo-vmess.log"),
+                    ("vless", "etc/ddr/argo-vless.log"),
+                ] {
+                    if let Ok(log) = crate::safe_open::read_capped_string(
+                        root.join(rel),
+                        crate::safe_open::CAP_LARGE_BYTES,
+                    ) {
+                        let ready = argo_cdn::tunnel_readiness(
+                            &log,
+                            argo_cdn::argo_capture_fresh_since(now_epoch()),
+                        );
+                        notes.push(format!("argo {label} tunnel readiness={ready:?}"));
+                    }
+                }
+                Ok(notes)
+            }
+            "temp" | "fixed" => {
+                let proto = argo_cdn::CfProtocol::parse_strict(
+                    &arg("--protocol").unwrap_or_else(|| "http2".into()),
+                )
+                .map_err(werr)?;
+                let since: i64 = arg("--since")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| argo_cdn::argo_capture_fresh_since(now_epoch()));
+                let from_log = |flag: &str| -> std::io::Result<Option<String>> {
+                    match arg(flag) {
+                        None => Ok(None),
+                        Some(f) => argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
+                            std::path::Path::new(&f),
+                            since,
+                            argo_cdn::ARGO_CAPTURE_TRIES,
+                            argo_cdn::ARGO_CAPTURE_INTERVAL,
+                        ),
+                    }
+                };
+                let mut cfg = if sub == "temp" {
+                    argo_cdn::ArgoConfig {
+                        mode: argo_cdn::ArgoMode::Temp,
+                        uuid: wuuid(root, arg("--uuid"))?,
+                        vmess_port: wport(arg("--vmess-port"), 28080)?,
+                        vless_port: wport(arg("--vless-port"), 28081)?,
+                        vmess_domain: match arg("--vmess-domain") {
+                            Some(d) => Some(d),
+                            None => from_log("--vmess-log")?,
+                        },
+                        vless_domain: match arg("--vless-domain") {
+                            Some(d) => Some(d),
+                            None => from_log("--vless-log")?,
+                        },
+                        fixed_domain: None,
+                        protocol: proto,
+                    }
+                } else {
+                    argo_cdn::ArgoConfig {
+                        mode: argo_cdn::ArgoMode::Fixed,
+                        uuid: wuuid(root, arg("--uuid"))?,
+                        vmess_port: wport(arg("--vmess-port"), 28080)?,
+                        vless_port: wport(arg("--vless-port"), 28081)?,
+                        vmess_domain: None,
+                        vless_domain: None,
+                        fixed_domain: arg("--domain"),
+                        protocol: proto,
+                    }
+                };
+                let mut pre_notes: Vec<String> = Vec::new();
+                if sub == "fixed" {
+                    // Token is mandatory and validated before any
+                    // write (menu asks it secret; never echoed).
+                    argo_cdn::validate_fixed_token(&arg("--token").unwrap_or_default()).map_err(
+                        |e| werr(format!("argo fixed: {e} (pass --token TUNNEL_TOKEN)")),
+                    )?;
+                }
+                if sub == "temp" && (cfg.vmess_domain.is_none() || cfg.vless_domain.is_none()) {
+                    if !live_allowed(g) {
+                        return Err(werr(
+                            "argo temp: trycloudflare domains come from live cloudflared quick tunnels; needs --live + ABOX_RS_ALLOW_LIVE=1 (or pass --vmess-domain/--vless-domain, or --vmess-log/--vless-log from a running tunnel)",
+                        ));
+                    }
+                    // Live capture: install cloudflared if absent,
+                    // write WS inbounds + units, start the quick
+                    // tunnels, poll their logs for the domains.
+                    if !root.join("usr/local/bin/cloudflared").is_file() {
+                        pre_notes.extend(bootstrap_guard::install_cloudflared(
+                            root,
+                            exec,
+                            &bootstrap_opts(args, g),
+                            false,
+                            init == schema::Init::Systemd,
+                        )?);
+                    }
+                    let boot_inbounds: Vec<Value> = serde_json::from_str(
+                        &argo_cdn::render_argo_ws_inbounds_json(&cfg).map_err(werr)?,
+                    )
+                    .map_err(|e| werr(e.to_string()))?;
+                    let mut boot_extra: Vec<(String, Vec<u8>, u32)> = Vec::new();
+                    for u in ["argo-vmess", "argo-vless"] {
+                        let (rel, text, mode) = match init {
+                            schema::Init::Systemd => (
+                                format!("etc/systemd/system/{u}.service"),
+                                argo_cdn::render_argo_systemd_unit(u, &cfg).map_err(werr)?,
+                                0o600,
+                            ),
+                            schema::Init::OpenRc => (
+                                format!("etc/init.d/{u}"),
+                                argo_cdn::render_argo_openrc_unit(u, &cfg).map_err(werr)?,
+                                0o755,
+                            ),
+                        };
+                        boot_extra.push((rel, text.into_bytes(), mode));
+                    }
+                    pre_notes.extend(winbounds(
+                        root,
+                        sb,
+                        true,
+                        boot_inbounds,
+                        &[],
+                        &[("vmess", "VMess-Argo"), ("vless", "VLESS-Argo")],
+                        &[],
+                        &boot_extra,
+                    )?);
+                    wsvc(g, exec, init, "restart", "sing-box", &mut pre_notes)?;
+                    let capture_since = now_epoch();
+                    for u in ["argo-vmess", "argo-vless"] {
+                        wsvc(g, exec, init, "enable-now", u, &mut pre_notes)?;
+                    }
+                    if cfg.vmess_domain.is_none() {
+                        cfg.vmess_domain =
+                            argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
+                                &root.join("etc/ddr/argo-vmess.log"),
+                                capture_since,
+                                argo_cdn::ARGO_CAPTURE_TRIES,
+                                argo_cdn::ARGO_CAPTURE_INTERVAL,
+                            )?;
+                    }
+                    if cfg.vless_domain.is_none() {
+                        cfg.vless_domain =
+                            argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
+                                &root.join("etc/ddr/argo-vless.log"),
+                                capture_since,
+                                argo_cdn::ARGO_CAPTURE_TRIES,
+                                argo_cdn::ARGO_CAPTURE_INTERVAL,
+                            )?;
+                    }
+                    if cfg.vmess_domain.is_none() || cfg.vless_domain.is_none() {
+                        return Err(werr(
+                            "argo temp: cloudflared started but no trycloudflare domain captured from etc/ddr/argo-*.log; tunnel not claimed ready",
+                        ));
+                    }
+                }
+                cfg.validate().map_err(werr)?;
+                if !root.join("usr/local/bin/cloudflared").is_file() && !live_allowed(g) {
+                    pre_notes.push(
+                        "cloudflared binary not installed and live install skipped: config written, tunnel NOT running (run argo install live)"
+                            .into(),
+                    );
+                }
+                let inbounds: Vec<Value> = serde_json::from_str(
+                    &argo_cdn::render_argo_ws_inbounds_json(&cfg).map_err(werr)?,
+                )
+                .map_err(|e| werr(e.to_string()))?;
+                let units: Vec<&str> = if sub == "temp" {
+                    vec!["argo-vmess", "argo-vless"]
+                } else {
+                    vec!["argo"]
+                };
+                let mut extra: Vec<(String, Vec<u8>, u32)> = vec![
+                    (
+                        "etc/ddr/.argo-state".into(),
+                        cfg.render_state().map_err(werr)?.into_bytes(),
+                        0o600,
+                    ),
+                    (
+                        "etc/ddr/.abox-cf-protocol".into(),
+                        format!("{}\n", proto.as_str()).into_bytes(),
+                        0o600,
+                    ),
+                ];
+                for u in &units {
+                    let (rel, text, mode) = match init {
+                        schema::Init::Systemd => (
+                            format!("etc/systemd/system/{u}.service"),
+                            argo_cdn::render_argo_systemd_unit(u, &cfg).map_err(werr)?,
+                            0o600,
+                        ),
+                        schema::Init::OpenRc => (
+                            format!("etc/init.d/{u}"),
+                            argo_cdn::render_argo_openrc_unit(u, &cfg).map_err(werr)?,
+                            0o755,
+                        ),
+                    };
+                    extra.push((rel, text.into_bytes(), mode));
+                }
+                if sub == "fixed" {
+                    let token = arg("--token").unwrap_or_default();
+                    extra.push((
+                        "etc/ddr/.argo-token".into(),
+                        argo_cdn::render_token_env_file(&token)
+                            .map_err(werr)?
+                            .into_bytes(),
+                        0o600,
+                    ));
+                }
+                let (vm, vl) = match cfg.mode {
+                    argo_cdn::ArgoMode::Temp => (
+                        cfg.vmess_domain.clone().unwrap_or_default(),
+                        cfg.vless_domain.clone().unwrap_or_default(),
+                    ),
+                    argo_cdn::ArgoMode::Fixed => {
+                        let d = cfg.fixed_domain.clone().unwrap_or_default();
+                        (d.clone(), d)
+                    }
+                };
+                let (a, b) = argo_cdn::build_argo_links(&vm, &vl, &cfg.uuid).map_err(werr)?;
+                let mut notes = pre_notes;
+                notes.extend(winbounds(
+                    root,
+                    sb,
+                    true,
+                    inbounds,
+                    &[],
+                    &[("vmess", "VMess-Argo"), ("vless", "VLESS-Argo")],
+                    &[a, b],
+                    &extra,
+                )?);
+                wsvc(g, exec, init, "restart", "sing-box", &mut notes)?;
+                for u in &units {
+                    wsvc(g, exec, init, "enable-now", u, &mut notes)?;
+                }
+                Ok(notes)
+            }
+            "remove" => {
+                let mut notes = winbounds(
+                    root,
+                    sb,
+                    true,
+                    vec![],
+                    &["vmess-ws-in", "vless-ws-in"],
+                    &[("vmess", "VMess-Argo"), ("vless", "VLESS-Argo")],
+                    &[],
+                    &[],
+                )?;
+                wdelete(root, &["etc/ddr/.argo-state", "etc/ddr/.argo-token"])?;
+                for u in ["argo-vmess", "argo-vless", "argo"] {
+                    wsvc(g, exec, init, "disable-now", u, &mut notes)?;
+                }
+                notes.push("argo removed (units kept on disk, disabled live)".into());
+                Ok(notes)
+            }
+            "cfproto" => {
+                // Persist the Cloudflare protocol and, when a
+                // tunnel already exists, rewrite its units with
+                // the new protocol + restart them. No redeploy,
+                // no domain/token re-ask.
+                let proto =
+                    argo_cdn::CfProtocol::parse_strict(&arg("--protocol").unwrap_or_default())
+                        .map_err(werr)?;
+                let mut files: Vec<(String, Vec<u8>, u32)> = vec![(
+                    "etc/ddr/.abox-cf-protocol".into(),
+                    format!("{}\n", proto.as_str()).into_bytes(),
+                    0o600,
+                )];
+                let mut units: Vec<&str> = Vec::new();
+                if let Ok(text) = crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/.argo-state"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    let cfg = argo_cdn::ArgoConfig::parse_state(&text, proto).map_err(werr)?;
+                    units = match cfg.mode {
+                        argo_cdn::ArgoMode::Temp => vec!["argo-vmess", "argo-vless"],
+                        argo_cdn::ArgoMode::Fixed => vec!["argo"],
+                    };
+                    for u in &units {
+                        let (rel, text, mode) = match init {
+                            schema::Init::Systemd => (
+                                format!("etc/systemd/system/{u}.service"),
+                                argo_cdn::render_argo_systemd_unit(u, &cfg).map_err(werr)?,
+                                0o600,
+                            ),
+                            schema::Init::OpenRc => (
+                                format!("etc/init.d/{u}"),
+                                argo_cdn::render_argo_openrc_unit(u, &cfg).map_err(werr)?,
+                                0o755,
+                            ),
+                        };
+                        files.push((rel, text.into_bytes(), mode));
+                    }
+                }
+                let mut notes = wwrite(root, &files)?;
+                if units.is_empty() {
+                    notes.push(format!(
+                        "cf protocol={} saved for the next argo deploy (no tunnel configured yet)",
+                        proto.as_str()
+                    ));
+                } else {
+                    for u in &units {
+                        wsvc(g, exec, init, "restart", u, &mut notes)?;
+                    }
+                    notes.push(format!(
+                        "cf protocol={} applied to {} unit(s)",
+                        proto.as_str(),
+                        units.len()
+                    ));
+                }
+                Ok(notes)
+            }
+            "install" | "upa" => bootstrap_guard::install_cloudflared(
+                root,
+                exec,
+                &bootstrap_opts(args, g),
+                sub == "upa",
+                init == schema::Init::Systemd,
+            ),
+            "register" => bootstrap_guard::register_cloudflared(root, arg("--arch").as_deref()),
+            _ => Err(werr(
+                "argo status|temp|fixed|remove|install|upa|register|cfproto",
+            )),
+        },
+        "xhttp-cdn" => match sub {
+            "status" | "" => {
+                let text = match crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/xhttp-cdn/state.env"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(vec!["xhttp-cdn not configured".into()]);
+                    }
+                    Err(e) => return Err(werr(e.to_string())),
+                };
+                let cfg = argo_cdn::XhttpCdnConfig::parse_state(&text).map_err(werr)?;
+                Ok(vec![
+                    format!(
+                        "xhttp-cdn domain={} port={} path={} enabled={}",
+                        cfg.domain, cfg.port, cfg.path, cfg.enabled
+                    ),
+                    cfg.client_link().map_err(werr)?,
+                ])
+            }
+            "on" => {
+                let domain = arg("--domain").unwrap_or_default();
+                let mut cfg = argo_cdn::XhttpCdnConfig::new(&domain, &wuuid(root, arg("--uuid"))?);
+                cfg.port = wport(arg("--port"), argo_cdn::XHTTP_CDN_DEFAULT_PORT)?;
+                if let Some(p) = arg("--path") {
+                    cfg.path = p;
+                }
+                if let Some(a) = arg("--alpn") {
+                    cfg.alpn = a;
+                }
+                if let Some(m) = arg("--ssl-mode") {
+                    cfg.ssl_mode = argo_cdn::CfSslMode::parse(&m).map_err(werr)?;
+                }
+                cfg.validate().map_err(werr)?;
+                let cert_arg = arg("--cert").unwrap_or_default();
+                let key_arg = arg("--key").unwrap_or_default();
+                let cert_pem = crate::safe_open::read_capped_string(
+                    &cert_arg,
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map_err(|_| werr("--cert FILE (origin cert PEM) required"))?;
+                let key_pem = crate::safe_open::read_capped_string(
+                    &key_arg,
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map_err(|_| werr("--key FILE (origin key PEM) required"))?;
+                let mut notes = xhttp_cdn_validate_cert(
+                    &domain,
+                    &cert_pem,
+                    std::path::Path::new(&cert_arg),
+                    std::path::Path::new(&key_arg),
+                )?;
+                let inbound: Value = serde_json::from_str(
+                    &argo_cdn::render_xhttp_cdn_inbound_json(&cfg, &cert_pem, &key_pem)
+                        .map_err(werr)?,
+                )
+                .map_err(|e| werr(e.to_string()))?;
+                let extra = vec![
+                    (
+                        "etc/ddr/xhttp-cdn/state.env".to_string(),
+                        cfg.render_state().map_err(werr)?.into_bytes(),
+                        0o600,
+                    ),
+                    (
+                        "etc/ddr/xhttp-cdn/cert.pem".to_string(),
+                        cert_pem.clone().into_bytes(),
+                        0o600,
+                    ),
+                    (
+                        "etc/ddr/xhttp-cdn/key.pem".to_string(),
+                        key_pem.clone().into_bytes(),
+                        0o600,
+                    ),
+                ];
+                notes.extend(winbounds(
+                    root,
+                    xr,
+                    false,
+                    vec![inbound],
+                    &[],
+                    &[("vless", "XHTTP-CDN")],
+                    &[cfg.client_link().map_err(werr)?],
+                    &extra,
+                )?);
+                wsvc(g, exec, init, "restart", "xray", &mut notes)?;
+                Ok(notes)
+            }
+            "enable" => {
+                // Re-enable from the saved state + cert/key pair:
+                // same full cert gate as `on`, inbound rebuilt,
+                // ENABLED flips back to 1. Nothing is faked when
+                // the saved pair is gone.
+                let text = crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/xhttp-cdn/state.env"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map_err(|_| werr("xhttp-cdn not configured (nothing to enable)"))?;
+                let mut cfg = argo_cdn::XhttpCdnConfig::parse_state(&text).map_err(werr)?;
+                let cert_path = root.join("etc/ddr/xhttp-cdn/cert.pem");
+                let key_path = root.join("etc/ddr/xhttp-cdn/key.pem");
+                let cert_pem = crate::safe_open::read_capped_string(
+                    &cert_path,
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map_err(|_| {
+                    werr("xhttp-cdn enable: saved cert.pem missing; run xhttp-cdn on again")
+                })?;
+                let key_pem = crate::safe_open::read_capped_string(
+                    &key_path,
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map_err(|_| {
+                    werr("xhttp-cdn enable: saved key.pem missing; run xhttp-cdn on again")
+                })?;
+                let mut notes =
+                    xhttp_cdn_validate_cert(&cfg.domain, &cert_pem, &cert_path, &key_path)?;
+                cfg.enabled = true;
+                let inbound: Value = serde_json::from_str(
+                    &argo_cdn::render_xhttp_cdn_inbound_json(&cfg, &cert_pem, &key_pem)
+                        .map_err(werr)?,
+                )
+                .map_err(|e| werr(e.to_string()))?;
+                notes.extend(winbounds(
+                    root,
+                    xr,
+                    false,
+                    vec![inbound],
+                    &[],
+                    &[("vless", "XHTTP-CDN")],
+                    &[cfg.client_link().map_err(werr)?],
+                    &[(
+                        "etc/ddr/xhttp-cdn/state.env".to_string(),
+                        cfg.render_state().map_err(werr)?.into_bytes(),
+                        0o600,
+                    )],
+                )?);
+                wsvc(g, exec, init, "restart", "xray", &mut notes)?;
+                notes.push("xhttp-cdn enabled".into());
+                Ok(notes)
+            }
+            "remove" => {
+                let mut notes = winbounds(
+                    root,
+                    xr,
+                    false,
+                    vec![],
+                    &[argo_cdn::XHTTP_CDN_TAG],
+                    &[("vless", "XHTTP-CDN")],
+                    &[],
+                    &[],
+                )?;
+                wdelete(
+                    root,
+                    &[
+                        "etc/ddr/xhttp-cdn/state.env",
+                        "etc/ddr/xhttp-cdn/cert.pem",
+                        "etc/ddr/xhttp-cdn/key.pem",
+                    ],
+                )?;
+                wsvc(g, exec, init, "restart", "xray", &mut notes)?;
+                notes.push("xhttp-cdn removed (state/cert/key deleted)".into());
+                Ok(notes)
+            }
+            "off" => {
+                let mut notes = winbounds(
+                    root,
+                    xr,
+                    false,
+                    vec![],
+                    &[argo_cdn::XHTTP_CDN_TAG],
+                    &[("vless", "XHTTP-CDN")],
+                    &[],
+                    &[],
+                )?;
+                if let Ok(text) = crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/xhttp-cdn/state.env"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    if let Ok(mut cfg) = argo_cdn::XhttpCdnConfig::parse_state(&text) {
+                        cfg.enabled = false;
+                        notes.extend(wwrite(
+                            root,
+                            &[(
+                                "etc/ddr/xhttp-cdn/state.env".into(),
+                                cfg.render_state().map_err(werr)?.into_bytes(),
+                                0o600,
+                            )],
+                        )?);
+                    }
+                }
+                wsvc(g, exec, init, "restart", "xray", &mut notes)?;
+                Ok(notes)
+            }
+            _ => Err(werr("xhttp-cdn status|on|off|enable|remove")),
+        },
+        "warp" => {
+            let policy = schema::load_policy(root);
+            let cn_on = schema::policy_enabled(&policy);
+            if sub == "status" || sub.is_empty() {
+                let state = schema::load_routing_state(root);
+                return Ok(vec![format!(
+                    "cn_block={cn_on} routing_rules={}",
+                    Value::Array(schema::routing_rules(&state))
+                )]);
+            }
+            if sub == "register" {
+                let (notes, _profile) =
+                    bootstrap_guard::warp_register_profile(root, exec, &bootstrap_opts(args, g))?;
+                return Ok(notes);
+            }
+            if sub == "deploy" {
+                // Self-bootstrap: fetch wgcf, register (consent),
+                // generate profile, then apply the preset routing
+                // with that profile through the existing path.
+                let (mut notes, profile) =
+                    bootstrap_guard::warp_register_profile(root, exec, &bootstrap_opts(args, g))?;
+                let preset = arg("--preset").unwrap_or_else(|| "global".into());
+                let preset_args: Vec<String> = vec![
+                    "preset".into(),
+                    preset,
+                    "--profile".into(),
+                    profile.to_string_lossy().into_owned(),
+                ];
+                notes.extend(wired_cmd("warp", &preset_args, g, exec, init)?);
+                return Ok(notes);
+            }
+            if sub == "remove" || sub == "uninstall" {
+                // Full WARP removal: warp/split-owned rules out of
+                // state AND live configs, warp-out outbound out of
+                // both cores, wgcf profile/account deleted, cores
+                // restarted. (Menu item 5 used to scrub only the
+                // state file and claim removal.)
+                let state = schema::load_routing_state(root);
+                let kept: Vec<Value> = schema::routing_rules(&state)
+                    .into_iter()
+                    .filter(|r| {
+                        let owner = r.get("owner").and_then(|v| v.as_str()).unwrap_or("");
+                        // Exact managed owners only: a manual rule
+                        // whose owner merely contains "warp" is
+                        // foreign and must survive removal.
+                        !proto2::is_warp_managed_owner(owner)
+                    })
+                    .collect();
+                let mut notes = routing_sync(g, exec, init, kept, &["warp-out"], true)?;
+                let warp_dir = root.join("etc/ddr/warp");
+                let mut removed_files = 0usize;
+                if let Ok(rd) = std::fs::read_dir(&warp_dir) {
+                    for e in rd.flatten() {
+                        if std::fs::remove_file(e.path()).is_ok() {
+                            removed_files += 1;
+                        }
+                    }
+                }
+                let _ = std::fs::remove_dir(&warp_dir);
+                notes.push(format!(
+                    "WARP removed: rules+warp-out outbound spliced out of live configs, {removed_files} wgcf profile file(s) deleted"
+                ));
+                return Ok(notes);
+            }
+            let (pairs, owner): (Vec<(String, String)>, String) = match sub {
+                "preset" => {
+                    let name = args.get(1).map(|s| s.as_str()).unwrap_or("");
+                    (
+                        argo_cdn::warp_preset(name, cn_on).map_err(werr)?,
+                        "preset:warp".into(),
+                    )
+                }
+                "split" => {
+                    let name = args.get(1).map(|s| s.as_str()).unwrap_or("");
+                    let outbound = arg("--outbound").unwrap_or_else(|| "warp-out".into());
+                    (
+                        vec![argo_cdn::split_preset(name, &outbound).map_err(werr)?],
+                        format!("preset:split:{name}"),
+                    )
+                }
+                "rule" => {
+                    let csv = arg("--match").unwrap_or_default();
+                    let outbound = arg("--outbound").unwrap_or_default();
+                    (
+                        vec![(csv, outbound)],
+                        arg("--owner").unwrap_or_else(|| "manual".into()),
+                    )
+                }
+                _ => {
+                    return Err(werr(
+                        "warp status|deploy|register|preset NAME|split NAME|rule --match CSV --outbound TAG|remove",
+                    ))
+                }
+            };
+            // Existing rules of other owners survive; same owner replaced.
+            let routing_state = schema::load_routing_state(root);
+            let prev_state: Vec<Value> = schema::routing_rules(&routing_state);
+            let prev_x: Vec<Value> = prev_state
+                .iter()
+                .filter_map(|r| r.get("xray_rule").cloned())
+                .collect();
+            let prev_s: Vec<Value> = prev_state
+                .iter()
+                .filter_map(|r| r.get("singbox_rule").cloned())
+                .collect();
+            let foreign: Vec<Value> = prev_state
+                .iter()
+                .filter(|r| r.get("owner").and_then(|v| v.as_str()) != Some(owner.as_str()))
+                .cloned()
+                .collect();
+            let mut rules = Vec::new();
+            // Rule ids must not collide across same-second calls.
+            let seq_base = foreign
+                .iter()
+                .filter_map(|r| r.get("id").and_then(|v| v.as_str()))
+                .filter_map(|id| id.strip_prefix('r'))
+                .filter_map(|n| n.parse::<u64>().ok())
+                .max()
+                .map(|m| m + 1)
+                .unwrap_or_else(|| (now_epoch() as u64) * 10);
+            for (i, (csv, outbound)) in pairs.iter().enumerate() {
+                let r = argo_cdn::build_routing_rule(
+                    csv,
+                    outbound,
+                    &owner,
+                    seq_base + i as u64,
+                    foreign.len() + i,
+                )
+                .map_err(werr)?;
+                rules.push(r);
+            }
+            // State-layer merge: splice the new owner set where
+            // the first replaced rule sat, renumber order.
+            let new_state_rules: Vec<Value> = rules
+                .iter()
+                .map(|r| {
+                    serde_json::from_str(&r.render_state_json()).map_err(|e| werr(e.to_string()))
+                })
+                .collect::<std::io::Result<Vec<_>>>()?;
+            let kept = proto2::merge_routing_state_rules(&prev_state, &owner, &new_state_rules);
+            let mut xcfg = wcfg(root, xr, false)?;
+            let mut scfg = wcfg(root, sb, true)?;
+            let mut notes = Vec::new();
+            if pairs.iter().any(|(_, o)| o == "warp-out") {
+                match arg("--profile") {
+                    Some(f) => {
+                        let prof =
+                            argo_cdn::parse_wgcf_profile(&crate::safe_open::read_capped_string(
+                                &f,
+                                crate::safe_open::CAP_CONFIG_BYTES,
+                            )?)
+                            .map_err(werr)?;
+                        let xo: Value = serde_json::from_str(&prof.render_xray_outbound_json())
+                            .map_err(|e| werr(e.to_string()))?;
+                        let so: Value = serde_json::from_str(&prof.render_singbox_outbound_json())
+                            .map_err(|e| werr(e.to_string()))?;
+                        for (cfg, ob) in [(&mut xcfg, xo), (&mut scfg, so)] {
+                            let arr = cfg
+                                .as_object_mut()
+                                .ok_or_else(|| werr("core config not object"))?
+                                .entry("outbounds")
+                                .or_insert_with(|| json!([]))
+                                .as_array_mut()
+                                .ok_or_else(|| werr("outbounds not array"))?;
+                            arr.retain(|o| {
+                                o.get("tag").and_then(|v| v.as_str()) != Some("warp-out")
+                            });
+                            arr.push(ob);
+                        }
+                        notes.push(format!(
+                            "warp-out outbound from wgcf profile endpoint={}",
+                            prof.endpoint
+                        ));
+                    }
+                    None => {
+                        let has_warp = xcfg
+                            .get("outbounds")
+                            .and_then(|v| v.as_array())
+                            .map(|a| {
+                                a.iter().any(|o| {
+                                    o.get("tag").and_then(|v| v.as_str()) == Some("warp-out")
+                                })
+                            })
+                            .unwrap_or(false);
+                        if !has_warp {
+                            return Err(werr(
+                                "warp-out outbound missing: pass --profile wgcf.conf",
+                            ));
+                        }
+                    }
+                }
+            }
+            // Splice managed rules into live configs, preserving
+            // foreign (hand-written) rules (Bash routing_apply_live).
+            let new_x: Vec<Value> = kept
+                .iter()
+                .filter_map(|r| r.get("xray_rule").cloned())
+                .collect();
+            let new_s: Vec<Value> = kept
+                .iter()
+                .filter_map(|r| r.get("singbox_rule").cloned())
+                .collect();
+            let (abs_x, abs_s) = schema::load_absorbed(root);
+            let cur_x: Vec<Value> = xcfg
+                .get("routing")
+                .and_then(|r| r.get("rules"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let cur_s: Vec<Value> = scfg
+                .get("route")
+                .and_then(|r| r.get("rules"))
+                .and_then(|v| v.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let mx = proto2::merge_managed_config_rules(
+                &cur_x,
+                &prev_x,
+                &new_x,
+                &abs_x,
+                &[],
+                "outboundTag",
+            );
+            let ms = proto2::merge_managed_config_rules(
+                &cur_s,
+                &prev_s,
+                &new_s,
+                &abs_s,
+                &[],
+                "outbound",
+            );
+            xcfg.as_object_mut()
+                .ok_or_else(|| werr("xray config not object"))?
+                .entry("routing")
+                .or_insert_with(|| json!({"domainStrategy":"AsIs","rules":[]}))
+                .as_object_mut()
+                .ok_or_else(|| werr("routing not object"))?
+                .insert("rules".into(), json!(mx.rules));
+            scfg.as_object_mut()
+                .ok_or_else(|| werr("sing-box config not object"))?
+                .entry("route")
+                .or_insert_with(|| json!({"final":"direct","rules":[]}))
+                .as_object_mut()
+                .ok_or_else(|| werr("route not object"))?
+                .insert("rules".into(), json!(ms.rules));
+            // Bash truth: .routing-state (outbounds/presets kept)
+            // + per-core applied records carrying absorbed sets.
+            let new_state = schema::routing_state_with_rules(routing_state, kept);
+            let mut write_set: Vec<(String, Vec<u8>, u32)> = vec![
+                (
+                    xr.into(),
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&xcfg).map_err(std::io::Error::other)?
+                    )
+                    .into_bytes(),
+                    0o600,
+                ),
+                (
+                    sb.into(),
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&scfg).map_err(std::io::Error::other)?
+                    )
+                    .into_bytes(),
+                    0o600,
+                ),
+                (
+                    schema::ROUTING_REL.into(),
+                    format!(
+                        "{}\n",
+                        serde_json::to_string_pretty(&new_state).map_err(std::io::Error::other)?
+                    )
+                    .into_bytes(),
+                    0o600,
+                ),
+            ];
+            for (rel, bytes) in schema::applied_records(&new_state, &mx.absorbed, &ms.absorbed) {
+                write_set.push((rel, bytes, 0o600));
+            }
+            notes.extend(wwrite(root, &write_set)?);
+            notes.push(format!("warp rules owner={owner} count={} (managed rules rebuilt; foreign routing rules preserved)", rules.len()));
+            wsvc(g, exec, init, "restart", "xray", &mut notes)?;
+            wsvc(g, exec, init, "restart", "sing-box", &mut notes)?;
+            Ok(notes)
+        }
+        "guard" => guard_cmd(args, g, exec, init),
+        // ---------- health ----------
+        "health" => match sub {
+            "diag" | "" => {
+                let mut rep = health::DiagReport::default();
+                for (name, rel) in [
+                    ("xray", xr),
+                    ("sing-box", sb),
+                    ("hysteria", "etc/hysteria/config.yaml"),
+                ] {
+                    let exists = root.join(rel).is_file();
+                    rep.items.push(health::DiagItem {
+                        section: "config".into(),
+                        name: name.into(),
+                        status: if exists {
+                            health::CheckStatus::Pass
+                        } else {
+                            health::CheckStatus::Unknown
+                        },
+                        detail: format!("{rel} exists={exists}"),
+                    });
+                    rep.services.push(health::ServiceCheck {
+                        name: name.into(),
+                        active: if live_allowed(g) {
+                            match init {
+                                schema::Init::Systemd => {
+                                    exec.run_status(&["systemctl", "is-active", name], b"")
+                                }
+                                schema::Init::OpenRc => {
+                                    exec.run_status(&["rc-service", name, "status"], b"")
+                                }
+                            }
+                            .map(|(ok, _)| ok)
+                            .ok()
+                        } else {
+                            None
+                        },
+                        enabled: None,
+                    });
+                }
+                // Expected ports from configs, with the real
+                // transport: Hy2/TUIC are UDP, SS is TCP+UDP,
+                // the rest TCP. Listening is only probed live,
+                // and UDP is never "probed" with a TCP connect.
+                let mut ports: Vec<(u16, health::Proto)> = Vec::new();
+                for rel in [xr, sb] {
+                    if let Ok(cfg) = wcfg(root, rel, rel == sb) {
+                        if let Some(arr) = cfg.get("inbounds").and_then(|v| v.as_array()) {
+                            for ib in arr {
+                                let Some(p) = ib
+                                    .get("port")
+                                    .or_else(|| ib.get("listen_port"))
+                                    .and_then(|v| v.as_u64())
+                                else {
+                                    continue;
+                                };
+                                let proto = ib
+                                    .get("protocol")
+                                    .or_else(|| ib.get("type"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_ascii_lowercase();
+                                match proto.as_str() {
+                                    "hysteria2" | "hysteria" | "tuic" => {
+                                        ports.push((p as u16, health::Proto::Udp))
+                                    }
+                                    "shadowsocks" => {
+                                        ports.push((p as u16, health::Proto::Tcp));
+                                        ports.push((p as u16, health::Proto::Udp));
+                                    }
+                                    _ => ports.push((p as u16, health::Proto::Tcp)),
+                                }
+                            }
+                        }
+                    }
+                }
+                // Hysteria core YAML: `listen: :PORT` (UDP).
+                if let Ok(yaml) = crate::safe_open::read_capped_string(
+                    root.join("etc/hysteria/config.yaml"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    for line in yaml.lines() {
+                        let line = line.trim();
+                        if let Some(rest) = line.strip_prefix("listen:") {
+                            if let Some(p) = rest
+                                .trim()
+                                .trim_matches('"')
+                                .rsplit(':')
+                                .next()
+                                .and_then(|v| v.trim().parse::<u16>().ok())
+                            {
+                                ports.push((p, health::Proto::Udp));
+                            }
+                        }
+                    }
+                }
+                ports.sort_by_key(|(p, proto)| (*p, format!("{proto:?}")));
+                ports.dedup();
+                // Live UDP evidence from `ss -uln` (whitelisted
+                // shape); absence of the tool = unknown, not down.
+                let udp_listening: Option<std::collections::HashSet<u16>> = if live_allowed(g) {
+                    exec.run_status(&["ss", "-uln"], b"")
+                        .ok()
+                        .and_then(|(ok, out)| {
+                            if !ok {
+                                return None;
+                            }
+                            let mut set = std::collections::HashSet::new();
+                            for tok in out.split_whitespace() {
+                                if let Some(p) =
+                                    tok.rsplit(':').next().and_then(|v| v.parse::<u16>().ok())
+                                {
+                                    set.insert(p);
+                                }
+                            }
+                            Some(set)
+                        })
+                } else {
+                    None
+                };
+                for (p, proto) in ports {
+                    let listening = if !live_allowed(g) {
+                        None
+                    } else {
+                        match proto {
+                            health::Proto::Tcp => Some(
+                                std::net::TcpStream::connect_timeout(
+                                    &std::net::SocketAddr::from(([127, 0, 0, 1], p)),
+                                    std::time::Duration::from_millis(300),
+                                )
+                                .is_ok(),
+                            ),
+                            health::Proto::Udp => {
+                                udp_listening.as_ref().map(|set| set.contains(&p))
+                            }
+                        }
+                    };
+                    rep.ports.push(health::PortCheck {
+                        port: p,
+                        proto,
+                        listening,
+                        owner: None,
+                    });
+                }
+                for (path, days) in wcert_inventory(root) {
+                    rep.certs.push(health::CertCheck {
+                        path,
+                        days_left: days,
+                        san: None,
+                    });
+                }
+                if let Some((total, free)) = wdisk(root) {
+                    rep.disks.push(health::DiskCheck {
+                        mount: root.display().to_string(),
+                        total_bytes: total,
+                        free_bytes: free,
+                    });
+                }
+                let text = rep.render_text();
+                let mut notes: Vec<String> = text.lines().map(String::from).collect();
+                notes.push(format!(
+                    "summary ports_all_listening={:?} services_all_running={:?}",
+                    health::ports_all_listening(&rep.ports),
+                    health::services_all_running(&rep.services)
+                ));
+                if has("--json") {
+                    notes.push(format!("diag_json={}", rep.to_json()));
+                }
+                if has("--write") {
+                    notes.extend(wwrite(
+                        root,
+                        &[(
+                            "etc/ddr/diagnostics/diagnostics.txt".into(),
+                            text.into_bytes(),
+                            0o600,
+                        )],
+                    )?);
+                } else if !live_allowed(g) {
+                    notes.push("service/port state unknown offline; live probe needs --live + ABOX_RS_ALLOW_LIVE=1".into());
+                }
+                Ok(notes)
+            }
+            "gate" => {
+                let core_name = arg("--core").unwrap_or_else(|| "xray".into());
+                let kinds: Vec<health::CoreKind> = if core_name == "all" {
+                    // Only deployed cores gate: an undeployed core
+                    // is not a failure, and none deployed is an
+                    // error (empty set is never green).
+                    let deployed: Vec<health::CoreKind> = [
+                        health::CoreKind::Xray,
+                        health::CoreKind::SingBox,
+                        health::CoreKind::Hysteria,
+                    ]
+                    .into_iter()
+                    .filter(|k| root.join(k.config_path().trim_start_matches('/')).is_file())
+                    .collect();
+                    if deployed.is_empty() {
+                        return Err(werr("health gate --core all: no core config deployed"));
+                    }
+                    deployed
+                } else {
+                    vec![health::CoreKind::parse(&core_name)
+                        .ok_or_else(|| werr("health gate --core xray|sing-box|hysteria|all"))?]
+                };
+                let flag = |name: &str| -> Option<bool> {
+                    arg(name).map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
+                };
+                let mut verdicts = Vec::new();
+                let mut notes = Vec::new();
+                for kind in kinds {
+                    let rel = kind.config_path().trim_start_matches('/');
+                    let input = health::HealthGateInput {
+                        config_ok: flag("--config-ok").or_else(|| {
+                            if !root.join(rel).is_file() {
+                                return Some(false);
+                            }
+                            if live_allowed(g) {
+                                // Real config leg: core's own checker
+                                // (Hysteria: binary+config existence).
+                                return match kind.config_check_argv() {
+                                    Some(argv) => {
+                                        exec.run_status(&argv, b"").map(|(ok, _)| ok).ok()
+                                    }
+                                    None => Some(
+                                        root.join(kind.binary_path().trim_start_matches('/'))
+                                            .is_file(),
+                                    ),
+                                };
+                            }
+                            Some(rel.ends_with(".yaml") || wcfg(root, rel, rel == sb).is_ok())
+                        }),
+                        service_running: flag("--service").or_else(|| {
+                            if live_allowed(g) {
+                                match init {
+                                    schema::Init::Systemd => exec.run_status(
+                                        &["systemctl", "is-active", kind.unit_name()],
+                                        b"",
+                                    ),
+                                    schema::Init::OpenRc => exec.run_status(
+                                        &["rc-service", kind.unit_name(), "status"],
+                                        b"",
+                                    ),
+                                }
+                                .map(|(ok, _)| ok)
+                                .ok()
+                            } else {
+                                None
+                            }
+                        }),
+                        ports_listening: flag("--ports"),
+                        tls_smoke_ok: flag("--tls").or_else(|| {
+                            if live_allowed(g) && !has("--skip-tls") {
+                                let cfg = wcfg(root, rel, rel == sb).ok()?;
+                                let core = if kind == health::CoreKind::SingBox {
+                                    "singbox"
+                                } else {
+                                    kind.unit_name()
+                                };
+                                Some(
+                                    probe::tls_smoke_all(
+                                        core,
+                                        &cfg,
+                                        std::time::Duration::from_secs(5),
+                                    )
+                                    .is_ok(),
+                                )
+                            } else {
+                                None
+                            }
+                        }),
+                        skip_tls_probe: has("--skip-tls"),
+                    };
+                    let verdict = health::health_gate(&input);
+                    notes.push(format!(
+                        "health gate {}: {}",
+                        kind.unit_name(),
+                        if verdict.is_green() {
+                            "green".to_string()
+                        } else {
+                            format!("{verdict:?}")
+                        }
+                    ));
+                    verdicts.push(verdict);
+                }
+                if health::all_cores_green(&verdicts) {
+                    Ok(notes)
+                } else {
+                    Err(werr(format!(
+                        "{} (unknown is never green; pass --service/--ports/--tls observations or probe live)",
+                        notes.join("; ")
+                    )))
+                }
+            }
+            "probe-dns" => {
+                let server: std::net::IpAddr = arg("--server")
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| {
+                        werr("health probe-dns --server IP [--port 53] [--name example.com]")
+                    })?;
+                let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(53);
+                let name = arg("--name").unwrap_or_else(|| "example.com".into());
+                let mut samples = Vec::new();
+                for _ in 0..3 {
+                    samples.push(
+                        probe::dns_probe_once(
+                            server,
+                            port,
+                            &name,
+                            std::time::Duration::from_millis(1800),
+                        )
+                        .ok()
+                        .map(|d| d.as_secs_f64() * 1000.0),
+                    );
+                }
+                let (ok, median, pass) = probe::dns_rounds_verdict(&samples);
+                if pass {
+                    Ok(vec![format!(
+                        "dns probe {server}:{port} {name}: {ok}/3 median {:.1} ms",
+                        median.unwrap_or(0.0)
+                    )])
+                } else {
+                    Err(werr(format!(
+                        "dns probe {server}:{port} {name}: {ok}/3 below availability threshold"
+                    )))
+                }
+            }
+            "probe-dot" | "probe-doh" => {
+                // Bash dns_dot_probe_once / dns_doh_probe_once:
+                // real TLS (openssl/curl), chain + hostname
+                // verification fail-closed, 3 rounds, >=2/3 gate.
+                let server: std::net::IpAddr = arg("--server")
+                    .and_then(|v| v.parse().ok())
+                    .ok_or_else(|| {
+                        werr("health probe-dot|probe-doh --server IP --host TLS-NAME [--name example.com]")
+                    })?;
+                let host = arg("--host")
+                    .filter(|h| probe::sni_probe_domain_shape(h))
+                    .ok_or_else(|| {
+                        werr("health probe-dot|probe-doh --server IP --host TLS-NAME [--name example.com]")
+                    })?;
+                let name = arg("--name").unwrap_or_else(|| "example.com".into());
+                let label = if sub == "probe-dot" { "DoT" } else { "DoH" };
+                let mut samples = Vec::new();
+                for _ in 0..3 {
+                    let r = if sub == "probe-dot" {
+                        probe::dns_dot_probe_once(
+                            server,
+                            &host,
+                            &name,
+                            std::time::Duration::from_secs(12),
+                        )
+                    } else {
+                        probe::dns_doh_probe_once(
+                            server,
+                            &host,
+                            &name,
+                            std::time::Duration::from_secs(12),
+                        )
+                    };
+                    samples.push(r.ok().map(|d| d.as_secs_f64() * 1000.0));
+                }
+                let (ok, median, pass) = probe::dns_rounds_verdict(&samples);
+                if pass {
+                    Ok(vec![format!(
+                        "{label} probe {server} ({host}) {name}: {ok}/3 median {:.1} ms",
+                        median.unwrap_or(0.0)
+                    )])
+                } else {
+                    Err(werr(format!(
+                        "{label} probe {server} ({host}) {name}: {ok}/3 below availability threshold"
+                    )))
+                }
+            }
+            "probe-ssh" => {
+                let host: std::net::IpAddr = arg("--host")
+                    .and_then(|v| v.parse().ok())
+                    .unwrap_or_else(|| std::net::IpAddr::from([127, 0, 0, 1]));
+                let ports: Vec<u16> = match arg("--port").and_then(|v| v.parse().ok()) {
+                    Some(p) => vec![p],
+                    None if live_allowed(g) => {
+                        let ss = exec
+                            .run_status(&["ss", "-tlnp"], b"")
+                            .map(|(_, o)| o)
+                            .unwrap_or_default();
+                        let sshd_t = exec
+                            .run_status(&["sshd", "-T"], b"")
+                            .map(|(_, o)| o)
+                            .unwrap_or_default();
+                        probe::ssh_ports_discover(&ss, &sshd_t)
+                    }
+                    None => vec![22],
+                };
+                let mut lines = Vec::new();
+                for port in ports {
+                    let banner = probe::ssh_banner_probe(
+                        std::net::SocketAddr::new(host, port),
+                        std::time::Duration::from_secs(5),
+                    )
+                    .map_err(|e| werr(format!("ssh probe {host}:{port}: {e}")))?;
+                    lines.push(format!("ssh probe {host}:{port}: {banner}"));
+                }
+                Ok(lines)
+            }
+            "probe-tls" => {
+                let core_name = arg("--core").unwrap_or_else(|| "xray".into());
+                let kind = health::CoreKind::parse(&core_name)
+                    .ok_or_else(|| werr("health probe-tls --core xray|sing-box|hysteria"))?;
+                let rel = kind.config_path().trim_start_matches('/');
+                let cfg = wcfg(root, rel, rel == sb)?;
+                let core = if kind == health::CoreKind::SingBox {
+                    "singbox"
+                } else {
+                    kind.unit_name()
+                };
+                let targets = probe::tls_smoke_all(core, &cfg, std::time::Duration::from_secs(5))
+                    .map_err(|e| werr(e.to_string()))?;
+                Ok(vec![format!(
+                    "tls smoke {core_name}: {} target(s) alive",
+                    targets.len()
+                )])
+            }
+            "probe-sni" => {
+                // Real two-stage probe of one domain: stage 1
+                // curl metrics pinned to a screened public IP,
+                // stage 2 openssl TLS1.3/ALPN/SAN + ASN tier.
+                let domain = arg("--domain")
+                    .filter(|d| probe::sni_probe_domain_shape(d))
+                    .ok_or_else(|| {
+                        werr("health probe-sni --domain example.com [--ip IP] [--timeout S] [--no-asn]")
+                    })?;
+                let timeout_s: u64 = match arg("--timeout") {
+                    Some(v) => v
+                        .parse::<u64>()
+                        .ok()
+                        .filter(|n| (1..=60).contains(n))
+                        .ok_or_else(|| werr("--timeout must be 1..60"))?,
+                    None => 6,
+                };
+                let pinned: Option<std::net::IpAddr> = match arg("--ip") {
+                    Some(v) => Some(
+                        v.parse()
+                            .map_err(|_| werr(format!("--ip {v:?} is not an IP address")))?,
+                    ),
+                    None => None,
+                };
+                let (tls13_flag, http2_flag) = probe::sni_curl_features();
+                let (target, m) = probe::sni_stage1_probe(
+                    &domain,
+                    timeout_s,
+                    tls13_flag,
+                    http2_flag,
+                    pinned,
+                    &|ip| health::valid_public_ip(&ip.to_string()),
+                )
+                .ok_or_else(|| {
+                    werr(format!(
+                        "sni probe {domain}: no usable stage-1 evidence (DNS all-public screen, curl, or metrics failed)"
+                    ))
+                })?;
+                let penalty = health::sni_probe_penalty(&domain, &m.http_version, m.http_code);
+                let score = health::sni_raw_score(m.app_s, m.start_s, m.total_s, penalty)
+                    .ok_or_else(|| werr(format!("sni probe {domain}: bad score inputs")))?;
+                let check = probe::sni_openssl_check(&domain, target, timeout_s);
+                let (asn, country, org, asn_match, same_country) = if has("--no-asn") {
+                    (
+                        "unknown".to_string(),
+                        "unknown".to_string(),
+                        "unknown".to_string(),
+                        false,
+                        false,
+                    )
+                } else {
+                    let mut cache = std::collections::HashMap::new();
+                    let mut rate_limited = false;
+                    let (asn, country, org) = sni_asn_lookup(target, &mut cache, &mut rate_limited);
+                    let (vps_asn, vps_country) = match toolbox::read_cached_public_ip(
+                        root,
+                        toolbox::read_ip_pref(root),
+                        now_epoch(),
+                    ) {
+                        Some(ip) => {
+                            let (a, c, _) = sni_asn_lookup(ip, &mut cache, &mut rate_limited);
+                            (a, c)
+                        }
+                        None => ("unknown".to_string(), "unknown".to_string()),
+                    };
+                    let asn_match = vps_asn != "unknown" && asn == vps_asn;
+                    let same_country = vps_country != "unknown" && country == vps_country;
+                    (asn, country, org, asn_match, same_country)
+                };
+                let cand = health::SniCandidate {
+                    domain: domain.clone(),
+                    raw_score: score,
+                    tls13: sni_check_of(check.tls13),
+                    alpn: check.alpn.clone(),
+                    san: sni_check_of(check.san),
+                    asn_match,
+                    same_country,
+                    cdn_penalty: health::sni_org_cdn_penalty(&domain, &org),
+                };
+                Ok(vec![format!(
+                    "sni probe {domain}: tier={} score={} adjusted={} app={}s ttfb={}s total={}s http={} code={} tls13={} alpn={} san={} asn={} country={} asnmatch={} samecountry={} cdnpenalty={} ip={}",
+                    cand.tier().as_char(),
+                    score,
+                    cand.adjusted_score(),
+                    m.app_s,
+                    m.start_s,
+                    m.total_s,
+                    m.http_version,
+                    m.http_code,
+                    cand.tls13.as_str(),
+                    cand.alpn,
+                    cand.san.as_str(),
+                    asn,
+                    country,
+                    asn_match as u8,
+                    same_country as u8,
+                    cand.cdn_penalty,
+                    target
+                )])
+            }
+            "sni-run" => {
+                let mini = has("--mini");
+                let env_usize = |name: &str, default: usize| -> usize {
+                    std::env::var(name)
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                        .unwrap_or(default)
+                };
+                let num = |flag: &str,
+                           env_name: &str,
+                           default: usize,
+                           lo: usize,
+                           hi: usize|
+                 -> std::io::Result<usize> {
+                    let v = match arg(flag) {
+                        Some(s) => s
+                            .parse::<usize>()
+                            .map_err(|_| werr(format!("{flag} must be {lo}..{hi}")))?,
+                        None => env_usize(env_name, default),
+                    };
+                    if !(lo..=hi).contains(&v) {
+                        return Err(werr(format!("{flag} must be {lo}..{hi}")));
+                    }
+                    Ok(v)
+                };
+                let (conc_d, timeout_d, topn_d, verify_d) = if mini {
+                    (8, 5, 60, 240)
+                } else {
+                    (36, 6, 100, 120)
+                };
+                let pfx = if mini {
+                    "ABOX_SNI_MINI"
+                } else {
+                    "ABOX_SNI_FULL"
+                };
+                let opts = SniRadarOpts {
+                    mini,
+                    write: has("--write"),
+                    candidates_file: arg("--candidates"),
+                    limit: match arg("--limit") {
+                        Some(s) => Some(
+                            s.parse::<usize>()
+                                .ok()
+                                .filter(|n| *n >= 1)
+                                .ok_or_else(|| werr("--limit must be >= 1"))?,
+                        ),
+                        None => None,
+                    },
+                    concurrency: num(
+                        "--concurrency",
+                        &format!("{pfx}_CONCURRENCY"),
+                        conc_d,
+                        1,
+                        256,
+                    )?,
+                    timeout_s: num("--timeout", &format!("{pfx}_TIMEOUT"), timeout_d, 1, 60)?
+                        as u64,
+                    verify_limit: num("--verify", &format!("{pfx}_VERIFY"), verify_d, 1, 2048)?,
+                    topn: num("--top", &format!("{pfx}_TOPN"), topn_d, 1, 200)?,
+                    no_asn: has("--no-asn"),
+                };
+                sni_radar(root, &opts)
+            }
+            "sni-rank" => {
+                let file = arg("--file").ok_or_else(|| werr("health sni-rank --file CSV (domain,raw,tls13,alpn,san,asn,same_country,cdn_penalty)"))?;
+                let mut cands = Vec::new();
+                for line in
+                    crate::safe_open::read_capped_string(&file, crate::safe_open::CAP_CONFIG_BYTES)?
+                        .lines()
+                {
+                    let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
+                    if f.len() < 2 || f[0].is_empty() || f[0] == "domain" {
+                        continue;
+                    }
+                    let get = |i: usize| f.get(i).copied().unwrap_or("");
+                    cands.push(health::SniCandidate {
+                        domain: f[0].into(),
+                        raw_score: get(1)
+                            .parse()
+                            .map_err(|_| werr(format!("bad raw score in {line:?}")))?,
+                        tls13: health::Check::parse(get(2)),
+                        alpn: if get(3).is_empty() {
+                            "h2".into()
+                        } else {
+                            get(3).into()
+                        },
+                        san: health::Check::parse(get(4)),
+                        asn_match: matches!(get(5), "1" | "true"),
+                        same_country: matches!(get(6), "1" | "true"),
+                        cdn_penalty: get(7).parse().unwrap_or(0),
+                    });
+                }
+                let ranked = health::rank_sni_candidates(cands);
+                let mut notes: Vec<String> = ranked
+                    .iter()
+                    .map(|c| {
+                        format!(
+                            "{} score={} tier={}",
+                            c.domain,
+                            c.adjusted_score(),
+                            c.tier().as_char()
+                        )
+                    })
+                    .collect();
+                notes.push(match health::select_sni(&ranked) {
+                    Some(c) => format!("selected={}", c.domain),
+                    None => "selected=none (no safe-fit A/B/C candidate)".into(),
+                });
+                Ok(notes)
+            }
+            "traffic" => {
+                let period = arg("--period").unwrap_or_default();
+                let (year, month): (i64, u32) = if health::valid_traffic_period(&period) {
+                    (
+                        period[..4].parse().unwrap_or(0),
+                        period[5..].parse().unwrap_or(0),
+                    )
+                } else {
+                    (
+                        arg("--year").and_then(|v| v.parse().ok()).unwrap_or(0),
+                        arg("--month").and_then(|v| v.parse().ok()).unwrap_or(0),
+                    )
+                };
+                if year == 0 || month == 0 {
+                    return Err(werr(
+                        "health traffic --period YYYY-MM (--live | --vnstat FILE | --oneline LINE)",
+                    ));
+                }
+                let t = if has("--live") {
+                    vnstat_live_month(g, arg("--iface").as_deref(), year, month).map_err(werr)?
+                } else if let Some(f) = arg("--vnstat") {
+                    health::parse_vnstat_month(
+                        &crate::safe_open::read_capped_string(
+                            &f,
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        )?,
+                        arg("--iface").as_deref(),
+                        year,
+                        month,
+                    )
+                    .map_err(|e| werr(e.to_string()))?
+                } else if let Some(l) = arg("--oneline") {
+                    health::parse_vnstat_oneline(&l, year, month)
+                        .map_err(|e| werr(e.to_string()))?
+                } else {
+                    return Err(werr(
+                        "health traffic needs --live, --vnstat FILE or --oneline LINE",
+                    ));
+                };
+                let limit = match arg("--limit-gb") {
+                    Some(v) => Some(
+                        health::valid_traffic_limit_gb(&v).ok_or_else(|| werr("bad --limit-gb"))?,
+                    ),
+                    None => None,
+                };
+                let mode = health::LimitMode::parse(&arg("--mode").unwrap_or_default())
+                    .ok_or_else(|| werr("bad --mode total|rx|tx"))?;
+                let verdict = health::assess_quota(&t, mode, limit);
+                Ok(vec![format!(
+                    "traffic {year}-{month:02} rx={} tx={} total={} verdict={verdict:?} over={} warning={}",
+                    t.rx_bytes, t.tx_bytes, t.total_bytes(), verdict.is_over(), verdict.at_warning_level()
+                )])
+            }
+            "speed" => {
+                if let Some(raw_c) = arg("--candidates") {
+                    // label:samples;label:samples (samples comma
+                    // ms, - = failed). Winner rule: most
+                    // successes, then lowest median, >=2 successes.
+                    let mut cands = Vec::new();
+                    for part in raw_c.split(';').filter(|s| !s.trim().is_empty()) {
+                        let (label, samples_raw) = part.split_once(':').ok_or_else(|| {
+                            werr("health speed --candidates label:12,15,-;label2:..")
+                        })?;
+                        let samples: Vec<Option<f64>> = samples_raw
+                            .split(',')
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| health::parse_timing_ms(s.trim()))
+                            .collect();
+                        cands.push(health::SpeedCandidate {
+                            label: label.trim().into(),
+                            stats: health::speed_stats(&samples),
+                        });
+                    }
+                    let mut notes: Vec<String> = cands
+                        .iter()
+                        .map(|c| {
+                            format!(
+                                "{} successes={}/{} median_ms={:?} success_rate_x100={:?}",
+                                c.label,
+                                c.stats.successes,
+                                c.stats.attempts,
+                                c.stats.median_ms,
+                                c.stats.success_rate_x100()
+                            )
+                        })
+                        .collect();
+                    notes.push(match health::select_best_speed(&cands, 2) {
+                        Some(c) => format!("selected={}", c.label),
+                        None => "selected=none (no candidate with >=2 successes)".into(),
+                    });
+                    return Ok(notes);
+                }
+                let raw = arg("--samples").unwrap_or_default();
+                let samples: Vec<Option<f64>> = raw
+                    .split(',')
+                    .filter(|s| !s.trim().is_empty())
+                    .map(|s| health::parse_timing_ms(s.trim()))
+                    .collect();
+                if samples.is_empty() && arg("--transfers").is_none() {
+                    return Err(werr("health speed --samples 12.3,15,- (ms, - = failed) | --candidates label:samples;.. | --transfers bytes:secs,.."));
+                }
+                let st = health::speed_stats(&samples);
+                let mut notes = vec![format!(
+                    "speed attempts={} successes={} success_rate_x100={:?} median_ms={:?} mean_ms={:?} min_ms={:?} max_ms={:?}",
+                    st.attempts,
+                    st.successes,
+                    st.success_rate_x100(),
+                    st.median_ms,
+                    st.mean_ms,
+                    st.min_ms,
+                    st.max_ms
+                )];
+                if let Some(raw_t) = arg("--transfers") {
+                    // bytes:secs,bytes:secs -> median throughput.
+                    let mut transfers: Vec<(u64, f64)> = Vec::new();
+                    for part in raw_t.split(',').filter(|s| !s.trim().is_empty()) {
+                        let (b, s) = part
+                            .split_once(':')
+                            .ok_or_else(|| werr("health speed --transfers bytes:secs,..."))?;
+                        transfers.push((
+                            b.trim().parse().map_err(|_| werr("bad transfer bytes"))?,
+                            s.trim().parse().map_err(|_| werr("bad transfer secs"))?,
+                        ));
+                    }
+                    notes.push(format!(
+                        "median_throughput_mbps={:?}",
+                        health::median_throughput_mbps(&transfers)
+                    ));
+                }
+                if let (Some(b), Some(s)) = (arg("--bytes"), arg("--seconds")) {
+                    let mbps = health::throughput_mbps(
+                        b.parse().map_err(|_| werr("bad --bytes"))?,
+                        s.parse().map_err(|_| werr("bad --seconds"))?,
+                    );
+                    notes.push(format!("throughput_mbps={mbps:?}"));
+                }
+                Ok(notes)
+            }
+            _ => Err(werr(
+                "health diag|gate|probe-sni|sni-run|sni-rank|traffic|speed",
+            )),
+        },
+        // ---------- ops ----------
+        "ops" => {
+            match sub {
+                "clash" => {
+                    let server = arg("--server").unwrap_or_default();
+                    if server.is_empty() {
+                        return Err(werr("ops clash --server HOST"));
+                    }
+                    let secrets = core::load_secrets(root);
+                    let env = envfile::parse_env(
+                        &crate::safe_open::read_capped_string(
+                            root.join(schema::ENV_REL),
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        )
+                        .unwrap_or_default(),
+                    );
+                    let port_of = |k: &str, d: u16| env.get(k).parse().unwrap_or(d);
+                    let sni_of = |keys: &[&str]| {
+                        for k in keys {
+                            let v = env.get(k);
+                            if !v.is_empty() {
+                                return v.to_string();
+                            }
+                        }
+                        "www.microsoft.com".into()
+                    };
+                    // Deployed inbound tags are ground truth; MODE
+                    // is the fallback when no config is present.
+                    let xcfg = wcfg(root, xr, false).unwrap_or_else(|_| json!({}));
+                    let mut tags: Vec<String> = xcfg
+                        .get("inbounds")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|ib| {
+                                    ib.get("tag").and_then(|v| v.as_str()).map(String::from)
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    // sing-box inbounds count too (its hy2/ss legs
+                    // have no xray config / hysteria yaml).
+                    if let Ok(scfg) = wcfg(root, "etc/sing-box/config.json", false) {
+                        if let Some(a) = scfg.get("inbounds").and_then(|v| v.as_array()) {
+                            tags.extend(
+                                a.iter()
+                                    .filter_map(|ib| {
+                                        ib.get("tag").and_then(|v| v.as_str()).map(String::from)
+                                    })
+                                    .collect::<Vec<_>>(),
+                            );
+                        }
+                    }
+                    let mode = env.get("MODE").to_ascii_uppercase();
+                    let want_vision = tags.iter().any(|t| t == "vless-in" || t == "vision")
+                        || (tags.is_empty()
+                            && matches!(mode.as_str(), "ALL" | "VISION" | "VLESS_SS" | ""));
+                    let want_ss = tags.iter().any(|t| t == "ss-in" || t == "ss")
+                        || (tags.is_empty() && matches!(mode.as_str(), "ALL" | "VLESS_SS" | "SS"));
+                    let want_hy2 = tags.iter().any(|t| t == "hy2-in" || t == "hy2")
+                        || root.join("etc/hysteria/config.yaml").is_file()
+                        || (tags.is_empty() && matches!(mode.as_str(), "ALL" | "HY2"));
+                    let want_xhttp =
+                        tags.iter().any(|t| t == "xhttp") || (tags.is_empty() && mode == "XHTTP");
+                    let mut nodes = Vec::new();
+                    if want_vision
+                        && !secrets.uuid.is_empty()
+                        && !secrets.reality_public_key.is_empty()
+                    {
+                        nodes.push(ops::ClashNode::Vision {
+                            name: "VLESS-Vision-Reality".into(),
+                            server: server.clone(),
+                            port: port_of("VLESS_PORT", 443),
+                            uuid: secrets.uuid.clone(),
+                            sni: sni_of(&["VISION_SNI", "VLESS_SNI"]),
+                            public_key: secrets.reality_public_key.clone(),
+                            short_id: secrets.reality_short_id.clone(),
+                            mlkem: true,
+                        });
+                    }
+                    if want_xhttp
+                        && !secrets.uuid.is_empty()
+                        && !secrets.reality_public_key.is_empty()
+                    {
+                        // Path/mode from the live inbound when present.
+                        let (mut path, mut xmode) =
+                            ("/xhttp".to_string(), "stream-one".to_string());
+                        if let Some(ib) =
+                            xcfg.get("inbounds")
+                                .and_then(|v| v.as_array())
+                                .and_then(|a| {
+                                    a.iter().find(|ib| {
+                                        ib.get("tag").and_then(|v| v.as_str()) == Some("xhttp")
+                                    })
+                                })
+                        {
+                            if let Some(xs) = ib
+                                .get("streamSettings")
+                                .and_then(|v| v.get("xhttpSettings"))
+                            {
+                                if let Some(v) = xs.get("path").and_then(|v| v.as_str()) {
+                                    path = v.into();
+                                }
+                                if let Some(v) = xs.get("mode").and_then(|v| v.as_str()) {
+                                    if v != "auto" {
+                                        xmode = v.into();
+                                    }
+                                }
+                            }
+                        }
+                        nodes.push(ops::ClashNode::Xhttp {
+                            name: "VLESS-XHTTP-Reality".into(),
+                            server: server.clone(),
+                            port: port_of("XHTTP_PORT", 2053),
+                            uuid: secrets.uuid.clone(),
+                            sni: sni_of(&["XHTTP_SNI", "VLESS_SNI"]),
+                            public_key: secrets.reality_public_key.clone(),
+                            short_id: secrets.reality_short_id.clone(),
+                            mlkem: true,
+                            path,
+                            mode: xmode,
+                        });
+                    }
+                    if want_ss && !secrets.password.is_empty() {
+                        // Cipher follows the PSK length (Bash
+                        // SS_PASS is base64-16 => aes-128-gcm).
+                        let cipher = match core::base64_decode(&secrets.password).map(|b| b.len()) {
+                            Some(16) => "2022-blake3-aes-128-gcm",
+                            _ => "2022-blake3-aes-256-gcm",
+                        };
+                        nodes.push(ops::ClashNode::Ss {
+                            name: "SS-2022".into(),
+                            server: server.clone(),
+                            port: port_of("SS_PORT", 8443),
+                            cipher: cipher.into(),
+                            password: secrets.password.clone(),
+                        });
+                    }
+                    // Hy2 node when a Hy2 inbound/config is
+                    // deployed (ground truth) and its own password
+                    // is saved. Domain (ACME) -> sni; self-signed
+                    // -> skip-cert-verify + fingerprint (sni None),
+                    // plus salamander obfs when configured.
+                    if want_hy2 && !secrets.hy2_password.is_empty() {
+                        let hy2_domain = env.get("HY2_DOMAIN").to_string();
+                        let (sni, fingerprint) = if !hy2_domain.is_empty() {
+                            (Some(hy2_domain), None)
+                        } else {
+                            (
+                                None,
+                                cert::hy2_cert_pin_colon(&root.join(core::HY2_CERT_REL)),
+                            )
+                        };
+                        nodes.push(ops::ClashNode::Hy2 {
+                            name: "Hysteria2".into(),
+                            server: server.clone(),
+                            port: port_of("HY2_BASE_PORT", 443),
+                            password: secrets.hy2_password.clone(),
+                            sni,
+                            fingerprint,
+                            ports: None,
+                            obfs_password: if secrets.hy2_obfs.is_empty() {
+                                None
+                            } else {
+                                Some(secrets.hy2_obfs.clone())
+                            },
+                        });
+                    }
+                    if nodes.is_empty() {
+                        return Err(werr(
+                            "ops clash: no nodes to export (no saved uuid/reality key or SS password); refusing to write an empty clash yaml",
+                        ));
+                    }
+                    let yaml = ops::render_clash_yaml(&nodes, arg("--country").as_deref())
+                        .map_err(werr)?;
+                    let mut notes = wwrite(
+                        root,
+                        &[("etc/ddr/A-Box-clash.yaml".into(), yaml.into_bytes(), 0o600)],
+                    )?;
+                    notes.push(format!(
+                        "clash nodes={} (from saved secrets/.env only)",
+                        nodes.len()
+                    ));
+                    Ok(notes)
+                }
+                "qr" => {
+                    let text = match arg("--text") {
+                        Some(t) => t,
+                        None => {
+                            let idx: usize = arg("--link-index")
+                                .and_then(|v| v.parse().ok())
+                                .unwrap_or(1);
+                            crate::safe_open::read_capped_string(
+                                root.join("etc/ddr/subscribe/uri-list.txt"),
+                                crate::safe_open::CAP_CONFIG_BYTES,
+                            )
+                            .unwrap_or_default()
+                            .lines()
+                            .nth(idx.saturating_sub(1))
+                            .map(|s| s.to_string())
+                            .ok_or_else(|| werr("no subscription link at --link-index"))?
+                        }
+                    };
+                    let m = ops::qr_encode(&text).map_err(werr)?;
+                    Ok(m.to_utf8().lines().map(String::from).collect())
+                }
+                "swap" => {
+                    let action = args.get(1).map(|s| s.as_str()).unwrap_or("plan");
+                    let (mem_kb, swap_kb) = wmeminfo(root);
+                    let fstab = crate::safe_open::read_capped_string(
+                        root.join("etc/fstab"),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    )
+                    .unwrap_or_default();
+                    let swapfile = match std::fs::symlink_metadata(
+                        root.join(ops::SWAPFILE_PATH.trim_start_matches('/')),
+                    ) {
+                        Err(_) => ops::SwapfileState::Absent,
+                        Ok(m) if m.file_type().is_symlink() => ops::SwapfileState::Symlink,
+                        Ok(m) if !m.is_file() => ops::SwapfileState::NotRegular,
+                        Ok(m) => {
+                            use std::os::unix::fs::MetadataExt;
+                            ops::SwapfileState::Present {
+                                uid: m.uid(),
+                                gid: m.gid(),
+                                mode: m.mode(),
+                            }
+                        }
+                    };
+                    let facts = ops::SwapFacts {
+                        fstab_safe: true,
+                        swapfile,
+                        root_free_kib: wdisk(root).map(|(_, free)| free / 1024),
+                        root_fs_type: arg("--fs").unwrap_or_else(|| "ext4".into()),
+                        // meminfo unreadable (mem_kb=0) is unknown,
+                        // not inactive: plan_swap refuses on Unknown
+                        // instead of creating swap blind.
+                        active: if swap_kb > 0 {
+                            ops::ActiveState::Active
+                        } else if mem_kb == 0 {
+                            ops::ActiveState::Unknown
+                        } else {
+                            ops::ActiveState::Inactive
+                        },
+                        fstab_has_abox_block: fstab.contains("# A-Box swap BEGIN"),
+                        fstab_has_swapfile_entry: fstab.lines().any(|l| l.starts_with("/swapfile")),
+                    };
+                    let plan = ops::plan_swap(&facts);
+                    let zram = ops::plan_zram(&ops::ZramFacts {
+                        active_zram_devs: vec![],
+                        recorded_dev: None,
+                        recorded_boot: None,
+                        current_boot: None,
+                        kernel_support: true,
+                        mem_kb,
+                        supported_algos: ops::ZRAM_ALGOS.iter().map(|s| s.to_string()).collect(),
+                    });
+                    // A recorded zram config must parse strictly;
+                    // a corrupt one is reported, never ignored.
+                    if let Ok(zc) = crate::safe_open::read_capped_string(
+                        root.join("etc/ddr/zram.conf"),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    ) {
+                        ops::parse_zram_conf(&zc).map_err(werr)?;
+                    }
+                    let mut notes = vec![
+                        format!(
+                            "mem_kb={mem_kb} swap_kb={swap_kb} advice={:?}",
+                            ops::swap_advice(mem_kb, swap_kb, false)
+                        ),
+                        format!("swap plan={plan:?}"),
+                        format!("zram plan={zram:?} zram_priority={}", ops::ZRAM_PRIORITY),
+                    ];
+                    if action == "apply" {
+                        match &plan {
+                            ops::SwapPlan::Create { .. }
+                            | ops::SwapPlan::ActivateExisting { persist: true } => {
+                                // Order matters: create+activate FIRST,
+                                // persist fstab/marker only after the
+                                // live steps succeed. Writing fstab
+                                // first left a boot entry pointing at
+                                // a swapfile that may never exist;
+                                // offline must not pre-write it either.
+                                if !live_allowed(g) {
+                                    notes.push(
+                                        "swap apply offline: would fallocate/chmod/mkswap/swapon /swapfile, then write fstab+marker; nothing persisted (needs --live + ABOX_RS_ALLOW_LIVE=1)"
+                                            .into(),
+                                    );
+                                } else {
+                                    let create = matches!(plan, ops::SwapPlan::Create { .. });
+                                    if create {
+                                        let size = format!("{}M", ops::SWAP_SIZE_MIB);
+                                        wlive(
+                                            g,
+                                            exec,
+                                            &["fallocate", "-l", &size, ops::SWAPFILE_PATH],
+                                            "create swapfile",
+                                            &mut notes,
+                                        )?;
+                                        wlive(
+                                            g,
+                                            exec,
+                                            &["chmod", "600", ops::SWAPFILE_PATH],
+                                            "chmod swapfile",
+                                            &mut notes,
+                                        )?;
+                                        wlive(
+                                            g,
+                                            exec,
+                                            &["mkswap", ops::SWAPFILE_PATH],
+                                            "mkswap",
+                                            &mut notes,
+                                        )?;
+                                    }
+                                    wlive(
+                                        g,
+                                        exec,
+                                        &["swapon", ops::SWAPFILE_PATH],
+                                        "swapon",
+                                        &mut notes,
+                                    )?;
+                                    let mut new_fstab = fstab.clone();
+                                    if !facts.fstab_has_abox_block {
+                                        if !new_fstab.is_empty() && !new_fstab.ends_with('\n') {
+                                            new_fstab.push('\n');
+                                        }
+                                        new_fstab.push_str(ops::SWAP_FSTAB_BLOCK);
+                                    }
+                                    notes.extend(wwrite(
+                                        root,
+                                        &[
+                                            ("etc/fstab".into(), new_fstab.into_bytes(), 0o644),
+                                            (
+                                                // Bash ownership marker.
+                                                "etc/ddr/.swapfile.managed".into(),
+                                                b"A-Box managed swap v1\n".to_vec(),
+                                                0o600,
+                                            ),
+                                        ],
+                                    )?);
+                                    notes.push(
+                                        "swap active; fstab+marker persisted after swapon".into(),
+                                    );
+                                }
+                            }
+                            other => notes.push(format!("swap apply: nothing to do ({other:?})")),
+                        }
+                    }
+                    Ok(notes)
+                }
+                "audit" => {
+                    let sshd_text = crate::safe_open::read_capped_string(
+                        root.join("etc/ssh/sshd_config"),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    )
+                    .unwrap_or_default();
+                    let sshd = if sshd_text.is_empty() {
+                        None
+                    } else {
+                        let mut m = std::collections::BTreeMap::new();
+                        for line in sshd_text.lines() {
+                            let mut it = line.split_whitespace();
+                            if let (Some(k), Some(v)) = (it.next(), it.next()) {
+                                m.insert(k.to_ascii_lowercase(), v.to_ascii_lowercase());
+                            }
+                        }
+                        Some(m)
+                    };
+                    let facts = ops::AuditFacts {
+                        sshd,
+                        fail2ban_jails: None,
+                        listening_ports: vec![],
+                        disk_used_pct: wdisk(root)
+                            .and_then(|(t, f)| ((t - f) * 100).checked_div(t))
+                            .map(|v| v as u32),
+                        reboot_required: root.join("var/run/reboot-required").exists(),
+                        cores: vec![],
+                        certs: wcert_inventory(root),
+                    };
+                    let findings = ops::audit_evaluate(&facts);
+                    let (c, w, i) = ops::audit_summary(&findings);
+                    let mut notes: Vec<String> = findings
+                        .iter()
+                        .map(|f| format!("[{:?}] {} {}", f.severity, f.code, f.detail))
+                        .collect();
+                    notes.push(format!(
+                        "audit critical={c} warn={w} info={i} checklist={} checks (read-only)",
+                        ops::audit_checklist().len()
+                    ));
+                    Ok(notes)
+                }
+                "cron" => {
+                    let action = args.get(1).map(|s| s.as_str()).unwrap_or("plan");
+                    let facts = ops::CronFacts {
+                        owns_xray: root.join(xr).is_file(),
+                        cn_block_enabled: schema::policy_enabled(&schema::load_policy(root)),
+                        traffic_monitor_enabled: arg("--traffic")
+                            .map(|v| v == "on")
+                            .unwrap_or(false),
+                        multi_user_enabled: root.join("etc/ddr/users.d").is_dir()
+                            || std::fs::read_dir(root.join("etc/ddr"))
+                                .map(|mut d| {
+                                    d.any(|e| {
+                                        e.map(|x| {
+                                            x.file_name().to_string_lossy().starts_with("users-")
+                                        })
+                                        .unwrap_or(false)
+                                    })
+                                })
+                                .unwrap_or(false),
+                    };
+                    let plan = ops::plan_cron_blocks(&facts);
+                    let mut notes: Vec<String> = plan.iter().map(|a| format!("{a:?}")).collect();
+                    notes.extend(ops::guard_schedule().iter().map(|t| {
+                        format!(
+                            "guard {} period={}s dedupe_ttl={}s {}",
+                            t.id, t.period_secs, t.dedupe_ttl_secs, t.description
+                        )
+                    }));
+                    if action == "apply" {
+                        // cron.d format needs a USER column between
+                        // schedule and command; render via ops (the
+                        // hand-rolled field check here dropped the
+                        // `root` column on `*/5` step lines).
+                        let install: Vec<ops::CronBlock> = plan
+                            .iter()
+                            .filter_map(|a| match a {
+                                ops::CronAction::Install(b) => Some(*b),
+                                ops::CronAction::Remove(_) => None,
+                            })
+                            .collect();
+                        let text = ops::render_cron_d_text(&install, "/etc/ddr");
+                        notes.extend(wwrite(
+                            root,
+                            &[("etc/cron.d/abox".into(), text.clone().into_bytes(), 0o644)],
+                        )?);
+                        notes.push(
+                            "cron blocks point at the Rust guard runner (/usr/local/bin/abox-rs guard ...), not legacy Bash".into(),
+                        );
+                        if !root.join("usr/local/bin/abox-rs").is_file() {
+                            notes.push(
+                                "warning: usr/local/bin/abox-rs not present under root; install the binary there or cron cannot run".into(),
+                            );
+                        }
+                        if live_allowed(g) {
+                            // Merge into the user crontab the Bash
+                            // way (commit_crontab_if_unchanged):
+                            // read (no-crontab = empty, other read
+                            // failure aborts), strip marked/bare
+                            // A-Box lines keeping foreign lines
+                            // verbatim, re-read CAS check, install,
+                            // re-read verify. Malformed markers
+                            // abort before anything is written.
+                            let read_cron = |exec: &mut dyn apply::Executor| {
+                                let (ok, out, err) =
+                                    exec.run_status_stderr(&["crontab", "-l"], b"")?;
+                                ops::crontab_read_result(ok, &out, &err)
+                            };
+                            let current = read_cron(&mut *exec)?;
+                            let merged = ops::merge_crontab(&current, &install, "/etc/ddr")?;
+                            if read_cron(&mut *exec)? != current {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "crontab changed concurrently before commit; aborted to protect external tasks",
+                                ));
+                            }
+                            exec.run_stdin(&["crontab", "-"], merged.as_bytes())?;
+                            if read_cron(&mut *exec)? != merged {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "crontab verification failed: installed content differs from the candidate",
+                                ));
+                            }
+                            // The user crontab is now the single
+                            // schedule source (Bash parity); the
+                            // sandbox cron.d copy would double-run.
+                            let cron_d = root.join("etc/cron.d/abox");
+                            if cron_d.is_file() && !cron_d.is_symlink() {
+                                std::fs::remove_file(&cron_d)?;
+                                notes.push("live: removed etc/cron.d/abox (user crontab is the single source)".into());
+                            }
+                            notes.push("live: crontab merged+verified (foreign lines kept, legacy Bash lines stripped)".into());
+                        } else {
+                            notes.push(
+                                "live skipped (crontab merge): needs --live + ABOX_RS_ALLOW_LIVE=1"
+                                    .into(),
+                            );
+                        }
+                    }
+                    Ok(notes)
+                }
+                "notify" => {
+                    // Bash .notify.json is the config truth; args
+                    // override for a one-off test message. Secrets
+                    // are never echoed.
+                    let saved: Value = crate::safe_open::read_capped_string(
+                        root.join("etc/ddr/.notify.json"),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    )
+                    .ok()
+                    .and_then(|t| serde_json::from_str(&t).ok())
+                    .unwrap_or_else(|| json!({}));
+                    let pick = |flag: &str, saved_v: &str| {
+                        arg(flag).unwrap_or_else(|| saved_v.to_string())
+                    };
+                    let cfg = ops::NotifyConfig {
+                        telegram_token: pick(
+                            "--telegram-token",
+                            saved
+                                .pointer("/telegram/bot_token")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                        ),
+                        telegram_chat_id: pick(
+                            "--telegram-chat-id",
+                            saved
+                                .pointer("/telegram/chat_id")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                        ),
+                        ntfy_url: pick(
+                            "--ntfy-url",
+                            saved.get("ntfy_url").and_then(|v| v.as_str()).unwrap_or(""),
+                        ),
+                        webhook_url: pick(
+                            "--webhook-url",
+                            saved
+                                .get("webhook_url")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or(""),
+                        ),
+                        email: pick(
+                            "--email",
+                            saved.get("email").and_then(|v| v.as_str()).unwrap_or(""),
+                        ),
+                    };
+                    let (msgs, skipped) = ops::build_notify_messages(
+                        &cfg,
+                        &arg("--host").unwrap_or_default(),
+                        &arg("--title").unwrap_or_else(|| "test".into()),
+                        &arg("--body").unwrap_or_else(|| "A-Box notify test".into()),
+                    );
+                    if !cfg.configured() {
+                        return Err(werr(
+                            "notify: no channel configured (etc/ddr/.notify.json empty); nothing sent",
+                        ));
+                    }
+                    if msgs.is_empty() {
+                        return Err(werr(format!(
+                            "notify: configured channels invalid, all skipped {skipped:?}; nothing sent"
+                        )));
+                    }
+                    if !live_allowed(g) {
+                        return Err(werr(format!(
+                            "notify: {} channel(s) ready {:?} but NOT sent offline (needs --live + ABOX_RS_ALLOW_LIVE=1)",
+                            msgs.len(),
+                            msgs.iter().map(|m| m.channel()).collect::<Vec<_>>()
+                        )));
+                    }
+                    // Live send via curl --config on stdin so secret
+                    // URLs/tokens never appear in argv.
+                    let mut notes = Vec::new();
+                    let mut failures: Vec<String> = Vec::new();
+                    for m in &msgs {
+                        let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
+                        let config = match m {
+                            ops::NotifyMessage::Telegram {
+                                token,
+                                chat_id,
+                                text,
+                            } => format!(
+                                "{}data-urlencode = \"chat_id={}\"\ndata-urlencode = \"text={}\"\n",
+                                ops::curl_config_url_line(&ops::telegram_api_url(token)),
+                                esc(chat_id),
+                                esc(text)
+                            ),
+                            ops::NotifyMessage::Ntfy {
+                                url,
+                                title_header,
+                                body,
+                            } => format!(
+                                "{}header = \"Title: {}\"\ndata-binary = \"{}\"\n",
+                                ops::curl_config_url_line(url),
+                                esc(title_header),
+                                esc(body)
+                            ),
+                            ops::NotifyMessage::Webhook { url, json_payload } => format!(
+                                "{}header = \"Content-Type: application/json\"\ndata-binary = \"{}\"\n",
+                                ops::curl_config_url_line(url),
+                                esc(json_payload)
+                            ),
+                            ops::NotifyMessage::Email { .. } => {
+                                failures.push(
+                                    "email: no send backend (SMTP not configured)".into(),
+                                );
+                                continue;
+                            }
+                        };
+                        match exec.run_stdin(
+                            &[
+                                "curl",
+                                "-fsS",
+                                "--max-time",
+                                "15",
+                                "--max-filesize",
+                                "1048576",
+                                "--config",
+                                "-",
+                            ],
+                            config.as_bytes(),
+                        ) {
+                            Ok(_) => notes.push(format!("notify sent via {}", m.channel())),
+                            Err(e) => failures.push(format!("{}: {e}", m.channel())),
+                        }
+                    }
+                    if !skipped.is_empty() {
+                        notes.push(format!("notify skipped invalid channels {skipped:?}"));
+                    }
+                    if failures.is_empty() {
+                        Ok(notes)
+                    } else {
+                        Err(werr(format!(
+                            "notify partial failure: {}; sent: {}",
+                            failures.join("; "),
+                            notes.join("; ")
+                        )))
+                    }
+                }
+                _ => Err(werr("ops clash|qr|swap|audit|cron|notify")),
+            }
+        }
+        "wallos" => match sub {
+            "status" | "" => {
+                // Bash wallos_status: not installed prints the
+                // state and returns 0; only unknown/corrupt state
+                // is an error.
+                let text = match crate::safe_open::read_capped_string(
+                    root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Ok(vec![
+                            "wallos not installed (no opt/wallos/.abox-state)".into()
+                        ]);
+                    }
+                    // Non-root status (leg4): the state file is
+                    // 0600 root-owned, so an unprivileged status
+                    // degrades to a read-only report instead of
+                    // failing the whole command (rc 4).
+                    Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                        return Ok(vec![format!(
+                            "wallos installed (state unreadable without root: {e}); \
+                             data dir {}; run as root for details",
+                            wallos_dir_for_root(root)
+                        )]);
+                    }
+                    Err(e) => return Err(werr(e.to_string())),
+                };
+                let spec =
+                    wallos_acme::wallos_spec_from_state(&wallos_acme::wallos_parse_state(&text))
+                        .map_err(|e| werr(e.to_string()))?;
+                let mut lines = vec![format!(
+                    "wallos image={} port={} tz={} bind={} mode={:?} version={:?} dir={}",
+                    spec.image,
+                    spec.port,
+                    spec.tz,
+                    spec.bind,
+                    spec.mode,
+                    spec.version,
+                    wallos_dir_for_root(root)
+                )];
+                if let Ok(prev) = crate::safe_open::read_capped_string(
+                    root.join(WALLOS_PREV_STATE),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    if let Ok(ps) =
+                        wallos_acme::wallos_spec_from_state(&wallos_acme::wallos_parse_state(&prev))
+                    {
+                        lines.push(format!(
+                            "wallos previous generation: image={} port={} version={:?} (wallos rollback restores it)",
+                            ps.image, ps.port, ps.version
+                        ));
+                    }
+                }
+                Ok(lines)
+            }
+            "install" => {
+                let mut spec = wallos_acme::WallosSpec {
+                    dir: wallos_dir_for_root(root),
+                    ..Default::default()
+                };
+                if let Some(v) = arg("--image") {
+                    spec.image = v;
+                }
+                spec.port = wport(arg("--port"), spec.port)?;
+                if let Some(v) = arg("--tz") {
+                    spec.tz = v;
+                }
+                if let Some(v) = arg("--bind") {
+                    spec.bind = v;
+                }
+                spec.bind6 = arg("--bind6");
+                if let Some(v) = arg("--mode") {
+                    spec.mode = Some(
+                        wallos_acme::WallosMode::parse(&v)
+                            .ok_or_else(|| werr("bad --mode local|http|https|cftunnel"))?,
+                    );
+                }
+                spec.pubport = match arg("--pubport") {
+                    Some(v) => Some(wport(Some(v), 0)?),
+                    None => None,
+                };
+                spec.cfhost = arg("--cfhost");
+                spec.version = arg("--version");
+                spec.validate().map_err(|e| werr(e.to_string()))?;
+                // Downgrade guard: installing an older version
+                // over a newer recorded one needs an explicit
+                // --allow-downgrade (rollback is the other path
+                // and is not gated). Unparseable versions do not
+                // gate (wallos_version_is_older -> None).
+                if !has("--allow-downgrade") {
+                    if let (Some(new_v), Ok(cur_text)) = (
+                        spec.version.as_deref(),
+                        crate::safe_open::read_capped_string(
+                            root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        ),
+                    ) {
+                        let cur_v = wallos_acme::wallos_parse_state(&cur_text)
+                            .get("VERSION")
+                            .cloned()
+                            .unwrap_or_default();
+                        if wallos_acme::wallos_version_is_older(new_v, &cur_v) == Some(true) {
+                            return Err(werr(format!(
+                                "wallos install: {new_v} is older than installed {cur_v}; pass --allow-downgrade or use wallos rollback"
+                            )));
+                        }
+                    }
+                }
+                std::fs::create_dir_all(root.join("opt/wallos/db"))?;
+                std::fs::create_dir_all(root.join("opt/wallos/logos"))?;
+                let state_text =
+                    wallos_acme::wallos_state_text(&spec).map_err(|e| werr(e.to_string()))?;
+                // Save the outgoing generation (state/compose +
+                // db/logos snapshot) before overwriting, so
+                // `wallos rollback` has a real target.
+                let saved_prev = wallos_snapshot_prev(root, &state_text)?;
+                let mut notes = wwrite(
+                    root,
+                    &[
+                        (
+                            "opt/wallos/.abox-state".into(),
+                            state_text.into_bytes(),
+                            0o600,
+                        ),
+                        (
+                            "opt/wallos/docker-compose.yml".into(),
+                            wallos_acme::wallos_compose_yaml(&spec)
+                                .map_err(|e| werr(e.to_string()))?
+                                .into_bytes(),
+                            0o600,
+                        ),
+                    ],
+                )?;
+                if saved_prev {
+                    notes.push(
+                        "previous wallos generation saved (.abox-state.prev + .prev-data); `wallos rollback` restores it"
+                            .into(),
+                    );
+                }
+                let argv = wallos_run_argv(&spec);
+                let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+                wlive(g, exec, &argv_ref, "docker run wallos", &mut notes)?;
+                Ok(notes)
+            }
+            "rollback" => {
+                // Swap current <-> previous generation (state,
+                // compose, db/logos data), then recreate the
+                // container from the restored spec. Reversible:
+                // rolling back again returns to this generation.
+                let prev_state = crate::safe_open::read_capped_string(root.join(WALLOS_PREV_STATE), crate::safe_open::CAP_CONFIG_BYTES)
+                    .map_err(|_| {
+                        werr("wallos rollback: no previous generation saved (.abox-state.prev absent; install a different version first)")
+                    })?;
+                let mut prev_spec = wallos_acme::wallos_spec_from_state(
+                    &wallos_acme::wallos_parse_state(&prev_state),
+                )
+                .map_err(|e| werr(format!("wallos rollback: previous state invalid: {e}")))?;
+                prev_spec.dir = wallos_dir_for_root(root);
+                let cur_state = crate::safe_open::read_capped_string(
+                    root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .ok();
+                // Regenerate from the root-corrected spec: a
+                // stored compose from a sandbox install may carry
+                // the host /opt/wallos volume (leg4 leak).
+                let prev_compose = wallos_acme::wallos_compose_yaml(&prev_spec)
+                    .map(|t| t.into_bytes())
+                    .unwrap_or_else(|_| {
+                        crate::safe_open::read_capped(
+                            root.join(WALLOS_PREV_COMPOSE),
+                            crate::safe_open::CAP_LARGE_BYTES,
+                        )
+                        .unwrap_or_default()
+                    });
+                let cur_compose = crate::safe_open::read_capped(
+                    root.join("opt/wallos/docker-compose.yml"),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                )
+                .ok();
+                let has_prev_data = root.join(WALLOS_PREV_DATA).is_dir();
+                // Data swap first: a failure here leaves state
+                // untouched and the running generation coherent.
+                if has_prev_data {
+                    wallos_swap_data_leaf(root, "db")?;
+                    wallos_swap_data_leaf(root, "logos")?;
+                }
+                let mut files: Vec<(String, Vec<u8>, u32)> = vec![
+                    (
+                        "opt/wallos/.abox-state".into(),
+                        prev_state.into_bytes(),
+                        0o600,
+                    ),
+                    ("opt/wallos/docker-compose.yml".into(), prev_compose, 0o600),
+                ];
+                if let Some(cur) = cur_state {
+                    files.push((WALLOS_PREV_STATE.into(), cur.into_bytes(), 0o600));
+                    if let Some(cc) = cur_compose {
+                        files.push((WALLOS_PREV_COMPOSE.into(), cc, 0o600));
+                    }
+                }
+                let had_cur = files.iter().any(|(rel, _, _)| rel == WALLOS_PREV_STATE);
+                let mut notes = wwrite(root, &files)?;
+                if !had_cur {
+                    // Nothing was current: the previous slot is
+                    // consumed by this restore.
+                    let _ = std::fs::remove_file(root.join(WALLOS_PREV_STATE));
+                    let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
+                }
+                notes.push(format!(
+                    "wallos rolled back to image={} port={} version={:?}; data {}",
+                    prev_spec.image,
+                    prev_spec.port,
+                    prev_spec.version,
+                    if has_prev_data {
+                        "restored from previous-generation snapshot (current data kept in .prev-data; rollback again reverses)"
+                    } else {
+                        "untouched (no data snapshot saved)"
+                    }
+                ));
+                wlive(
+                    g,
+                    exec,
+                    &["docker", "rm", "-f", wallos_acme::WALLOS_CONTAINER],
+                    "docker rm wallos",
+                    &mut notes,
+                )?;
+                let argv = wallos_run_argv(&prev_spec);
+                let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+                wlive(
+                    g,
+                    exec,
+                    &argv_ref,
+                    "docker run wallos (rollback)",
+                    &mut notes,
+                )?;
+                Ok(notes)
+            }
+            "remove" => {
+                let mut notes = Vec::new();
+                wlive(
+                    g,
+                    exec,
+                    &["docker", "rm", "-f", wallos_acme::WALLOS_CONTAINER],
+                    "docker rm wallos",
+                    &mut notes,
+                )?;
+                wdelete(
+                    root,
+                    &["opt/wallos/.abox-state", "opt/wallos/docker-compose.yml"],
+                )?;
+                notes.push("wallos state/compose removed; db/logos data kept".into());
+                Ok(notes)
+            }
+            "backup" => {
+                // Real Wallos backup: state + compose + db/logos
+                // trees (symlink/special-file refusing copy with
+                // the wallos caps), plus a member manifest the
+                // backup-verify leg can check. Not the A-Box
+                // config backup pointed at opt/wallos (that
+                // produced an empty bundle and claimed success).
+                let state_text = crate::safe_open::read_capped_string(
+                    root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map_err(|_| werr("wallos backup: not installed (no opt/wallos/.abox-state)"))?;
+                wallos_acme::wallos_spec_from_state(&wallos_acme::wallos_parse_state(&state_text))
+                    .map_err(|e| werr(format!("wallos backup: state invalid: {e}")))?;
+                let dest = match arg("--dest") {
+                    Some(d) => {
+                        let d = std::path::PathBuf::from(d);
+                        if d.is_absolute() {
+                            d
+                        } else {
+                            root.join(d)
+                        }
+                    }
+                    None => root
+                        .join("etc/ddr/backups")
+                        .join(format!("wallos-{}", now_epoch())),
+                };
+                if dest.exists() {
+                    return Err(werr(format!(
+                        "wallos backup: destination exists: {}",
+                        dest.display()
+                    )));
+                }
+                std::fs::create_dir_all(&dest)?;
+                let mut members = 0usize;
+                let mut total = 0u64;
+                let copy = (|| -> std::io::Result<Vec<String>> {
+                    let mut lines = Vec::new();
+                    for rel in [".abox-state", "docker-compose.yml"] {
+                        let src = root.join("opt/wallos").join(rel);
+                        if src.is_file() {
+                            let data = crate::safe_open::read_capped(
+                                &src,
+                                crate::safe_open::CAP_LARGE_BYTES,
+                            )?;
+                            tx::atomic_write(&dest.join(rel), &data, 0o600)?;
+                            lines.push(format!("{rel} {}", data.len()));
+                            members += 1;
+                            total += data.len() as u64;
+                        }
+                    }
+                    for leaf in ["db", "logos"] {
+                        let src = root.join("opt/wallos").join(leaf);
+                        if src.is_dir() {
+                            wallos_copy_tree(&src, &dest.join(leaf), &mut members, &mut total)?;
+                            lines.push(format!("{leaf}/"));
+                        }
+                    }
+                    Ok(lines)
+                })();
+                let lines = match copy {
+                    Ok(l) => l,
+                    Err(e) => {
+                        let _ = std::fs::remove_dir_all(&dest);
+                        return Err(e);
+                    }
+                };
+                if members == 0 {
+                    let _ = std::fs::remove_dir_all(&dest);
+                    return Err(werr("wallos backup: nothing to back up (empty install)"));
+                }
+                tx::atomic_write(
+                    &dest.join("backup-manifest.txt"),
+                    format!("{}\n", lines.join("\n")).as_bytes(),
+                    0o600,
+                )?;
+                let mut notes = vec![format!(
+                    "wallos backup created: {} members={members} total_bytes={total}",
+                    dest.display()
+                )];
+                // Rotation (Bash keep-newest-5) only in the
+                // default backup dir, only our wallos-<epoch>
+                // directory backups, never symlinks, never the
+                // just-created one. An explicit --dest is the
+                // caller's own retention problem.
+                if arg("--dest").is_none() {
+                    let dir = root.join("etc/ddr/backups");
+                    let mut entries = Vec::new();
+                    if let Ok(rd) = std::fs::read_dir(&dir) {
+                        for e in rd.flatten() {
+                            let Ok(md) = std::fs::symlink_metadata(e.path()) else {
+                                continue;
+                            };
+                            let mtime = md
+                                .modified()
+                                .ok()
+                                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                                .map(|d| d.as_secs() as i64)
+                                .unwrap_or(0);
+                            entries.push(wallos_acme::BackupEntry {
+                                path: e.path().to_string_lossy().into_owned(),
+                                mtime_epoch: mtime,
+                                regular_not_link: md.is_dir() && !md.file_type().is_symlink(),
+                            });
+                        }
+                    }
+                    let just = dest.to_string_lossy().into_owned();
+                    for del in wallos_acme::wallos_backup_rotation_delete(&entries, &just, None) {
+                        // Re-check shape at deletion time.
+                        let path = std::path::PathBuf::from(&del);
+                        let name_ok = path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                            n.strip_prefix("wallos-").is_some_and(|s| {
+                                !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+                            })
+                        });
+                        if name_ok
+                            && path.parent() == Some(dir.as_path())
+                            && std::fs::symlink_metadata(&path)
+                                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                                .unwrap_or(false)
+                            && std::fs::remove_dir_all(&path).is_ok()
+                        {
+                            notes.push(format!(
+                                "wallos backup rotation: removed old backup {del} (keep {})",
+                                wallos_acme::WALLOS_BACKUP_KEEP
+                            ));
+                        }
+                    }
+                }
+                Ok(notes)
+            }
+            "repair" => {
+                // Repair = re-render compose from the saved state,
+                // recreate missing data dirs, recreate the
+                // container live. A missing/invalid state is an
+                // error (rollback/install are the honest paths),
+                // never a backup-verify usage error.
+                let state_text = crate::safe_open::read_capped_string(
+                    root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map_err(|_| {
+                    werr("wallos repair: not installed (no opt/wallos/.abox-state); install first")
+                })?;
+                let mut spec = wallos_acme::wallos_spec_from_state(
+                    &wallos_acme::wallos_parse_state(&state_text),
+                )
+                .map_err(|e| {
+                    werr(format!(
+                        "wallos repair: state invalid: {e}; use wallos rollback or reinstall"
+                    ))
+                })?;
+                spec.dir = wallos_dir_for_root(root);
+                let mut repaired: Vec<String> = Vec::new();
+                for leaf in ["db", "logos"] {
+                    let dir = root.join("opt/wallos").join(leaf);
+                    if !dir.is_dir() {
+                        std::fs::create_dir_all(&dir)?;
+                        repaired.push(format!("recreated opt/wallos/{leaf}"));
+                    }
+                }
+                let compose =
+                    wallos_acme::wallos_compose_yaml(&spec).map_err(|e| werr(e.to_string()))?;
+                let cur_compose = crate::safe_open::read_capped_string(
+                    root.join("opt/wallos/docker-compose.yml"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .unwrap_or_default();
+                let mut notes = Vec::new();
+                if cur_compose != compose {
+                    notes.extend(wwrite(
+                        root,
+                        &[(
+                            "opt/wallos/docker-compose.yml".into(),
+                            compose.into_bytes(),
+                            0o600,
+                        )],
+                    )?);
+                    repaired.push("re-rendered docker-compose.yml from state".into());
+                }
+                wlive(
+                    g,
+                    exec,
+                    &["docker", "rm", "-f", wallos_acme::WALLOS_CONTAINER],
+                    "docker rm wallos (repair)",
+                    &mut notes,
+                )?;
+                let argv = wallos_run_argv(&spec);
+                let argv_ref: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
+                wlive(g, exec, &argv_ref, "docker run wallos (repair)", &mut notes)?;
+                notes.push(format!(
+                    "wallos repair done: {}",
+                    if repaired.is_empty() {
+                        "state/compose/data dirs already coherent; container recreated".into()
+                    } else {
+                        repaired.join("; ")
+                    }
+                ));
+                Ok(notes)
+            }
+            "backup-verify" => {
+                let file = arg("--manifest").ok_or_else(|| {
+                    werr("wallos backup-verify --manifest FILE (lines: path size | path/)")
+                })?;
+                let mut members = Vec::new();
+                for line in
+                    crate::safe_open::read_capped_string(&file, crate::safe_open::CAP_CONFIG_BYTES)?
+                        .lines()
+                {
+                    let mut it = line.split_whitespace();
+                    let Some(path) = it.next() else { continue };
+                    let size: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+                    // Optional kind token: path size symlink|
+                    // hardlink|special|file|dir (validator refuses
+                    // links/specials explicitly).
+                    if let Some(token) = it.next() {
+                        let m = wallos_acme::BackupMember::with_kind_token(path, size, token)
+                            .ok_or_else(|| werr(format!("bad backup manifest kind {token:?}")))?;
+                        members.push(m);
+                    } else if path.ends_with('/') {
+                        members.push(wallos_acme::BackupMember::dir(path));
+                    } else {
+                        members.push(wallos_acme::BackupMember::file(path, size));
+                    }
+                }
+                let state = crate::safe_open::read_capped_string(
+                    root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .ok();
+                match wallos_acme::wallos_validate_backup_manifest(&members, state.as_deref()) {
+                    Ok(s) => Ok(vec![format!(
+                        "backup manifest ok members={} total_bytes={} db_bytes={} version={:?}",
+                        s.members, s.total_bytes, s.db_bytes, s.version
+                    )]),
+                    Err(errs) => Err(werr(format!(
+                        "backup manifest invalid: {}",
+                        errs.join("; ")
+                    ))),
+                }
+            }
+            _ => Err(werr(
+                "wallos status|install|rollback|remove|backup|repair|backup-verify",
+            )),
+        },
+
+        "acme" => {
+            // Closed loop: plan -> apply (config+.env+subscription
+            // +acme dir+renew timer in one Tx, tls: removed) ->
+            // live restart (+80/tcp for HTTP-01) -> verify issued
+            // cert covers domain & is valid -> status/renew.
+            let env = envfile::parse_env(
+                &crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/.env"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .unwrap_or_default(),
+            );
+            let pick = |flag: &str, key: &str| {
+                arg(flag)
+                    .filter(|v| !v.is_empty())
+                    .unwrap_or_else(|| env.get(key).to_string())
+            };
+            let rel = "etc/hysteria/config.yaml";
+            let cur_cfg = crate::safe_open::read_capped_string(
+                root.join(rel),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .unwrap_or_default();
+            let facts = wallos_acme::parse_hy2_acme_config(&cur_cfg);
+            if sub == "status" {
+                let domain = if facts.domain.is_empty() {
+                    env.get("HY2_DOMAIN").to_string()
+                } else {
+                    facts.domain.clone()
+                };
+                let cert = acme_find_cert(root, &domain);
+                let (status, days) = match &cert {
+                    Some((_, a, _)) => (a.status, a.days_remaining),
+                    None => (wallos_acme::CertStatus::Unknown, None),
+                };
+                let http01 =
+                    facts.challenge == "http" || (facts.challenge.is_empty() && !domain.is_empty());
+                return Ok(vec![
+                    format!(
+                        "acme configured={} domain={} challenge={} dir={} tls_block={}",
+                        !facts.domain.is_empty(),
+                        domain,
+                        if facts.challenge.is_empty() {
+                            "-"
+                        } else {
+                            &facts.challenge
+                        },
+                        facts.dir,
+                        facts.has_tls_block
+                    ),
+                    format!(
+                        "cert status={status:?} days_remaining={} path={} covers_domain={}",
+                        days.map(|d| d.to_string()).unwrap_or_else(|| "-".into()),
+                        cert.as_ref().map(|(p, _, _)| p.as_str()).unwrap_or("-"),
+                        cert.as_ref().map(|(_, _, c)| *c).unwrap_or(false)
+                    ),
+                    format!(
+                        "renew_action={:?} port80_still_needed={} renew_timer={}",
+                        wallos_acme::renew_action(!facts.domain.is_empty(), status),
+                        wallos_acme::http01_port_still_needed(
+                            http01 && !domain.is_empty(),
+                            Some(facts.alt_port_80),
+                            status
+                        ),
+                        root.join("etc/systemd/system/abox-acme-renew.timer")
+                            .is_file()
+                    ),
+                ]);
+            }
+            if sub == "renew" {
+                let domain = facts.domain.clone();
+                let cert = acme_find_cert(root, &domain);
+                let status = cert
+                    .as_ref()
+                    .map(|(_, a, _)| a.status)
+                    .unwrap_or(wallos_acme::CertStatus::Unknown);
+                return match wallos_acme::renew_action(!domain.is_empty(), status) {
+                    wallos_acme::RenewAction::NotConfigured => {
+                        Err(werr("acme renew: no acme block in hysteria config"))
+                    }
+                    wallos_acme::RenewAction::None => Ok(vec![format!(
+                        "acme renew: cert for {domain} valid beyond renewal window; nothing to do"
+                    )]),
+                    wallos_acme::RenewAction::RestartAndVerify => {
+                        let mut notes = vec![format!(
+                            "acme renew: cert status={status:?}; restarting hysteria to trigger issuance/renewal"
+                        )];
+                        acme_live(
+                            g,
+                            exec,
+                            root,
+                            facts.challenge == "http",
+                            false,
+                            true,
+                            &mut notes,
+                        )?;
+                        notes.extend(acme_verify(
+                            root,
+                            &domain,
+                            live_allowed(g),
+                            arg("--wait-secs")
+                                .and_then(|v| v.parse::<u64>().ok())
+                                .unwrap_or(if live_allowed(g) { 120 } else { 0 }),
+                        )?);
+                        Ok(notes)
+                    }
+                };
+            }
+            let domain = pick("--domain", "HY2_DOMAIN");
+            let token = pick("--token", "HY2_ACME_DNS_CF_API_TOKEN");
+            let acme_type = pick("--type", "HY2_ACME_TYPE");
+            let provider = pick("--provider", "HY2_ACME_DNS_PROVIDER");
+            // HTTP-01 must not carry stale provider/token from .env.
+            let (provider, token) = if acme_type == "dns" {
+                (provider, token)
+            } else {
+                (String::new(), String::new())
+            };
+            let order = wallos_acme::acme_order(&domain, &acme_type, &provider, &token)
+                .map_err(|e| werr(e.to_string()))?;
+            let mut notes = vec![format!(
+                "acme domain={} challenge={} email={} alt_port={:?} txt={:?} needs_port_80={}",
+                order.domain,
+                order.challenge.hy2_type(),
+                order.email,
+                order.alt_port,
+                order.txt_record,
+                order.challenge.needs_port_80()
+            )];
+            if sub == "apply" {
+                if cur_cfg.trim().is_empty() {
+                    return Err(werr(
+                        "acme apply: no hysteria config yet (deploy hy2 first)",
+                    ));
+                }
+                let yaml =
+                    wallos_acme::acme_hy2_yaml(&order, &token).map_err(|e| werr(e.to_string()))?;
+                // tls: and acme: are mutually exclusive in hysteria.
+                let mut text = core::yaml_strip_top_block(&cur_cfg, "acme");
+                text = core::yaml_strip_top_block(&text, "tls");
+                if !text.is_empty() && !text.ends_with('\n') {
+                    text.push('\n');
+                }
+                text.push_str(&yaml);
+                // .env persistence (Bash HY2_ACME_* keys).
+                let env_cur = crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/.env"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .unwrap_or_default();
+                let env_text = apply::env_lossless_edit_checked(
+                    &env_cur,
+                    &[
+                        ("HY2_DOMAIN".into(), order.domain.clone()),
+                        (
+                            "HY2_ACME_TYPE".into(),
+                            order.challenge.hy2_type().to_string(),
+                        ),
+                        (
+                            "HY2_ACME_DNS_PROVIDER".into(),
+                            if order.challenge.hy2_type() == "dns" {
+                                "cloudflare".into()
+                            } else {
+                                String::new()
+                            },
+                        ),
+                        (
+                            "HY2_ACME_DNS_CF_API_TOKEN".into(),
+                            if order.challenge.hy2_type() == "dns" {
+                                token.clone()
+                            } else {
+                                String::new()
+                            },
+                        ),
+                    ],
+                )?;
+                // Subscription main hy2 link -> trusted domain link,
+                // every other link preserved.
+                let secrets = core::load_secrets(root);
+                let hy2_port: u16 = env.get("HY2_BASE_PORT").parse().unwrap_or(443);
+                let obfs_q = if secrets.hy2_obfs.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "&obfs=salamander&obfs-password={}",
+                        core::pct_encode(&secrets.hy2_obfs)
+                    )
+                };
+                let main_link = format!(
+                    "hysteria2://{}@{}:{}?sni={}&insecure=0{obfs_q}#A-Box-Hy2",
+                    core::pct_encode(&secrets.hy2_password),
+                    order.domain,
+                    hy2_port,
+                    core::pct_encode(&order.domain)
+                );
+                let sub_text = core::subscription::merge(
+                    &core::subscription::read_existing(root),
+                    &[("hysteria2", "A-Box-Hy2")],
+                    &[main_link],
+                );
+                let mut files: Vec<(String, Vec<u8>, u32)> = vec![
+                    (rel.into(), text.into_bytes(), 0o600),
+                    ("etc/ddr/.env".into(), env_text.into_bytes(), 0o600),
+                ];
+                for (r, d) in core::subscription::files(&sub_text) {
+                    files.push((r, d, 0o600));
+                }
+                files.extend(
+                    wallos_acme::acme_renew_timer_units("/usr/local/bin/abox-rs")
+                        .into_iter()
+                        .map(|(r, t, m)| (r, t.into_bytes(), m)),
+                );
+                notes.extend(wwrite(root, &files)?);
+                // ACME storage dir 0700 owned by abox-hysteria in
+                // production (issued keys inside; root-owned 0700
+                // would lock hysteria out of its own storage).
+                notes.push(apply::ensure_acme_dir_owned(root, "etc/hysteria/acme")?);
+                notes.push(
+                    "acme block written (tls: removed, .env+subscription+renew timer updated; token never echoed)"
+                        .into(),
+                );
+                if order.challenge.needs_port_80() {
+                    notes.push("HTTP-01: cloud security group must also allow 80/tcp".into());
+                }
+                acme_live(
+                    g,
+                    exec,
+                    root,
+                    order.challenge.needs_port_80(),
+                    true,
+                    true,
+                    &mut notes,
+                )?;
+                notes.extend(acme_verify(
+                    root,
+                    &order.domain,
+                    live_allowed(g),
+                    arg("--wait-secs")
+                        .and_then(|v| v.parse::<u64>().ok())
+                        .unwrap_or(if live_allowed(g) { 120 } else { 0 }),
+                )?);
+            } else if sub != "plan" && !sub.is_empty() {
+                return Err(werr(
+                    "acme plan|apply|status|renew --domain D [--type http|dns --provider cloudflare --token T]",
+                ));
+            }
+            Ok(notes)
+        }
+        _ => Err(werr("cmd")),
+    }
+}
+
+/// DNS auto-benchmark with the real probes (Bash dns_auto_prefer /
+/// dns_dot_prefer / dns_doh_prefer): plain UDP 1.8s, DoT/DoH TLS
+/// 12s total deadline, example.com A query, 3 rounds each.
+/// Live DNS backend/version gate (dns::dns_live_gate): only on a
+/// live apply -- offline sandbox file-layer applies stay ungated,
+/// exactly like the other live legs. Backend evidence is
+/// `systemctl is-active systemd-resolved`; systemd major from
+/// `systemd --version` first line. Unknown evidence fails closed
+/// for DoT/DoH inside the gate.
+fn dns_live_gate_check(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    spec: &dns::DnsSpec,
+) -> std::io::Result<()> {
+    if !live_allowed(g) || spec.dns_mode() == dns::DnsMode::Plain {
+        return Ok(());
+    }
+    let backend = match exec.run_status(&["systemctl", "is-active", "systemd-resolved"], b"") {
+        Ok((true, _)) => dns::DnsBackend::Resolved,
+        _ => {
+            // Bash backend evidence: resolv.conf fed by
+            // NetworkManager (symlink target or generated-by
+            // banner), else generic.
+            let resolv = g.root.join("etc/resolv.conf");
+            let nm = std::fs::read_link(&resolv)
+                .map(|p| p.to_string_lossy().contains("NetworkManager"))
+                .unwrap_or(false)
+                || crate::safe_open::read_capped_string(
+                    &resolv,
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map(|s| s.contains("Generated by NetworkManager"))
+                .unwrap_or(false);
+            if nm {
+                dns::DnsBackend::NetworkManager
+            } else {
+                dns::DnsBackend::Generic
+            }
+        }
+    };
+    let major = exec
+        .run_status(&["systemd", "--version"], b"")
+        .ok()
+        .and_then(|(ok, out)| {
+            if !ok {
+                return None;
+            }
+            out.split_whitespace()
+                .nth(1)
+                .and_then(|v| v.parse::<u32>().ok())
+        });
+    dns::dns_live_gate(spec.dns_mode(), backend, major, &spec.dot_name)
+}
+
+fn dns_benchmark_live(root: &std::path::Path, mode: dns::BenchMode) -> dns::BenchResult {
+    dns::dns_benchmark(root, mode, &mut |p, addr| match mode {
+        dns::BenchMode::Plain => probe::dns_probe_once(
+            addr,
+            53,
+            "example.com",
+            std::time::Duration::from_millis(1800),
+        ),
+        dns::BenchMode::Dot => probe::dns_dot_probe_once(
+            addr,
+            p.dot_name,
+            "example.com",
+            std::time::Duration::from_secs(12),
+        ),
+        dns::BenchMode::Doh => probe::dns_doh_probe_once(
+            addr,
+            p.dot_name,
+            "example.com",
+            std::time::Duration::from_secs(12),
+        ),
+    })
+}
+
+/// Report lines for one benchmark run (shared CLI + menu).
+fn dns_benchmark_lines(res: &dns::BenchResult) -> Vec<String> {
+    let label = res.mode.label();
+    let mut lines: Vec<String> = res.rows.iter().map(|r| r.line(label)).collect();
+    if let Some(v6) = &res.v6_row {
+        lines.push(format!(
+            "IPv6 pair {}: {}/3 successful{}; {}",
+            v6.addr,
+            v6.successes,
+            v6.median_ms
+                .map(|ms| format!(", median {ms:.1} ms"))
+                .unwrap_or_default(),
+            if res.mode == dns::BenchMode::Doh {
+                "reported only (dnscrypt-proxy owns DoH upstream selection)"
+            } else if v6.passed() {
+                "IPv6 pair applied with the winner"
+            } else {
+                "below availability threshold; no separate IPv6 resolver applied"
+            }
+        ));
+    }
+    match &res.winner {
+        Some(w) => lines.push(format!(
+            "best {label} candidate now: {} ({}), {}/3 successful, median {:.1} ms (this host, this test window)",
+            w.provider,
+            w.addr,
+            w.successes,
+            w.median_ms.unwrap_or(0.0)
+        )),
+        None => lines.push(format!(
+            "no {label} candidate passed the availability threshold; DNS was not changed"
+        )),
+    }
+    lines
+}
+
+fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
+    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    // Read-only subcommands do not need the prod gate.
+    let read_only = cmd == "tr"
+        || (cmd == "lang" && args.first().map(|s| s.as_str()) != Some("set"))
+        || (cmd == "cn-block" && args.first().map(|s| s.as_str()) == Some("status"))
+        || (cmd == "users" && args.first().map(|s| s.as_str()) == Some("list"))
+        || (cmd == "inbound" && args.first().map(|s| s.as_str()) == Some("list"))
+        || (cmd == "ownership" && args.first().map(|s| s.as_str()) == Some("verify"))
+        || (cmd == "dns"
+            && (matches!(
+                args.first().map(|s| s.as_str()),
+                Some("status" | "providers") | None
+            ) || (args.first().map(|s| s.as_str()) == Some("auto") && !has("--apply"))))
+        || (cmd == "uninstall" && has("--dry-run"))
+        || (matches!(cmd, "argo" | "xhttp-cdn" | "warp" | "wallos")
+            && matches!(args.first().map(|s| s.as_str()), Some("status") | None))
+        || (cmd == "health" && !has("--write"))
+        || (cmd == "ops" && matches!(args.first().map(|s| s.as_str()), Some("qr" | "audit")))
+        || (cmd == "ops"
+            && matches!(args.first().map(|s| s.as_str()), Some("swap" | "cron"))
+            && args.get(1).map(|s| s.as_str()) != Some("apply"))
+        || (cmd == "guard"
+            && args.first().map(|s| s.as_str()) == Some("autoupdate")
+            && args.get(1).map(|s| s.as_str()) == Some("status"))
+        || (cmd == "wallos" && args.first().map(|s| s.as_str()) == Some("backup-verify"))
+        || (cmd == "acme"
+            && matches!(
+                args.first().map(|s| s.as_str()),
+                Some("plan" | "status") | None
+            ));
+    if !read_only && !prod_apply_allowed(g) {
+        return emit(
+            g.json,
+            2,
+            cmd,
+            "writing to the live host root (/) requires ABOX_RS_ALLOW_PROD_APPLY=1 (or use --root DIR for a staging root)",
+        );
+    }
+    let _lock = if read_only {
+        None
+    } else {
+        match tx::acquire_lock(&g.root) {
+            Ok(l) => Some(l),
+            Err(e) => return emit(g.json, 4, cmd, &format!("lock: {e}")),
+        }
+    };
+    let init = match arg("--init") {
+        Some(v) => match schema::Init::parse(&v) {
+            Ok(i) => i,
+            Err(e) => return emit(g.json, 2, cmd, &e.to_string()),
+        },
+        None => schema::Init::detect(&g.root),
+    };
+    let mut exec = make_executor(g);
+    let result: std::io::Result<Vec<String>> = (|| {
+        match cmd {
+            "tr" => {
+                let key = arg("--key").unwrap_or_default();
+                if key.is_empty() {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "--key required",
+                    ));
+                }
+                let lang = if g.lang_explicit {
+                    g.lang.clone()
+                } else {
+                    i18n::load_lang(&g.root)
+                };
+                let extra: Vec<&str> = args
+                    .iter()
+                    .skip_while(|a| *a != "--")
+                    .skip(1)
+                    .map(|s| s.as_str())
+                    .collect();
+                Ok(vec![i18n::trf(&lang, &key, &extra)])
+            }
+            "lang" => match args.first().map(|s| s.as_str()) {
+                Some("set") => {
+                    let lang = args.get(1).cloned().unwrap_or_default();
+                    i18n::save_lang(&g.root, &lang)?;
+                    Ok(vec![format!("lang={lang}")])
+                }
+                _ => Ok(vec![format!("lang={}", i18n::load_lang(&g.root))]),
+            },
+            "ownership" => {
+                let family = arg("--family").unwrap_or_else(|| "xray".into());
+                match args.first().map(|s| s.as_str()) {
+                    Some("record") => schema::record_family(&g.root, &family, init),
+                    Some("verify") => {
+                        let drift = schema::verify_family(&g.root, &family, init)?;
+                        if drift.is_clean() {
+                            Ok(vec![format!("{family}: ownership clean")])
+                        } else {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                format!(
+                                    "{family} drift missing={:?} changed={:?} extra={:?} type={:?}",
+                                    drift.missing, drift.changed, drift.extra, drift.type_mismatch
+                                ),
+                            ))
+                        }
+                    }
+                    _ => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "ownership record|verify",
+                    )),
+                }
+            }
+            "uninstall" => {
+                let family = arg("--family").unwrap_or_else(|| "full".into());
+                let opts = uninstall::UninstallOpts {
+                    force: has("--force"),
+                    force_family: has("--force-family"),
+                    keep_state: has("--keep-state"),
+                    preserve: Vec::new(),
+                };
+                if has("--dry-run") {
+                    return uninstall::uninstall_plan(&g.root, &family, init, &opts);
+                }
+                let report = match family.as_str() {
+                    "full" => uninstall::uninstall_full(&g.root, init, &opts, &mut *exec)?,
+                    "all" => {
+                        let mut total = uninstall::UninstallReport::default();
+                        for srv in [
+                            "xray",
+                            "sing-box",
+                            "hysteria",
+                            "shadowsocks",
+                            "xray-latest",
+                            "cn-block",
+                        ] {
+                            let rep =
+                                uninstall::uninstall_family(&g.root, srv, init, &opts, &mut *exec)?;
+                            total.removed.extend(rep.removed);
+                            total.kept_drifted.extend(rep.kept_drifted);
+                            total.kept_nonempty_dirs.extend(rep.kept_nonempty_dirs);
+                            total.notes.extend(rep.notes);
+                        }
+                        total
+                    }
+                    srv => uninstall::uninstall_family(&g.root, srv, init, &opts, &mut *exec)?,
+                };
+                if !report.kept_drifted.is_empty() && !opts.force {
+                    // Honest partial: files kept, caller sees rc4.
+                    let lines = uninstall::report_lines(&report);
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        lines.join("; "),
+                    ));
+                }
+                Ok(uninstall::report_lines(&report))
+            }
+            "core-rollback" => {
+                let name = arg("--name").unwrap_or_else(|| "xray".into());
+                service::rollback_core(&g.root, &name, arg("--to").as_deref(), init)
+            }
+            "cn-block" => {
+                let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+                match sub {
+                    "status" => {
+                        let policy = schema::load_policy(&g.root);
+                        Ok(vec![format!(
+                            "cn_block={} tier={} hktwmo={} ip_merge_apnic={} whitelist={}",
+                            schema::policy_enabled(&policy),
+                            schema::whitelist_tier(&policy),
+                            schema::policy_bool(&policy, "block_hktwmo", false),
+                            schema::policy_bool(&policy, "ip_merge_apnic", true),
+                            cnblock::effective_whitelist(&policy).len()
+                        )])
+                    }
+                    "on" | "off" => {
+                        let mut updates = json!({"cn_block": sub == "on"});
+                        if let Some(tier) = arg("--tier") {
+                            if !matches!(tier.as_str(), "full" | "essential" | "off") {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "bad --tier",
+                                ));
+                            }
+                            updates["whitelist_tier"] = json!(tier);
+                        }
+                        if let Some(v) = arg("--hktwmo") {
+                            updates["block_hktwmo"] = json!(v == "on" || v == "true");
+                        }
+                        if let Some(packs) = arg("--packs") {
+                            updates["optional_packs"] = json!(packs
+                                .split(',')
+                                .filter(|s| !s.is_empty())
+                                .collect::<Vec<_>>());
+                        }
+                        // Bash cn_block_enable order: derive first,
+                        // policy write only after derive succeeds.
+                        // sing-box/ss cannot block without derived
+                        // artifacts, so a failed derive there must
+                        // leave the policy untouched (never
+                        // cn_block=true with un-injected configs).
+                        // xray/hy2 reference geosite/ACL by name and
+                        // keep the offline "derive skipped" path.
+                        let mut notes = vec![format!("cn-block {sub}")];
+                        if sub == "on" {
+                            let needs_artifacts =
+                                (g.root.join("etc/sing-box/config.json").is_file()
+                                    && !g.root.join("etc/ddr/cn-block/abox-cn.json").is_file())
+                                    || (g.root.join("etc/shadowsocks/config.json").is_file()
+                                        && !g.root.join("etc/ddr/cn-block/ss-cn.acl").is_file());
+                            match cnblock::derive_artifacts(&g.root, "usr/local/share/xray") {
+                                Ok(n) => notes.extend(n),
+                                Err(e) if needs_artifacts => {
+                                    return Err(std::io::Error::new(
+                                        e.kind(),
+                                        format!(
+                                            "cn-block on aborted before policy change: {e} \
+                                             (install geo data / run geo-update, then retry)"
+                                        ),
+                                    ));
+                                }
+                                Err(e) => notes.push(format!("derive skipped: {e}")),
+                            }
+                        }
+                        // Snapshot the policy so a sync failure
+                        // restores the exact prior state instead of
+                        // leaving policy and configs disagreeing.
+                        let policy_path = g.root.join("etc/ddr/.cn-block-policy.json");
+                        let prior = crate::safe_open::read_capped(
+                            &policy_path,
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        )
+                        .ok();
+                        schema::merge_policy(&g.root, &updates, now_epoch())?;
+                        match cnblock::sync_configs(&g.root) {
+                            Ok(n) => {
+                                notes.extend(n);
+                                Ok(notes)
+                            }
+                            Err(e) => {
+                                match &prior {
+                                    Some(bytes) => {
+                                        let _ = tx::atomic_write(&policy_path, bytes, 0o600);
+                                    }
+                                    None => {
+                                        let _ = std::fs::remove_file(&policy_path);
+                                    }
+                                }
+                                Err(std::io::Error::new(
+                                    e.kind(),
+                                    format!("cn-block {sub} sync failed, policy rolled back: {e}"),
+                                ))
+                            }
+                        }
+                    }
+                    "derive" => cnblock::derive_artifacts(
+                        &g.root,
+                        arg("--geo-dir")
+                            .as_deref()
+                            .unwrap_or("usr/local/share/xray"),
+                    ),
+                    "sync" => cnblock::sync_configs(&g.root),
+                    _ => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "cn-block on|off|status|derive|sync",
+                    )),
+                }
+            }
+            "users" => {
+                let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
+                let core_name = arg("--core").unwrap_or_else(|| "xray".into());
+                let tag = arg("--tag").unwrap_or_else(|| "vless-in".into());
+                let name = arg("--name").unwrap_or_default();
+                // Every registry mutation refreshes the subscription
+                // in the same command: new users' links enter,
+                // removed/disabled users' links leave. A failed
+                // refresh is an error (stale links must not keep
+                // serving revoked users silently).
+                let refresh = |notes: &mut Vec<String>| -> std::io::Result<()> {
+                    let server = arg("--server").unwrap_or_default();
+                    match toolbox::rebuild_subscription(&g.root, &server) {
+                        Ok(n) => {
+                            notes.extend(n);
+                            Ok(())
+                        }
+                        Err(e) => Err(std::io::Error::new(
+                            e.kind(),
+                            format!("subscription refresh failed after users change: {e}"),
+                        )),
+                    }
+                };
+                match sub {
+                    "list" => {
+                        let mut lines = Vec::new();
+                        for reg in users::list_registries(&g.root)? {
+                            let c = reg.get("core").and_then(|v| v.as_str()).unwrap_or("");
+                            let t = reg.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                            if let Some(users_arr) = reg["users"].as_array() {
+                                for u in users_arr {
+                                    lines.push(format!(
+                                        "{c}/{t} {} disabled={} quota_gb={}",
+                                        u.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                                        u.get("disabled")
+                                            .and_then(|v| v.as_bool())
+                                            .unwrap_or(false),
+                                        u.get("quota_gb")
+                                            .map(|v| v.to_string())
+                                            .unwrap_or_else(|| "-".into())
+                                    ));
+                                }
+                            }
+                        }
+                        if lines.is_empty() {
+                            lines.push("no users".into());
+                        }
+                        Ok(lines)
+                    }
+                    "add" => {
+                        let protocol = arg("--protocol").unwrap_or_else(|| {
+                            if core_name == "hy2" {
+                                "hysteria2".into()
+                            } else {
+                                "vless".into()
+                            }
+                        });
+                        // N29: an illegal --quota-gb is an
+                        // error, never silently "no quota".
+                        let quota = match arg("--quota-gb") {
+                            Some(v) => Some(parse_quota_gb(&v)?),
+                            None => None,
+                        };
+                        // Fail before writing the registry when
+                        // the tag has no live inbound (orphan
+                        // registries mint dead subscription links).
+                        users::validate_sync_target(&g.root, &core_name, &tag)?;
+                        let row = users::add_user(
+                            &g.root,
+                            &core_name,
+                            &tag,
+                            &protocol,
+                            &name,
+                            arg("--secret").as_deref(),
+                            quota,
+                        )?;
+                        let mut notes = vec![format!(
+                            "added {core_name}/{tag} {} uuid={}",
+                            name,
+                            row.get("uuid").and_then(|v| v.as_str()).unwrap_or("")
+                        )];
+                        match users::sync_users(&g.root, &core_name, &tag) {
+                            Ok(n) => notes.extend(n),
+                            Err(e) => {
+                                // Roll the registry row back: a
+                                // half-added user must not linger.
+                                let _ = users::remove_user(&g.root, &core_name, &tag, &name);
+                                return Err(std::io::Error::new(
+                                    e.kind(),
+                                    format!(
+                                        "sync to live config failed, user add rolled back: {e}"
+                                    ),
+                                ));
+                            }
+                        }
+                        refresh(&mut notes)?;
+                        Ok(notes)
+                    }
+                    "remove" => {
+                        let removed = users::remove_user(&g.root, &core_name, &tag, &name)?;
+                        if !removed {
+                            return Err(werr(format!(
+                                "users remove: {name} not found in {core_name}/{tag}"
+                            )));
+                        }
+                        let mut notes = vec!["removed=true".into()];
+                        notes.extend(users::sync_users(&g.root, &core_name, &tag).map_err(
+                            |e| {
+                                std::io::Error::new(
+                                    e.kind(),
+                                    format!(
+                                        "user removed from registry but sync to live config failed (revoked user may still be served): {e}"
+                                    ),
+                                )
+                            },
+                        )?);
+                        refresh(&mut notes)?;
+                        Ok(notes)
+                    }
+                    "disable" | "enable" => {
+                        let done = users::set_user_disabled(
+                            &g.root,
+                            &core_name,
+                            &tag,
+                            &name,
+                            sub == "disable",
+                        )?;
+                        if !done {
+                            return Err(werr(format!(
+                                "users {sub}: {name} not found in {core_name}/{tag}"
+                            )));
+                        }
+                        let mut notes = vec![format!("{sub}=true")];
+                        notes.extend(users::sync_users(&g.root, &core_name, &tag).map_err(
+                            |e| {
+                                std::io::Error::new(
+                                    e.kind(),
+                                    format!(
+                                        "user {sub} in registry but sync to live config failed: {e}"
+                                    ),
+                                )
+                            },
+                        )?);
+                        refresh(&mut notes)?;
+                        Ok(notes)
+                    }
+                    "sync" => users::sync_users(&g.root, &core_name, &tag),
+                    "links" => {
+                        let secrets = core::load_secrets(&g.root);
+                        let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(443);
+                        // Bash derives the link host from .env
+                        // LINK_IP when not passed (same fallback as
+                        // subscription rebuild); --server overrides.
+                        let server = arg("--server").unwrap_or_else(|| {
+                            crate::envfile::parse_env(
+                                &crate::safe_open::read_capped_string(
+                                    g.root.join("etc/ddr/.env"),
+                                    crate::safe_open::CAP_CONFIG_BYTES,
+                                )
+                                .unwrap_or_default(),
+                            )
+                            .get("LINK_IP")
+                            .to_string()
+                        });
+                        let server = if server == "N/A" {
+                            String::new()
+                        } else {
+                            server
+                        };
+                        users::user_links(
+                            &g.root,
+                            &core_name,
+                            &tag,
+                            &server,
+                            port,
+                            &arg("--sni").unwrap_or_else(|| "www.microsoft.com".into()),
+                            &secrets.reality_public_key,
+                            &secrets.reality_short_id,
+                        )
+                    }
+                    _ => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "users list|add|remove|disable|enable|sync|links",
+                    )),
+                }
+            }
+            "geo-update" => {
+                if let Some(dir) = arg("--from-dir") {
+                    let geosite = crate::safe_open::read_capped(
+                        PathBuf::from(&dir).join("geosite.dat"),
+                        crate::safe_open::CAP_LARGE_BYTES,
+                    )?;
+                    let geoip = crate::safe_open::read_capped(
+                        PathBuf::from(&dir).join("geoip.dat"),
+                        crate::safe_open::CAP_LARGE_BYTES,
+                    )?;
+                    toolbox::install_geo_pair(&g.root, &geosite, &geoip)
+                } else if live_allowed(g) {
+                    toolbox::geo_update(&g.root, &mut *exec)
+                } else {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "geo download requires --live + ABOX_RS_ALLOW_LIVE=1 (or --from-dir DIR)",
+                    ))
+                }
+            }
+            "subscription" => {
+                toolbox::rebuild_subscription(&g.root, &arg("--server").unwrap_or_default())
+            }
+            "shortcut" => toolbox::install_shortcut(
+                &g.root,
+                &arg("--target").unwrap_or_else(|| "/usr/local/bin/abox-rs".into()),
+            ),
+            "ssh-key-only" => match args.first().map(|s| s.as_str()) {
+                Some("off") => toolbox::ssh_key_only_remove(&g.root),
+                _ => toolbox::ssh_key_only(&g.root, has("--force")),
+            },
+            "dns" => {
+                let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+                match sub {
+                    "status" => Ok(dns::dns_status(&g.root)),
+                    "providers" => Ok(dns::PROVIDERS
+                        .iter()
+                        .map(|p| {
+                            format!(
+                                "{} IPv4={} IPv6={} dot_name={}",
+                                p.name,
+                                p.v4.join(","),
+                                p.v6.join(","),
+                                p.dot_name
+                            )
+                        })
+                        .collect()),
+                    "set" => {
+                        let dot = has("--dot");
+                        let spec = if let Some(name) = arg("--provider") {
+                            if has("--doh") {
+                                dns::DnsSpec::from_provider_doh(&name)?
+                            } else {
+                                dns::DnsSpec::from_provider(&name, dot)?
+                            }
+                        } else if arg("--v4").is_some() || arg("--v6").is_some() {
+                            dns::DnsSpec::manual(
+                                &arg("--v4").unwrap_or_default(),
+                                &arg("--v6").unwrap_or_default(),
+                                dot,
+                                &arg("--dot-name").unwrap_or_default(),
+                            )?
+                        } else {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "dns set needs --provider NAME or --v4/--v6",
+                            ));
+                        };
+                        dns_live_gate_check(g, &mut *exec, &spec)?;
+                        dns::apply_dns(&g.root, &spec)
+                    }
+                    "auto" => {
+                        // Bash dns_*_prefer: measure for real;
+                        // apply only with --apply (the menu asks
+                        // first, exactly like Bash).
+                        let mode = dns::BenchMode::parse(
+                            args.get(1).map(|s| s.as_str()).unwrap_or("plain"),
+                        )
+                        .ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "dns auto [plain|dot|doh] [--apply]",
+                            )
+                        })?;
+                        let res = dns_benchmark_live(&g.root, mode);
+                        let mut lines = dns_benchmark_lines(&res);
+                        if has("--apply") {
+                            let spec = res.spec.ok_or_else(|| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidData,
+                                    "no candidate passed the availability threshold; DNS was not changed",
+                                )
+                            })?;
+                            dns_live_gate_check(g, &mut *exec, &spec)?;
+                            lines.extend(dns::apply_dns(&g.root, &spec)?);
+                        } else if res.spec.is_some() {
+                            lines.push(
+                                "measured only; re-run with --apply to apply the winner".into(),
+                            );
+                        }
+                        Ok(lines)
+                    }
+                    "off" => dns::dns_off(&g.root),
+                    "rollback" => dns::dns_rollback(&g.root),
+                    _ => Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "dns status|providers|set|auto|off|rollback",
+                    )),
+                }
+            }
+            "trojan" => {
+                // Trojan-Reality, aligned with Bash
+                // deploy_xray_trojan_landing /
+                // deploy_singbox_trojan_landing: fresh X25519
+                // keypair + 8-hex short id per deploy, empty
+                // password -> random 16 alnum, port default 443,
+                // no TLS certificate (--cert/--key refused rather
+                // than silently ignored).
+                let core_name = arg("--core").unwrap_or_else(|| "xray".into());
+                let core = core::CoreKind::parse(&core_name)?;
+                if args.first().map(|s| s.as_str()) == Some("remove") {
+                    proto::remove_addon(&g.root, core, "trojan")
+                } else if has("--cert") || has("--key") {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        "trojan is Trojan-Reality (no TLS certificate); --cert/--key not accepted",
+                    ))
+                } else {
+                    let urandom = |n: usize| -> std::io::Result<Vec<u8>> {
+                        use std::io::Read;
+                        let mut b = vec![0u8; n];
+                        std::fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
+                        Ok(b)
+                    };
+                    let server = arg("--server").unwrap_or_default();
+                    let password = match arg("--password").filter(|p| !p.is_empty()) {
+                        Some(p) => p,
+                        None if server.is_empty() => {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "--password required when --server is unset (a generated password would only exist in the subscription link)",
+                            ));
+                        }
+                        None => {
+                            const ALNUM: &[u8] =
+                                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+                            let mut pw = String::new();
+                            while pw.len() < 16 {
+                                for b in urandom(32)? {
+                                    if b < 248 && pw.len() < 16 {
+                                        pw.push(ALNUM[(b % 62) as usize] as char);
+                                    }
+                                }
+                            }
+                            pw
+                        }
+                    };
+                    let (reality_private_key, reality_public_key) =
+                        match (arg("--private-key"), arg("--public-key")) {
+                            (Some(priv_key), Some(pub_key)) => (priv_key, pub_key),
+                            (None, None) => {
+                                let mut secrets = core::Secrets::default();
+                                gen_reality_keys(&mut secrets)?;
+                                (secrets.reality_private_key, secrets.reality_public_key)
+                            }
+                            _ => {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "--private-key and --public-key must be given together",
+                                ));
+                            }
+                        };
+                    let short_id = match arg("--short-id") {
+                        Some(v) => v,
+                        None => urandom(4)?.iter().map(|b| format!("{b:02x}")).collect(),
+                    };
+                    let spec = proto::TrojanSpec {
+                        core,
+                        port: match arg("--port") {
+                            Some(v) => v.parse().map_err(|_| {
+                                std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    "--port must be 1-65535",
+                                )
+                            })?,
+                            None => 443,
+                        },
+                        password,
+                        sni: arg("--sni").unwrap_or_default(),
+                        reality_private_key,
+                        reality_public_key,
+                        short_id,
+                        listen: arg("--listen").unwrap_or_else(|| "::".into()),
+                        server,
+                    };
+                    proto::apply_trojan(&g.root, &spec)
+                }
+            }
+            "socks5" | "socks" => {
+                let core_name = arg("--core").unwrap_or_else(|| "xray".into());
+                let core = core::CoreKind::parse(&core_name)?;
+                if args.first().map(|s| s.as_str()) == Some("remove") {
+                    proto::remove_addon(&g.root, core, "socks5")
+                } else {
+                    let spec = proto::SocksSpec {
+                        core,
+                        port: arg("--port").and_then(|v| v.parse().ok()).ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                "--port required for socks5",
+                            )
+                        })?,
+                        user: arg("--user").unwrap_or_default(),
+                        password: arg("--pass")
+                            .or_else(|| arg("--password"))
+                            .unwrap_or_default(),
+                        proto: arg("--proto").unwrap_or_else(|| "socks".into()),
+                        listen: arg("--listen").unwrap_or_else(|| "::".into()),
+                        server: arg("--server").unwrap_or_default(),
+                    };
+                    proto::apply_socks(&g.root, &spec)
+                }
+            }
+            "inbound" => {
+                match args.first().map(|s| s.as_str()) {
+                    Some("list") => {
+                        let mut lines = Vec::new();
+                        for (core, rel) in [
+                            ("xray", "usr/local/etc/xray/config.json"),
+                            ("sing-box", "etc/sing-box/config.json"),
+                        ] {
+                            if let Ok(cfg) = wcfg(&g.root, rel, core == "sing-box") {
+                                if let Some(a) =
+                                    cfg.get("inbounds").and_then(|v| v.as_array())
+                                {
+                                    for ib in a {
+                                        let tag = ib
+                                            .get("tag")
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        let proto = ib
+                                            .get("protocol")
+                                            .or_else(|| ib.get("type"))
+                                            .and_then(|v| v.as_str())
+                                            .unwrap_or("");
+                                        let port = ib
+                                            .get("port")
+                                            .or_else(|| ib.get("listen_port"))
+                                            .and_then(|v| v.as_u64())
+                                            .unwrap_or(0);
+                                        if !tag.is_empty() {
+                                            lines.push(format!(
+                                                "{core} {tag} {proto} :{port}"
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Ok(y) = crate::safe_open::read_capped_string(
+                            g.root.join("etc/hysteria/config.yaml"),
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        ) {
+                            for line in y.lines() {
+                                if let Some(rest) = line.trim().strip_prefix("listen:") {
+                                    let p = rest
+                                        .rsplit(':')
+                                        .next()
+                                        .map(|s| s.trim().trim_matches('"'))
+                                        .unwrap_or("0");
+                                    lines.push(format!("hysteria hy2-in hysteria2 :{p}"));
+                                }
+                            }
+                        }
+                        if lines.is_empty() {
+                            lines.push("no inbounds".into());
+                        }
+                        Ok(lines)
+                    }
+                    Some("remove") => {
+                        let core_name = arg("--core").ok_or_else(|| {
+                            werr("inbound remove --core xray|sing-box|hysteria --tag TAG")
+                        })?;
+                        let core = core::CoreKind::parse(&core_name)?;
+                        let tag = arg("--tag").ok_or_else(|| {
+                            werr("inbound remove --core xray|sing-box|hysteria --tag TAG")
+                        })?;
+                        let mut notes =
+                            proto::remove_main_inbound(&g.root, core, &tag)?;
+                        // Live step: standalone hysteria has no
+                        // config left to restart into, so stop +
+                        // disable it; xray/sing-box restart so the
+                        // deleted inbound actually stops serving
+                        // (recorded, not run, without the live gate).
+                        if core == core::CoreKind::Hysteria {
+                            wsvc(g, &mut *exec, init, "disable-now", "hysteria", &mut notes)?;
+                        } else {
+                            wsvc(g, &mut *exec, init, "restart", core.name(), &mut notes)?;
+                        }
+                        Ok(notes)
+                    }
+                    _ => Err(werr(
+                        "inbound list | inbound remove --core xray|sing-box|hysteria --tag vless-in|xhttp|ss-in|hy2-in",
+                    )),
+                }
+            }
+            "deploy-stack" => {
+                // An explicitly passed port that does not parse as
+                // 1-65535 is an error, never a silent default.
+                let port_arg = |flag: &str, default: u16| -> std::io::Result<u16> {
+                    match arg(flag) {
+                        None => Ok(default),
+                        Some(v) => v.parse::<u16>().ok().filter(|p| *p > 0).ok_or_else(|| {
+                            std::io::Error::new(
+                                std::io::ErrorKind::InvalidInput,
+                                format!("{flag} {v:?} is not a port 1-65535"),
+                            )
+                        }),
+                    }
+                };
+                deploy_stack(
+                    g,
+                    &arg("--core").unwrap_or_else(|| "xray".into()),
+                    &arg("--mode").unwrap_or_else(|| "ALL".into()),
+                    &menu::DeployAnswers {
+                        server: arg("--server").unwrap_or_default(),
+                        vless_port: port_arg("--vless-port", 443)?,
+                        xhttp_port: port_arg("--xhttp-port", 2053)?,
+                        ss_port: port_arg("--ss-port", 8443)?,
+                        hy2_port: port_arg("--hy2-port", 443)?,
+                        api_port: match arg("--api-port") {
+                            Some(_) => Some(port_arg("--api-port", 10085)?),
+                            None => None,
+                        },
+                        sni_explicit: arg("--sni").is_some(),
+                        sni: arg("--sni").unwrap_or_else(|| "www.microsoft.com".into()),
+                        hy2_domain: arg("--hy2-domain").unwrap_or_default(),
+                        acme_type: arg("--acme-type").unwrap_or_default(),
+                        acme_provider: arg("--acme-provider").unwrap_or_default(),
+                        acme_token: arg("--acme-token").unwrap_or_default(),
+                        password: arg("--password").unwrap_or_default(),
+                    },
+                    if has("--cn-block") {
+                        Some(true)
+                    } else if has("--no-cn-block") {
+                        Some(false)
+                    } else {
+                        None
+                    },
+                    init,
+                )
+            }
+            "tuic" | "anytls" | "shadowtls" | "snell" | "vless-enc" | "argo" | "xhttp-cdn"
+            | "warp" | "health" | "ops" | "wallos" | "acme" | "guard" => {
+                wired_cmd(cmd, args, g, &mut *exec, init)
+            }
+            _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "cmd")),
+        }
+    })();
+    match result {
+        Ok(lines) => emit(g.json, 0, cmd, &lines.join("; ")),
+        Err(e) => emit(g.json, 4, cmd, &format!("{cmd} failed: {e}")),
+    }
+}
+
+fn status(g: &Global) -> i32 {
+    // Bash --status always exits 0 and prints a fixed shape. The shadow
+    // prints the same headline fields from the sample state root; service
+    // states are "unknown" (no service probing in Phase3A).
+    match g.load_state() {
+        Ok(st) => {
+            if g.json {
+                println!(
+                    "{}",
+                    json!({
+                        "version": state::VERSION,
+                        "build": state::BUILD,
+                        "build_epoch": state::BUILD_EPOCH,
+                        "core": st.env.get("CORE"),
+                        "mode": st.env.get("MODE"),
+                        "env_present": st.env_present,
+                        "env_valid": st.env_problems.is_empty(),
+                        "cn_block": st.cn_block_enabled(),
+                        "state_dir": st.root_display,
+                    })
+                );
+            } else {
+                println!("A-Box status");
+                println!(
+                    "Version: {} Build: {} ({}) Init: {}",
+                    state::VERSION,
+                    state::BUILD,
+                    state::BUILD_EPOCH,
+                    schema::Init::detect(&g.root).name()
+                );
+                println!(
+                    "Config: CORE={} MODE={}",
+                    st.env.get("CORE"),
+                    st.env.get("MODE")
+                );
+                println!("CN block: {}", st.cn_block_enabled());
+                println!("Config file: {}/.env", st.root_display);
+            }
+            0
+        }
+        Err(e) => {
+            // Missing state dir is "not installed", not an error
+            // (Sydney residual: raw os error 2 with rc=0 read as a
+            // failure). Other load errors keep the honest detail.
+            let state_dir = if g.root_explicit && !g.state_explicit {
+                g.root.join("etc/ddr")
+            } else {
+                g.state_dir.clone()
+            };
+            let not_installed = !state_dir.is_dir();
+            if g.json {
+                if not_installed {
+                    println!(
+                        "{}",
+                        json!({"build": state::BUILD, "installed": false, "core": "", "mode": ""})
+                    );
+                } else {
+                    println!("{}", json!({"build": state::BUILD, "error": e}));
+                }
+            } else {
+                println!("A-Box status");
+                println!("Build: {} ({})", state::BUILD, state::BUILD_EPOCH);
+                println!("Config: CORE= MODE=");
+                if not_installed {
+                    println!("State: not installed (no etc/ddr state dir)");
+                } else {
+                    println!("State: {e}");
+                }
+            }
+            0 // Bash --status is hard-coded exit 0.
+        }
+    }
+}
+
+fn inspect(g: &Global) -> i32 {
+    match g.load_state() {
+        Ok(st) => {
+            let v = st.inspect_json();
+            if g.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&v)
+                        .expect("serializing a serde_json::Value cannot fail")
+                );
+            } else {
+                println!("A-Box inspect (read-only shadow)");
+                println!("Build: {} ({})", state::BUILD, state::BUILD_EPOCH);
+                println!("State dir: {} (open: {})", st.root_display, st.open_method);
+                println!(
+                    "Env: present={} valid={} CORE={} MODE={}",
+                    st.env_present,
+                    st.env_problems.is_empty(),
+                    st.env.get("CORE"),
+                    st.env.get("MODE")
+                );
+                for p in &st.env_problems {
+                    println!("  env problem: {p}");
+                }
+                println!(
+                    "CN block: enabled={} tier={} hktwmo={} ip_merge_apnic={}",
+                    st.cn_block_enabled(),
+                    st.whitelist_tier(),
+                    st.policy_bool("block_hktwmo", false),
+                    st.policy_bool("ip_merge_apnic", true)
+                );
+                println!(
+                    "Specified IP (SS_WHITELIST_IP): {}",
+                    st.env.get("SS_WHITELIST_IP")
+                );
+                for c in &st.cores {
+                    println!(
+                        "Core {}: version={} floor={} ({}) pin={} inbounds={}",
+                        c["core"].as_str().unwrap_or(""),
+                        c["version"].as_str().unwrap_or("-"),
+                        c["floor"].as_str().unwrap_or("-"),
+                        c["floor_status"].as_str().unwrap_or(""),
+                        c["pin"].as_str().unwrap_or("-"),
+                        c["inbounds"]
+                    );
+                }
+                for cert in &st.certs {
+                    println!(
+                        "Cert {}: {} days remaining",
+                        cert["file"].as_str().unwrap_or(""),
+                        cert["days_remaining"]
+                    );
+                }
+                for p in st
+                    .policy_problems
+                    .iter()
+                    .chain(&st.routing_problems)
+                    .chain(&st.registry_problems)
+                    .chain(&st.users_problems)
+                    .chain(&st.problems)
+                {
+                    println!("  problem: {p}");
+                }
+            }
+            0
+        }
+        Err(e) => {
+            eprintln!("inspect: {e}");
+            1
+        }
+    }
+}
+
+/// deploy-stack shared by the CLI and the main-menu deploy Q&A:
+/// builds the manifest and runs the one deploy_converge path
+/// (atomic Tx + units + prune + firewall + restart + reality
+/// verify). `cn_block: None` preserves the existing policy -- a
+/// plain redeploy must never silently switch CN blocking off;
+/// only an explicit Some(true/false) writes it. Core binaries
+/// arrive via the core command or OTA; this never fakes a
+/// download. A non-empty answers.password replaces the saved
+/// SS-2022/Hy2 secret and is never echoed in notes.
+fn deploy_stack(
+    g: &Global,
+    core_name: &str,
+    mode: &str,
+    answers: &menu::DeployAnswers,
+    cn_block: Option<bool>,
+    init: schema::Init,
+) -> std::io::Result<Vec<String>> {
+    menu::password_ok(mode, &answers.password)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let mut manifest = json!({
+        "deploy": {
+            "core": env_core_name(core_name), "mode": mode, "server": answers.server,
+            "sni": answers.sni,
+            "hy2_domain": answers.hy2_domain,
+            "acme_type": answers.acme_type,
+            "acme_provider": answers.acme_provider,
+            "acme_token": answers.acme_token,
+            "ports": {
+                "vless": answers.vless_port,
+                "xhttp": answers.xhttp_port,
+                "ss": answers.ss_port,
+                "hy2": answers.hy2_port,
+            }
+        }
+    });
+    if let Some(api) = answers.api_port {
+        manifest["deploy"]["ports"]["api"] = json!(api);
+    }
+    if let Some(cb) = cn_block {
+        manifest["deploy"]["cn_block"] = json!(cb);
+        manifest["policy"] = json!({"cn_block": cb});
+    }
+    // Preflight before any write: an unsupported core/mode (or bad
+    // SNI/port) must fail with the tree untouched.
+    core::DeploySpec::from_manifest(&manifest)?;
+    deploy_converge(
+        g,
+        &manifest,
+        Some(&answers.password),
+        answers.sni_explicit,
+        init,
+    )
+}
+
+/// Restart argv plan for deployed cores, Bash service_manager start
+/// order: systemd daemon-reload once, then per core enable ->
+/// restart -> is-active; OpenRC rc-update add -> rc-service restart
+/// -> status (no daemon-reload).
+fn restart_plan(cores: &[&str], init: schema::Init) -> Vec<Vec<String>> {
+    let mut plan: Vec<Vec<String>> = Vec::new();
+    match init {
+        schema::Init::Systemd => {
+            plan.push(vec!["systemctl".into(), "daemon-reload".into()]);
+            for c in cores {
+                for action in ["enable", "restart", "is-active"] {
+                    plan.push(vec![
+                        "systemctl".into(),
+                        action.into(),
+                        format!("{c}.service"),
+                    ]);
+                }
+            }
+        }
+        schema::Init::OpenRc => {
+            for c in cores {
+                plan.push(vec![
+                    "rc-update".into(),
+                    "add".into(),
+                    (*c).into(),
+                    "default".into(),
+                ]);
+                plan.push(vec!["rc-service".into(), (*c).into(), "restart".into()]);
+                plan.push(vec!["rc-service".into(), (*c).into(), "status".into()]);
+            }
+        }
+    }
+    plan
+}
+
+/// Execute restart_plan under the live dual gate. Offline/sandbox:
+/// one explicit skipped note naming every command that would run
+/// (never a silent no-op, never claimed restarted). Live: a failed
+/// enable/restart, or a core not active afterwards, is an error --
+/// configs are already committed, so the message says so instead
+/// of claiming a rollback that did not happen. A Skipped outcome
+/// (unit/binary/systemctl missing) is noted, not fatal, matching
+/// live::systemctl discipline.
+fn restart_deployed_services(
+    g: &Global,
+    cores: &[&str],
+    init: schema::Init,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let plan = restart_plan(cores, init);
+    if !live_allowed(g) {
+        notes.push(format!(
+            "live skipped (restart {}): needs --live + ABOX_RS_ALLOW_LIVE=1; would run: {}",
+            cores.join(","),
+            plan.iter()
+                .map(|a| a.join(" "))
+                .collect::<Vec<_>>()
+                .join("; ")
+        ));
+        return Ok(());
+    }
+    let mut exec = make_executor(g);
+    let run = |exec: &mut dyn apply::Executor,
+               action: &str,
+               unit: Option<&str>|
+     -> std::io::Result<apply::live::SvcReport> {
+        match init {
+            schema::Init::Systemd => apply::live::systemctl(&g.root, exec, action, unit),
+            schema::Init::OpenRc => {
+                apply::live::openrc(&g.root, exec, action, unit.unwrap_or_default())
+            }
+        }
+    };
+    let committed = "deploy configs committed but service restart failed";
+    if init == schema::Init::Systemd {
+        match run(&mut *exec, "daemon-reload", None) {
+            Ok(rep) if matches!(rep.outcome, apply::live::SvcOutcome::Skipped(_)) => {
+                return Err(std::io::Error::other(format!(
+                    "{committed}: daemon-reload skipped: {:?}",
+                    rep.outcome
+                )))
+            }
+            Ok(rep) => notes.push(format!("live: daemon-reload={:?}", rep.outcome)),
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("{committed}: daemon-reload: {e}"),
+                ))
+            }
+        }
+    }
+    for c in cores {
+        for action in ["enable", "restart"] {
+            match run(&mut *exec, action, Some(c)) {
+                Ok(rep) if matches!(rep.outcome, apply::live::SvcOutcome::Skipped(_)) => {
+                    return Err(std::io::Error::other(format!(
+                        "{committed}: {c} {action} skipped: {:?}",
+                        rep.outcome
+                    )))
+                }
+                Ok(rep) => notes.push(format!("live: {c}:{action}={:?}", rep.outcome)),
+                Err(e) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("{committed}: {c} {action}: {e}"),
+                    ))
+                }
+            }
+        }
+        // Bash sleeps 2s before the is-active verdict so a core
+        // that dies on startup is not read as up.
+        std::thread::sleep(std::time::Duration::from_secs(2));
+        match run(&mut *exec, "is-active", Some(c)) {
+            Ok(rep) => {
+                if matches!(rep.outcome, apply::live::SvcOutcome::Skipped(_)) {
+                    return Err(std::io::Error::other(format!(
+                        "{committed}: {c} is-active skipped: {:?}",
+                        rep.outcome
+                    )));
+                }
+                if rep.outcome == apply::live::SvcOutcome::Active(false) {
+                    return Err(std::io::Error::other(format!(
+                        "{committed}: {c} not active after restart"
+                    )));
+                }
+                notes.push(format!("live: {c}:is-active={:?}", rep.outcome));
+            }
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("{committed}: {c} is-active: {e}"),
+                ))
+            }
+        }
+    }
+    Ok(())
+}
+
+// ------------------------------------------------- menu sub-pages
+// Every main/toolbox feature opens its Bash sub-page
+// (menu_pages) and options really execute: existing Rust
+// internals / CLI logic under the sandbox --root, live actions
+// behind the live dual gate. A genuinely missing backend says
+// so in Chinese after the option runs; no CLI-command hint is
+// ever printed as a substitute for a feature.
+
+enum Flow {
+    Back,
+    Eof,
+    Choice(u32),
+}
+
+struct MenuCtx<'a> {
+    g: &'a Global,
+    theme: Theme,
+    lang: String,
+    lines: std::io::Lines<std::io::StdinLock<'a>>,
+}
+
+use menu::Theme;
+
+impl MenuCtx<'_> {
+    fn clear(&self) {
+        use std::io::{IsTerminal, Write};
+        if !std::io::stdout().is_terminal() {
+            return;
+        }
+        match std::env::var("TERM").as_deref() {
+            Ok("") | Ok("dumb") | Ok("unknown") | Err(_) => return,
+            _ => {}
+        }
+        print!("\x1b[2J\x1b[H");
+        let _ = std::io::stdout().flush();
+    }
+
+    fn ask_plain(&mut self, prompt: &str) -> Option<String> {
+        use std::io::Write;
+        print!("{prompt}");
+        let _ = std::io::stdout().flush();
+        match self.lines.next() {
+            Some(Ok(l)) => Some(l),
+            _ => None,
+        }
+    }
+
+    fn ask(&mut self, prompt: &str) -> Option<String> {
+        let p = self.theme.cyan(prompt);
+        self.ask_plain(&p).map(|l| l.trim().to_string())
+    }
+
+    fn ask_secret(&mut self, prompt: &str) -> Option<String> {
+        let mut saved: Option<libc::termios> = None;
+        unsafe {
+            if libc::isatty(libc::STDIN_FILENO) == 1 {
+                let mut t: libc::termios = std::mem::zeroed();
+                if libc::tcgetattr(libc::STDIN_FILENO, &mut t) == 0 {
+                    saved = Some(t);
+                    t.c_lflag &= !libc::ECHO;
+                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+                }
+            }
+        }
+        let r = self.ask(prompt);
+        if let Some(t) = saved {
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+            }
+            println!();
+        }
+        r
+    }
+
+    fn invalid(&self, input: &str) {
+        println!(
+            "{}",
+            menu_pages::invalid_line(&self.lang, self.theme, input)
+        );
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+
+    /// Bash pause_return: TTY only, press_return prompt.
+    fn pause(&mut self) {
+        use std::io::IsTerminal;
+        if std::io::stdin().is_terminal() {
+            let p = menu_pages::trx(&self.lang, "press_return").to_string();
+            let _ = self.ask_plain(&p);
+        }
+    }
+
+    /// Render a sub-page and read one choice; invalid input is
+    /// echoed in RED and the page redraws (Bash submenu loop).
+    fn choose(&mut self, page: &menu_pages::Page) -> Flow {
+        loop {
+            self.clear();
+            print!("{}", menu_pages::render(&self.lang, self.theme, page));
+            let prompt = menu_pages::select_prompt(&self.lang, page.max());
+            let Some(raw) = self.ask_plain(&prompt) else {
+                return Flow::Eof;
+            };
+            let line = menu::normalize_digits(raw.trim());
+            if line.is_empty() || line == "0" {
+                return Flow::Back;
+            }
+            match line.parse::<u32>() {
+                Ok(n) if page.has(n) => return Flow::Choice(n),
+                _ => self.invalid(&line),
+            }
+        }
+    }
+
+    fn confirm(&mut self, prompt: &str) -> Option<bool> {
+        // Bash confirm_yes_no + is_yes: y/yes any case; EOF refuses.
+        self.ask(prompt).map(|v| i18n::is_yes(v.trim()))
+    }
+
+    /// Prompt + localized "[y/n] (Enter = No): " suffix (only for
+    /// table values that do not already carry "[y/n]").
+    fn confirm_yn(&mut self, prompt: &str) -> Option<bool> {
+        let full = format!("{prompt}{}", i18n::yn_suffix(&self.lang));
+        self.confirm(&full)
+    }
+
+    /// Missing backend / closed gate: say so plainly (Chinese
+    /// reason), never print a CLI hint as the feature.
+    fn not_impl(&mut self, reason: &str) {
+        println!("{}", self.theme.yellow(&format!("未实现：{reason}")));
+        self.pause();
+    }
+
+    fn gate_refused(&mut self) -> bool {
+        if prod_apply_allowed(self.g) {
+            return false;
+        }
+        println!(
+            "{}",
+            self.theme.yellow(
+                "未执行：生产环境未批准（需 --root 沙箱目录，或 ABOX_RS_ALLOW_PROD_APPLY=1）"
+            )
+        );
+        self.pause();
+        true
+    }
+
+    /// Run an existing CLI-logic leg for real, then pause.
+    fn run_phase(&mut self, cmd: &str, args: &[&str], write: bool) {
+        if write && self.gate_refused() {
+            return;
+        }
+        let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let _ = phase5_cmd(cmd, &argv, self.g);
+        self.pause();
+    }
+
+    fn run_domain(&mut self, cmd: &str, args: &[&str]) {
+        if self.gate_refused() {
+            return;
+        }
+        let argv: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        let _ = domain_cmd(cmd, &argv, self.g);
+        self.pause();
+    }
+
+    fn report(&mut self, r: std::io::Result<Vec<String>>) {
+        match r {
+            Ok(notes) => {
+                for n in notes {
+                    println!("{}", self.theme.green(&n));
+                }
+            }
+            Err(e) => println!("{}", self.theme.red(&format!("失败：{e}"))),
+        }
+        self.pause();
+    }
+
+    fn root(&self) -> &std::path::Path {
+        &self.g.root
+    }
+
+    /// (core, tag, protocol, port) rows from live configs under
+    /// the root: xray + sing-box inbounds, Hy2 listen port.
+    fn inbounds(&self) -> Vec<(String, String, String, u64)> {
+        let mut rows = Vec::new();
+        for (core, rel) in [
+            ("xray", "usr/local/etc/xray/config.json"),
+            ("sing-box", "etc/sing-box/config.json"),
+        ] {
+            let Ok(text) = crate::safe_open::read_capped_string(
+                self.root().join(rel),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            ) else {
+                continue;
+            };
+            let Ok(cfg) =
+                serde_json::from_str::<Value>(&jsonc::strip_comments(&text).unwrap_or_default())
+            else {
+                continue;
+            };
+            if let Some(arr) = cfg.get("inbounds").and_then(|v| v.as_array()) {
+                for ib in arr {
+                    let tag = ib.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                    let proto = ib
+                        .get("protocol")
+                        .or_else(|| ib.get("type"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let port = ib
+                        .get("port")
+                        .or_else(|| ib.get("listen_port"))
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    if !tag.is_empty() {
+                        rows.push((core.into(), tag.into(), proto.into(), port));
+                    }
+                }
+            }
+        }
+        if let Ok(y) = crate::safe_open::read_capped_string(
+            self.root().join("etc/hysteria/config.yaml"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            for line in y.lines() {
+                if let Some(rest) = line.trim().strip_prefix("listen:") {
+                    if let Some(p) = rest
+                        .rsplit(':')
+                        .next()
+                        .and_then(|s| s.trim().trim_matches('"').parse::<u64>().ok())
+                    {
+                        rows.push(("hysteria".into(), "hy2-in".into(), "hysteria2".into(), p));
+                    }
+                }
+            }
+        }
+        rows
+    }
+
+    fn env_get(&self, key: &str) -> String {
+        let text = crate::safe_open::read_capped_string(
+            self.root().join("etc/ddr/.env"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .unwrap_or_default();
+        envfile::parse_env(&text).get(key).to_string()
+    }
+}
+
+impl MenuCtx<'_> {
+    // ---- main 12 view nodes ----
+    fn page_view_nodes(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::view_nodes()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    let env_path = self.root().join("etc/ddr/.env");
+                    match crate::safe_open::read_capped_string(
+                        &env_path,
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    ) {
+                        Ok(text) => {
+                            for line in text.lines() {
+                                // Redact by KEY name (never by value
+                                // content): UUID, *_PASS, SHORT_ID,
+                                // OBFS, tokens and friends must not
+                                // leak onto the terminal / logs.
+                                let key = line
+                                    .split('=')
+                                    .next()
+                                    .unwrap_or("")
+                                    .trim()
+                                    .trim_start_matches("export ")
+                                    .to_ascii_uppercase();
+                                let secret = envfile::is_secret_key(&key)
+                                    || key.contains("PASS")
+                                    || key.contains("SECRET")
+                                    || key.contains("PRIVATE")
+                                    || key.contains("TOKEN")
+                                    || key.contains("OBFS")
+                                    || key == "UUID"
+                                    || key == "SHORT_ID";
+                                if secret {
+                                    println!("{key}=<redacted>");
+                                } else {
+                                    println!("{line}");
+                                }
+                            }
+                            for (core, tag, proto, port) in self.inbounds() {
+                                println!("{core} {tag} {proto} :{port}");
+                            }
+                        }
+                        Err(_) => println!(
+                            "{}",
+                            self.theme.yellow(menu_pages::trx(
+                                &self.lang,
+                                "view_config_no_persisted_vars"
+                            ))
+                        ),
+                    }
+                    self.pause();
+                }
+                Flow::Choice(2) => {
+                    let f = self.root().join("etc/ddr/subscribe/uri-list.txt");
+                    match crate::safe_open::read_capped_string(
+                        &f,
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    ) {
+                        Ok(t) => print!("{t}"),
+                        Err(_) => println!(
+                            "{}",
+                            self.theme
+                                .yellow("尚无订阅链接（先部署节点，或用多用户导出）")
+                        ),
+                    }
+                    self.pause();
+                }
+                Flow::Choice(_) => {
+                    let mut exec = make_executor(self.g);
+                    match toolbox::probe_public_ip(exec.as_mut(), toolbox::read_ip_pref(self.root()))
+                    {
+                        Ok(ip) => {
+                            let _ = toolbox::cache_public_ip(self.root(), ip);
+                            println!("{}", self.theme.green(&format!("公网 IP：{ip}")));
+                        }
+                        Err(e) => println!(
+                            "{}",
+                            self.theme.red(&format!(
+                                "刷新公网 IP 失败：{e}（联网探测需 --live + ABOX_RS_ALLOW_LIVE=1 双门）"
+                            ))
+                        ),
+                    }
+                    self.pause();
+                }
+            }
+        }
+    }
+
+    // ---- main 13 manual ----
+    fn page_help(&mut self) -> bool {
+        self.clear();
+        print!(
+            "{}",
+            menu_pages::render(&self.lang, self.theme, &menu_pages::help_manual())
+        );
+        println!("{}", menu_pages::manual_text(&self.lang));
+        self.pause();
+        false
+    }
+
+    // ---- main 14 OTA ----
+    /// N23 menu leg: live dual gate + lock, then the guarded
+    /// upgrade (digest verify -> install -> restart ->
+    /// health gate -> rollback on failure).
+    fn run_core_upgrade(&mut self, core: &str, ver: &str, sha: &str) {
+        if self.gate_refused() {
+            return;
+        }
+        if !live_allowed(self.g) {
+            self.not_impl(
+                "核心升级需 --live + ABOX_RS_ALLOW_LIVE=1 双门（下载校验、重启与健康门离线无法执行，不假装升级）",
+            );
+            return;
+        }
+        let _lock = match tx::acquire_lock(self.root()) {
+            Ok(l) => l,
+            Err(e) => {
+                self.report(Err(werr(format!("lock: {e}"))));
+                return;
+            }
+        };
+        let mut exec = make_executor(self.g);
+        let r = core_upgrade_guarded(
+            self.root(),
+            &mut *exec,
+            true,
+            schema::Init::detect(self.root()),
+            core,
+            ver,
+            sha,
+            None,
+        );
+        self.report(r);
+    }
+
+    fn page_ota(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::ota()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    let Some(pkg) =
+                        self.ask("OTA 包文件路径（回车=联网下载签名更新，需 live 双门；0 取消）：")
+                    else {
+                        return true;
+                    };
+                    if pkg == "0" {
+                        continue;
+                    }
+                    if pkg.is_empty() {
+                        self.run_domain("ota", &["update"]);
+                        continue;
+                    }
+                    let Some(meta) = self.ask("OTA 元数据文件路径：") else {
+                        return true;
+                    };
+                    self.run_domain("ota", &["--pkg", &pkg, "--meta", &meta]);
+                }
+                Flow::Choice(2) => {
+                    let Some(dir) = self.ask("本地 Geo 目录（回车=联网拉取，需 live 双门）：")
+                    else {
+                        return true;
+                    };
+                    if dir.is_empty() {
+                        if live_allowed(self.g) {
+                            self.run_phase("geo-update", &[], true);
+                        } else {
+                            self.not_impl(
+                                "联网拉取 Geo 需 --live + ABOX_RS_ALLOW_LIVE=1 双门；或在本页填本地 Geo 目录离线更新",
+                            );
+                        }
+                    } else {
+                        self.run_phase("geo-update", &["--from-dir", &dir], true);
+                    }
+                }
+                Flow::Choice(3) => {
+                    let Some(core) = self.ask("核心名 xray/sing-box/hysteria/shadowsocks：")
+                    else {
+                        return true;
+                    };
+                    let Some(ver) = self.ask("目标版本（回车取消）：") else {
+                        return true;
+                    };
+                    if core.is_empty() || ver.is_empty() {
+                        continue;
+                    }
+                    // N23: digest is mandatory; restart +
+                    // health gate + rollback inside the helper.
+                    let Some(sha) = self.ask("上游 release 资产 SHA-256（64 位 hex，必填）：")
+                    else {
+                        return true;
+                    };
+                    if !valid_sha256_hex(&sha) {
+                        println!(
+                            "{}",
+                            self.theme.red("SHA-256 不合法（须 64 位 hex），未升级")
+                        );
+                        self.pause();
+                        continue;
+                    }
+                    self.run_core_upgrade(&core, &ver, &sha);
+                }
+                Flow::Choice(4) => {
+                    println!(
+                        "{}",
+                        self.theme
+                            .bold_green(menu_pages::trx(&self.lang, "show_core_pin_docs_title"))
+                    );
+                    for core in ["xray", "sing-box", "hysteria", "shadowsocks"] {
+                        println!(
+                            "{core}: auto-stable（最新官方稳定版），版本下限 {}",
+                            ops::core_version_floor(core).unwrap_or("-")
+                        );
+                    }
+                    println!("Auto-stable selects the latest official stable tag at install/update time (draft/prerelease excluded); config, client compatibility, and post-upgrade health gates still apply.");
+                    println!("Explicit version overrides: ABOX_XRAY_VERSION / ABOX_SINGBOX_VERSION / ABOX_HYSTERIA_APP_VERSION; failed explicit pins do not silently switch versions.");
+                    self.pause();
+                }
+                Flow::Choice(5) => {
+                    let Some(core) = self.ask("试用 latest 的核心名 xray/sing-box/hysteria：")
+                    else {
+                        return true;
+                    };
+                    let Some(ver) = self.ask("latest 版本号（回车取消）：") else {
+                        return true;
+                    };
+                    if core.is_empty() || ver.is_empty() {
+                        continue;
+                    }
+                    let Some(sha) = self.ask("上游 release 资产 SHA-256（64 位 hex，必填）：")
+                    else {
+                        return true;
+                    };
+                    if !valid_sha256_hex(&sha) {
+                        println!(
+                            "{}",
+                            self.theme.red("SHA-256 不合法（须 64 位 hex），未升级")
+                        );
+                        self.pause();
+                        continue;
+                    }
+                    match self.confirm_yn("危险操作：升级失败将自动回退，确认试用？")
+                    {
+                        Some(true) => self.run_core_upgrade(&core, &ver, &sha),
+                        Some(false) => println!("{}", self.theme.yellow("已取消")),
+                        None => return true,
+                    }
+                }
+                Flow::Choice(_) => {
+                    if self.page_core_rollback() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn page_core_rollback(&mut self) -> bool {
+        loop {
+            let mut lines = Vec::new();
+            for core in ["xray", "sing-box", "hysteria", "shadowsocks"] {
+                lines.push(menu_pages::raw(menu_pages::trxf(
+                    &self.lang,
+                    "core_rollback_line",
+                    &[core, "-", "-"],
+                )));
+            }
+            match self.choose(&menu_pages::core_rollback(lines)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(5) => {
+                    // Clear pins: remove pin state files if present.
+                    let mut removed = 0;
+                    // Bash core_pin_file: core-history/<core>.pin
+                    for rel in [
+                        "etc/ddr/core-history/xray.pin",
+                        "etc/ddr/core-history/sing-box.pin",
+                        "etc/ddr/core-history/hysteria.pin",
+                        "etc/ddr/core-history/shadowsocks.pin",
+                        "etc/ddr/core-pins.json",
+                        "etc/ddr/.core-pins",
+                    ] {
+                        if std::fs::remove_file(self.root().join(rel)).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                    println!(
+                        "{}",
+                        self.theme.green(&format!(
+                            "{}（{removed}）",
+                            menu_pages::trx(&self.lang, "core_pin_cleared")
+                        ))
+                    );
+                    self.pause();
+                }
+                Flow::Choice(n) => {
+                    let core = ["xray", "sing-box", "hysteria", "shadowsocks"][(n - 1) as usize];
+                    self.run_phase("core-rollback", &["--name", core], true);
+                }
+            }
+        }
+    }
+
+    // ---- main 15 / toolbox 7 optimize ----
+    fn autoupdate_on(&self) -> bool {
+        let mut exec = apply::RecordExecutor(Vec::new());
+        bootstrap_guard::autoupdate_status(
+            self.root(),
+            &mut exec,
+            false,
+            bootstrap_guard::detect_distro(self.root()),
+        )
+        .unwrap_or_else(|| {
+            crate::safe_open::read_capped_string(
+                self.root().join("etc/apt/apt.conf.d/20auto-upgrades"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .map(|t| {
+                t.lines()
+                    .any(|l| l.contains("Unattended-Upgrade") && l.contains("\"1\""))
+            })
+            .unwrap_or(false)
+        })
+    }
+
+    fn page_optimize(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::optimize(self.autoupdate_on())) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    // N25: snapshot-once + live sysctl --system
+                    // (whitelist shape belongs to live.rs; a
+                    // refusal fails closed and rolls the file
+                    // back inside optimize_apply).
+                    let mut exec = make_executor(self.g);
+                    let r = optimize_apply(self.root(), &mut *exec, live_allowed(self.g));
+                    if r.is_ok() {
+                        let _ = phase5_cmd("ops", &["audit".to_string()], self.g);
+                    }
+                    self.report(r);
+                }
+                Flow::Choice(2) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let mut exec = make_executor(self.g);
+                    let r = optimize_restore(self.root(), &mut *exec, live_allowed(self.g));
+                    self.report(r);
+                }
+                Flow::Choice(_) => {
+                    let on = !self.autoupdate_on();
+                    self.run_phase(
+                        "guard",
+                        &["autoupdate", if on { "on" } else { "off" }],
+                        true,
+                    );
+                }
+            }
+        }
+    }
+
+    // ---- main 16 cleanup ----
+    fn page_cleanup(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::cleanup()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    if self.page_cleanup_single() {
+                        return true;
+                    }
+                }
+                Flow::Choice(2) => match self.confirm_yn(menu_pages::trx(&self.lang, "cl_m_all")) {
+                    Some(true) => self.run_phase("uninstall", &["--family", "all"], true),
+                    Some(false) => {
+                        println!(
+                            "{}",
+                            self.theme
+                                .green(menu_pages::trx(&self.lang, "remove_cancelled"))
+                        );
+                        self.pause();
+                    }
+                    None => return true,
+                },
+                Flow::Choice(_) => {
+                    match self.confirm_yn(menu_pages::trx(&self.lang, "cl_m_reset")) {
+                        Some(true) => {
+                            // N22: reset = uninstall only. The
+                            // old rollback-legacy leg resurrected
+                            // the legacy generation right after
+                            // a full cleanup; it stays available
+                            // as its own CLI command, never as a
+                            // cleanup side effect.
+                            self.run_phase("uninstall", &["--family", "all"], true);
+                        }
+                        Some(false) => {
+                            println!(
+                                "{}",
+                                self.theme
+                                    .green(menu_pages::trx(&self.lang, "remove_cancelled"))
+                            );
+                            self.pause();
+                        }
+                        None => return true,
+                    }
+                }
+            }
+        }
+    }
+
+    fn page_cleanup_single(&mut self) -> bool {
+        let rows = self.inbounds();
+        if rows.is_empty() {
+            println!(
+                "{}",
+                self.theme.yellow(menu_pages::trx(&self.lang, "cl_none"))
+            );
+            self.pause();
+            return false;
+        }
+        let options: Vec<(u32, menu_pages::Text)> = rows
+            .iter()
+            .enumerate()
+            .map(|(i, (core, tag, proto, port))| {
+                (
+                    (i + 1) as u32,
+                    menu_pages::raw(format!("{proto} {tag} :{port} ({core})")),
+                )
+            })
+            .collect();
+        let page = menu_pages::Page::new(menu_pages::key("cl_m_single"), options)
+            .back(menu_pages::key("back_to_parent"));
+        match self.choose(&page) {
+            Flow::Eof => true,
+            Flow::Back => false,
+            Flow::Choice(n) => {
+                let (core, tag, proto, _) = &rows[(n - 1) as usize];
+                let label = format!("{proto} {tag} ({core})");
+                match self.confirm_yn(&format!(
+                    "{} {label}",
+                    menu_pages::trx(&self.lang, "cl_confirm_one")
+                )) {
+                    Some(true) => {
+                        // Remove via the owning leg: proto2 remove /
+                        // trojan/socks5 remove / family uninstall.
+                        match proto.as_str() {
+                            "tuic" => self.run_phase("tuic", &["remove"], true),
+                            "anytls" => self.run_phase("anytls", &["remove"], true),
+                            "shadowtls" => self.run_phase("shadowtls", &["remove"], true),
+                            "snell" => self.run_phase("snell", &["remove"], true),
+                            "trojan" => self.run_phase("trojan", &["remove", "--core", core], true),
+                            "socks" | "mixed" => {
+                                self.run_phase("socks5", &["remove", "--core", core], true)
+                            }
+                            _ if tag.ends_with("-ws-in") => {
+                                self.run_phase("argo", &["remove"], true)
+                            }
+                            _ if tag == "api" => self.not_impl(
+                                "api 是本机管理入站（用户守卫/统计用），不是节点，不能单删",
+                            ),
+                            // Main-stack inbound: delete just this
+                            // one (config + routing refs + link +
+                            // .env/MODE), other inbounds untouched.
+                            _ => self.run_phase(
+                                "inbound",
+                                &["remove", "--core", core, "--tag", tag],
+                                true,
+                            ),
+                        }
+                        false
+                    }
+                    Some(false) => {
+                        println!(
+                            "{}",
+                            self.theme
+                                .green(menu_pages::trx(&self.lang, "remove_cancelled"))
+                        );
+                        self.pause();
+                        false
+                    }
+                    None => true,
+                }
+            }
+        }
+    }
+
+    // ---- main 17 traffic ----
+    fn traffic_limit(&self) -> Option<(f64, String)> {
+        // Bash truth: .env TRAFFIC_LIMIT_GB / TRAFFIC_LIMIT_MODE.
+        let gb: f64 = self.env_get("TRAFFIC_LIMIT_GB").parse().ok()?;
+        let mode = self.env_get("TRAFFIC_LIMIT_MODE");
+        Some((
+            gb,
+            if mode.is_empty() {
+                "total".to_string()
+            } else {
+                mode
+            },
+        ))
+    }
+
+    fn save_traffic_limit(&self, gb: &str, mode: &str) -> std::io::Result<()> {
+        let cur = crate::safe_open::read_capped_string(
+            self.root().join("etc/ddr/.env"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .unwrap_or_default();
+        let out = apply::env_lossless_edit_checked(
+            &cur,
+            &[
+                ("TRAFFIC_LIMIT_GB".to_string(), gb.to_string()),
+                ("TRAFFIC_LIMIT_MODE".to_string(), mode.to_string()),
+            ],
+        )?;
+        tx::atomic_write(&self.root().join("etc/ddr/.env"), out.as_bytes(), 0o600)?;
+        let _ = std::fs::remove_file(self.root().join("etc/ddr/traffic-limit.json"));
+        Ok(())
+    }
+
+    fn page_traffic(&mut self) -> bool {
+        loop {
+            // Current-month usage from a LIVE vnstat query (Bash
+            // queries vnstat live). Offline / query failure shows
+            // no data; the old optbatch/vnstat.json cache dump is
+            // never read, so stale numbers cannot pose as current.
+            let (year, month) = year_month(now_epoch());
+            let used = vnstat_live_month(self.g, None, year, month)
+                .ok()
+                .map(|t| format!("{:.2} GiB", t.total_bytes() as f64 / 1073741824.0));
+            let used_s = used.as_deref().unwrap_or("-");
+            let mut dash = Vec::new();
+            match self.traffic_limit() {
+                Some((gb, mode)) => dash.push(menu_pages::raw(menu_pages::trxf(
+                    &self.lang,
+                    "traffic_management_menu_used_with_limit",
+                    &[used_s, &gb.to_string(), &mode],
+                ))),
+                None => dash.push(menu_pages::raw(menu_pages::trxf(
+                    &self.lang,
+                    "traffic_management_menu_used_no_limit",
+                    &[used_s],
+                ))),
+            }
+            if used.is_none() {
+                dash.push(menu_pages::raw(menu_pages::trxf(
+                    &self.lang,
+                    "traffic_management_menu_no_current_month_data",
+                    &["-"],
+                )));
+            }
+            match self.choose(&menu_pages::traffic(dash)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    let Some(gb) = self.ask(menu_pages::trx(&self.lang, "tf_limit_prompt")) else {
+                        return true;
+                    };
+                    if health::valid_traffic_limit_gb(&gb).is_none() {
+                        println!(
+                            "{}",
+                            self.theme.red(&format!(
+                                "[!] {}",
+                                menu_pages::trx(&self.lang, "traffic_management_menu_limit_range")
+                            ))
+                        );
+                        self.pause();
+                        continue;
+                    }
+                    let Some(mode) = self.ask(menu_pages::trx(&self.lang, "tf_mode_prompt")) else {
+                        return true;
+                    };
+                    let mode = if mode.is_empty() {
+                        "total".to_string()
+                    } else {
+                        mode
+                    };
+                    if !matches!(mode.as_str(), "total" | "rx" | "tx") {
+                        println!(
+                            "{}",
+                            self.theme.red(&format!(
+                                "[!] {}",
+                                menu_pages::trx(&self.lang, "traffic_management_menu_mode_invalid")
+                            ))
+                        );
+                        self.pause();
+                        continue;
+                    }
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let r = self.save_traffic_limit(&gb, &mode);
+                    self.report(r.map(|_| vec![format!("流量上限已设：{gb} GB ({mode})")]));
+                }
+                Flow::Choice(_) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let _ = self.save_traffic_limit("", "total");
+                    let _ = std::fs::remove_file(self.root().join("etc/ddr/traffic-limit.json"));
+                    println!("{}", self.theme.green("流量上限已解除"));
+                    self.pause();
+                }
+            }
+        }
+    }
+}
+
+fn year_month(epoch: i64) -> (i64, u32) {
+    // Civil-from-days (Howard Hinnant), UTC.
+    let days = epoch.div_euclid(86400) + 719468;
+    let era = days.div_euclid(146097);
+    let doe = days.rem_euclid(146097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m as u32)
+}
+
+impl MenuCtx<'_> {
+    /// Protocol deploy Q&A (说明行 + 参数问答), then the real leg.
+    fn proto_deploy(&mut self, name: &str) -> bool {
+        println!(
+            "{}",
+            self.theme.cyan(&format!("{name}（回车用默认，0 取消）"))
+        );
+        let core = match name {
+            "trojan" | "socks5" => {
+                // Bash trojan_toolbox_entry uses trojan_core_prompt;
+                // only socks5_toolbox_entry uses socks5_core_prompt
+                // (deep-audit leg1: trojan showed SOCKS5 wording).
+                let prompt_key = if name == "trojan" {
+                    "trojan_core_prompt"
+                } else {
+                    "socks5_core_prompt"
+                };
+                let Some(c) = self.ask(&format!(
+                    "{} [1]: ",
+                    menu_pages::trx(&self.lang, prompt_key)
+                        .trim_end()
+                        .trim_end_matches(':')
+                        .trim_end()
+                )) else {
+                    return true;
+                };
+                match c.as_str() {
+                    "" | "1" => "xray",
+                    "2" => "sing-box",
+                    "0" => return false,
+                    _ => {
+                        self.invalid(&c);
+                        return false;
+                    }
+                }
+            }
+            _ => "sing-box",
+        };
+        let Some(server) = self.ask("服务器域名/IP（分享链接用，回车占位）：")
+        else {
+            return true;
+        };
+        if server == "0" {
+            return false;
+        }
+        // trojan/anytls/shadowtls and any other name: 8443.
+        let default_port = match name {
+            "socks5" => 1080,
+            "tuic" => 9443,
+            "snell" => 8388,
+            _ => 8443,
+        };
+        let Some(port_s) = self.ask(&format!("端口 [{default_port}]：")) else {
+            return true;
+        };
+        if port_s == "0" {
+            return false;
+        }
+        let port = match menu::parse_port(&port_s, default_port) {
+            Ok(p) => p.to_string(),
+            Err(_) => {
+                println!("{}", self.theme.red("端口必须是 1-65535 的数字"));
+                self.pause();
+                return false;
+            }
+        };
+        let need_sni = matches!(name, "trojan" | "tuic" | "anytls" | "shadowtls");
+        let mut sni = String::new();
+        if need_sni {
+            let Some(v) = self.ask("SNI 域名 [www.microsoft.com]：") else {
+                return true;
+            };
+            if v == "0" {
+                return false;
+            }
+            sni = if v.is_empty() {
+                "www.microsoft.com".into()
+            } else {
+                v
+            };
+            if !menu::valid_hostname(&sni) {
+                println!("{}", self.theme.red(&format!("SNI 域名不合法：{sni}")));
+                self.pause();
+                return false;
+            }
+        }
+        match name {
+            "trojan" => self.run_phase(
+                "trojan",
+                &[
+                    "--core", core, "--port", &port, "--sni", &sni, "--server", &server,
+                ],
+                true,
+            ),
+            "socks5" => {
+                let Some(user) = self.ask("用户名（回车免认证）：") else {
+                    return true;
+                };
+                let mut args = vec!["--core", core, "--port", &port, "--server", &server];
+                let pass;
+                if !user.is_empty() {
+                    let Some(p) = self.ask_secret("密码：") else {
+                        return true;
+                    };
+                    pass = p;
+                    args.extend(["--user", &user, "--pass", &pass]);
+                }
+                self.run_phase("socks5", &args, true);
+            }
+            "ss-native" => {
+                if self.gate_refused() {
+                    return false;
+                }
+                let mut ans = menu::DeployAnswers::defaults();
+                ans.server = server;
+                ans.ss_port = port.parse().unwrap_or(8443);
+                let init = schema::Init::detect(self.root());
+                match tx::acquire_lock(self.root()) {
+                    Ok(_l) => match deploy_stack(self.g, "shadowsocks", "SS", &ans, None, init) {
+                        Ok(notes) => println!(
+                            "{}",
+                            self.theme.green(&format!("部署完成：{}", notes.join("; ")))
+                        ),
+                        Err(e) => {
+                            println!("{}", self.theme.red(&format!("部署失败：{e}")))
+                        }
+                    },
+                    Err(e) => println!("{}", self.theme.red(&format!("部署失败：锁：{e}"))),
+                }
+                self.pause();
+            }
+            other => self.run_phase(
+                other,
+                &["--port", &port, "--sni", &sni, "--server", &server],
+                true,
+            ),
+        }
+        false
+    }
+
+    // ---- main 18 more protocols ----
+    fn page_more_protocols(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::more_protocols()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    if self.proto_deploy("trojan") {
+                        return true;
+                    }
+                }
+                Flow::Choice(2) => {
+                    if self.proto_deploy("tuic") {
+                        return true;
+                    }
+                }
+                Flow::Choice(3) => {
+                    if self.proto_deploy("anytls") {
+                        return true;
+                    }
+                }
+                Flow::Choice(4) => {
+                    if self.proto_deploy("socks5") {
+                        return true;
+                    }
+                }
+                Flow::Choice(5) => {
+                    if self.proto_deploy("shadowtls") {
+                        return true;
+                    }
+                }
+                Flow::Choice(6) => {
+                    if self.page_argo() {
+                        return true;
+                    }
+                }
+                Flow::Choice(7) => {
+                    if self.proto_deploy("snell") {
+                        return true;
+                    }
+                }
+                Flow::Choice(8) => {
+                    if self.page_xhttp() {
+                        return true;
+                    }
+                }
+                Flow::Choice(_) => {
+                    if self.proto_deploy("ss-native") {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn page_argo(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::argo()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => self.run_phase("argo", &["temp"], true),
+                Flow::Choice(2) => {
+                    let Some(domain) = self.ask("固定域名（回车取消）：") else {
+                        return true;
+                    };
+                    if domain.is_empty() {
+                        continue;
+                    }
+                    let Some(token) = self.ask_secret("Cloudflare Tunnel Token（回车取消）：")
+                    else {
+                        return true;
+                    };
+                    if token.is_empty() {
+                        println!(
+                            "{}",
+                            self.theme.yellow("固定隧道必须填 Tunnel Token，已取消")
+                        );
+                        self.pause();
+                        continue;
+                    }
+                    self.run_phase(
+                        "argo",
+                        &["fixed", "--domain", &domain, "--token", &token],
+                        true,
+                    );
+                }
+                Flow::Choice(3) => self.run_phase("argo", &["status"], false),
+                Flow::Choice(4) => self.run_phase("argo", &["remove"], true),
+                Flow::Choice(5) => {
+                    let Some(p) = self.ask("Cloudflare 协议 http2/quic [http2]：") else {
+                        return true;
+                    };
+                    let p = if p.is_empty() { "http2".into() } else { p };
+                    self.run_phase("argo", &["cfproto", "--protocol", &p], true);
+                }
+                Flow::Choice(_) => self.run_phase("argo", &["upa"], true),
+            }
+        }
+    }
+
+    fn page_xhttp(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::xhttp()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    // Bash other_protocols_menu 8 -> 1: deploy_xray
+                    // XHTTP (direct VLESS-XHTTP-Reality main mode),
+                    // NOT the vless-enc native-encryption legs and
+                    // NOT XHTTP-CDN. Same Q&A + deploy-stack path as
+                    // main-menu deploys.
+                    if self.deploy_qa("deploy:xray:XHTTP", 8) {
+                        return true;
+                    }
+                }
+                Flow::Choice(_) => {
+                    if self.page_xhttp_cdn() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn page_xhttp_cdn(&mut self) -> bool {
+        loop {
+            let status = match crate::safe_open::read_capped_string(
+                self.root().join("etc/ddr/xhttp-cdn/state.env"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            ) {
+                Ok(text) => match argo_cdn::XhttpCdnConfig::parse_state(&text) {
+                    Ok(cfg) => menu_pages::raw(menu_pages::xhttp_cdn_status(
+                        &self.lang,
+                        cfg.enabled,
+                        &cfg.domain,
+                        cfg.port,
+                        &cfg.path,
+                    )),
+                    Err(e) => menu_pages::raw(menu_pages::xhttp_cdn_status_invalid(&self.lang, &e)),
+                },
+                Err(_) => menu_pages::key("xhttp_cdn_status_none"),
+            };
+            match self.choose(&menu_pages::xhttp_cdn(status)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    let Some(domain) = self.ask("CDN 域名（回车取消）：") else {
+                        return true;
+                    };
+                    if domain.is_empty() {
+                        continue;
+                    }
+                    let Some(cert) = self.ask("证书文件路径：") else {
+                        return true;
+                    };
+                    let Some(keyf) = self.ask("私钥文件路径：") else {
+                        return true;
+                    };
+                    self.run_phase(
+                        "xhttp-cdn",
+                        &["on", "--domain", &domain, "--cert", &cert, "--key", &keyf],
+                        true,
+                    );
+                }
+                Flow::Choice(2) => self.run_phase("xhttp-cdn", &["off"], true),
+                Flow::Choice(3) => self.run_phase("xhttp-cdn", &["enable"], true),
+                Flow::Choice(_) => match self.confirm_yn("删除 XHTTP-CDN 配置与保存的证书/私钥？")
+                {
+                    Some(true) => self.run_phase("xhttp-cdn", &["remove"], true),
+                    Some(false) => {
+                        println!("{}", self.theme.yellow("已取消"));
+                        self.pause();
+                    }
+                    None => return true,
+                },
+            }
+        }
+    }
+
+    // ---- main 20 uninstall (先问备份) ----
+    fn page_uninstall(&mut self) -> bool {
+        match self.choose(&menu_pages::uninstall()) {
+            Flow::Eof => true,
+            Flow::Back => false,
+            Flow::Choice(n) => {
+                let reason = if n == 1 { "bk_op_keep" } else { "bk_op_full" };
+                println!(
+                    "{}",
+                    self.theme.yellow(&format!(
+                        "[!] {}",
+                        menu_pages::trxf(
+                            &self.lang,
+                            "bk_recommend",
+                            &[menu_pages::trx(&self.lang, reason)]
+                        )
+                    ))
+                );
+                match self.confirm(menu_pages::trx(&self.lang, "bk_create_prompt")) {
+                    Some(true) => {
+                        if !self.gate_refused() {
+                            let dest = self
+                                .root()
+                                .join("root/A-Box-backups")
+                                .join(format!("menu-{}", now_epoch()));
+                            match backup_create_nonempty(self.root(), &dest) {
+                                Ok(files) => println!(
+                                    "{}",
+                                    self.theme.green(&format!(
+                                        "备份已创建：{}（{} 个文件）",
+                                        dest.display(),
+                                        files.len()
+                                    ))
+                                ),
+                                Err(e) => {
+                                    println!("{}", self.theme.red(&format!("备份失败：{e}")))
+                                }
+                            }
+                        }
+                    }
+                    Some(false) => println!(
+                        "{}",
+                        self.theme.yellow(menu_pages::trx(&self.lang, "bk_skipped"))
+                    ),
+                    None => return true,
+                }
+                match self.confirm_yn(menu_pages::trx(
+                    &self.lang,
+                    if n == 1 { "um_item1" } else { "um_item2" },
+                )) {
+                    Some(true) => {
+                        // Item 1 = keep state (.env/secrets survive
+                        // for reinstall); item 2 = full wipe. The
+                        // --keep-state flag must actually ride.
+                        if n == 1 {
+                            self.run_phase(
+                                "uninstall",
+                                &["--family", "full", "--keep-state"],
+                                true,
+                            );
+                        } else {
+                            self.run_phase("uninstall", &["--family", "full"], true);
+                        }
+                        false
+                    }
+                    Some(false) => {
+                        println!("{}", self.theme.yellow("已取消"));
+                        self.pause();
+                        false
+                    }
+                    None => true,
+                }
+            }
+        }
+    }
+
+    // ---- toolbox 4 diagnostics ----
+    fn page_diagnostics(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::diagnostics()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => self.run_phase("health", &["diag", "--write"], true),
+                Flow::Choice(_) => self.run_phase("ops", &["audit"], false),
+            }
+        }
+    }
+
+    // ---- toolbox 5 WARP ----
+    fn page_warp(&mut self) -> bool {
+        loop {
+            let policy = schema::load_policy(self.root());
+            let status = menu_pages::raw(format!(
+                "cn_block={} routing_rules={}",
+                schema::policy_enabled(&policy),
+                self.routing_rules().len()
+            ));
+            match self.choose(&menu_pages::warp(vec![status])) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    let Some(profile) =
+                        self.ask("wgcf 配置文件路径（回车=自动下载 wgcf 并匿名注册 WARP）：")
+                    else {
+                        return true;
+                    };
+                    if profile.is_empty() {
+                        let Some(yes) = self
+                            .ask("将下载 wgcf 并匿名注册 WARP 账号（凭据只存本机），继续？[y/N]：")
+                        else {
+                            return true;
+                        };
+                        if yes.trim().eq_ignore_ascii_case("y") {
+                            self.run_phase("warp", &["deploy", "--yes"], true);
+                        }
+                        continue;
+                    }
+                    self.run_phase("warp", &["preset", "global", "--profile", &profile], true);
+                }
+                Flow::Choice(2) => {
+                    if self.page_warp_preset() {
+                        return true;
+                    }
+                }
+                Flow::Choice(3) => {
+                    let Some(csv) = self.ask("匹配域名（逗号分隔）：") else {
+                        return true;
+                    };
+                    let Some(out) = self.ask("SOCKS5 出站标签 [warp-out]：") else {
+                        return true;
+                    };
+                    let out = if out.is_empty() {
+                        "warp-out".into()
+                    } else {
+                        out
+                    };
+                    self.run_phase("warp", &["rule", "--match", &csv, "--outbound", &out], true);
+                }
+                Flow::Choice(4) => {
+                    if self.page_split_rules(false) {
+                        return true;
+                    }
+                }
+                Flow::Choice(5) => {
+                    match self.confirm(menu_pages::trx(&self.lang, "warp_uninstall_confirm")) {
+                        Some(true) => self.run_phase("warp", &["remove"], true),
+                        Some(false) => println!("{}", self.theme.yellow("已取消")),
+                        None => return true,
+                    }
+                }
+                Flow::Choice(6) => {
+                    if self.page_cn_block() {
+                        return true;
+                    }
+                }
+                Flow::Choice(_) => {
+                    if self.page_split_rules(true) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn page_warp_preset(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::warp_preset()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(n) => {
+                    let name = ["streaming", "cn-direct", "global"][(n - 1) as usize];
+                    self.run_phase("warp", &["preset", name], true);
+                }
+            }
+        }
+    }
+
+    fn routing_rules(&self) -> Vec<Value> {
+        schema::routing_rules(&schema::load_routing_state(self.root()))
+    }
+
+    /// Persist editor rule list AND splice it into the live core
+    /// configs + restart (routing_sync). State-only saves left
+    /// the cores routing by deleted/reordered rules.
+    fn save_routing_rules(&self, rules: Vec<Value>) -> std::io::Result<Vec<String>> {
+        let mut exec = make_executor(self.g);
+        routing_sync(
+            self.g,
+            &mut *exec,
+            schema::Init::detect(self.root()),
+            rules,
+            &[],
+            false,
+        )
+    }
+
+    fn page_split_rules(&mut self, editor: bool) -> bool {
+        loop {
+            let rules = self.routing_rules();
+            let mut notes: Vec<menu_pages::Text> = rules
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    menu_pages::raw(format!(
+                        "{}. {} -> {}",
+                        i + 1,
+                        r.get("match").and_then(|v| v.as_str()).unwrap_or(""),
+                        r.get("outbound").and_then(|v| v.as_str()).unwrap_or("")
+                    ))
+                })
+                .collect();
+            if notes.is_empty() {
+                notes.push(menu_pages::key("split_no_rules"));
+            }
+            let page = if editor {
+                menu_pages::routing_editor(notes)
+            } else {
+                menu_pages::split_rules(notes)
+            };
+            match self.choose(&page) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    let Some(csv) = self.ask("匹配域名（逗号分隔）：") else {
+                        return true;
+                    };
+                    let Some(out) = self.ask("出站标签（direct/warp-out/落地标签）：")
+                    else {
+                        return true;
+                    };
+                    self.run_phase("warp", &["rule", "--match", &csv, "--outbound", &out], true);
+                }
+                Flow::Choice(2) => {
+                    let Some(idx) = self.ask(&format!(
+                        "{}: ",
+                        menu_pages::trx(&self.lang, "split_rule_del_prompt")
+                    )) else {
+                        return true;
+                    };
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let mut rules = self.routing_rules();
+                    let i: usize = idx.parse().unwrap_or(0);
+                    if i >= 1 && i <= rules.len() {
+                        rules.remove(i - 1);
+                        let r = self.save_routing_rules(rules);
+                        self.report(r.map(|mut notes| {
+                            notes.insert(0, menu_pages::trx(&self.lang, "split_rule_done").into());
+                            notes
+                        }));
+                    } else {
+                        println!(
+                            "{}",
+                            self.theme
+                                .red(menu_pages::trx(&self.lang, "split_rule_fail"))
+                        );
+                        self.pause();
+                    }
+                }
+                Flow::Choice(n) if !editor => {
+                    let name = ["streaming", "social", "ai"][(n - 3) as usize];
+                    let Some(out) = self.ask("出站标签 [warp-out]：") else {
+                        return true;
+                    };
+                    let out = if out.is_empty() {
+                        "warp-out".into()
+                    } else {
+                        out
+                    };
+                    self.run_phase("warp", &["split", name, "--outbound", &out], true);
+                }
+                Flow::Choice(n) => {
+                    // Editor 3/4 move, 5 preview.
+                    if n == 5 {
+                        for (i, r) in self.routing_rules().iter().enumerate() {
+                            println!("{}. {r}", i + 1);
+                        }
+                        println!("冲突检查：同域名多规则时首匹配生效（与核心路由一致）");
+                        self.pause();
+                        continue;
+                    }
+                    let Some(idx) = self.ask("规则编号：") else {
+                        return true;
+                    };
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let mut rules = self.routing_rules();
+                    let i: usize = idx.parse().unwrap_or(0);
+                    let j = if n == 3 { i.wrapping_sub(1) } else { i + 1 };
+                    if i >= 1 && i <= rules.len() && j >= 1 && j <= rules.len() {
+                        rules.swap(i - 1, j - 1);
+                        let r = self.save_routing_rules(rules);
+                        self.report(r.map(|mut notes| {
+                            notes.insert(0, "规则顺序已调整".into());
+                            notes
+                        }));
+                    } else {
+                        println!("{}", self.theme.red("编号超出范围，无法移动"));
+                        self.pause();
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl MenuCtx<'_> {
+    // ---- toolbox 6 swap ----
+    fn page_swap(&mut self) -> bool {
+        loop {
+            let status = vec![menu_pages::raw(format!(
+                "swapfile: {}",
+                if self.root().join("swapfile").exists() {
+                    "present"
+                } else {
+                    "absent"
+                }
+            ))];
+            match self.choose(&menu_pages::swap(status)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    // zram: render config under root; host activation
+                    // is live-gated inside ops swap apply.
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let (mem_kb, _) = wmeminfo(self.root());
+                    let size = ops::zram_size_mb(mem_kb);
+                    let conf = ops::render_zram_conf(size, "zstd");
+                    let r = tx::atomic_write(
+                        &self.root().join("etc/systemd/zram-generator.conf"),
+                        conf.as_bytes(),
+                        0o644,
+                    );
+                    self.report(r.map(|_| {
+                        vec![format!(
+                            "zram 配置已写入 etc/systemd/zram-generator.conf（{size} MB）；宿主机启用需 live 双门"
+                        )]
+                    }));
+                }
+                Flow::Choice(2) => self.run_phase("ops", &["swap", "apply"], true),
+                Flow::Choice(3) => self.run_phase("ops", &["swap", "plan"], false),
+                Flow::Choice(4) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let f = self.root().join("etc/systemd/zram-generator.conf");
+                    match std::fs::remove_file(&f) {
+                        Ok(()) => println!("{}", self.theme.green("zram 配置已删除")),
+                        Err(_) => println!("{}", self.theme.yellow("无 zram 配置")),
+                    }
+                    self.pause();
+                }
+                Flow::Choice(_) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    // N25: swapoff before delete, marker
+                    // cleared, fstab errors propagate.
+                    let mut exec = make_executor(self.g);
+                    let r = swap_delete(self.root(), &mut *exec, live_allowed(self.g));
+                    self.report(r);
+                }
+            }
+        }
+    }
+
+    // ---- toolbox 8 host network ----
+    fn page_host_network(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::host_network()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    if self.page_ip_pref() {
+                        return true;
+                    }
+                }
+                Flow::Choice(2) => {
+                    if self.page_dns() {
+                        return true;
+                    }
+                }
+                Flow::Choice(3) => {
+                    if self.page_timezone() {
+                        return true;
+                    }
+                }
+                Flow::Choice(_) => {
+                    if self.page_ux_mode() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn page_ip_pref(&mut self) -> bool {
+        loop {
+            let cur = toolbox::read_ip_pref(self.root());
+            let note = menu_pages::raw(menu_pages::trxf(
+                &self.lang,
+                "ip_pref_current",
+                &[cur.as_str()],
+            ));
+            match self.choose(&menu_pages::ip_pref(note)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(n) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let pref = match n {
+                        1 => health::IpPref::Ipv4,
+                        2 => health::IpPref::Ipv6,
+                        _ => health::IpPref::Dual,
+                    };
+                    self.report(toolbox::save_ip_pref(self.root(), pref));
+                }
+            }
+        }
+    }
+
+    /// DNS/DoT/DoH auto-benchmark (Bash dns_*_prefer): measure
+    /// every candidate with real queries, report, then ask
+    /// before applying the winner. Returns true on EOF.
+    fn page_dns_auto(&mut self, mode: dns::BenchMode) -> bool {
+        let label = mode.label();
+        println!(
+            "{}",
+            self.theme.cyan(&if self.zh() {
+                format!("{label} 自动测速：每个候选对 example.com 发起 3 次真实查询{}；本机有 IPv6 时另测胜出者的 IPv6 配对",
+                    if mode == dns::BenchMode::Plain { "" } else { "（含 TLS 握手）" })
+            } else {
+                format!("{label} auto-benchmark: three real example.com queries per candidate{}",
+                    if mode == dns::BenchMode::Plain { "" } else { " (TLS handshake included)" })
+            })
+        );
+        let res = dns_benchmark_live(self.root(), mode);
+        for line in dns_benchmark_lines(&res) {
+            println!("{}", self.theme.yellow(&line));
+        }
+        let Some(spec) = res.spec else {
+            self.pause();
+            return false;
+        };
+        let prompt = if self.zh() {
+            format!("将该 {label} 解析器应用为本机 DNS？")
+        } else {
+            format!("Apply this {label} resolver as host DNS?")
+        };
+        match self.confirm_yn(&prompt) {
+            None => true,
+            Some(false) => {
+                println!(
+                    "{}",
+                    self.theme.yellow(if self.zh() {
+                        "已取消，未修改本机 DNS。"
+                    } else {
+                        "Canceled; host DNS was not changed."
+                    })
+                );
+                self.pause();
+                false
+            }
+            Some(true) => {
+                if self.gate_refused() {
+                    return false;
+                }
+                self.report(dns::apply_dns(self.root(), &spec));
+                false
+            }
+        }
+    }
+
+    fn page_dns(&mut self) -> bool {
+        loop {
+            let notes: Vec<menu_pages::Text> = dns::dns_status(self.root())
+                .into_iter()
+                .map(menu_pages::raw)
+                .collect();
+            match self.choose(&menu_pages::dns(notes)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    if self.page_dns_auto(dns::BenchMode::Plain) {
+                        return true;
+                    }
+                }
+                Flow::Choice(2) => {
+                    if self.page_dns_auto(dns::BenchMode::Dot) {
+                        return true;
+                    }
+                }
+                Flow::Choice(3) => {
+                    if self.page_dns_auto(dns::BenchMode::Doh) {
+                        return true;
+                    }
+                }
+                Flow::Choice(4) => {
+                    let Some(v4) = self.ask("IPv4 DNS: ") else {
+                        return true;
+                    };
+                    let Some(v6) = self.ask("IPv6 DNS (optional): ") else {
+                        return true;
+                    };
+                    let mut args = vec!["set", "--v4", &v4];
+                    if !v6.is_empty() {
+                        args.extend(["--v6", &v6]);
+                    }
+                    self.run_phase("dns", &args, true);
+                }
+                Flow::Choice(5) => {
+                    let Some(p) = self.ask("DoT 预置 1=Cloudflare 2=Google 3=Quad9 4=自定义：")
+                    else {
+                        return true;
+                    };
+                    match p.as_str() {
+                        "1" => self.run_phase(
+                            "dns",
+                            &["set", "--provider", "cloudflare", "--dot"],
+                            true,
+                        ),
+                        "2" => {
+                            self.run_phase("dns", &["set", "--provider", "google", "--dot"], true)
+                        }
+                        "3" => {
+                            self.run_phase("dns", &["set", "--provider", "quad9", "--dot"], true)
+                        }
+                        "4" => {
+                            let Some(v4) = self.ask("DoT IPv4: ") else {
+                                return true;
+                            };
+                            let Some(name) = self.ask("DoT 主机名：") else {
+                                return true;
+                            };
+                            self.run_phase(
+                                "dns",
+                                &["set", "--v4", &v4, "--dot", "--dot-name", &name],
+                                true,
+                            );
+                        }
+                        _ => self.invalid(&p),
+                    }
+                }
+                Flow::Choice(6) => {
+                    self.run_phase("dns", &["set", "--provider", "cloudflare", "--doh"], true)
+                }
+                Flow::Choice(7) => {
+                    self.run_phase("dns", &["set", "--provider", "cloudflare"], true)
+                }
+                Flow::Choice(8) => self.run_phase("dns", &["set", "--provider", "quad9"], true),
+                Flow::Choice(9) => self.run_phase("dns", &["rollback"], true),
+                Flow::Choice(_) => {
+                    if self.page_ip_pref() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn page_timezone(&mut self) -> bool {
+        loop {
+            let status = menu_pages::raw(format!(
+                "timezone: {}",
+                toolbox::current_timezone(self.root())
+            ));
+            match self.choose(&menu_pages::timezone(status)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    if self.pick_timezone("") {
+                        return true;
+                    }
+                }
+                Flow::Choice(2) => {
+                    let Some(q) = self.ask("时区关键词: ") else {
+                        return true;
+                    };
+                    if self.pick_timezone(&q) {
+                        return true;
+                    }
+                }
+                Flow::Choice(3) => {
+                    let Some(loc) = self.ask("Locale（如 en_US.UTF-8）：") else {
+                        return true;
+                    };
+                    if loc.is_empty() || self.gate_refused() {
+                        continue;
+                    }
+                    // Validated write: a crafted locale must not
+                    // inject extra keys into etc/locale.conf.
+                    let r = toolbox::write_locale_conf(self.root(), &loc);
+                    self.report(r.map(|_| vec![format!("Locale 已写入 etc/locale.conf：{loc}")]));
+                }
+                Flow::Choice(4) => {
+                    if live_allowed(self.g) {
+                        let mut exec = make_executor(self.g);
+                        let r = exec
+                            .run_status(&["timedatectl", "set-ntp", "true"], b"")
+                            .map(|(ok, _)| vec![format!("NTP enable requested: ok={ok}")]);
+                        self.report(r);
+                    } else {
+                        self.not_impl(
+                            "启用 NTP 需宿主机 timedatectl，live 双门未开（--live + ABOX_RS_ALLOW_LIVE=1）",
+                        );
+                    }
+                }
+                Flow::Choice(_) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    self.report(toolbox::restore_timezone(self.root()));
+                }
+            }
+        }
+    }
+
+    fn pick_timezone(&mut self, query: &str) -> bool {
+        let all = toolbox::list_timezones(self.root());
+        // A bare country code (CN/US/..) pins its default zone
+        // first; otherwise substring filter.
+        let mut zones: Vec<String> = Vec::new();
+        if let Some(tz) = health::timezone_for_country(query.trim()) {
+            if all.iter().any(|z| z == tz) {
+                zones.push(tz.to_string());
+            }
+        }
+        for z in health::filter_timezones(&all, query) {
+            if !zones.contains(&z) {
+                zones.push(z);
+            }
+        }
+        let zones: Vec<String> = zones.into_iter().take(50).collect();
+        if zones.is_empty() {
+            println!("{}", self.theme.yellow("无匹配时区"));
+            self.pause();
+            return false;
+        }
+        for (i, z) in zones.iter().enumerate() {
+            println!("{}. {z}", i + 1);
+        }
+        let Some(sel) = self.ask("编号（0 取消）：") else {
+            return true;
+        };
+        let i: usize = sel.parse().unwrap_or(0);
+        if i >= 1 && i <= zones.len() {
+            if self.gate_refused() {
+                return false;
+            }
+            self.report(toolbox::apply_timezone(self.root(), &zones[i - 1], false));
+        }
+        false
+    }
+
+    fn page_ux_mode(&mut self) -> bool {
+        loop {
+            let mut notes = vec![menu_pages::raw(format!(
+                "当前模式: {}",
+                if toolbox::read_fast_mode(self.root()) {
+                    "fast"
+                } else {
+                    "strict"
+                }
+            ))];
+            notes.extend(
+                toolbox::download_source_lines()
+                    .into_iter()
+                    .map(menu_pages::raw),
+            );
+            match self.choose(&menu_pages::ux_mode(notes)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    self.report(toolbox::save_fast_mode(self.root(), false));
+                }
+                Flow::Choice(2) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    self.report(toolbox::save_fast_mode(self.root(), true));
+                }
+                Flow::Choice(_) => {
+                    for core in ["xray", "sing-box", "hysteria", "shadowsocks"] {
+                        println!(
+                            "{core}: auto-stable, floor {}",
+                            ops::core_version_floor(core).unwrap_or("-")
+                        );
+                    }
+                    self.pause();
+                }
+            }
+        }
+    }
+
+    // ---- toolbox 9/10/11 SNI ----
+    fn page_sni_run(&mut self, mini: bool) -> bool {
+        match self.choose(&menu_pages::sni_run(mini)) {
+            Flow::Eof => true,
+            Flow::Back => false,
+            Flow::Choice(_) => {
+                let Some(file) =
+                    self.ask("候选 CSV 路径（回车=内置库真实探测；填 CSV 则只做离线排名）：")
+                else {
+                    return true;
+                };
+                if file.is_empty() {
+                    // Built-in radar: real stage-1 curl + stage-2
+                    // openssl probes over the embedded candidate
+                    // library, TSV record persisted (write gate).
+                    let mut args = vec!["sni-run", "--write"];
+                    if mini {
+                        args.push("--mini");
+                    }
+                    self.run_phase("health", &args, true);
+                } else {
+                    self.run_phase("health", &["sni-rank", "--file", &file], false);
+                }
+                false
+            }
+        }
+    }
+
+    fn page_sni_records(&mut self) -> bool {
+        let dir = self.root().join("etc/ddr");
+        let mut notes = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.contains("sni") {
+                    notes.push(menu_pages::raw(menu_pages::trxf(
+                        &self.lang,
+                        "sr_saved",
+                        &[&name, &e.path().display().to_string(), ""],
+                    )));
+                    if let Ok(t) = crate::safe_open::read_capped_string(
+                        e.path(),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    ) {
+                        for line in t.lines().take(20) {
+                            notes.push(menu_pages::raw(line.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        if notes.is_empty() {
+            notes.push(menu_pages::raw(
+                "[!] 未发现 SNI 优选记录。请先运行工具箱 9 或 10。",
+            ));
+        }
+        self.clear();
+        print!(
+            "{}",
+            menu_pages::render(&self.lang, self.theme, &menu_pages::sni_records(notes))
+        );
+        self.pause();
+        false
+    }
+
+    // ---- toolbox 12 node SNI (+巡检) ----
+    fn page_node_sni(&mut self) -> bool {
+        loop {
+            let rows: Vec<_> = self
+                .inbounds()
+                .into_iter()
+                .filter(|(_, tag, proto, _)| {
+                    !matches!(
+                        proto.as_str(),
+                        "socks" | "mixed" | "shadowsocks" | "hysteria2"
+                    ) && !tag.ends_with("-ws-in")
+                })
+                .collect();
+            let mut options: Vec<(u32, menu_pages::Text)> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, (core, tag, proto, port))| {
+                    (
+                        (i + 1) as u32,
+                        menu_pages::raw(format!("{proto} {tag} :{port} ({core})")),
+                    )
+                })
+                .collect();
+            let patrol_n = (rows.len() + 1) as u32;
+            options.push((patrol_n, menu_pages::key("opt_menu_patrol")));
+            let notes = if rows.is_empty() {
+                vec![menu_pages::key("nsni_none")]
+            } else {
+                vec![]
+            };
+            match self.choose(&menu_pages::node_sni(options, notes)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(n) if n == patrol_n => {
+                    self.run_phase("guard", &["patrol", "--force"], true);
+                }
+                Flow::Choice(n) => {
+                    let (core, tag, _proto, _port) = rows[(n - 1) as usize].clone();
+                    let Some(new_sni) = self.ask(menu_pages::trx(&self.lang, "nsni_prompt")) else {
+                        return true;
+                    };
+                    if !menu::valid_hostname(&new_sni) {
+                        println!(
+                            "{}",
+                            self.theme.red(menu_pages::trx(&self.lang, "nsni_invalid"))
+                        );
+                        self.pause();
+                        continue;
+                    }
+                    if health::is_apple_like_sni(&new_sni) {
+                        println!(
+                            "{}",
+                            self.theme.yellow(&i18n::trf(
+                                &self.lang,
+                                "apple_sni_warn",
+                                &[&new_sni]
+                            ))
+                        );
+                    }
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    // Switch SNI in place on the selected inbound
+                    // (config + .env + link via apply_sni_switch),
+                    // preserving port/UUID/password/cn_block and
+                    // every other inbound. The old path redeployed
+                    // with default answers, resetting the port to
+                    // 443 and wiping unrelated settings.
+                    let target = bootstrap_guard::patrol_targets(self.root())
+                        .into_iter()
+                        .find(|t| t.core == core && t.tag == tag);
+                    let r = (|| -> std::io::Result<Vec<String>> {
+                        let target = target.ok_or_else(|| {
+                            std::io::Error::other(format!(
+                                "{core}/{tag} is not a Reality inbound; SNI switch not applicable"
+                            ))
+                        })?;
+                        let _lock = tx::acquire_lock(self.root())?;
+                        let mut notes =
+                            bootstrap_guard::apply_sni_switch(self.root(), &target, &new_sni)?;
+                        // .env SNI keys must follow the switch
+                        // (apply_sni_switch maps only the legacy
+                        // `vision` tag; real tag is vless-in).
+                        let env_keys: &[&str] = match tag.as_str() {
+                            "xhttp" => &["XHTTP_SNI", "VLESS_SNI"],
+                            _ => &["VISION_SNI", "VLESS_SNI"],
+                        };
+                        let cur_env = crate::safe_open::read_capped_string(
+                            self.root().join("etc/ddr/.env"),
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        )
+                        .unwrap_or_default();
+                        let pairs: Vec<(String, String)> = env_keys
+                            .iter()
+                            .map(|k| (k.to_string(), new_sni.clone()))
+                            .collect();
+                        tx::atomic_write(
+                            &self.root().join("etc/ddr/.env"),
+                            apply::env_lossless_edit_checked(&cur_env, &pairs)?.as_bytes(),
+                            0o600,
+                        )?;
+                        notes.push(format!(".env {} updated", env_keys.join("/")));
+                        let mut exec = make_executor(self.g);
+                        let unit = if core == "xray" { "xray" } else { "sing-box" };
+                        wsvc(
+                            self.g,
+                            &mut *exec,
+                            schema::Init::detect(self.root()),
+                            "restart",
+                            unit,
+                            &mut notes,
+                        )?;
+                        notes.push(format!(
+                            "{}: {tag} SNI {} -> {new_sni}",
+                            menu_pages::trx(&self.lang, "nsni_done"),
+                            target.sni
+                        ));
+                        Ok(notes)
+                    })();
+                    self.report(r);
+                    println!(
+                        "{}",
+                        self.theme.yellow(menu_pages::trx(&self.lang, "nsni_warn"))
+                    );
+                    self.pause();
+                }
+            }
+        }
+    }
+}
+
+impl MenuCtx<'_> {
+    // ---- toolbox 13 backup/restore ----
+    fn page_backup(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::backup()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let dest = self
+                        .root()
+                        .join("etc/ddr/backups")
+                        .join(format!("menu-{}", now_epoch()));
+                    match backup_create_nonempty(self.root(), &dest) {
+                        Ok(files) => println!(
+                            "{}",
+                            self.theme.green(&format!(
+                                "备份已创建：{}（{} 个文件）",
+                                dest.display(),
+                                files.len()
+                            ))
+                        ),
+                        Err(e) => {
+                            println!("{}", self.theme.red(&format!("备份失败：{e}")))
+                        }
+                    }
+                    self.pause();
+                }
+                Flow::Choice(2) => {
+                    let Some(src) = self.ask("备份目录路径（回车取消）：") else {
+                        return true;
+                    };
+                    if src.is_empty() {
+                        continue;
+                    }
+                    self.run_domain("restore", &["--src", &src]);
+                }
+                Flow::Choice(3) => {
+                    let Some(dest) = self.ask(menu_pages::trx(&self.lang, "bk_key_dest")) else {
+                        return true;
+                    };
+                    if dest.is_empty() || self.gate_refused() {
+                        continue;
+                    }
+                    // Export the backup HMAC recovery key (Bash
+                    // export_backup_recovery_key): dest must not
+                    // exist, fingerprint shown for separate record.
+                    let dst = if std::path::Path::new(&dest).is_absolute() {
+                        self.root().join(dest.trim_start_matches('/'))
+                    } else {
+                        self.root().join(&dest)
+                    };
+                    match apply::backup_export_recovery_key(self.root(), &dst) {
+                        Ok(fingerprint) => {
+                            self.report(Ok(vec![
+                                format!("恢复密钥已导出：{}", dst.display()),
+                                format!("密钥指纹 (SHA256)：{fingerprint}"),
+                            ]));
+                        }
+                        Err(e) => {
+                            println!("{}", self.theme.red(&format!("恢复密钥导出失败：{e}")));
+                            self.pause();
+                        }
+                    }
+                }
+                Flow::Choice(4) => {
+                    let Some(legacy) = self.ask(menu_pages::trx(&self.lang, "bk_legacy_path"))
+                    else {
+                        return true;
+                    };
+                    let Some(out) = self.ask(menu_pages::trx(&self.lang, "bk_legacy_out")) else {
+                        return true;
+                    };
+                    if legacy.is_empty() || self.gate_refused() {
+                        continue;
+                    }
+                    // Operator-typed paths: absolute as-is,
+                    // relative under the root. (Root-joining an
+                    // absolute path silently wrote the converted
+                    // bundle into <root>/tmp/... instead.)
+                    let resolve = |v: &str| {
+                        let p = std::path::PathBuf::from(v);
+                        if p.is_absolute() {
+                            p
+                        } else {
+                            self.root().join(p)
+                        }
+                    };
+                    let legacy_path = resolve(&legacy);
+                    let out_path = if out.is_empty() {
+                        let name = legacy_path
+                            .file_name()
+                            .map(|n| format!("{}-v4", n.to_string_lossy()))
+                            .unwrap_or_else(|| "converted-v4".into());
+                        legacy_path
+                            .parent()
+                            .map(|p| p.join(&name))
+                            .unwrap_or_else(|| std::path::PathBuf::from(name))
+                    } else {
+                        resolve(&out)
+                    };
+                    if out_path == legacy_path || out_path.join("manifest.json").exists() {
+                        println!(
+                            "{}",
+                            self.theme
+                                .red(&format!("转换目标已存在或与源相同：{}", out_path.display()))
+                        );
+                        self.pause();
+                        continue;
+                    }
+                    // Legacy conversion = restore into a staging
+                    // root then re-backup as manifest v4 + HMAC.
+                    // Staging holds restored secrets: unique dir,
+                    // always removed afterwards, and the separated
+                    // recovery key is moved to the real root or
+                    // the converted bundle could never verify.
+                    let staging = self.root().join(format!(
+                        "etc/ddr/backups/.legacy-staging-{}",
+                        std::process::id()
+                    ));
+                    let _ = std::fs::remove_dir_all(&staging);
+                    // A v4 source bundle verifies against the trust
+                    // key; seed staging with the real root's key
+                    // (staging is removed afterwards either way).
+                    let trust_src = self.root().join(apply::BACKUP_KEY_REL);
+                    if trust_src.is_file() {
+                        let dst = staging.join(apply::BACKUP_KEY_REL);
+                        if let Some(parent) = dst.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if std::fs::copy(&trust_src, &dst).is_ok() {
+                            #[cfg(unix)]
+                            {
+                                use std::os::unix::fs::PermissionsExt;
+                                let _ = std::fs::set_permissions(
+                                    &dst,
+                                    std::fs::Permissions::from_mode(0o600),
+                                );
+                            }
+                        }
+                    }
+                    let r = apply::backup_restore(&staging, &legacy_path)
+                        .and_then(|_| backup_create_nonempty(&staging, &out_path));
+                    let mut key_note = String::new();
+                    if r.is_ok() {
+                        if let Some(name) = out_path.file_name() {
+                            let src_key = staging
+                                .join(apply::RECOVERY_KEYS_REL)
+                                .join(format!("{}.key", name.to_string_lossy()));
+                            let dst_dir = self.root().join(apply::RECOVERY_KEYS_REL);
+                            let dst_key = dst_dir.join(format!("{}.key", name.to_string_lossy()));
+                            if src_key.is_file()
+                                && std::fs::create_dir_all(&dst_dir).is_ok()
+                                && std::fs::copy(&src_key, &dst_key).is_ok()
+                            {
+                                key_note = format!("；恢复密钥已保存到 {}", dst_key.display());
+                            } else {
+                                key_note = "；警告：恢复密钥未能保存，转换包可能无法验证".into();
+                            }
+                        }
+                    }
+                    let _ = std::fs::remove_dir_all(&staging);
+                    match r {
+                        Ok(files) => println!(
+                            "{}",
+                            self.theme.green(&format!(
+                                "旧版备份已转换为 manifest v4 + HMAC：{}（{} 个文件）{key_note}",
+                                out_path.display(),
+                                files.len()
+                            ))
+                        ),
+                        Err(e) => {
+                            println!("{}", self.theme.red(&format!("转换失败：{e}")))
+                        }
+                    }
+                    self.pause();
+                }
+                Flow::Choice(_) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    // Separated recovery keys live in
+                    // root/A-Box-backup-keys/*.key (apply.rs
+                    // RECOVERY_KEYS_REL) plus legacy single-file
+                    // spots. Clean those, count honestly.
+                    let mut removed = 0usize;
+                    let key_dir = self.root().join(apply::RECOVERY_KEYS_REL);
+                    if let Ok(rd) = std::fs::read_dir(&key_dir) {
+                        for e in rd.flatten() {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            if name.ends_with(".key") && std::fs::remove_file(e.path()).is_ok() {
+                                removed += 1;
+                            }
+                        }
+                    }
+                    for rel in [
+                        "etc/ddr/recovery-key.json",
+                        "etc/ddr/.recovery-key",
+                        "root/A-Box-recovery-key.json",
+                    ] {
+                        if std::fs::remove_file(self.root().join(rel)).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                    if removed > 0 {
+                        println!(
+                            "{}",
+                            self.theme
+                                .green(&format!("分离恢复密钥已清理（{removed} 个）"))
+                        );
+                    } else {
+                        println!("{}", self.theme.yellow("没有分离恢复密钥可清理（0 个）"));
+                    }
+                    self.pause();
+                }
+            }
+        }
+    }
+
+    // ---- toolbox 14 multi-user ----
+    fn page_users(&mut self) -> bool {
+        loop {
+            let regs = match users::list_registries(self.root()) {
+                Ok(r) => r,
+                Err(e) => {
+                    // Corrupt registry must be visible, not an
+                    // empty user list (leg2 residual 9).
+                    println!("{}", self.theme.yellow(&format!("users.d: {e}")));
+                    self.pause();
+                    return false;
+                }
+            };
+            let mut options: Vec<(u32, menu_pages::Text)> = regs
+                .iter()
+                .enumerate()
+                .map(|(i, r)| {
+                    (
+                        (i + 1) as u32,
+                        menu_pages::raw(format!(
+                            "{} {} :{} {} {}",
+                            r.get("protocol").and_then(|v| v.as_str()).unwrap_or(""),
+                            r.get("tag").and_then(|v| v.as_str()).unwrap_or(""),
+                            r.get("inbound_snapshot")
+                                .and_then(|s| s.get("port"))
+                                .and_then(|v| v.as_u64())
+                                .unwrap_or(0),
+                            menu_pages::trx(&self.lang, "mu_users_word"),
+                            r.get("users")
+                                .and_then(|u| u.as_array())
+                                .map(|a| a.len())
+                                .unwrap_or(0)
+                        )),
+                    )
+                })
+                .collect();
+            let base = regs.len() as u32;
+            options.push((base + 1, menu_pages::key("mu_export")));
+            options.push((base + 2, menu_pages::key("opt_menu_hy2_quota")));
+            options.push((base + 3, menu_pages::key("opt_menu_notify")));
+            let notes = if regs.is_empty() {
+                vec![menu_pages::key("mu_none")]
+            } else {
+                vec![]
+            };
+            match self.choose(&menu_pages::users(options, notes)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(n) if n == base + 1 => {
+                    let Some(server) = self.ask("服务器域名/IP（回车占位）：") else {
+                        return true;
+                    };
+                    self.run_phase("subscription", &["--server", &server], true);
+                }
+                Flow::Choice(n) if n == base + 2 => {
+                    self.run_phase("guard", &["hy2-quota"], true);
+                }
+                Flow::Choice(n) if n == base + 3 => {
+                    if self.page_notify() {
+                        return true;
+                    }
+                }
+                Flow::Choice(n) => {
+                    let reg = &regs[(n - 1) as usize];
+                    let core = reg
+                        .get("core")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("xray")
+                        .to_string();
+                    let tag = reg
+                        .get("tag")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if self.page_users_inbound(&core, &tag) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn page_notify(&mut self) -> bool {
+        let Some(token) = self.ask("Telegram Bot Token（回车跳过）：") else {
+            return true;
+        };
+        let Some(chat) = self.ask("Telegram Chat ID（回车跳过）：") else {
+            return true;
+        };
+        let Some(ntfy) = self.ask("ntfy URL（回车跳过）：") else {
+            return true;
+        };
+        if token.is_empty() && ntfy.is_empty() {
+            self.not_impl("未填写任何通知渠道（Telegram/ntfy 至少填一个）");
+            return false;
+        }
+        if self.gate_refused() {
+            return false;
+        }
+        // Bash .notify.json shape, merged over existing config:
+        // {"telegram":{"bot_token":..,"chat_id":..},"ntfy_url":..}
+        let mut cfg: Value = crate::safe_open::read_capped_string(
+            self.root().join("etc/ddr/.notify.json"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .ok()
+        .and_then(|t| serde_json::from_str(&t).ok())
+        .filter(|v: &Value| v.is_object())
+        .unwrap_or_else(|| json!({}));
+        if !token.is_empty() || !chat.is_empty() {
+            cfg["telegram"] = json!({"bot_token": token, "chat_id": chat});
+        }
+        if !ntfy.is_empty() {
+            cfg["ntfy_url"] = json!(ntfy);
+        }
+        let body = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&cfg)
+                .expect("serializing a serde_json::Value cannot fail")
+        );
+        let r = tx::atomic_write(
+            &self.root().join("etc/ddr/.notify.json"),
+            body.as_bytes(),
+            0o600,
+        );
+        self.report(r.map(|_| vec!["告警通知配置已保存（流量到 80% 等）".into()]));
+        false
+    }
+
+    fn page_users_inbound(&mut self, core: &str, tag: &str) -> bool {
+        loop {
+            let reg = users::load_registry(self.root(), core, tag)
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| json!({"users": []}));
+            let proto = reg
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let mut notes = Vec::new();
+            if let Some(us) = reg.get("users").and_then(|u| u.as_array()) {
+                for (i, u) in us.iter().enumerate() {
+                    notes.push(menu_pages::raw(format!(
+                        "{}. {} disabled={} quota_gb={}",
+                        i + 1,
+                        u.get("name").and_then(|v| v.as_str()).unwrap_or(""),
+                        u.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                        u.get("quota_gb").and_then(|v| v.as_f64()).unwrap_or(0.0)
+                    )));
+                }
+            }
+            let title = format!("{proto} · {core} · {tag}");
+            match self.choose(&menu_pages::users_inbound(title, notes)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    let Some(name) = self.ask(menu_pages::trx(&self.lang, "mu_name_prompt")) else {
+                        return true;
+                    };
+                    self.run_phase(
+                        "users",
+                        &["add", "--core", core, "--tag", tag, "--name", &name],
+                        true,
+                    );
+                }
+                Flow::Choice(2) => {
+                    let Some(name) = self.ask(menu_pages::trx(&self.lang, "mu_pick_del")) else {
+                        return true;
+                    };
+                    if name == "main" {
+                        println!(
+                            "{}",
+                            self.theme.red(menu_pages::trx(&self.lang, "mu_main_keep"))
+                        );
+                        self.pause();
+                        continue;
+                    }
+                    self.run_phase(
+                        "users",
+                        &["remove", "--core", core, "--tag", tag, "--name", &name],
+                        true,
+                    );
+                }
+                Flow::Choice(n @ 3..=6) => {
+                    // N29 quota / expiry / window / reset:
+                    // validate BEFORE any mutation (illegal
+                    // input is rejected, never coerced to
+                    // unlimited/forever/all-day), then restart
+                    // the core after the change so the running
+                    // process enforces the new limits.
+                    let Some(name) = self.ask(menu_pages::trx(&self.lang, "mu_pick")) else {
+                        return true;
+                    };
+                    let prompt_key = match n {
+                        3 => "mu_gb_prompt",
+                        4 => "mu_days_prompt",
+                        5 => "mu_win_prompt",
+                        _ => "mu_pick",
+                    };
+                    let value = if n == 6 {
+                        String::new()
+                    } else {
+                        let Some(v) = self.ask(menu_pages::trx(&self.lang, prompt_key)) else {
+                            return true;
+                        };
+                        v
+                    };
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let root = self.root().to_path_buf();
+                    let g = self.g;
+                    let r = (|| -> std::io::Result<Vec<String>> {
+                        // Parse first: a rejected value leaves
+                        // registry and live config untouched.
+                        let quota = if n == 3 {
+                            Some(parse_quota_gb(&value)?)
+                        } else {
+                            None
+                        };
+                        let expire_at = if n == 4 {
+                            Some(parse_valid_days(&value, now_epoch())?)
+                        } else {
+                            None
+                        };
+                        let window = if n == 5 {
+                            Some(parse_user_window(&value)?)
+                        } else {
+                            None
+                        };
+                        let unit = service::unit_name(core).ok_or_else(|| {
+                            werr(format!("unknown core {core}; change not applied"))
+                        })?;
+                        let mut reg = users::load_registry(&root, core, tag)?.ok_or_else(|| {
+                            std::io::Error::new(std::io::ErrorKind::NotFound, "registry")
+                        })?;
+                        let mut found = false;
+                        if let Some(us) = reg["users"].as_array_mut() {
+                            for u in us.iter_mut() {
+                                if u.get("name").and_then(|v| v.as_str()) == Some(name.as_str()) {
+                                    found = true;
+                                    match n {
+                                        3 => {
+                                            u["quota_gb"] =
+                                                json!(quota
+                                                    .ok_or_else(|| werr("quota not parsed"))?)
+                                        }
+                                        4 => {
+                                            u["expire_at"] = json!(expire_at
+                                                .ok_or_else(|| werr("expiry not parsed"))?)
+                                        }
+                                        5 => {
+                                            u["window"] = json!(window
+                                                .clone()
+                                                .ok_or_else(|| werr("window not parsed"))?)
+                                        }
+                                        _ => {
+                                            u["used_up"] = json!(0);
+                                            u["used_down"] = json!(0);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if !found {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::NotFound,
+                                format!("user {name}"),
+                            ));
+                        }
+                        users::write_registry(&root, &reg)?;
+                        let mut notes = users::sync_users(&root, core, tag).map_err(|e| {
+                            werr(format!(
+                                "registry updated but sync to live config failed: {e}"
+                            ))
+                        })?;
+                        // Restart the core so quota/expiry/
+                        // window/reset take effect now, not at
+                        // the next unrelated restart. Offline
+                        // wsvc reports the exact would-run
+                        // argv instead of claiming a restart.
+                        let mut exec = make_executor(g);
+                        wsvc(
+                            g,
+                            &mut *exec,
+                            schema::Init::detect(&root),
+                            "restart",
+                            unit,
+                            &mut notes,
+                        )
+                        .map_err(|e| {
+                            werr(format!(
+                                "user change saved and synced, but restarting {unit} failed (running core still enforces old limits): {e}"
+                            ))
+                        })?;
+                        Ok(notes)
+                    })();
+                    self.report(r);
+                }
+                Flow::Choice(7) => {
+                    let Some(_name) = self.ask(menu_pages::trx(&self.lang, "mu_pick")) else {
+                        return true;
+                    };
+                    let Some(server) = self.ask("服务器域名/IP（回车占位）：") else {
+                        return true;
+                    };
+                    self.run_phase(
+                        "users",
+                        &["links", "--core", core, "--tag", tag, "--server", &server],
+                        false,
+                    );
+                }
+                Flow::Choice(8) => {
+                    let Some(name) = self.ask(menu_pages::trx(&self.lang, "mu_pick")) else {
+                        return true;
+                    };
+                    let disabled = reg
+                        .get("users")
+                        .and_then(|u| u.as_array())
+                        .and_then(|us| {
+                            us.iter().find(|u| {
+                                u.get("name").and_then(|v| v.as_str()) == Some(name.as_str())
+                            })
+                        })
+                        .and_then(|u| u.get("disabled"))
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
+                    self.run_phase(
+                        "users",
+                        &[
+                            if disabled { "enable" } else { "disable" },
+                            "--core",
+                            core,
+                            "--tag",
+                            tag,
+                            "--name",
+                            &name,
+                        ],
+                        true,
+                    );
+                }
+                Flow::Choice(_) => {
+                    self.run_phase("users", &["sync", "--core", core, "--tag", tag], true);
+                }
+            }
+        }
+    }
+
+    // ---- toolbox 15 Wallos ----
+    fn page_wallos(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::wallos()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    let Some(port) = self.ask("Wallos 端口 [8282]：") else {
+                        return true;
+                    };
+                    let port = if port.is_empty() { "8282".into() } else { port };
+                    self.run_phase("wallos", &["install", "--port", &port], true);
+                }
+                Flow::Choice(2) => self.run_phase("wallos", &["status"], false),
+                Flow::Choice(3) => self.run_phase("wallos", &["backup"], true),
+                Flow::Choice(4) => match self.confirm_yn("删除 Wallos 容器与数据？") {
+                    Some(true) => self.run_phase("wallos", &["remove"], true),
+                    Some(false) => println!("{}", self.theme.yellow("已取消")),
+                    None => return true,
+                },
+                Flow::Choice(5) => match self.confirm_yn(if self.zh() {
+                    "回滚 Wallos 到上一代镜像与数据快照（当前代保留，可再次回滚反转）？"
+                } else {
+                    "Roll Wallos back to the previous image + data snapshot (current generation kept; rollback again reverses)?"
+                }) {
+                    Some(true) => self.run_phase("wallos", &["rollback"], true),
+                    Some(false) => println!(
+                        "{}",
+                        self.theme.yellow(if self.zh() { "已取消" } else { "Canceled" })
+                    ),
+                    None => return true,
+                },
+                Flow::Choice(6) => self.run_phase("wallos", &["repair"], true),
+                Flow::Choice(_) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let mut removed = 0;
+                    for rel in ["opt/wallos/.installing", "etc/ddr/wallos-tx.json"] {
+                        if std::fs::remove_file(self.root().join(rel)).is_ok() {
+                            removed += 1;
+                        }
+                    }
+                    println!(
+                        "{}",
+                        self.theme
+                            .green(&format!("已放弃中断的 Wallos 安装状态（{removed}）"))
+                    );
+                    self.pause();
+                }
+            }
+        }
+    }
+
+    // ---- toolbox 16 specified IP ----
+    fn page_specified_ip(&mut self) -> bool {
+        loop {
+            let rows = self.inbounds();
+            if rows.is_empty() {
+                let page = menu_pages::specified_ip_pick(vec![]);
+                let page = page.notes(vec![
+                    menu_pages::key("specip_intro"),
+                    menu_pages::key("specip_chain_warn"),
+                    menu_pages::key("specip_no_inbound"),
+                ]);
+                return matches!(self.choose(&page), Flow::Eof);
+            }
+            let options: Vec<(u32, menu_pages::Text)> = rows
+                .iter()
+                .enumerate()
+                .map(|(i, (core, tag, proto, port))| {
+                    (
+                        (i + 1) as u32,
+                        menu_pages::raw(format!("{proto} {tag}  {port}  ({core})")),
+                    )
+                })
+                .collect();
+            match self.choose(&menu_pages::specified_ip_pick(options)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(n) => {
+                    let (core, tag, proto, port) = rows[(n - 1) as usize].clone();
+                    if self.page_specified_ip_action(&core, &tag, &proto, port) {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    fn specip_state(&self) -> Value {
+        // Bash truth: the allow list lives in .env SS_WHITELIST_IP
+        // (space-separated); firewall rules are the per-port state.
+        let whitelist = self.env_get("SS_WHITELIST_IP");
+        let allow: Vec<&str> = whitelist.split_whitespace().collect();
+        let enabled = !allow.is_empty();
+        json!({"_env": {"allow": allow, "enabled": enabled}})
+    }
+
+    fn page_specified_ip_action(&mut self, core: &str, tag: &str, proto: &str, port: u64) -> bool {
+        loop {
+            let state = self.specip_state();
+            let key = format!("{core}/{tag}");
+            let _ = &key;
+            let list = state
+                .get("_env")
+                .and_then(|v| v.get("allow"))
+                .cloned()
+                .unwrap_or_else(|| json!([]));
+            let selected = menu_pages::raw(format!(
+                "{} {list}",
+                menu_pages::trxf(
+                    &self.lang,
+                    "specip_selected",
+                    &[&format!("{proto} {tag}"), &port.to_string(), "tcp"]
+                )
+            ));
+            let ssh_ip = std::env::var("SSH_CLIENT")
+                .ok()
+                .and_then(|v| v.split_whitespace().next().map(String::from))
+                .unwrap_or_default();
+            let ssh_label = if ssh_ip.is_empty() {
+                menu_pages::key("specip_ssh_none")
+            } else {
+                menu_pages::raw(menu_pages::trxf(&self.lang, "specip_ssh_add", &[&ssh_ip]))
+            };
+            match self.choose(&menu_pages::specified_ip_action(selected, ssh_label)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(n) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let mut state = self.specip_state();
+                    if !state.is_object() {
+                        state = json!({});
+                    }
+                    // specip_state() always builds an object (and the
+                    // guard above re-establishes it); if that ever
+                    // stops holding, bail out of the page instead of
+                    // panicking in the menu.
+                    let Some(state_obj) = state.as_object_mut() else {
+                        return true;
+                    };
+                    let entry = state_obj
+                        .entry("_env".to_string())
+                        .or_insert_with(|| json!({"allow": [], "enabled": false}));
+                    let mut allow: Vec<String> = entry
+                        .get("allow")
+                        .and_then(|v| v.as_array())
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|v| v.as_str().map(String::from))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let prev_allow = allow.clone();
+                    if n == 3 && allow.is_empty() {
+                        println!(
+                            "{}",
+                            self.theme.red(
+                                "名单为空，不能启用指定 IP 模式（先添加 IP，否则会把自己锁在外面）"
+                            )
+                        );
+                        self.pause();
+                        continue;
+                    }
+                    match n {
+                        1 | 5 => {
+                            let ip = if n == 5 && !ssh_ip.is_empty() {
+                                ssh_ip.clone()
+                            } else {
+                                let Some(v) =
+                                    self.ask(menu_pages::trx(&self.lang, "wl_add_prompt"))
+                                else {
+                                    return true;
+                                };
+                                v
+                            };
+                            // N24: FwSpec is the validator --
+                            // "1.2.3.4/99" or "x/y" no longer
+                            // slip through a contains('/') check.
+                            let ip_ok =
+                                u16::try_from(port)
+                                    .ok()
+                                    .filter(|p| *p != 0)
+                                    .is_some_and(|p16| {
+                                        apply::live::FwSpec::new(&[p16], std::slice::from_ref(&ip))
+                                            .is_ok()
+                                    });
+                            if !ip_ok {
+                                println!("{}", self.theme.red(&format!("IP 不合法：{ip}")));
+                                self.pause();
+                                continue;
+                            }
+                            if !allow.contains(&ip) {
+                                allow.push(ip);
+                            }
+                            entry["enabled"] = json!(true);
+                        }
+                        2 => {
+                            let Some(ip) = self.ask(menu_pages::trx(&self.lang, "wl_del_prompt"))
+                            else {
+                                return true;
+                            };
+                            allow.retain(|a| a != &ip);
+                            // Deleting the last entry disables
+                            // the mode (empty list must never
+                            // be committed as enabled).
+                            entry["enabled"] = json!(!allow.is_empty());
+                        }
+                        3 => entry["enabled"] = json!(true),
+                        _ => {
+                            entry["enabled"] = json!(false);
+                            allow.clear();
+                        }
+                    }
+                    entry["allow"] = json!(allow);
+                    let enabled = entry["enabled"].as_bool().unwrap_or(false);
+                    // N24: FwSpec pre-validation before .env
+                    // is touched; firewall failure rolls .env
+                    // back (specip_commit), never fake success.
+                    let root = self.root().to_path_buf();
+                    let g = self.g;
+                    let live = live_allowed(g);
+                    let mut run_fw = |argv: &[String]| domain_cmd("firewall", argv, g);
+                    let r =
+                        specip_commit(&root, port, &prev_allow, &allow, enabled, live, &mut run_fw);
+                    self.report(r);
+                }
+            }
+        }
+    }
+
+    // ---- toolbox 17 shortcut ----
+    fn page_shortcut(&mut self) -> bool {
+        loop {
+            let current = vec![menu_pages::raw(menu_pages::trxf(
+                &self.lang,
+                "sc_tb_current",
+                &[if self.root().join("usr/local/bin/A-Box").exists() {
+                    "A-Box"
+                } else {
+                    "-"
+                }],
+            ))];
+            match self.choose(&menu_pages::shortcut(current)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    let Some(name) = self.ask(menu_pages::trx(&self.lang, "sc_custom_prompt"))
+                    else {
+                        return true;
+                    };
+                    if name.is_empty()
+                        || !name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        println!(
+                            "{}",
+                            self.theme.red(&menu_pages::trxf(
+                                &self.lang,
+                                "sc_invalid_name",
+                                &[&name]
+                            ))
+                        );
+                        self.pause();
+                        continue;
+                    }
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let script =
+                        "#!/bin/sh\n# Managed by A-Box\nexec /usr/local/bin/abox-rs \"$@\"\n";
+                    let r = tx::atomic_write(
+                        &self.root().join(format!("usr/local/bin/{name}")),
+                        script.as_bytes(),
+                        0o755,
+                    );
+                    self.report(
+                        r.map(|_| vec![menu_pages::trxf(&self.lang, "sc_tb_done", &[&name])]),
+                    );
+                }
+                Flow::Choice(2) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let script =
+                        "#!/bin/sh\n# Managed by A-Box\nexec /usr/local/bin/abox-rs \"$@\"\n";
+                    let mut r = Ok(());
+                    for name in ["ab", "abox"] {
+                        r = tx::atomic_write(
+                            &self.root().join(format!("usr/local/bin/{name}")),
+                            script.as_bytes(),
+                            0o755,
+                        );
+                        if r.is_err() {
+                            break;
+                        }
+                    }
+                    self.report(r.map(|_| vec!["快捷命令已重置为 ab / abox".into()]));
+                }
+                Flow::Choice(_) => {
+                    let Some(name) = self.ask(menu_pages::trx(&self.lang, "sc_custom_prompt"))
+                    else {
+                        return true;
+                    };
+                    if name.is_empty()
+                        || !name
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+                    {
+                        continue;
+                    }
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let path = self.root().join(format!("usr/local/bin/{name}"));
+                    let managed = crate::safe_open::read_capped_string(
+                        &path,
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    )
+                    .map(|t| t.contains("# Managed by A-Box"))
+                    .unwrap_or(false);
+                    if managed {
+                        let r = std::fs::remove_file(&path);
+                        self.report(r.map(|_| vec![format!("快捷命令 {name} 已删除")]));
+                    } else {
+                        println!("{}", self.theme.yellow("该文件不是 A-Box 快捷命令，未删除"));
+                        self.pause();
+                    }
+                }
+            }
+        }
+    }
+
+    // ---- toolbox 18 SSH ----
+    fn page_ssh(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::ssh()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => {
+                    println!("SSH 只用密钥登录：先把公钥放进 ~/.ssh/authorized_keys，新开窗口验证能登，再选 2 试运行，确认无误选 3 固定。");
+                    println!("authorized_keys: {}", {
+                        let p = self.root().join("root/.ssh/authorized_keys");
+                        if p.exists() {
+                            "present"
+                        } else {
+                            "absent"
+                        }
+                    });
+                    self.pause();
+                }
+                Flow::Choice(2) => {
+                    self.run_phase("guard", &["ssh-key-only-trial"], true);
+                }
+                Flow::Choice(_) => {
+                    self.run_phase("guard", &["trial-confirm"], true);
+                }
+            }
+        }
+    }
+
+    // ---- toolbox 19 cn-block ----
+    fn page_cn_block(&mut self) -> bool {
+        loop {
+            let policy = schema::load_policy(self.root());
+            let status = menu_pages::raw(menu_pages::cn_block_status(
+                &self.lang,
+                schema::policy_enabled(&policy),
+                schema::whitelist_tier(&policy),
+                schema::policy_bool(&policy, "block_hktwmo", false),
+                schema::policy_bool(&policy, "ip_merge_apnic", true),
+                cnblock::effective_whitelist(&policy).len(),
+                cn_whitelist::WHITELIST_ESSENTIAL.len(),
+                cn_whitelist::WHITELIST_SUGGESTED.len(),
+            ));
+            match self.choose(&menu_pages::cn_block(&self.lang.clone(), status)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => self.run_phase("cn-block", &["on"], true),
+                Flow::Choice(2) => self.run_phase("cn-block", &["off"], true),
+                Flow::Choice(3) => {
+                    if live_allowed(self.g) {
+                        self.run_phase("geo-update", &[], true);
+                    }
+                    self.run_phase("cn-block", &["derive"], true);
+                }
+                Flow::Choice(4) => {
+                    let cur = schema::whitelist_tier(&policy).to_string();
+                    let next = match cur.as_str() {
+                        "essential" => "full",
+                        "full" => "off",
+                        _ => "essential",
+                    };
+                    let on = if schema::policy_enabled(&policy) {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    self.run_phase("cn-block", &[on, "--tier", next], true);
+                }
+                Flow::Choice(5) => {
+                    let cur = schema::policy_bool(&policy, "block_hktwmo", false);
+                    let on = if schema::policy_enabled(&policy) {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    self.run_phase(
+                        "cn-block",
+                        &[on, "--hktwmo", if cur { "off" } else { "on" }],
+                        true,
+                    );
+                }
+                Flow::Choice(_) => {
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let cur = schema::policy_bool(&policy, "ip_merge_apnic", true);
+                    let r = schema::merge_policy(
+                        self.root(),
+                        &json!({"ip_merge_apnic": !cur}),
+                        now_epoch(),
+                    );
+                    self.report(r.map(|_| {
+                        vec![format!(
+                            "IP 名单融合已{}",
+                            if cur { "关闭" } else { "开启" }
+                        )]
+                    }));
+                }
+            }
+        }
+    }
+
+    // ---- main 19 language (提示本地化、恒保存) ----
+    fn page_language(&mut self) -> bool {
+        loop {
+            match self.choose(&menu_pages::language()) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(n) => {
+                    let new_lang = ["zh", "zh-tw", "en", "ja", "ru", "fa"][(n - 1) as usize];
+                    self.lang = new_lang.to_string();
+                    // Always persist (even without explicit --root:
+                    // root defaults to / so etc/ddr/.lang is the
+                    // production path; sandbox root writes inside).
+                    match i18n::save_lang(self.root(), &self.lang) {
+                        Ok(()) => println!(
+                            "{}",
+                            self.theme.green(menu_pages::trx(&self.lang, "lang_saved"))
+                        ),
+                        Err(e) => println!("{}", self.theme.red(&format!("语言保存失败：{e}"))),
+                    }
+                    self.pause();
+                }
+            }
+        }
+    }
+}
+
+impl MenuCtx<'_> {
+    fn zh(&self) -> bool {
+        self.lang == "zh" || self.lang == "zh-tw"
+    }
+
+    /// Main 1-10 deploy Q&A: 说明行 + 中文问答提示 (localized),
+    /// then deploy-stack for real under the prod gate.
+    fn deploy_qa(&mut self, action: &str, _choice_n: u32) -> bool {
+        let (core, mode) = menu::deploy_preset(action).unwrap_or(("xray", "ALL"));
+        if self.gate_refused() {
+            return false;
+        }
+        let (want_vless, want_ss, want_hy2, want_sni, want_pw) = menu::deploy_prompts(mode);
+        let mut ans = menu::DeployAnswers::defaults();
+        println!(
+            "{}",
+            self.theme.cyan(&if self.zh() {
+                format!("部署 {core} {mode}（回车用默认，0 取消）")
+            } else {
+                format!("deploy {core} {mode} (Enter = default, 0 = cancel)")
+            })
+        );
+        println!(
+            "{}",
+            if self.zh() {
+                "说明：端口/SNI/密码按下面逐项确认，确认后立即写入配置并生成订阅链接。"
+            } else {
+                "Note: confirm port/SNI/password below; configs and subscription links are written right after."
+            }
+        );
+        let Some(server) = self.ask(if self.zh() {
+            "服务器域名/IP（分享链接用，回车占位）："
+        } else {
+            "server host/IP [placeholder]: "
+        }) else {
+            return true;
+        };
+        if server == "0" {
+            println!(
+                "{}",
+                self.theme.yellow(if self.zh() {
+                    "部署已取消"
+                } else {
+                    "deploy cancelled"
+                })
+            );
+            return false;
+        }
+        ans.server = server;
+        let mut cancelled = false;
+        for (want, name, slot) in [
+            (want_vless, "VLESS", &mut ans.vless_port),
+            (mode == "XHTTP", "VLESS-XHTTP-Reality", &mut ans.xhttp_port),
+            (want_ss, "SS-2022", &mut ans.ss_port),
+            (want_hy2, "Hysteria 2", &mut ans.hy2_port),
+        ] {
+            if !want {
+                continue;
+            }
+            loop {
+                let prompt = if self.zh() {
+                    format!("{name} 端口 [{}]：", *slot)
+                } else {
+                    format!("{name} port [{}]: ", *slot)
+                };
+                let Some(v) = self.ask(&prompt) else {
+                    return true;
+                };
+                if v == "0" {
+                    cancelled = true;
+                    break;
+                }
+                match menu::parse_port(&v, *slot) {
+                    Ok(p) => {
+                        *slot = p;
+                        break;
+                    }
+                    Err(e) => println!(
+                        "{}",
+                        self.theme.red(&if self.zh() {
+                            format!("端口必须是 1-65535 的数字：{v}")
+                        } else {
+                            e
+                        })
+                    ),
+                }
+            }
+            if cancelled {
+                break;
+            }
+        }
+        if cancelled {
+            println!(
+                "{}",
+                self.theme.yellow(if self.zh() {
+                    "部署已取消"
+                } else {
+                    "deploy cancelled"
+                })
+            );
+            return false;
+        }
+        if want_sni {
+            loop {
+                let prompt = if self.zh() {
+                    format!("Reality SNI（借用网站域名）[{}]：", ans.sni)
+                } else {
+                    format!("Reality SNI [{}]: ", ans.sni)
+                };
+                let Some(v) = self.ask(&prompt) else {
+                    return true;
+                };
+                if v == "0" {
+                    cancelled = true;
+                    break;
+                }
+                if v.is_empty() {
+                    break;
+                }
+                if menu::valid_hostname(&v) {
+                    if health::is_apple_like_sni(&v) {
+                        println!(
+                            "{}",
+                            self.theme
+                                .yellow(&i18n::trf(&self.lang, "apple_sni_warn", &[&v]))
+                        );
+                    }
+                    ans.sni_explicit = true;
+                    ans.sni = v;
+                    break;
+                }
+                println!(
+                    "{}",
+                    self.theme.red(&if self.zh() {
+                        format!("SNI 域名不合法：{v}")
+                    } else {
+                        format!("invalid SNI hostname: {v}")
+                    })
+                );
+            }
+            if cancelled {
+                println!(
+                    "{}",
+                    self.theme.yellow(if self.zh() {
+                        "部署已取消"
+                    } else {
+                        "deploy cancelled"
+                    })
+                );
+                return false;
+            }
+        }
+        if mode == "HY2" || mode == "ALL" {
+            let Some(v) = self.ask(if self.zh() {
+                "Hysteria 2 域名（回车用 IP + pinSHA256）："
+            } else {
+                "Hysteria 2 domain (Enter = IP + pinSHA256): "
+            }) else {
+                return true;
+            };
+            if v == "0" {
+                println!(
+                    "{}",
+                    self.theme.yellow(if self.zh() {
+                        "部署已取消"
+                    } else {
+                        "deploy cancelled"
+                    })
+                );
+                return false;
+            }
+            if !v.is_empty() && !menu::valid_hostname(&v) {
+                println!(
+                    "{}",
+                    self.theme.red(&if self.zh() {
+                        format!("域名不合法：{v}")
+                    } else {
+                        format!("invalid domain: {v}")
+                    })
+                );
+                return false;
+            }
+            ans.hy2_domain = v;
+            // ACME option (Bash wizard): a hy2 domain on a native
+            // hysteria leg (hysteria core, xray ALL) is ACME
+            // HTTP-01 by default, with Cloudflare DNS-01 as the
+            // alternative that avoids occupying 80/tcp. sing-box
+            // builtin Hy2 defaults to the self-signed pin; ACME
+            // there is an explicit opt-in. Token is read secret
+            // and never echoed.
+            if !ans.hy2_domain.is_empty() {
+                let native = core == "hysteria" || (core == "xray" && mode == "ALL");
+                let use_acme = if native {
+                    true
+                } else {
+                    match self.confirm_yn(if self.zh() {
+                        "sing-box 内置 Hy2 使用 ACME 证书（默认自签 + pinSHA256）？"
+                    } else {
+                        "Use an ACME certificate for sing-box builtin Hy2 (default self-signed + pinSHA256)?"
+                    }) {
+                        None => return true,
+                        Some(b) => b,
+                    }
+                };
+                if use_acme {
+                    ans.acme_type = "http".to_string();
+                    match self.confirm_yn(if self.zh() {
+                        "是否使用 Cloudflare DNS-01 申请证书以避免占用 80 端口？"
+                    } else {
+                        "Use Cloudflare DNS-01 ACME instead of HTTP-01?"
+                    }) {
+                        None => return true,
+                        Some(false) => {}
+                        Some(true) => {
+                            println!("{}", menu_pages::trx(&self.lang, "pi_acme_cf_token_scope"));
+                            let Some(token) = self.ask_secret("Cloudflare API Token: ") else {
+                                return true;
+                            };
+                            if token.is_empty()
+                                || token.len() > 512
+                                || token.chars().any(|c| c.is_control())
+                            {
+                                println!(
+                                    "{}",
+                                    self.theme
+                                        .red(menu_pages::trx(&self.lang, "pi_acme_token_bad"))
+                                );
+                                return false;
+                            }
+                            ans.acme_type = "dns".to_string();
+                            ans.acme_provider = "cloudflare".to_string();
+                            ans.acme_token = token;
+                        }
+                    }
+                }
+            }
+        }
+        if want_pw {
+            loop {
+                let Some(v) = self.ask_secret(if self.zh() {
+                    "SS-2022/Hy2 密码（回车复用已存/自动生成）："
+                } else {
+                    "SS-2022/Hy2 password (Enter = reuse/auto-generate): "
+                }) else {
+                    return true;
+                };
+                if v == "0" {
+                    cancelled = true;
+                    break;
+                }
+                match menu::password_ok(mode, &v) {
+                    Ok(()) => {
+                        ans.password = v;
+                        break;
+                    }
+                    Err(e) => println!(
+                        "{}",
+                        self.theme.red(&if self.zh() {
+                            "SS-2022 密码必须是 16 或 32 字节的 base64（回车自动生成）".to_string()
+                        } else {
+                            e
+                        })
+                    ),
+                }
+            }
+            if cancelled {
+                println!(
+                    "{}",
+                    self.theme.yellow(if self.zh() {
+                        "部署已取消"
+                    } else {
+                        "deploy cancelled"
+                    })
+                );
+                return false;
+            }
+        }
+        println!(
+            "{}",
+            self.theme.lblw(&format!(
+                "deploy {core} {mode} server={} vless={} xhttp={} ss={} hy2={} sni={} hy2_domain={} acme={} password={}",
+                if ans.server.is_empty() {
+                    "placeholder"
+                } else {
+                    &ans.server
+                },
+                ans.vless_port,
+                ans.xhttp_port,
+                ans.ss_port,
+                ans.hy2_port,
+                ans.sni,
+                if ans.hy2_domain.is_empty() {
+                    "-"
+                } else {
+                    &ans.hy2_domain
+                },
+                if ans.acme_type.is_empty() {
+                    "self-signed"
+                } else {
+                    &ans.acme_type
+                },
+                if ans.password.is_empty() {
+                    "reuse/auto"
+                } else {
+                    "set"
+                }
+            ))
+        );
+        let deploy_prompt = format!(
+            "{}{}",
+            if self.zh() {
+                "现在开始部署？"
+            } else {
+                "run deploy-stack now?"
+            },
+            i18n::yn_suffix(&self.lang)
+        );
+        let Some(confirm) = self.ask(&deploy_prompt) else {
+            return true;
+        };
+        if !i18n::is_yes(confirm.trim()) {
+            println!(
+                "{}",
+                self.theme.yellow(if self.zh() {
+                    "部署已取消"
+                } else {
+                    "deploy cancelled"
+                })
+            );
+            return false;
+        }
+        let init = schema::Init::detect(self.root());
+        match tx::acquire_lock(self.root()) {
+            Ok(_lock) => match deploy_stack(self.g, core, mode, &ans, None, init) {
+                Ok(notes) => println!(
+                    "{}",
+                    self.theme.green(&if self.zh() {
+                        format!("部署完成：{}", notes.join("; "))
+                    } else {
+                        format!("deploy ok: {}", notes.join("; "))
+                    })
+                ),
+                Err(e) => println!(
+                    "{}",
+                    self.theme.red(&if self.zh() {
+                        format!("部署失败：{e}")
+                    } else {
+                        format!("deploy failed: {e}")
+                    })
+                ),
+            },
+            Err(e) => println!("{}", self.theme.red(&format!("deploy failed: lock: {e}"))),
+        }
+        self.pause();
+        false
+    }
+
+    /// Toolbox 1/2/3 staged test scripts (existing leg).
+    fn toolbox_test_script(&mut self, action: &str) -> bool {
+        // Staging downloads through the Executor; without the live
+        // dual gate that is a RecordExecutor and every fetch fails
+        // as a bare ENOENT (deep-audit leg1). Say so plainly.
+        if !live_allowed(self.g) {
+            println!(
+                "{}",
+                self.theme.yellow(if self.zh() {
+                    "未执行：测速/检测脚本需要联网下载（需 --live + ABOX_RS_ALLOW_LIVE=1）"
+                } else {
+                    "not run: test scripts download over the network (needs --live + ABOX_RS_ALLOW_LIVE=1)"
+                })
+            );
+            self.pause();
+            return false;
+        }
+        let mut exec = make_executor(self.g);
+        let staged = match action {
+            "acheck" => toolbox::stage_acheck(self.root(), exec.as_mut()),
+            "benchmark" => toolbox::stage_test_script(
+                self.root(),
+                exec.as_mut(),
+                toolbox::TestScriptKind::Benchmark,
+            ),
+            _ => toolbox::stage_test_script(
+                self.root(),
+                exec.as_mut(),
+                toolbox::TestScriptKind::IpQuality,
+            ),
+        };
+        match staged {
+            Ok(tool) => {
+                println!(
+                    "{} source={} sha256={}",
+                    tool.label, tool.source, tool.sha256
+                );
+                for n in &tool.notes {
+                    println!("{n}");
+                }
+                let run_prompt = format!(
+                    "{}{}",
+                    if self.zh() {
+                        "现在运行？"
+                    } else {
+                        "run now?"
+                    },
+                    i18n::yn_suffix(&self.lang)
+                );
+                match self.ask(&run_prompt) {
+                    Some(c) if i18n::is_yes(c.trim()) => {
+                        match toolbox::execute_staged(&tool, std::time::Duration::from_secs(1800)) {
+                            Ok(rc) => println!(
+                                "{}",
+                                if rc == 0 {
+                                    self.theme.green(&format!("exit {rc}"))
+                                } else {
+                                    self.theme.red(&format!("exit {rc}"))
+                                }
+                            ),
+                            Err(e) => println!("{}", self.theme.red(&format!("run failed: {e}"))),
+                        }
+                    }
+                    Some(_) => println!(
+                        "{}",
+                        self.theme.yellow(if self.zh() {
+                            "仅已暂存，未运行"
+                        } else {
+                            "staged only, not run"
+                        })
+                    ),
+                    None => {
+                        tool.cleanup();
+                        return true;
+                    }
+                }
+                tool.cleanup();
+            }
+            Err(e) => {
+                println!("{}", self.theme.red(&format!("stage failed: {e}")));
+                if action == "benchmark" {
+                    match toolbox::run_builtin_benchmark(
+                        self.root(),
+                        exec.as_mut(),
+                        Some(toolbox::BENCH_NET_URL),
+                    ) {
+                        Ok(r) => {
+                            for line in r.render_lines() {
+                                println!("{line}");
+                            }
+                            println!("bench_json={}", r.to_json());
+                        }
+                        Err(e2) => println!(
+                            "{}",
+                            self.theme.red(&format!("builtin benchmark failed: {e2}"))
+                        ),
+                    }
+                } else if action == "ip-quality" {
+                    match toolbox::fetch_ip_info(exec.as_mut(), None) {
+                        Ok(info) => {
+                            for line in health::ip_quality_lines(&info) {
+                                println!("{line}");
+                            }
+                            if let Some(tz) = health::timezone_for_country(&info.country_code) {
+                                println!("suggested timezone for {}: {tz}", info.country_code);
+                            }
+                        }
+                        Err(e2) => println!("{}", self.theme.red(&format!("ip info failed: {e2}"))),
+                    }
+                }
+            }
+        }
+        self.pause();
+        false
+    }
+
+    fn toolbox_loop(&mut self) -> bool {
+        loop {
+            self.clear();
+            print!("{}", menu::render_toolbox_body(&self.lang, self.theme));
+            let prompt = menu::toolbox_prompt(&self.lang).to_string();
+            let Some(raw) = self.ask_plain(&prompt) else {
+                return true;
+            };
+            let line = menu::normalize_digits(raw.trim());
+            if line.is_empty() {
+                return false;
+            }
+            let Some(tb) = menu::parse_choice(menu::TOOLBOX_ITEMS, &line) else {
+                self.invalid(&line);
+                continue;
+            };
+            let eof = match tb.action {
+                "back" => return false,
+                "acheck" | "benchmark" | "ip-quality" => self.toolbox_test_script(tb.action),
+                "diagnostics" => self.page_diagnostics(),
+                "warp" => self.page_warp(),
+                "swap" => self.page_swap(),
+                "optimize" => self.page_optimize(),
+                "host-network" => self.page_host_network(),
+                "sni-local" => self.page_sni_run(false),
+                "sni-mini" => self.page_sni_run(true),
+                "sni-records" => self.page_sni_records(),
+                "node-sni" => self.page_node_sni(),
+                "backup" => self.page_backup(),
+                "users" => self.page_users(),
+                "wallos" => self.page_wallos(),
+                "specified-ip" => self.page_specified_ip(),
+                "shortcut" => self.page_shortcut(),
+                "ssh-key-only" => self.page_ssh(),
+                "cn-block" => self.page_cn_block(),
+                _ => false,
+            };
+            if eof {
+                return true;
+            }
+        }
+    }
+}
+
+fn menu(g: &Global) -> i32 {
+    // Explicit --lang wins; otherwise the persisted etc/ddr/.lang
+    // (Bash) decides -- the default "zh" must not shadow it.
+    let lang_owned = if g.lang_explicit {
+        g.lang.clone()
+    } else {
+        i18n::load_lang(&g.root)
+    };
+    let lang0 = if LANGS.contains(&lang_owned.as_str()) {
+        lang_owned.as_str()
+    } else {
+        "zh"
+    };
+    if g.json {
+        let items_json = |items: &[menu::MenuItem]| {
+            items
+                .iter()
+                .map(|i| {
+                    json!({
+                        "n": i.n, "label": i.label, "action": i.action,
+                        "labels": {
+                            "zh": i.labels[0], "zh-tw": i.labels[1],
+                            "en": i.labels[2], "ja": i.labels[3],
+                            "ru": i.labels[4], "fa": i.labels[5],
+                        },
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        println!(
+            "{}",
+            json!({
+                "lang": lang0, "langs": LANGS, "i18n_keys_per_lang": I18N_KEYS_PER_LANG,
+                "items": items_json(menu::MAIN_ITEMS),
+                "main_rows": menu::main_rows(),
+                "toolbox_items": items_json(menu::TOOLBOX_ITEMS),
+                "toolbox_rows": menu::toolbox_rows(),
+                "toolbox": "Bash semantic two-column: main (1,6)..(5,10)/(11,16)..(15,20)/0; toolbox (1,5)..(4,8)/(9,13)..(12,16)/(17,18)/(19,0)",
+                "dispatch": "interactive stdin loop; every main/toolbox feature opens its Bash sub-page (menu_pages) and options execute Rust internals under --root / live dual gate",
+            })
+        );
+        return 0;
+    }
+    use std::io::BufRead;
+    let theme = menu::Theme::detect();
+    let stdin = std::io::stdin();
+    let mut ctx = MenuCtx {
+        g,
+        theme,
+        lang: lang0.to_string(),
+        lines: stdin.lock().lines(),
+    };
+    loop {
+        ctx.clear();
+        let panel = menu_info::render(&ctx.lang, theme, &menu_info::collect(&g.root, &ctx.lang));
+        print!(
+            "{}",
+            menu::render_main_screen(&ctx.lang, theme, menu_info::orphan_line(&g.root), &panel,)
+        );
+        let prompt = i18n::tr(&ctx.lang, "main_command").to_string();
+        let Some(raw) = ctx.ask_plain(&prompt) else {
+            return 0;
+        };
+        let line = menu::normalize_digits(raw.trim());
+        // r/R one-click Reality == deploy xray VISION Q&A (the
+        // menu row was removed 2026-12-11; the key still works).
+        let choice = if line == "r" || line == "R" {
+            menu::find(menu::MAIN_ITEMS, 1).expect("item 1")
+        } else {
+            match menu::parse_choice(menu::MAIN_ITEMS, &line) {
+                Some(c) => c,
+                None => {
+                    ctx.invalid(&line);
+                    continue;
+                }
+            }
+        };
+        let eof = match choice.action {
+            "exit" => {
+                ctx.clear();
+                return 0;
+            }
+            a if a.starts_with("deploy:") => ctx.deploy_qa(a, choice.n),
+            "toolbox" => ctx.toolbox_loop(),
+            "subscription" => ctx.page_view_nodes(),
+            "help" => ctx.page_help(),
+            "ota" => ctx.page_ota(),
+            "optimize" => ctx.page_optimize(),
+            "reset" => ctx.page_cleanup(),
+            "traffic" => ctx.page_traffic(),
+            "more-protocols" => ctx.page_more_protocols(),
+            "language" => ctx.page_language(),
+            "uninstall" => ctx.page_uninstall(),
+            _ => false,
+        };
+        if eof {
+            return 0;
+        }
+    }
+}
+
+/// Bash install.sh top-level entry points (14-selftest-main.sh
+/// main()) kept as aliases so cron lines, docs and operator muscle
+/// memory keep working when this binary replaces the script
+/// (deep-audit leg1, 2026-12-13). Each alias maps onto the existing
+/// Rust internal; no new behaviour is invented here.
+fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
+    let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    match cmd {
+        "--user-guard-tick" => phase5_cmd("guard", &argv(&["tick"]), g),
+        "--cn-block-refresh" => {
+            // Bash cn_block_refresh: no-op when disabled, else
+            // derive artifacts then sync live configs.
+            let status = phase5_cmd("cn-block", &argv(&["status"]), g);
+            if status != 0 {
+                return status;
+            }
+            let enabled = schema::policy_enabled(&schema::load_policy(&g.root));
+            if !enabled {
+                return emit(
+                    g.json,
+                    0,
+                    "cn-block-refresh",
+                    "cn-block disabled; nothing to refresh",
+                );
+            }
+            let rc = phase5_cmd("cn-block", &argv(&["derive"]), g);
+            if rc != 0 {
+                return rc;
+            }
+            phase5_cmd("cn-block", &argv(&["sync"]), g)
+        }
+        "upa" => phase5_cmd("argo", &argv(&["upa"]), g),
+        "cf-register" => phase5_cmd("argo", &argv(&["register"]), g),
+        "argo-refresh-temp-domains" => {
+            // Bash B6 quiet per-minute probe; the guard probe leg
+            // owns argo temp-domain drift repair.
+            if !g.root.join("etc/ddr/.argo-state").exists() {
+                return 0;
+            }
+            phase5_cmd("guard", &argv(&["probe"]), g)
+        }
+        "--sni-test" => {
+            let profile = std::env::var("ABOX_SNI_TEST_PROFILE").unwrap_or_else(|_| "mini".into());
+            if profile == "mini" {
+                phase5_cmd("health", &argv(&["sni-run", "--mini"]), g)
+            } else {
+                phase5_cmd("health", &argv(&["sni-run"]), g)
+            }
+        }
+        "--export-backup-key" => {
+            if !prod_apply_allowed(g) {
+                return emit(
+                    g.json,
+                    2,
+                    cmd,
+                    "writing to the live host root (/) requires ABOX_RS_ALLOW_PROD_APPLY=1 (or use --root DIR for a staging root)",
+                );
+            }
+            let Some(dest) = args.first() else {
+                return emit(g.json, 2, cmd, "usage: --export-backup-key PATH");
+            };
+            match apply::backup_export_recovery_key(&g.root, &PathBuf::from(dest)) {
+                Ok(fp) => emit(
+                    g.json,
+                    0,
+                    cmd,
+                    &format!("recovery key exported to {dest} fingerprint={fp}"),
+                ),
+                Err(e) => emit(g.json, 4, cmd, &format!("export failed: {e}")),
+            }
+        }
+        "--convert-legacy-backup" => {
+            if !prod_apply_allowed(g) {
+                return emit(
+                    g.json,
+                    2,
+                    cmd,
+                    "writing to the live host root (/) requires ABOX_RS_ALLOW_PROD_APPLY=1 (or use --root DIR for a staging root)",
+                );
+            }
+            let Some(src) = args.first() else {
+                return emit(
+                    g.json,
+                    2,
+                    cmd,
+                    "usage: --convert-legacy-backup OLD [OUTDIR]",
+                );
+            };
+            convert_legacy_backup(g, src, args.get(1).map(|s| s.as_str()))
+        }
+        "--xray-config-autorecover" => xray_config_autorecover(g),
+        "--self-test" => self_test(g),
+        "--stop" | "--start" => {
+            let action = if cmd == "--stop" { "stop" } else { "start" };
+            let units = managed_units(&g.root);
+            if units.is_empty() {
+                return emit(g.json, 0, cmd, "no A-Box managed units installed");
+            }
+            let mut rc = 0;
+            for unit in &units {
+                let r = domain_cmd("svc", &argv(&["--action", action, "--unit", unit]), g);
+                if r != 0 {
+                    rc = r;
+                }
+            }
+            rc
+        }
+        "--vless-enc" => match args.first().map(|s| s.as_str()) {
+            Some("enable") => phase5_cmd("vless-enc", &argv(&[]), g),
+            Some("disable") => phase5_cmd("vless-enc", &argv(&["remove"]), g),
+            Some("status") => {
+                let cfg = std::fs::read_to_string(g.root.join("usr/local/etc/xray/config.json"))
+                    .unwrap_or_default();
+                let on = cfg.contains("\"vision-enc\"") || cfg.contains("\"xhttp-enc\"");
+                emit(
+                    g.json,
+                    0,
+                    cmd,
+                    if on {
+                        "vless native encryption: enabled (vision-enc/xhttp-enc inbound present)"
+                    } else {
+                        "vless native encryption: disabled"
+                    },
+                )
+            }
+            _ => {
+                // Bash: show_cli_help >&2; exit 2.
+                eprintln!("usage: --vless-enc enable|disable|status");
+                2
+            }
+        },
+        _ => unreachable!("legacy_alias called for {cmd}"),
+    }
+}
+
+/// A-Box managed systemd units under root (exact marker, same gate
+/// as Bash service_file_is_abox_managed).
+fn managed_units(root: &std::path::Path) -> Vec<String> {
+    let mut units = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(root.join("etc/systemd/system")) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(unit) = name.strip_suffix(".service") {
+                let managed = std::fs::read_to_string(e.path())
+                    .map(|t| t.contains("# Managed by A-Box"))
+                    .unwrap_or(false);
+                if managed {
+                    units.push(unit.to_string());
+                }
+            }
+        }
+    }
+    units.sort();
+    units
+}
+
+/// Bash --convert-legacy-backup: restore the legacy bundle into a
+/// staging root and re-backup as manifest v4 + HMAC (same leg as
+/// toolbox 13 option 4).
+fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
+    let resolve = |v: &str| {
+        let p = PathBuf::from(v);
+        if p.is_absolute() {
+            p
+        } else {
+            g.root.join(p)
+        }
+    };
+    let legacy_path = resolve(src);
+    let out_path = match out {
+        Some(o) => resolve(o),
+        None => {
+            let name = legacy_path
+                .file_name()
+                .map(|n| format!("{}-v4", n.to_string_lossy()))
+                .unwrap_or_else(|| "converted-v4".into());
+            legacy_path
+                .parent()
+                .map(|p| p.join(&name))
+                .unwrap_or_else(|| PathBuf::from(name))
+        }
+    };
+    if out_path == legacy_path || out_path.join("manifest.json").exists() {
+        return emit(
+            g.json,
+            4,
+            "--convert-legacy-backup",
+            &format!(
+                "conversion target exists or equals source: {}",
+                out_path.display()
+            ),
+        );
+    }
+    let staging = g.root.join(format!(
+        "etc/ddr/backups/.legacy-staging-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&staging);
+    let trust_src = g.root.join(apply::BACKUP_KEY_REL);
+    if trust_src.is_file() {
+        let dst = staging.join(apply::BACKUP_KEY_REL);
+        if let Some(parent) = dst.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        if std::fs::copy(&trust_src, &dst).is_ok() {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
+            }
+        }
+    }
+    let r = apply::backup_restore(&staging, &legacy_path)
+        .and_then(|_| backup_create_nonempty(&staging, &out_path));
+    let mut key_note = String::new();
+    if r.is_ok() {
+        if let Some(name) = out_path.file_name() {
+            let src_key = staging
+                .join(apply::RECOVERY_KEYS_REL)
+                .join(format!("{}.key", name.to_string_lossy()));
+            let dst_dir = g.root.join(apply::RECOVERY_KEYS_REL);
+            let dst_key = dst_dir.join(format!("{}.key", name.to_string_lossy()));
+            if src_key.is_file()
+                && std::fs::create_dir_all(&dst_dir).is_ok()
+                && std::fs::copy(&src_key, &dst_key).is_ok()
+            {
+                key_note = format!("; recovery key saved to {}", dst_key.display());
+            } else {
+                key_note =
+                    "; warning: recovery key not saved, converted bundle may not verify".into();
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&staging);
+    match r {
+        Ok(files) => emit(
+            g.json,
+            0,
+            "--convert-legacy-backup",
+            &format!(
+                "legacy backup converted to manifest v4 + HMAC: {} ({} files){key_note}",
+                out_path.display(),
+                files.len()
+            ),
+        ),
+        Err(e) => emit(
+            g.json,
+            4,
+            "--convert-legacy-backup",
+            &format!("conversion failed: {e}"),
+        ),
+    }
+}
+
+/// Bash --xray-config-autorecover exit contract (full leg in
+/// autorecover.rs): 0 restored+up, 1 fault latched stopped,
+/// 2 not applicable/inconclusive.
+fn xray_config_autorecover(g: &Global) -> i32 {
+    let mut exec = make_executor(g);
+    let o = autorecover::run(&g.root, &mut *exec, live_allowed(g));
+    emit(
+        g.json,
+        o.rc,
+        "--xray-config-autorecover",
+        &o.lines.join("; "),
+    )
+}
+
+/// Bash --self-test equivalent: offline internal checks only (menu
+/// inventory, i18n completeness, config generation into a scratch
+/// root). No network, no host mutation.
+fn self_test(g: &Global) -> i32 {
+    let mut failures = 0usize;
+    let mut check = |name: &str, ok: bool| {
+        println!("[self-test] {} {}", if ok { "PASS" } else { "FAIL" }, name);
+        if !ok {
+            failures += 1;
+        }
+    };
+    check(
+        "main menu 21 items (1-20 + 0)",
+        menu::MAIN_ITEMS.len() == 21,
+    );
+    check(
+        "toolbox menu 20 items (1-19 + 0)",
+        menu::TOOLBOX_ITEMS.len() == 20,
+    );
+    check("i18n keys per lang > 2000", I18N_KEYS_PER_LANG > 2000);
+    for lang in LANGS {
+        check(
+            &format!("i18n[{lang}] main_command resolves"),
+            !i18n::tr(lang, "main_command").is_empty(),
+        );
+    }
+    // Config generation for every deploy preset into a scratch root.
+    let scratch = std::env::temp_dir().join(format!(
+        "abox-selftest-{}-{}",
+        std::process::id(),
+        now_epoch()
+    ));
+    let _ = std::fs::create_dir_all(&scratch);
+    let mut sg = Global {
+        root: scratch.clone(),
+        root_explicit: true,
+        state_dir: scratch.join("etc/ddr"),
+        state_explicit: true,
+        json: false,
+        lang: g.lang.clone(),
+        lang_explicit: false,
+        force_fallback: false,
+        allow_nonroot: true,
+        live: false,
+    };
+    for (core, mode) in [
+        ("xray", "VISION"),
+        ("xray", "ALL"),
+        ("sing-box", "ALL"),
+        ("hysteria", "HY2"),
+        ("shadowsocks", "SS"),
+    ] {
+        let args: Vec<String> = [
+            "--core",
+            core,
+            "--mode",
+            mode,
+            "--server",
+            "203.0.113.7",
+            "--sni",
+            "www.microsoft.com",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        let rc = phase5_cmd("deploy-stack", &args, &sg);
+        check(&format!("deploy-stack {core}/{mode} generates"), rc == 0);
+        let _ = &mut sg;
+    }
+    let _ = std::fs::remove_dir_all(&scratch);
+    println!(
+        "[self-test] {} ({} failure(s))",
+        if failures == 0 {
+            "SELF_TEST_OK"
+        } else {
+            "SELF_TEST_FAILED"
+        },
+        failures
+    );
+    if failures == 0 {
+        0
+    } else {
+        1
+    }
+}
+
+fn run() -> i32 {
+    // args_os + explicit UTF-8 gate: env::args() panics on a
+    // non-UTF8 argv (a hostile or accidental byte sequence must
+    // be a clean rc=2, never a panic backtrace).
+    let mut args: Vec<String> = Vec::new();
+    for a in std::env::args_os().skip(1) {
+        match a.into_string() {
+            Ok(s) => args.push(s),
+            Err(_) => {
+                eprintln!("argument is not valid UTF-8");
+                return 2;
+            }
+        }
+    }
+    let (mut g, rest) = extract_globals(&args);
+    // --json anywhere (shadow commands); fusion re-parses it strictly.
+    if rest.iter().any(|a| a == "--json") {
+        g.json = true;
+    }
+    let Some(cmd) = rest.first().map(|s| s.as_str()) else {
+        // Bash: '' and --lang enter main_loop (deep-audit leg1).
+        return menu(&g);
+    };
+    match cmd {
+        "--help" | "-h" | "help" => {
+            help();
+            0
+        }
+        "--version" | "-V" => {
+            println!("A-Box {} ({})", state::BUILD, state::BUILD_EPOCH);
+            0
+        }
+        "deploy" | "policy" | "upgrade" => fusion(cmd, &rest[1..], &mut g),
+        "--status" | "status" => status(&g),
+        "inspect" | "audit" => inspect(&g),
+        "menu" => menu(&g),
+        "backup" | "restore" | "service" | "firewall" | "ota" | "core" | "svc"
+        | "rollback-legacy" | "recover" => domain_cmd(cmd, &rest[1..], &g),
+        "ownership" | "uninstall" | "core-rollback" | "cn-block" | "users" | "deploy-stack"
+        | "tr" | "lang" | "geo-update" | "subscription" | "shortcut" | "ssh-key-only" | "dns"
+        | "trojan" | "socks5" | "socks" | "tuic" | "anytls" | "shadowtls" | "snell"
+        | "vless-enc" | "argo" | "xhttp-cdn" | "warp" | "health" | "ops" | "wallos" | "acme"
+        | "guard" | "inbound" => phase5_cmd(cmd, &rest[1..], &g),
+        "--user-guard-tick"
+        | "--cn-block-refresh"
+        | "upa"
+        | "cf-register"
+        | "argo-refresh-temp-domains"
+        | "--sni-test"
+        | "--export-backup-key"
+        | "--convert-legacy-backup"
+        | "--xray-config-autorecover"
+        | "--self-test"
+        | "--stop"
+        | "--start"
+        | "--vless-enc" => legacy_alias(cmd, &rest[1..], &g),
+        _ => {
+            // Bash: unknown first arg -> help to stderr, exit 2.
+            eprintln!("unknown command: {cmd}");
+            help();
+            2
+        }
+    }
+}
+
+fn main() -> ExitCode {
+    // Bash dies silently on SIGPIPE (e.g. `inspect | head`);
+    // Rust's default ignores it and println! panics on EPIPE.
+    // Restore the default disposition so a closed pipe is a
+    // quiet exit, never a panic backtrace.
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+    // Clamp: `as u8` would wrap 256 -> 0 (false success).
+    ExitCode::from(run().clamp(0, 255) as u8)
+}
+
+#[cfg(test)]
+mod restart_plan_tests {
+    use super::*;
+
+    #[test]
+    fn restart_plan_bash_service_manager_order() {
+        // systemd: daemon-reload once, then enable/restart/is-active
+        // per core (ALL = xray + hysteria legs both restarted).
+        let plan = restart_plan(&["xray", "hysteria"], schema::Init::Systemd);
+        let flat: Vec<String> = plan.iter().map(|a| a.join(" ")).collect();
+        assert_eq!(
+            flat,
+            vec![
+                "systemctl daemon-reload",
+                "systemctl enable xray.service",
+                "systemctl restart xray.service",
+                "systemctl is-active xray.service",
+                "systemctl enable hysteria.service",
+                "systemctl restart hysteria.service",
+                "systemctl is-active hysteria.service",
+            ]
+        );
+        // OpenRC: rc-update add + rc-service restart/status, no reload.
+        let plan = restart_plan(&["xray"], schema::Init::OpenRc);
+        let flat: Vec<String> = plan.iter().map(|a| a.join(" ")).collect();
+        assert_eq!(
+            flat,
+            vec![
+                "rc-update add xray default",
+                "rc-service xray restart",
+                "rc-service xray status",
+            ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod n22_29_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn root(name: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let r = std::env::temp_dir().join(format!("abox-n22-29-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        r
+    }
+    fn elf(tag: &str) -> Vec<u8> {
+        let mut b = b"\x7fELF".to_vec();
+        b.extend_from_slice(tag.as_bytes());
+        b
+    }
+    fn write(r: &std::path::Path, rel: &str, data: &[u8]) {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+
+    // N22: cleanup reset must not resurrect legacy.
+    #[test]
+    fn n22_cleanup_has_no_rollback_legacy() {
+        let src = crate::safe_open::read_capped_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .unwrap();
+        let start = src.index_of("fn page_cleanup(");
+        let seg = &src[start..src.index_of("fn page_cleanup_single(")];
+        assert!(!seg.contains("run_domain(\"rollback-legacy\""), "{seg}");
+        // The standalone CLI command itself stays.
+        assert!(src.contains("\"rollback-legacy\" => rollback_legacy_guarded"));
+    }
+
+    trait IndexOf {
+        fn index_of(&self, needle: &str) -> usize;
+    }
+    impl IndexOf for String {
+        fn index_of(&self, needle: &str) -> usize {
+            self.find(needle)
+                .unwrap_or_else(|| panic!("{needle} not found"))
+        }
+    }
+
+    fn hy2_fixture(name: &str) -> (PathBuf, PathBuf, String) {
+        let r = root(name);
+        write(&r, "usr/local/bin/hysteria", &elf("old-hy2"));
+        write(&r, "etc/hysteria/config.yaml", b"listen: :18443\n");
+        let new_bin = elf("new-hy2");
+        let archive = r.join("hysteria-linux-amd64");
+        std::fs::write(&archive, &new_bin).unwrap();
+        let sha = tx::sha256_hex(&new_bin);
+        (r, archive, sha)
+    }
+
+    #[test]
+    fn n23_core_upgrade_digest_restart_health_green() {
+        let (r, archive, sha) = hy2_fixture("n23green");
+        let mut exec = apply::RecordExecutor::new()
+            .respond("ss -uln", "udp UNCONN 0 0 0.0.0.0:18443 0.0.0.0:*");
+        let notes = core_upgrade_guarded(
+            &r,
+            &mut exec,
+            true,
+            schema::Init::Systemd,
+            "hysteria",
+            "2.9.2",
+            &sha,
+            Some(&archive),
+        )
+        .unwrap();
+        assert!(notes.join(" ").contains("health gate green"), "{notes:?}");
+        assert_eq!(
+            crate::safe_open::read_capped(
+                r.join("usr/local/bin/hysteria"),
+                crate::safe_open::CAP_LARGE_BYTES
+            )
+            .unwrap(),
+            elf("new-hy2")
+        );
+        let log = apply::Executor::log(&exec);
+        assert!(
+            log.iter().any(|l| l == "systemctl restart hysteria"),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l == "systemctl is-active hysteria"),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn n23_core_upgrade_health_red_rolls_back() {
+        let (r, archive, sha) = hy2_fixture("n23red");
+        // Port never listening -> health gate red -> rollback.
+        let mut exec = apply::RecordExecutor::new()
+            .respond("ss -uln", "udp UNCONN 0 0 0.0.0.0:9999 0.0.0.0:*");
+        let err = core_upgrade_guarded(
+            &r,
+            &mut exec,
+            true,
+            schema::Init::Systemd,
+            "hysteria",
+            "2.9.2",
+            &sha,
+            Some(&archive),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("health gate") && err.contains("rolled back"),
+            "{err}"
+        );
+        assert_eq!(
+            crate::safe_open::read_capped(
+                r.join("usr/local/bin/hysteria"),
+                crate::safe_open::CAP_LARGE_BYTES
+            )
+            .unwrap(),
+            elf("old-hy2")
+        );
+        let log = apply::Executor::log(&exec);
+        assert_eq!(
+            log.iter()
+                .filter(|l| *l == "systemctl restart hysteria")
+                .count(),
+            2,
+            "upgrade restart + rollback restart: {log:?}"
+        );
+    }
+
+    #[test]
+    fn n23_core_upgrade_digest_and_live_gates() {
+        let (r, archive, sha) = hy2_fixture("n23gates");
+        // Wrong digest: refused before write/restart.
+        let mut exec = apply::RecordExecutor::new();
+        let err = core_upgrade_guarded(
+            &r,
+            &mut exec,
+            true,
+            schema::Init::Systemd,
+            "hysteria",
+            "2.9.2",
+            &"0".repeat(64),
+            Some(&archive),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("sha256 mismatch"), "{err}");
+        // Missing/malformed digest: refused outright.
+        for bad in ["", "xyz", "abcd"] {
+            let mut exec = apply::RecordExecutor::new();
+            assert!(core_upgrade_guarded(
+                &r,
+                &mut exec,
+                true,
+                schema::Init::Systemd,
+                "hysteria",
+                "2.9.2",
+                bad,
+                Some(&archive),
+            )
+            .is_err());
+        }
+        // Offline: no fake upgrade.
+        let mut exec = apply::RecordExecutor::new();
+        assert!(core_upgrade_guarded(
+            &r,
+            &mut exec,
+            false,
+            schema::Init::Systemd,
+            "hysteria",
+            "2.9.2",
+            &sha,
+            Some(&archive),
+        )
+        .is_err());
+        assert_eq!(
+            crate::safe_open::read_capped(
+                r.join("usr/local/bin/hysteria"),
+                crate::safe_open::CAP_LARGE_BYTES
+            )
+            .unwrap(),
+            elf("old-hy2")
+        );
+    }
+
+    #[test]
+    fn n24_specip_prevalidate_and_env_rollback() {
+        let r = root("n24");
+        write(&r, "etc/ddr/.env", b"SS_WHITELIST_IP=10.0.0.1\nOTHER=1\n");
+        let env = || {
+            crate::safe_open::read_capped_string(
+                r.join("etc/ddr/.env"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .unwrap()
+        };
+        // Bad CIDR: FwSpec pre-validation, .env untouched, fw never run.
+        let mut calls = 0;
+        let err = specip_commit(
+            &r,
+            443,
+            &["10.0.0.1".into()],
+            &["1.2.3.4/99".into()],
+            true,
+            true,
+            &mut |_| {
+                calls += 1;
+                0
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("不合法"), "{err}");
+        assert_eq!(calls, 0);
+        assert!(env().contains("10.0.0.1"));
+        // Firewall failure: .env rolled back, not fake success.
+        let err = specip_commit(
+            &r,
+            443,
+            &["10.0.0.1".into()],
+            &["203.0.113.7/32".into()],
+            true,
+            true,
+            &mut |_| 4,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("回滚"), "{err}");
+        assert!(env().contains("SS_WHITELIST_IP=10.0.0.1"), "{}", env());
+        assert!(!env().contains("203.0.113.7"));
+        // Success: env + firewall argv agree.
+        let mut seen: Vec<String> = Vec::new();
+        let notes = specip_commit(
+            &r,
+            443,
+            &["10.0.0.1".into()],
+            &["203.0.113.7/32".into()],
+            true,
+            true,
+            &mut |argv| {
+                seen = argv.to_vec();
+                0
+            },
+        )
+        .unwrap();
+        assert!(notes.join(" ").contains("下发"), "{notes:?}");
+        assert_eq!(seen, vec!["--ports", "443", "--allow", "203.0.113.7/32"]);
+        assert!(env().contains("203.0.113.7/32"));
+        // Disable: --remove leg for the old list, env cleared.
+        let mut seen: Vec<String> = Vec::new();
+        specip_commit(
+            &r,
+            443,
+            &["203.0.113.7/32".into()],
+            &[],
+            false,
+            true,
+            &mut |argv| {
+                seen = argv.to_vec();
+                0
+            },
+        )
+        .unwrap();
+        assert!(seen.iter().any(|a| a == "--remove"), "{seen:?}");
+        assert!(!env().contains("203.0.113.7"));
+        // Enabled with empty list refused.
+        assert!(specip_commit(&r, 443, &[], &[], true, true, &mut |_| 0).is_err());
+    }
+
+    /// Records argv without the live.rs whitelist, so the test
+    /// proves main.rs calls `sysctl --system` exactly; the
+    /// whitelist shape itself is live.rs integration work.
+    struct Rec {
+        log: Vec<String>,
+        fail: bool,
+    }
+    impl apply::Executor for Rec {
+        fn run_stdin(&mut self, argv: &[&str], _stdin: &[u8]) -> std::io::Result<String> {
+            self.log.push(argv.join(" "));
+            if self.fail {
+                Err(std::io::Error::other("rec fail"))
+            } else {
+                Ok(String::new())
+            }
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+    }
+
+    #[test]
+    fn n25_optimize_snapshot_once_and_sysctl() {
+        let r = root("n25opt");
+        write(&r, TUNE_REL, b"orig=1\n");
+        let mut exec = Rec {
+            log: vec![],
+            fail: false,
+        };
+        // Offline apply twice: snapshot keeps the ORIGINAL.
+        optimize_apply(&r, &mut exec, false).unwrap();
+        optimize_apply(&r, &mut exec, false).unwrap();
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                r.join(TUNE_SNAP_REL),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            "orig=1\n"
+        );
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                r.join(TUNE_REL),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            TUNE_BODY
+        );
+        assert!(exec.log.is_empty(), "offline must not run sysctl");
+        // Restore brings the original back.
+        optimize_restore(&r, &mut exec, false).unwrap();
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                r.join(TUNE_REL),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            "orig=1\n"
+        );
+        // Live apply runs exactly sysctl --system.
+        let mut exec = Rec {
+            log: vec![],
+            fail: false,
+        };
+        let notes = optimize_apply(&r, &mut exec, true).unwrap();
+        assert_eq!(exec.log, vec!["sysctl --system"]);
+        assert!(
+            notes.join(" ").contains("已执行 sysctl --system"),
+            "{notes:?}"
+        );
+        // Live sysctl failure: file rolled back, error surfaced.
+        let mut exec = Rec {
+            log: vec![],
+            fail: true,
+        };
+        // current file is TUNE_BODY; restore first (offline)
+        optimize_restore(
+            &r,
+            &mut Rec {
+                log: vec![],
+                fail: false,
+            },
+            false,
+        )
+        .unwrap();
+        let err = optimize_apply(&r, &mut exec, true).unwrap_err().to_string();
+        assert!(err.contains("sysctl --system 失败"), "{err}");
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                r.join(TUNE_REL),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            "orig=1\n"
+        );
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                r.join(TUNE_SNAP_REL),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            "orig=1\n",
+            "snapshot still not overwritten"
+        );
+        // Restore with live sysctl failure is an error too.
+        optimize_apply(
+            &r,
+            &mut Rec {
+                log: vec![],
+                fail: false,
+            },
+            false,
+        )
+        .unwrap();
+        let err = optimize_restore(
+            &r,
+            &mut Rec {
+                log: vec![],
+                fail: true,
+            },
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("sysctl --system 失败"), "{err}");
+        // No snapshot -> honest error.
+        let r2 = root("n25opt2");
+        assert!(optimize_restore(
+            &r2,
+            &mut Rec {
+                log: vec![],
+                fail: false
+            },
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn n25_swap_delete_swapoff_first_and_marker_cleared() {
+        let setup = |name: &str| {
+            let r = root(name);
+            write(&r, "swapfile", b"swap");
+            write(&r, "etc/ddr/.swapfile.managed", b"A-Box managed swap v1\n");
+            write(
+                &r,
+                "etc/fstab",
+                b"/dev/sda1 / ext4 defaults 0 1\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n",
+            );
+            r
+        };
+        // Live: swapoff first, then file/fstab/marker gone.
+        let r = setup("n25swap");
+        let mut exec = apply::RecordExecutor::new();
+        let notes = swap_delete(&r, &mut exec, true).unwrap();
+        assert!(notes.join(" ").contains("swapoff"), "{notes:?}");
+        assert_eq!(apply::Executor::log(&exec), vec!["swapoff /swapfile"]);
+        assert!(!r.join("swapfile").exists());
+        assert!(
+            !r.join("etc/ddr/.swapfile.managed").exists(),
+            "marker cleared"
+        );
+        let fstab = crate::safe_open::read_capped_string(
+            r.join("etc/fstab"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .unwrap();
+        assert!(
+            fstab.contains("/dev/sda1") && !fstab.contains("swapfile"),
+            "{fstab}"
+        );
+        // swapoff failure: nothing deleted.
+        let r = setup("n25swapfail");
+        let mut exec = apply::RecordExecutor::new().fail_on("swapoff", "busy");
+        assert!(swap_delete(&r, &mut exec, true).is_err());
+        assert!(r.join("swapfile").exists());
+        assert!(r.join("etc/ddr/.swapfile.managed").exists());
+        assert!(crate::safe_open::read_capped_string(
+            r.join("etc/fstab"),
+            crate::safe_open::CAP_CONFIG_BYTES
+        )
+        .unwrap()
+        .contains("/swapfile"));
+        // Offline: files+marker cleared, host swap honestly not stopped.
+        let r = setup("n25swapoff");
+        let mut exec = apply::RecordExecutor::new();
+        let notes = swap_delete(&r, &mut exec, false).unwrap();
+        assert!(notes.join(" ").contains("离线"), "{notes:?}");
+        assert!(apply::Executor::log(&exec).is_empty());
+        assert!(!r.join("swapfile").exists());
+        assert!(!r.join("etc/ddr/.swapfile.managed").exists());
+    }
+
+    #[test]
+    fn n29_users_validation_rejects_illegal() {
+        assert_eq!(parse_quota_gb("0").unwrap(), 0.0);
+        assert_eq!(parse_quota_gb("1.5").unwrap(), 1.5);
+        for bad in ["", "abc", "-1", "inf", "NaN", "1,5"] {
+            assert!(parse_quota_gb(bad).is_err(), "quota {bad:?}");
+        }
+        assert_eq!(parse_valid_days("0", 1000).unwrap(), 0);
+        assert_eq!(parse_valid_days("30", 1000).unwrap(), 1000 + 30 * 86400);
+        for bad in ["", "abc", "-1", "36501", "1.5", "999999999999999999"] {
+            assert!(parse_valid_days(bad, 1000).is_err(), "days {bad:?}");
+        }
+        assert_eq!(parse_user_window("").unwrap(), "");
+        assert_eq!(parse_user_window("09:00-18:00").unwrap(), "09:00-18:00");
+        assert_eq!(parse_user_window("22:00-06:00").unwrap(), "22:00-06:00");
+        for bad in [
+            "abc",
+            "9:00-18:00",
+            "24:00-18:00",
+            "09:60-18:00",
+            "09:00-09:00",
+            "09:00",
+            "09:00-18:00-20:00",
+        ] {
+            assert!(parse_user_window(bad).is_err(), "window {bad:?}");
+        }
+        // Restart argv the users page runs after a change.
+        assert_eq!(
+            core_restart_argv(schema::Init::Systemd, "xray"),
+            vec!["systemctl", "restart", "xray"]
+        );
+        assert_eq!(
+            core_restart_argv(schema::Init::OpenRc, "hysteria"),
+            vec!["rc-service", "hysteria", "restart"]
+        );
+        assert_eq!(service::unit_name("hy2"), Some("hysteria"));
+    }
+}
+
+#[cfg(test)]
+mod wcfg_tests {
+    use super::*;
+
+    #[test]
+    fn wcfg_non_object_config_errors_not_panics() {
+        let root = std::env::temp_dir().join(format!(
+            "abox-wcfg-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for bad in ["[]", "\"x\"", "42", "null", "true"] {
+            std::fs::write(root.join("config.json"), bad).unwrap();
+            for singbox in [false, true] {
+                let err = wcfg(&root, "config.json", singbox).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{bad}");
+                assert!(
+                    err.to_string().contains("not a JSON object"),
+                    "{bad}: {err}"
+                );
+            }
+        }
+        std::fs::write(root.join("config.json"), "{\"inbounds\":[]}").unwrap();
+        assert!(wcfg(&root, "config.json", false).unwrap().is_object());
+        // Missing file still yields the default object config.
+        assert!(wcfg(&root, "absent.json", true).unwrap().is_object());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

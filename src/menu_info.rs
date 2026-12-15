@@ -1,0 +1,1797 @@
+//! Main-menu info panel: Bash `_menu_info_collect` +
+//! `_menu_info_display` (src/08-argo-traffic.sh) ported to real
+//! data under `root` (sandbox root or `/` in production) plus
+//! host system probes. An empty sandbox root renders exactly the
+//! Bash empty-machine panel: every cell ○, nodes 未部署节点, IPv6
+//! 无. No network is touched: the public IP and geo suffix come
+//! from the Bash caches (etc/ddr/.public_ip.cache, .ip-geo) only,
+//! never a fresh fetch from the menu render path.
+
+use crate::i18n;
+use crate::menu::{display_width_pub, Theme};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellState {
+    Run,
+    Stop,
+    None,
+}
+
+use CellState::{None as Off, Run, Stop};
+
+/// Everything the panel renders; collect() fills it from disk and
+/// host probes, tests inject virtual data.
+#[derive(Clone, Debug)]
+pub struct PanelData {
+    /// 16 status cells in Bash order.
+    pub cells: [CellState; 16],
+    pub os: String,
+    pub kernel: String,
+    pub virt: String,
+    pub up_days: String,
+    pub cpu_model: String,
+    pub cpu_n: String,
+    pub mem_used: String,
+    pub mem_tot: String,
+    pub disk: String,
+    pub disk_kind: String,
+    pub ipv4: String,
+    /// " Country · City · kind · origin" or empty.
+    pub geo: String,
+    pub ipv6: String,
+    pub dns4: String,
+    pub dns6: String,
+    pub dns_mode: String,
+    /// User segments: (segment label, user tokens) in panel order.
+    pub user_segments: Vec<(String, Vec<String>)>,
+    /// Node cells "Vision:443" in panel order.
+    pub nodes: Vec<String>,
+    /// (node cell, SNI) rows.
+    pub sni_rows: Vec<(String, String)>,
+}
+
+impl Default for PanelData {
+    fn default() -> Self {
+        PanelData {
+            cells: [Off; 16],
+            os: "?".into(),
+            kernel: "?".into(),
+            virt: "?".into(),
+            up_days: "0".into(),
+            cpu_model: String::new(),
+            cpu_n: "?".into(),
+            mem_used: "?".into(),
+            mem_tot: "?".into(),
+            disk: "?".into(),
+            disk_kind: String::new(),
+            ipv4: String::new(),
+            geo: String::new(),
+            ipv6: String::new(),
+            dns4: String::new(),
+            dns6: String::new(),
+            dns_mode: String::new(),
+            user_segments: Vec::new(),
+            nodes: Vec::new(),
+            sni_rows: Vec::new(),
+        }
+    }
+}
+
+pub const CELL_NAMES: [&str; 16] = [
+    "Xray",
+    "sing-box",
+    "Hy2",
+    "Trojan",
+    "TUIC",
+    "AnyTLS",
+    "ShadowTLS",
+    "SOCKS5",
+    "WARP",
+    "Cloudflare",
+    "Fail2ban",
+    "Wallos",
+    "Traffic",
+    "Docker",
+    "BBR",
+    "Firewall",
+];
+
+fn rp(root: &Path, rel: &str) -> PathBuf {
+    root.join(rel)
+}
+
+fn is_file(p: &Path) -> bool {
+    p.is_file() && !p.is_symlink()
+}
+
+fn nonempty_file(p: &Path) -> bool {
+    std::fs::metadata(p)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
+}
+
+fn read(p: &Path) -> String {
+    if p.is_symlink() {
+        return String::new();
+    }
+    crate::safe_open::read_capped_string(p, crate::safe_open::CAP_CONFIG_BYTES).unwrap_or_default()
+}
+
+/// Host system files (os-release is a symlink on Ubuntu/Debian):
+/// follow links, unlike state files under root.
+fn read_host(p: &Path) -> String {
+    crate::safe_open::read_capped_string(p, crate::safe_open::CAP_CONFIG_BYTES).unwrap_or_default()
+}
+
+fn read_jsonc(p: &Path) -> Option<Value> {
+    let text = read(p);
+    if text.is_empty() {
+        return None;
+    }
+    crate::jsonc::parse_jsonc(&text).ok()
+}
+
+/// Hard cap for one panel probe. These are all local status reads
+/// (systemctl is-active, ss, docker inspect, nft list, uname...);
+/// a hung daemon must degrade its cell to unknown, never wedge
+/// the menu render. 2s is far above a healthy local reply.
+const CMD_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Captured stdout cap for cmd_out (nft ruleset is the largest
+/// legitimate reply); past it the reply is discarded as unknown.
+const CMD_OUT_CAP: usize = 4 << 20;
+
+/// Spawn `prog args`, wait at most `timeout`, kill on expiry.
+/// Returns (success, stdout) or None on spawn failure/timeout/
+/// oversize output. The stdout reader thread is not joined on
+/// timeout: a grandchild holding the pipe must not block us past
+/// the deadline (it exits when the pipe closes; its buffer is
+/// capped, so a detached thread cannot grow without bound).
+fn cmd_run(
+    prog: &str,
+    args: &[&str],
+    timeout: std::time::Duration,
+    capture: bool,
+) -> Option<(bool, String)> {
+    use std::io::Read as _;
+    let mut child = crate::safe_open::hardened_command(prog)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(if capture {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let (rtx, rrx) = std::sync::mpsc::channel::<Vec<u8>>();
+    if capture {
+        if let Some(mut pipe) = child.stdout.take() {
+            std::thread::spawn(move || {
+                let mut buf: Vec<u8> = Vec::new();
+                let mut chunk = [0u8; 64 * 1024];
+                loop {
+                    match pipe.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            if buf.len() <= CMD_OUT_CAP {
+                                let keep = (CMD_OUT_CAP + 1 - buf.len()).min(n);
+                                buf.extend_from_slice(&chunk[..keep]);
+                            }
+                        }
+                    }
+                }
+                let _ = rtx.send(buf);
+            });
+        }
+    }
+    let deadline = std::time::Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    };
+    // Bounded drain: child exited but a grandchild may hold the
+    // pipe; the old unbounded join hung the menu render forever.
+    let out = if capture {
+        let buf = rrx
+            .recv_timeout(std::time::Duration::from_millis(500))
+            .unwrap_or_default();
+        if buf.len() > CMD_OUT_CAP {
+            return None;
+        }
+        String::from_utf8_lossy(&buf).into_owned()
+    } else {
+        String::new()
+    };
+    Some((status.success(), out))
+}
+
+fn cmd_ok(prog: &str, args: &[&str]) -> bool {
+    cmd_run(prog, args, CMD_TIMEOUT, false)
+        .map(|(ok, _)| ok)
+        .unwrap_or(false)
+}
+
+fn cmd_out(prog: &str, args: &[&str]) -> String {
+    cmd_run(prog, args, CMD_TIMEOUT, true)
+        .map(|(_, out)| out)
+        .unwrap_or_default()
+}
+
+fn in_path(prog: &str) -> bool {
+    // Trusted dirs only: caller PATH must not plant rc-service.
+    crate::safe_open::program_in_trusted_path(prog)
+}
+
+/// Bash is_service_running; only meaningful on the live host
+/// (root == /). A sandbox root never reports a running service.
+fn service_running(root: &Path, name: &str) -> bool {
+    if root != Path::new("/") {
+        return false;
+    }
+    if Path::new("/run/systemd/system").is_dir() {
+        cmd_ok("systemctl", &["is-active", "--quiet", name])
+    } else if in_path("rc-service") {
+        cmd_ok("rc-service", &[name, "status"])
+    } else {
+        false
+    }
+}
+
+/// Bash abox_owns_service: unit file with the exact marker line.
+fn owns_service(root: &Path, name: &str) -> bool {
+    for rel in [
+        format!("etc/systemd/system/{name}.service"),
+        format!("etc/init.d/{name}"),
+    ] {
+        let p = rp(root, &rel);
+        if is_file(&p) && read(&p).lines().any(|l| l == "# Managed by A-Box") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Listening ports from `ss -tuln` (live host only), as
+/// (proto, port) pairs; Bash _mi_port_listening semantics.
+fn listening(root: &Path) -> Vec<(String, u64)> {
+    if root != Path::new("/") || !in_path("ss") {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for line in cmd_out("ss", &["-tuln"]).lines() {
+        let mut f = line.split_whitespace();
+        let proto = f.next().unwrap_or("");
+        let proto = proto.strip_suffix('6').unwrap_or(proto);
+        if proto != "tcp" && proto != "udp" {
+            continue;
+        }
+        // Local address is field 5 in ss -tuln output.
+        if let Some(local) = line.split_whitespace().nth(4) {
+            if let Some(port) = local.rsplit(':').next().and_then(|s| s.parse().ok()) {
+                out.push((proto.to_string(), port));
+            }
+        }
+    }
+    out
+}
+
+fn port_listening(listen: &[(String, u64)], proto: &str, port: u64) -> bool {
+    listen.iter().any(|(p, n)| p == proto && *n == port)
+}
+
+fn panel_rank(cell: &str) -> u32 {
+    let name = cell.split(':').next().unwrap_or("");
+    match name {
+        "Vision" => 1,
+        "XHTTP" => 2,
+        "SS" => 3,
+        "SOCKS5" | "socks" => 4,
+        "Trojan" => 5,
+        "AnyTLS" => 6,
+        "TUIC" => 7,
+        "ShadowTLS" | "shadowtls-ss" => 8,
+        "Hy2" => 9,
+        "VMess" => 10,
+        "VLESS" => 11,
+        _ => 12,
+    }
+}
+
+fn sort_cells(cells: &mut [String]) {
+    cells.sort_by_key(|c| panel_rank(c)); // stable, like sort -s
+}
+
+/// Bash users_fmt_bytes.
+pub fn fmt_bytes(b: u64) -> String {
+    if b == 0 {
+        return "-".into();
+    }
+    if b < 1_073_741_824 {
+        format!("{:.1}M", b as f64 / 1_048_576.0)
+    } else {
+        let v = format!("{:.2}", b as f64 / 1_073_741_824.0);
+        let v = v.trim_end_matches('0').trim_end_matches('.');
+        format!("{v}G")
+    }
+}
+
+fn core_cell(root: &Path, bin: &str, cfg: &str, svc: &str) -> (CellState, bool) {
+    let has_bin = rp(root, bin).is_file();
+    let running = has_bin && service_running(root, svc);
+    let mut st = Off;
+    if has_bin {
+        if nonempty_file(&rp(root, cfg)) || owns_service(root, svc) {
+            st = Stop;
+        }
+        if running {
+            st = Run;
+        }
+    }
+    (st, running)
+}
+
+fn inbounds(cfg: &Option<Value>) -> Vec<&Value> {
+    cfg.as_ref()
+        .and_then(|v| v.get("inbounds"))
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().collect())
+        .unwrap_or_default()
+}
+
+fn port_of(v: &Value) -> Option<u64> {
+    v.get("port")
+        .or_else(|| v.get("listen_port"))
+        .and_then(|p| p.as_u64())
+}
+
+fn geo_lang(lang: &str) -> &'static str {
+    match lang {
+        "zh" | "zh-tw" => "zh-CN",
+        "ja" => "ja",
+        "ru" => "ru",
+        _ => "en",
+    }
+}
+
+fn strip_ctrl(s: &str) -> String {
+    s.chars().filter(|c| !c.is_control()).collect()
+}
+
+/// Collect the panel from `root` + host probes (Bash
+/// _menu_info_collect, minus the network fetches: public IP and
+/// geo are read from the Bash caches under root only).
+pub fn collect(root: &Path, lang: &str) -> PanelData {
+    let prod = root == Path::new("/");
+    let mut d = PanelData::default();
+    let xr_cfg = read_jsonc(&rp(root, "usr/local/etc/xray/config.json"));
+    let sb_cfg = read_jsonc(&rp(root, "etc/sing-box/config.json"));
+    let env = crate::envfile::parse_env(&read(&rp(root, "etc/ddr/.env")));
+
+    // --- status matrix ---
+    let (xst, xrun) = core_cell(
+        root,
+        "usr/local/bin/xray",
+        "usr/local/etc/xray/config.json",
+        "xray",
+    );
+    let (sst, srun) = core_cell(
+        root,
+        "usr/local/bin/sing-box",
+        "etc/sing-box/config.json",
+        "sing-box",
+    );
+    let (hst, hrun) = core_cell(
+        root,
+        "usr/local/bin/hysteria",
+        "etc/hysteria/config.yaml",
+        "hysteria",
+    );
+    d.cells[0] = xst;
+    d.cells[1] = sst;
+    d.cells[2] = hst;
+
+    // Standalone protocol listeners from the sing-box config tags,
+    // Trojan also from the xray config (Bash order).
+    let listen = listening(root);
+    let proto_cell = |tag_prefix: &str, proto: &str| -> CellState {
+        let mut st = Off;
+        for ib in inbounds(&sb_cfg) {
+            let tag = ib.get("tag").and_then(|t| t.as_str()).unwrap_or("");
+            let base = tag.strip_suffix(|c: char| c.is_ascii_digit());
+            let matches = tag == tag_prefix
+                || (tag.starts_with(tag_prefix)
+                    && tag[tag_prefix.len()..].starts_with('-')
+                    && tag[tag_prefix.len() + 1..]
+                        .chars()
+                        .all(|c| c.is_ascii_digit())
+                    && !tag[tag_prefix.len() + 1..].is_empty());
+            let _ = base;
+            if matches {
+                if let Some(p) = port_of(ib) {
+                    if port_listening(&listen, proto, p) {
+                        return Run;
+                    }
+                    st = Stop;
+                }
+            }
+        }
+        st
+    };
+    let mut trojan = proto_cell("trojan-landing", "tcp");
+    if trojan != Run {
+        for ib in inbounds(&xr_cfg) {
+            if ib.get("protocol").and_then(|p| p.as_str()) == Some("trojan") {
+                if let Some(p) = port_of(ib) {
+                    trojan = if port_listening(&listen, "tcp", p) {
+                        Run
+                    } else {
+                        Stop
+                    };
+                }
+                break;
+            }
+        }
+    }
+    d.cells[3] = trojan;
+    d.cells[4] = proto_cell("tuic-in", "udp");
+    d.cells[5] = proto_cell("anytls-in", "tcp");
+    d.cells[6] = proto_cell("shadowtls-in", "tcp");
+
+    // SOCKS5: config presence x owning core running.
+    let xr_socks = inbounds(&xr_cfg)
+        .iter()
+        .any(|i| i.get("protocol").and_then(|p| p.as_str()) == Some("socks"));
+    let sb_socks = inbounds(&sb_cfg).iter().any(|i| {
+        matches!(
+            i.get("type").and_then(|p| p.as_str()),
+            Some("socks") | Some("mixed")
+        )
+    });
+    d.cells[7] = if (xr_socks && xrun) || (sb_socks && srun) {
+        Run
+    } else if xr_socks || sb_socks {
+        Stop
+    } else {
+        Off
+    };
+
+    // WARP (N28): read the actual write path. The warp-out
+    // outbound is spliced into the live core configs
+    // (usr/local/etc/xray/config.json, etc/sing-box/config.json);
+    // .routing-state only carries rules/presets and its legacy
+    // "outbounds" array is never written by the WARP deploy, so
+    // reading it left this cell permanently Off (or stale-On
+    // after removal). Run = warp-out in a running core's config,
+    // Stop = present but that core is down, Off = absent.
+    let has_warp_out = |cfg: &Option<Value>| {
+        cfg.as_ref()
+            .and_then(|v| v.get("outbounds"))
+            .and_then(|v| v.as_array())
+            .is_some_and(|a| {
+                a.iter()
+                    .any(|o| o.get("tag").and_then(|t| t.as_str()) == Some("warp-out"))
+            })
+    };
+    let (warp_xray, warp_sb) = (has_warp_out(&xr_cfg), has_warp_out(&sb_cfg));
+    d.cells[8] = if (warp_xray && xrun) || (warp_sb && srun) {
+        Run
+    } else if warp_xray || warp_sb {
+        Stop
+    } else {
+        Off
+    };
+
+    // Cloudflare: Argo state or Wallos CF tunnel, running if any
+    // of the tunnel services is up.
+    let wallos_state = read(&rp(root, "opt/wallos/.abox-state"));
+    let wallos_mode = wallos_state
+        .lines()
+        .find_map(|l| l.strip_prefix("MODE="))
+        .unwrap_or("")
+        .trim()
+        .trim_matches('\'');
+    let cf_present = rp(root, "etc/ddr/.argo-state").is_file() || wallos_mode == "cftunnel";
+    let cf_run = ["argo", "argo-vmess", "argo-vless", "abox-wallos-cftunnel"]
+        .iter()
+        .any(|s| service_running(root, s));
+    d.cells[9] = if cf_run {
+        Run
+    } else if cf_present {
+        Stop
+    } else {
+        Off
+    };
+
+    // Fail2ban / Docker / Wallos container: live-host probes only.
+    d.cells[10] = if prod && in_path("fail2ban-client") {
+        if cmd_ok("fail2ban-client", &["ping"]) {
+            Run
+        } else {
+            Stop
+        }
+    } else {
+        Off
+    };
+    d.cells[11] = if prod
+        && in_path("docker")
+        && cmd_ok("docker", &["container", "inspect", "wallos"])
+    {
+        if cmd_out("docker", &["inspect", "-f", "{{.State.Running}}", "wallos"]).trim() == "true" {
+            Run
+        } else {
+            Stop
+        }
+    } else if !wallos_state.is_empty() {
+        Stop
+    } else {
+        Off
+    };
+    // Traffic (N28): read the actual write paths -- the limit
+    // lives in etc/ddr/.env (TRAFFIC_LIMIT_GB, written by the
+    // traffic setup) and the blocked period in
+    // etc/ddr/.traffic-block-state (written by traffic_tick).
+    // The former .traffic-pair-state is written by nothing, so
+    // this cell could never light. Run = limit configured and
+    // not currently blocked, Stop = blocked this period,
+    // Off = no limit configured.
+    let traffic_limit_gb: f64 = env.get("TRAFFIC_LIMIT_GB").parse().unwrap_or(0.0);
+    d.cells[12] = if traffic_limit_gb <= 0.0 {
+        Off
+    } else if nonempty_file(&rp(root, "etc/ddr/.traffic-block-state")) {
+        Stop
+    } else {
+        Run
+    };
+    d.cells[13] = if prod && in_path("docker") {
+        if cmd_ok("docker", &["info"]) {
+            Run
+        } else {
+            Stop
+        }
+    } else {
+        Off
+    };
+    let cc = read(Path::new("/proc/sys/net/ipv4/tcp_congestion_control"));
+    d.cells[14] = if cc.trim() == "bbr" { Run } else { Off };
+    d.cells[15] = firewall_cell(root, prod);
+
+    collect_system(&mut d);
+    collect_network(root, lang, &env, &mut d);
+    collect_nodes(root, lang, &xr_cfg, &sb_cfg, &env, xrun, srun, hrun, &mut d);
+    collect_users(root, lang, &xr_cfg, &sb_cfg, &env, &mut d);
+    d
+}
+
+fn firewall_cell(root: &Path, prod: bool) -> CellState {
+    if prod {
+        if in_path("ufw")
+            && cmd_out("ufw", &["status"])
+                .to_lowercase()
+                .contains("status: active")
+        {
+            return Run;
+        }
+        if in_path("iptables") && cmd_out("iptables", &["-S"]).lines().count() > 3 {
+            return Run;
+        }
+        if in_path("nft") && !cmd_out("nft", &["list", "ruleset"]).trim().is_empty() {
+            return Run;
+        }
+        if cmd_ok("systemctl", &["is-failed", "A-Box-firewall.service"]) {
+            return Stop;
+        }
+        Off
+    } else if owns_service(root, "A-Box-firewall") {
+        Stop
+    } else {
+        Off
+    }
+}
+
+/// Host facts that cannot change while the menu process lives
+/// (leg3 optimization, 2026-12-13): OS, kernel, virtualization,
+/// CPU and root-disk size/kind. Probed once per process instead of
+/// on every main-menu redraw (invalid input and every submenu
+/// return redraws the panel; the serial uname/virt/df/lsblk spawns
+/// dominated that redraw). Dynamic facts (uptime, memory) are
+/// still re-read on every collect. The three remaining spawns run
+/// concurrently; kernel release comes from /proc (the exact string
+/// `uname -r` prints), with the spawn kept as fallback.
+struct StaticSystem {
+    os: String,
+    kernel: String,
+    virt: String,
+    cpu_model: String,
+    cpu_n: String,
+    disk: String,
+    disk_kind: String,
+}
+
+fn probe_static_system() -> StaticSystem {
+    let mut st = StaticSystem {
+        os: "?".into(),
+        kernel: "?".into(),
+        virt: "?".into(),
+        cpu_model: String::new(),
+        cpu_n: "?".into(),
+        disk: "?".into(),
+        disk_kind: String::new(),
+    };
+    let os_release = read_host(Path::new("/etc/os-release"));
+    for line in os_release.lines() {
+        if let Some(v) = line.strip_prefix("PRETTY_NAME=") {
+            let v = v.trim().trim_matches('"').replace(" GNU/Linux", "");
+            if !v.is_empty() {
+                st.os = v;
+            }
+        }
+    }
+    let kernel_file = read_host(Path::new("/proc/sys/kernel/osrelease"));
+    let kernel_owned;
+    let kernel = if kernel_file.trim().is_empty() {
+        kernel_owned = cmd_out("uname", &["-r"]);
+        kernel_owned.trim()
+    } else {
+        kernel_file.trim()
+    };
+    if !kernel.is_empty() {
+        // Bash keeps the leading x.y.z.
+        let mut parts = kernel.splitn(4, '.');
+        let nums: Vec<&str> = parts.by_ref().take(3).collect();
+        st.kernel = if nums.len() == 3
+            && nums
+                .iter()
+                .all(|p| p.chars().next().is_some_and(|c| c.is_ascii_digit()))
+        {
+            let third: String = nums[2].chars().take_while(|c| c.is_ascii_digit()).collect();
+            format!("{}.{}.{}", nums[0], nums[1], third)
+        } else {
+            kernel.to_string()
+        };
+    }
+    let cpuinfo = read(Path::new("/proc/cpuinfo"));
+    st.cpu_n = cpuinfo
+        .lines()
+        .filter(|l| l.starts_with("processor"))
+        .count()
+        .max(1)
+        .to_string();
+    if !cpuinfo.contains("processor") {
+        st.cpu_n = "?".into();
+    }
+    for line in cpuinfo.lines() {
+        if line.starts_with("model name") {
+            let model = line
+                .split_once(':')
+                .map(|(_, v)| v.trim())
+                .unwrap_or("")
+                .replace(" Processor", "")
+                .replace("(R)", "")
+                .replace("(TM)", "");
+            let model = model.split(" CPU @").next().unwrap_or("").trim();
+            st.cpu_model = model
+                .split_whitespace()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ");
+            break;
+        }
+    }
+    // Independent spawns, concurrently: wall time is the slowest
+    // probe, not the sum. Results are assigned in the original
+    // order, so the panel bytes are unchanged.
+    let (virt, df, rota) = std::thread::scope(|scope| {
+        let virt = scope.spawn(|| {
+            if in_path("systemd-detect-virt") {
+                cmd_out("systemd-detect-virt", &[])
+            } else {
+                String::new()
+            }
+        });
+        let df = scope.spawn(|| cmd_out("df", &["-h", "/"]));
+        let rota = scope.spawn(|| {
+            if in_path("lsblk") {
+                cmd_out("lsblk", &["-dno", "ROTA"])
+            } else {
+                String::new()
+            }
+        });
+        (
+            virt.join().unwrap_or_default(),
+            df.join().unwrap_or_default(),
+            rota.join().unwrap_or_default(),
+        )
+    });
+    let virt = virt.trim();
+    if !virt.is_empty() {
+        st.virt = virt.to_string();
+    }
+    if let Some(line) = df.lines().nth(1) {
+        if let Some(sz) = line.split_whitespace().nth(1) {
+            st.disk = sz.to_string();
+        }
+    }
+    match rota.lines().next().map(str::trim) {
+        Some("0") => st.disk_kind = "SSD".into(),
+        Some("1") => st.disk_kind = "HDD".into(),
+        _ => {}
+    }
+    st
+}
+
+fn collect_system(d: &mut PanelData) {
+    static STATIC: std::sync::OnceLock<StaticSystem> = std::sync::OnceLock::new();
+    let st = STATIC.get_or_init(probe_static_system);
+    d.os = st.os.clone();
+    d.kernel = st.kernel.clone();
+    d.virt = st.virt.clone();
+    d.cpu_model = st.cpu_model.clone();
+    d.cpu_n = st.cpu_n.clone();
+    d.disk = st.disk.clone();
+    d.disk_kind = st.disk_kind.clone();
+    if let Ok(up) = read(Path::new("/proc/uptime"))
+        .split_whitespace()
+        .next()
+        .unwrap_or("0")
+        .parse::<f64>()
+    {
+        d.up_days = format!("{}", (up / 86400.0) as u64);
+    }
+    if in_path("free") {
+        for line in cmd_out("free", &["-m"]).lines() {
+            if line.starts_with("Mem:") {
+                let f: Vec<&str> = line.split_whitespace().collect();
+                if f.len() >= 3 {
+                    if let (Ok(tot), Ok(used)) = (f[1].parse::<f64>(), f[2].parse::<f64>()) {
+                        d.mem_tot = format!("{:.1}", tot / 1024.0);
+                        d.mem_used = format!("{:.1}", used / 1024.0);
+                    }
+                }
+            }
+        }
+    }
+    let meminfo = read(Path::new("/proc/meminfo"));
+    let mut tot_kb = 0f64;
+    let mut avail_kb = 0f64;
+    for line in meminfo.lines() {
+        if let Some(v) = line.strip_prefix("MemTotal:") {
+            tot_kb = v
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+        }
+        if let Some(v) = line.strip_prefix("MemAvailable:") {
+            avail_kb = v
+                .split_whitespace()
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0.0);
+        }
+    }
+    if tot_kb > 0.0 && d.mem_tot == "?" {
+        // free -m used = total - free - buffers - cache; the
+        // closest /proc equivalent is total - available.
+        d.mem_tot = format!("{:.1}", tot_kb / 1048576.0);
+        d.mem_used = format!("{:.1}", (tot_kb - avail_kb).max(0.0) / 1048576.0);
+    }
+}
+
+fn valid_ipv4(s: &str) -> bool {
+    let parts: Vec<&str> = s.split('.').collect();
+    parts.len() == 4
+        && parts.iter().all(|p| {
+            !p.is_empty()
+                && p.len() <= 3
+                && p.bytes().all(|b| b.is_ascii_digit())
+                && p.parse::<u32>().map(|n| n <= 255).unwrap_or(false)
+        })
+}
+
+fn dns_group(root: &Path, v6: bool, env: &crate::envfile::EnvFile) -> String {
+    // Bash _dns_current_v4/v6 order: /etc/resolv.conf,
+    // /run/systemd/resolve/resolv.conf, .dns-state, .env. Under a
+    // sandbox root with no resolv.conf of its own, fall back to
+    // the host file (system/network probes are host-real; only
+    // deployment state comes from root).
+    let mut sources: Vec<String> = Vec::new();
+    for rel in ["etc/resolv.conf", "run/systemd/resolve/resolv.conf"] {
+        let text = read(&rp(root, rel));
+        if !text.is_empty() {
+            sources.push(text);
+        }
+    }
+    if sources.is_empty() && root != Path::new("/") {
+        sources.push(read_host(Path::new("/etc/resolv.conf")));
+        sources.push(read_host(Path::new("/run/systemd/resolve/resolv.conf")));
+    }
+    for pass in 0..2 {
+        for text in &sources {
+            let mut found: Vec<String> = Vec::new();
+            for line in text.lines() {
+                let mut f = line.split_whitespace();
+                if f.next() == Some("nameserver") {
+                    if let Some(addr) = f.next() {
+                        let is6 = addr.contains(':');
+                        if is6 != v6 {
+                            continue;
+                        }
+                        if !v6 {
+                            // Pass 0: non-loopback. Pass 1 (Bash
+                            // sole-loopback fallback): loopback
+                            // except the systemd-resolved stubs.
+                            let loopback = addr.starts_with("127.");
+                            if pass == 0 && loopback {
+                                continue;
+                            }
+                            if pass == 1
+                                && (!loopback || addr == "127.0.0.53" || addr == "127.0.0.54")
+                            {
+                                continue;
+                            }
+                        }
+                        found.push(addr.to_string());
+                    }
+                }
+            }
+            let valid: Vec<String> = found
+                .into_iter()
+                .filter(|a| if v6 { a.contains(':') } else { valid_ipv4(a) })
+                .collect();
+            if !valid.is_empty() {
+                return valid.join(" ");
+            }
+        }
+        if v6 {
+            break;
+        }
+    }
+    let state = read(&rp(root, "etc/ddr/.dns-state"));
+    let key = if v6 { "v6=" } else { "v4=" };
+    for field in state.split(';') {
+        let field = field.trim();
+        if let Some(v) = field.strip_prefix(key) {
+            let v = v.trim_matches(|c| c == '"' || c == '\'' || c == '\r' || c == '\t');
+            if !v.is_empty() {
+                return v.replace(',', " ");
+            }
+        }
+    }
+    let v = env.get(if v6 { "DNS_V6" } else { "DNS_V4" });
+    if v.is_empty() {
+        String::new()
+    } else {
+        v.replace(',', " ")
+    }
+}
+
+fn collect_network(root: &Path, lang: &str, env: &crate::envfile::EnvFile, d: &mut PanelData) {
+    // Public IPv4 from the Bash cache only (no fetch in render).
+    let cache = read(&rp(root, "etc/ddr/.public_ip.cache"));
+    let ip = cache.lines().next().unwrap_or("").trim();
+    if valid_ipv4(ip) {
+        d.ipv4 = ip.to_string();
+    }
+    // Geo suffix from etc/ddr/.ip-geo (12-line Bash cache), only
+    // when it belongs to the shown IPv4 and the UI language.
+    if !d.ipv4.is_empty() {
+        let geo = read(&rp(root, "etc/ddr/.ip-geo"));
+        let lines: Vec<&str> = geo.lines().collect();
+        if lines.len() >= 12
+            && lines[0].trim() == d.ipv4
+            && lines[1].trim() == "success"
+            && lines[11].trim() == geo_lang(lang)
+        {
+            let country = strip_ctrl(lines[2].trim());
+            let city = strip_ctrl(lines[4].trim());
+            let cc = lines[3].trim();
+            let cc2 = lines[10].trim();
+            let mobile = lines[8].trim() == "true";
+            let hosting = lines[9].trim() == "true";
+            let text = format!("{} {} {}", lines[7], lines[5], lines[6]).to_lowercase();
+            let dc = hosting
+                || [
+                    "amazon",
+                    "google",
+                    "microsoft",
+                    "azure",
+                    "alibaba",
+                    "tencent",
+                    "huawei cloud",
+                    "oracle",
+                    "digitalocean",
+                    "linode",
+                    "vultr",
+                    "ovh",
+                    "hetzner",
+                    "contabo",
+                    "leaseweb",
+                    "choopa",
+                    "datacenter",
+                    "data center",
+                    "data centre",
+                    "hosting",
+                    "vps",
+                    "dedicated",
+                    "colocation",
+                    "cloudflare",
+                    "akamai",
+                    "fastly",
+                    "scaleway",
+                    "upcloud",
+                    "kamatera",
+                    "hostwinds",
+                    "bandwagon",
+                    "buyvm",
+                    "frantech",
+                    "serverius",
+                    "selectel",
+                    "worldstream",
+                    "psychz",
+                    "quadranet",
+                ]
+                .iter()
+                .any(|k| text.contains(k));
+            let kind = if mobile {
+                i18n::tr(lang, "mi_cell")
+            } else if dc {
+                i18n::tr(lang, "mi_dc")
+            } else {
+                i18n::tr(lang, "mi_res")
+            };
+            let anycast = text.contains("as13335")
+                || text.contains("as209242")
+                || text.contains("cloudflare")
+                || (!cc2.is_empty() && !cc.is_empty() && cc2 != cc);
+            let origin = if anycast {
+                i18n::tr(lang, "mi_anycast")
+            } else {
+                i18n::tr(lang, "mi_native")
+            };
+            if !country.is_empty() {
+                d.geo = format!(
+                    " {country}{}{kind} · {origin}",
+                    if city.is_empty() {
+                        " · ".to_string()
+                    } else {
+                        format!(" · {city} · ")
+                    }
+                );
+            }
+        }
+    }
+    // Global-unicast IPv6 from the host (Bash ip -6 scope global,
+    // ULA fc00::/7 dropped).
+    if in_path("ip") {
+        for line in cmd_out("ip", &["-6", "addr", "show", "scope", "global"]).lines() {
+            let line = line.trim();
+            if let Some(rest) = line.strip_prefix("inet6 ") {
+                let addr = rest.split('/').next().unwrap_or("");
+                let lower = addr.to_lowercase();
+                let ula = (lower.starts_with("fc") || lower.starts_with("fd"))
+                    && lower.chars().nth(2).is_some_and(|c| c.is_ascii_hexdigit())
+                    && lower.chars().nth(3).is_some_and(|c| c.is_ascii_hexdigit())
+                    && lower.chars().nth(4) == Some(':');
+                if !addr.is_empty() && !ula {
+                    d.ipv6 = addr.to_string();
+                    break;
+                }
+            }
+        }
+    }
+    d.dns4 = dns_group(root, false, env);
+    d.dns6 = dns_group(root, true, env);
+    let state = read(&rp(root, "etc/ddr/.dns-state"));
+    let mut mode = String::new();
+    for field in state.split(';') {
+        if let Some(v) = field.trim().strip_prefix("mode=") {
+            mode = v
+                .trim_matches(|c| c == '"' || c == '\'' || c == ' ')
+                .to_string();
+        }
+    }
+    if mode.is_empty() {
+        let resolved = read(&rp(root, "etc/systemd/resolved.conf"));
+        mode = if resolved.lines().any(|l| l.starts_with("DNSOverTLS=yes")) {
+            "dot".into()
+        } else {
+            "plain".into()
+        };
+    }
+    d.dns_mode = match mode.as_str() {
+        "dot" => "DoT".into(),
+        "doh" => "DoH".into(),
+        _ => i18n::tr(lang, "mi_dns_plain").to_string(),
+    };
+    if mode == "doh" && d.dns4.is_empty() && d.dns6.is_empty() {
+        let toml = read(&rp(root, "etc/dnscrypt-proxy/dnscrypt-proxy.toml"));
+        for line in toml.lines() {
+            if line.starts_with("server_names") {
+                if let Some(name) = line.split('\'').nth(1) {
+                    d.dns4 = name.to_string();
+                }
+            }
+        }
+    }
+}
+
+fn xray_node_name(ib: &Value) -> String {
+    let proto = ib.get("protocol").and_then(|p| p.as_str()).unwrap_or("");
+    match proto {
+        "vless" => {
+            let flow = ib
+                .pointer("/settings/clients/0/flow")
+                .and_then(|f| f.as_str())
+                .unwrap_or("");
+            let network = ib
+                .pointer("/streamSettings/network")
+                .and_then(|f| f.as_str())
+                .unwrap_or("");
+            if flow.starts_with("xtls") {
+                "Vision".into()
+            } else if network == "xhttp" {
+                "XHTTP".into()
+            } else {
+                "VLESS".into()
+            }
+        }
+        "shadowsocks" => "SS".into(),
+        "vmess" => "VMess".into(),
+        "trojan" => "Trojan".into(),
+        "socks" => "SOCKS5".into(),
+        other => other.to_string(),
+    }
+}
+
+fn singbox_node_name(ib: &Value) -> String {
+    match ib.get("type").and_then(|p| p.as_str()).unwrap_or("") {
+        "vless" => "VLESS".into(),
+        "shadowsocks" => "SS".into(),
+        "hysteria2" => "Hy2".into(),
+        "mixed" | "socks" => "SOCKS5".into(),
+        "tuic" => "TUIC".into(),
+        "anytls" => "AnyTLS".into(),
+        "shadowtls" => "ShadowTLS".into(),
+        other => other.to_string(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_nodes(
+    root: &Path,
+    lang: &str,
+    xr_cfg: &Option<Value>,
+    sb_cfg: &Option<Value>,
+    env: &crate::envfile::EnvFile,
+    xrun: bool,
+    srun: bool,
+    hrun: bool,
+    d: &mut PanelData,
+) {
+    // Bash gates node/SNI collection on the core running; a stopped
+    // core's nodes do not list (the cell shows red instead).
+    let mut nodes: Vec<String> = Vec::new();
+    let mut sni_rows: Vec<(String, String)> = Vec::new();
+    if xrun {
+        for ib in inbounds(xr_cfg) {
+            let tag = ib.get("tag").and_then(|t| t.as_str()).unwrap_or("");
+            if tag == "api" {
+                continue;
+            }
+            if let Some(p) = port_of(ib) {
+                nodes.push(format!("{}:{p}", xray_node_name(ib)));
+            }
+            if let Some(sn) = ib
+                .pointer("/streamSettings/realitySettings/serverNames/0")
+                .and_then(|s| s.as_str())
+            {
+                if !sn.is_empty() {
+                    if let Some(p) = port_of(ib) {
+                        let name = xray_node_name(ib);
+                        if ["Vision", "XHTTP", "VLESS", "Trojan", "VMess"].contains(&name.as_str())
+                        {
+                            sni_rows.push((format!("{name}:{p}"), sn.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if srun {
+        for ib in inbounds(sb_cfg) {
+            let tag = ib.get("tag").and_then(|t| t.as_str()).unwrap_or("");
+            let shadow_ss =
+                tag == "shadowtls-ss" || (tag.starts_with("shadowtls-in") && tag.ends_with("-ss"));
+            if shadow_ss || tag == "vmess-ws-in" || tag == "vless-ws-in" {
+                continue;
+            }
+            if let Some(p) = port_of(ib) {
+                nodes.push(format!("{}:{p}", singbox_node_name(ib)));
+            }
+            let sn = ib
+                .pointer("/tls/reality/handshake/server")
+                .and_then(|s| s.as_str())
+                .or_else(|| ib.pointer("/tls/server_name").and_then(|s| s.as_str()))
+                .or_else(|| ib.pointer("/handshake/server").and_then(|s| s.as_str()))
+                .unwrap_or("");
+            let name = singbox_node_name(ib);
+            if !sn.is_empty()
+                && ["VLESS", "AnyTLS", "Trojan", "TUIC", "ShadowTLS"].contains(&name.as_str())
+            {
+                if let Some(p) = port_of(ib) {
+                    sni_rows.push((format!("{name}:{p}"), sn.to_string()));
+                }
+            }
+        }
+    }
+    if hrun {
+        let base = env.get("HY2_BASE_PORT");
+        if !base.is_empty() {
+            let mut note = format!("Hy2:{base}");
+            if env.get("HY2_HOP") == "true" {
+                let (a, b) = (env.get("HY2_RANGE_START"), env.get("HY2_RANGE_END"));
+                if !a.is_empty() && !b.is_empty() {
+                    note.push(' ');
+                    note.push_str(&i18n::trf(lang, "mi_hy2_hop", &[&format!("{a}-{b}")]));
+                }
+            }
+            nodes.push(note);
+        }
+    }
+    sort_cells(&mut nodes);
+    d.nodes = nodes;
+    // SNI rows: dedupe (cell, sni), stable panel-rank sort.
+    let mut seen: Vec<(String, String)> = Vec::new();
+    for row in sni_rows {
+        if !seen.contains(&row) {
+            seen.push(row);
+        }
+    }
+    seen.sort_by_key(|(cell, _)| panel_rank(cell));
+    d.sni_rows = seen;
+    let _ = root;
+}
+
+fn segment_label(
+    core: &str,
+    tag: &str,
+    xr_cfg: &Option<Value>,
+    sb_cfg: &Option<Value>,
+    env: &crate::envfile::EnvFile,
+    root: &Path,
+) -> Option<String> {
+    // None = registry not live (inbound gone from its config).
+    match core {
+        "xray" => {
+            for ib in inbounds(xr_cfg) {
+                if ib.get("tag").and_then(|t| t.as_str()) == Some(tag) {
+                    return Some(match port_of(ib) {
+                        Some(p) => format!("{}:{p}", xray_node_name(ib)),
+                        None => tag.to_string(),
+                    });
+                }
+            }
+            None
+        }
+        "sing-box" => {
+            for ib in inbounds(sb_cfg) {
+                if ib.get("tag").and_then(|t| t.as_str()) == Some(tag) {
+                    if tag == "shadowtls-ss" {
+                        let stp = inbounds(sb_cfg)
+                            .iter()
+                            .find(|i| i.get("type").and_then(|t| t.as_str()) == Some("shadowtls"))
+                            .and_then(|i| port_of(i))
+                            .or_else(|| port_of(ib));
+                        if let Some(p) = stp {
+                            return Some(format!("ShadowTLS:{p}"));
+                        }
+                    }
+                    return Some(match port_of(ib) {
+                        Some(p) => format!("{}:{p}", singbox_node_name(ib)),
+                        None => tag.to_string(),
+                    });
+                }
+            }
+            None
+        }
+        "hy2" | "hysteria" => {
+            if is_file(&rp(root, "etc/hysteria/config.yaml")) {
+                let base = env.get("HY2_BASE_PORT");
+                Some(format!("Hy2:{}", if base.is_empty() { "?" } else { base }))
+            } else {
+                None
+            }
+        }
+        "shadowsocks" => {
+            let cfg = read_jsonc(&rp(root, "etc/shadowsocks/config.json"))?;
+            let p = cfg.get("server_port").and_then(|p| p.as_u64())?;
+            Some(format!("SS:{p}"))
+        }
+        _ => None,
+    }
+}
+
+fn collect_users(
+    root: &Path,
+    lang: &str,
+    xr_cfg: &Option<Value>,
+    sb_cfg: &Option<Value>,
+    env: &crate::envfile::EnvFile,
+    d: &mut PanelData,
+) {
+    let dir = rp(root, "etc/ddr/users.d");
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.ends_with(".json")
+                && ["xray__", "sing-box__", "hy2__", "shadowsocks__"]
+                    .iter()
+                    .any(|pre| name.starts_with(pre))
+                && is_file(&p)
+            {
+                files.push(p);
+            }
+        }
+    }
+    files.sort();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|t| t.as_secs() as i64)
+        .unwrap_or(0);
+    let mut segments: Vec<(String, Vec<String>)> = Vec::new();
+    for f in files {
+        let Some(reg) = read_jsonc(&f) else { continue };
+        let core = reg.get("core").and_then(|c| c.as_str()).unwrap_or("");
+        let tag = reg.get("tag").and_then(|c| c.as_str()).unwrap_or("");
+        let Some(seg) = segment_label(core, tag, xr_cfg, sb_cfg, env, root) else {
+            continue;
+        };
+        let mut tokens: Vec<String> = Vec::new();
+        if let Some(users) = reg.get("users").and_then(|u| u.as_array()) {
+            for u in users {
+                let blocked = u
+                    .get("blocked")
+                    .and_then(|b| b.as_str())
+                    .map(|b| !b.is_empty())
+                    .unwrap_or(false);
+                let disabled = u.get("disabled").and_then(|b| b.as_bool()).unwrap_or(false);
+                if blocked || disabled {
+                    continue; // Bash collect filters these out
+                }
+                let name = u.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                if name.is_empty() {
+                    continue;
+                }
+                let used = u.get("used_up").and_then(|n| n.as_u64()).unwrap_or(0)
+                    + u.get("used_down").and_then(|n| n.as_u64()).unwrap_or(0);
+                let mut tok = if core == "sing-box" || used == 0 {
+                    format!("{name} -")
+                } else {
+                    let quota_gb = u.get("quota_gb").and_then(|n| n.as_f64()).unwrap_or(0.0);
+                    let quota = (quota_gb * 1073741824.0) as u64;
+                    if quota > 0 {
+                        format!("{name} {}/{}", fmt_bytes(used), fmt_bytes(quota))
+                    } else {
+                        format!("{name} {}", fmt_bytes(used))
+                    }
+                };
+                let expire = u.get("expire_at").and_then(|n| n.as_i64()).unwrap_or(0);
+                if expire != 0 && expire <= now {
+                    tok.push_str(&format!(" · {}", i18n::tr(lang, "mi_u_expired")));
+                } else if expire > now {
+                    let days = ((expire - now) as f64 / 86400.0).ceil() as i64;
+                    tok.push_str(&format!(
+                        " · {}",
+                        i18n::trf(lang, "mi_u_days", &[&days.to_string()])
+                    ));
+                }
+                tokens.push(tok);
+            }
+        }
+        if !tokens.is_empty() {
+            segments.push((seg, tokens));
+        }
+    }
+    segments.sort_by_key(|(seg, _)| panel_rank(seg));
+    d.user_segments = segments;
+}
+
+/// Bash singbox_orphan_banner_report line, or None when there is
+/// no orphan (the common case: nothing printed). Read-only.
+pub fn orphan_line(root: &Path) -> Option<&'static str> {
+    // A-Box home gone (fresh / complete uninstall) or config
+    // present: no orphan.
+    if !rp(root, "etc/ddr").is_dir() {
+        return None;
+    }
+    let cfg = rp(root, "etc/sing-box/config.json");
+    if cfg.exists() && !cfg.is_symlink() {
+        return None;
+    }
+    let manifest = read(&rp(root, "etc/ddr/.managed-core-files.tsv"));
+    let manifest_family = manifest.lines().any(|l| {
+        let mut f = l.split('\t');
+        matches!(f.next(), Some("F") | Some("D")) && f.next() == Some("sing-box")
+    });
+    let family_paths = [
+        "usr/local/bin/sing-box",
+        "etc/sing-box",
+        "etc/systemd/system/sing-box.service",
+        "etc/init.d/sing-box",
+        "etc/conf.d/sing-box",
+    ];
+    let surviving: Vec<&str> = family_paths
+        .iter()
+        .copied()
+        .filter(|rel| {
+            let p = rp(root, rel);
+            p.exists() || p.is_symlink()
+        })
+        .collect();
+    let evidence = manifest_family
+        || !surviving.is_empty()
+        || cfg.is_symlink()
+        || service_running(root, "sing-box");
+    if !evidence {
+        return None;
+    }
+    // Grade rebuild-offerable; any failure downgrades to suspect.
+    let mut suspect = cfg.is_symlink();
+    for rel in &surviving {
+        let p = rp(root, rel);
+        if p.is_symlink()
+            || !manifest
+                .lines()
+                .any(|l| l.split('\t').nth(2) == Some(&format!("/{rel}")))
+        {
+            suspect = true;
+        }
+    }
+    let env = crate::envfile::parse_env(&read(&rp(root, "etc/ddr/.env")));
+    if env.get("CORE") != "singbox" || !manifest_family {
+        suspect = true;
+    }
+    let desired = read(&rp(root, "etc/ddr/.desired_state"));
+    if !desired.contains("RUNNING") {
+        suspect = true;
+    }
+    if service_running(root, "sing-box") {
+        suspect = true;
+    }
+    Some(if suspect {
+        "[!] sing-box state looks orphaned (config missing, evidence incomplete). Run menu 6/10 for details; nothing was rebuilt."
+    } else {
+        "[!] Orphaned sing-box deployment detected (config missing). Menu 6/10 can rebuild it as a fresh ALL deployment (new credentials)."
+    })
+}
+
+fn label_row(theme: Theme, label: &str, value: &str) -> String {
+    format!(
+        "  {}  {}\n",
+        theme.cyan(&format!("{label}：")),
+        theme.lblw(value)
+    )
+}
+
+fn cont_pad(label: &str) -> String {
+    " ".repeat(display_width_pub(label) + 6)
+}
+
+fn pad_chars(s: &str, w: usize) -> String {
+    let n = s.chars().count();
+    if n >= w {
+        s.to_string()
+    } else {
+        format!("{s}{}", " ".repeat(w - n))
+    }
+}
+
+/// Render the panel (Bash _menu_info_display). Plain theme gives
+/// the exact plain text; colored theme paints CYAN labels, LBLW
+/// values and the three-state dots.
+pub fn render(lang: &str, theme: Theme, d: &PanelData) -> String {
+    let tr = |k: &str| i18n::tr(lang, k);
+    let rule = theme.cyan(&"═".repeat(80));
+    let mut out = String::new();
+    // Status matrix: 16 cells, 4 per row, [ name<11 dot ].
+    for row in 0..4 {
+        let mut line = "  ".to_string();
+        for col in 0..4 {
+            if col > 0 {
+                line.push_str("  ");
+            }
+            let i = row * 4 + col;
+            let dot = theme.status_dot(match d.cells[i] {
+                Run => Some(true),
+                Stop => Some(false),
+                Off => None,
+            });
+            line.push_str(&format!(
+                "[ {} {} ]",
+                theme.cyan(&pad_chars(CELL_NAMES[i], 11)),
+                dot
+            ));
+        }
+        out.push_str(&line);
+        out.push('\n');
+    }
+    out.push_str(&rule);
+    out.push('\n');
+    // System / hardware.
+    out.push_str(&label_row(
+        theme,
+        tr("mi_system"),
+        &format!(
+            "{} · {} {} · {} · {}",
+            d.os,
+            tr("mi_kernel"),
+            d.kernel,
+            d.virt,
+            i18n::trf(lang, "mi_uptime", &[&d.up_days])
+        ),
+    ));
+    out.push('\n');
+    let disk_kind = if d.disk_kind.is_empty() {
+        String::new()
+    } else {
+        format!(" {}", d.disk_kind)
+    };
+    out.push_str(&label_row(
+        theme,
+        tr("mi_hw"),
+        &format!(
+            "{} ({}{}) · {} {}/{}G · {} {}{}",
+            d.cpu_model,
+            d.cpu_n,
+            tr("mi_cores"),
+            tr("mi_mem"),
+            d.mem_used,
+            d.mem_tot,
+            tr("mi_disk"),
+            d.disk,
+            disk_kind
+        ),
+    ));
+    out.push('\n');
+    // Network.
+    let net_label = tr("mi_net");
+    let netpad = cont_pad(net_label);
+    let v4dot = if d.ipv4.is_empty() {
+        "○".to_string()
+    } else {
+        theme.green("●")
+    };
+    let v4shown = if d.ipv4.is_empty() { "?" } else { &d.ipv4 };
+    out.push_str(&format!(
+        "  {}  {} {} {}\n",
+        theme.cyan(&format!("{net_label}：")),
+        theme.lblw("IPv4"),
+        v4dot,
+        theme.lblw(&format!("{v4shown}{}", d.geo))
+    ));
+    if d.ipv6.is_empty() {
+        out.push_str(&format!(
+            "{netpad}{} ○ {}\n",
+            theme.lblw("IPv6"),
+            theme.gray(tr("mi_none"))
+        ));
+    } else {
+        out.push_str(&format!(
+            "{netpad}{} {} {}\n",
+            theme.lblw("IPv6"),
+            theme.green("●"),
+            theme.lblw(&d.ipv6)
+        ));
+    }
+    if !d.dns4.is_empty() || !d.dns6.is_empty() || !d.dns_mode.is_empty() {
+        let dns4 = if d.dns4.is_empty() {
+            tr("mi_none")
+        } else {
+            &d.dns4
+        };
+        let dns6 = if d.dns6.is_empty() {
+            tr("mi_none")
+        } else {
+            &d.dns6
+        };
+        let mode = if d.dns_mode.is_empty() {
+            String::new()
+        } else {
+            format!(" · {}", d.dns_mode)
+        };
+        out.push_str(&format!(
+            "{netpad}{}  {}\n",
+            theme.lblw("DNS"),
+            theme.lblw(&format!("IPv4 {dns4} · IPv6 {dns6}{mode}"))
+        ));
+    }
+    out.push('\n');
+    // Users (only when users or nodes exist).
+    if !d.user_segments.is_empty() || !d.nodes.is_empty() {
+        if d.user_segments.is_empty() {
+            out.push_str(&label_row(theme, tr("mi_users"), tr("mi_users_none")));
+        } else {
+            for (i, line) in user_lines(d).iter().enumerate() {
+                if i == 0 {
+                    out.push_str(&label_row(theme, tr("mi_users"), line));
+                } else {
+                    out.push_str(&format!(
+                        "{}{}\n",
+                        cont_pad(tr("mi_users")),
+                        theme.lblw(line)
+                    ));
+                }
+            }
+        }
+        out.push('\n');
+    }
+    // Nodes + SNI.
+    if d.nodes.is_empty() {
+        out.push_str(&label_row(theme, tr("mi_nodes"), tr("mi_no_nodes")));
+    } else {
+        let w = d
+            .nodes
+            .iter()
+            .map(|n| n.chars().count())
+            .max()
+            .unwrap_or(14)
+            .clamp(14, 20);
+        let mut rows: Vec<String> = Vec::new();
+        for chunk in d.nodes.chunks(3) {
+            let row = match chunk.len() {
+                3 => format!(
+                    "{} | {} | {}",
+                    pad_chars(&chunk[0], w),
+                    pad_chars(&chunk[1], w),
+                    chunk[2]
+                ),
+                2 => format!("{} | {}", pad_chars(&chunk[0], w), chunk[1]),
+                _ => chunk[0].clone(),
+            };
+            rows.push(row);
+        }
+        for (i, row) in rows.iter().enumerate() {
+            if i == 0 {
+                out.push_str(&label_row(theme, tr("mi_nodes"), row));
+            } else {
+                out.push_str(&format!(
+                    "{}{}\n",
+                    cont_pad(tr("mi_nodes")),
+                    theme.lblw(row)
+                ));
+            }
+        }
+        if !d.sni_rows.is_empty() {
+            out.push('\n');
+            let sw = d
+                .sni_rows
+                .iter()
+                .map(|(seg, _)| seg.chars().count())
+                .max()
+                .unwrap_or(14)
+                .clamp(14, 22);
+            for (i, (seg, sni)) in d.sni_rows.iter().enumerate() {
+                if i == 0 {
+                    out.push_str(&format!(
+                        "  {}   {}\n",
+                        theme.cyan("SNI："),
+                        theme.lblw(&format!("{}  {sni}", pad_chars(seg, sw)))
+                    ));
+                } else {
+                    out.push_str(&format!(
+                        "          {}\n",
+                        theme.lblw(&format!("{}  {sni}", pad_chars(seg, sw)))
+                    ));
+                }
+            }
+        }
+    }
+    out.push('\n');
+    // Legend.
+    // No mi_quick_r legend: the r/R row was removed 2026-12-11.
+    out.push_str(&format!(
+        "  {}{} {}{}  ·  {} {}\n",
+        theme.cyan(&format!("{}：  ", tr("mi_state"))),
+        theme.green("●"),
+        theme.lblw(&format!("{}  ·  ○ ", tr("mi_run"))),
+        theme.lblw(tr("mi_off")),
+        theme.red("●"),
+        theme.lblw(tr("mi_fault"))
+    ));
+    out.push_str(&rule);
+    out.push('\n');
+    out
+}
+
+fn user_lines(d: &PanelData) -> Vec<String> {
+    // Segment text: label padded to usw (10..22) + two spaces,
+    // tokens joined " · ", wrapped at 3 per line.
+    let usw = d
+        .user_segments
+        .iter()
+        .map(|(seg, _)| seg.chars().count())
+        .max()
+        .unwrap_or(10)
+        .clamp(10, 22);
+    let mut segs: Vec<Vec<String>> = Vec::new();
+    for (seg, tokens) in &d.user_segments {
+        let mut lines: Vec<String> = Vec::new();
+        for (i, chunk) in tokens.chunks(3).enumerate() {
+            let head = if i == 0 {
+                format!("{}  ", pad_chars(seg, usw))
+            } else {
+                " ".repeat(usw + 2)
+            };
+            lines.push(format!("{head}{}", chunk.join(" · ")));
+        }
+        segs.push(lines);
+    }
+    // Fixed-column grid for single-line segments (Bash scheme C).
+    let cw = segs
+        .iter()
+        .filter(|s| s.len() == 1 && s[0].chars().count() <= 37)
+        .map(|s| s[0].chars().count())
+        .max()
+        .unwrap_or(0);
+    let cols = if cw > 24 { 2 } else { 3 };
+    let mut out: Vec<String> = Vec::new();
+    let mut row: Vec<String> = Vec::new();
+    let flush = |row: &mut Vec<String>, out: &mut Vec<String>| {
+        if row.is_empty() {
+            return;
+        }
+        let line = row
+            .iter()
+            .enumerate()
+            .map(|(i, c)| {
+                if i + 1 == row.len() {
+                    c.clone()
+                } else {
+                    pad_chars(c, cw)
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(" | ");
+        out.push(line.trim_end().to_string());
+        row.clear();
+    };
+    for seg in segs {
+        if seg.len() > 1 || seg[0].chars().count() > 37 {
+            flush(&mut row, &mut out);
+            out.extend(seg);
+        } else {
+            row.push(seg[0].clone());
+            if row.len() >= cols {
+                flush(&mut row, &mut out);
+            }
+        }
+    }
+    flush(&mut row, &mut out);
+    out
+}
+
+#[cfg(test)]
+mod n28_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn root(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-menuinfo-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn n28_warp_and_traffic_read_actual_write_paths() {
+        let r = root("n28");
+        // Empty machine: both Off.
+        let d = collect(&r, "zh");
+        assert_eq!(d.cells[8], Off);
+        assert_eq!(d.cells[12], Off);
+        // Legacy routing-state outbounds alone must NOT light WARP
+        // (nothing writes warp-out there any more).
+        write(
+            &r,
+            "etc/ddr/.routing-state",
+            r#"{"version":1,"outbounds":[{"tag":"warp-out"}],"rules":[]}"#,
+        );
+        assert_eq!(collect(&r, "zh").cells[8], Off);
+        // warp-out spliced into the live xray config (the actual
+        // deploy write path): present, core down in sandbox = Stop.
+        write(
+            &r,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"warp-out","protocol":"wireguard"}]}"#,
+        );
+        assert_eq!(collect(&r, "zh").cells[8], Stop);
+        // Removed from live config: Off again even though the
+        // stale routing-state entry remains.
+        write(
+            &r,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#,
+        );
+        assert_eq!(collect(&r, "zh").cells[8], Off);
+        // sing-box live config counts too.
+        write(
+            &r,
+            "etc/sing-box/config.json",
+            r#"{"inbounds":[],"outbounds":[{"type":"wireguard","tag":"warp-out"}]}"#,
+        );
+        assert_eq!(collect(&r, "zh").cells[8], Stop);
+        // Traffic: limit in .env (actual setup write path) lights
+        // Run; blocked period file flips to Stop; removing the
+        // limit turns it Off regardless of stale state files.
+        write(&r, "etc/ddr/.traffic-pair-state", "stale\n");
+        assert_eq!(collect(&r, "zh").cells[12], Off);
+        write(
+            &r,
+            "etc/ddr/.env",
+            "TRAFFIC_LIMIT_GB='100'\nTRAFFIC_LIMIT_MODE='total'\n",
+        );
+        assert_eq!(collect(&r, "zh").cells[12], Run);
+        write(&r, "etc/ddr/.traffic-block-state", "2026-12\n");
+        assert_eq!(collect(&r, "zh").cells[12], Stop);
+        write(&r, "etc/ddr/.env", "TRAFFIC_LIMIT_GB='0'\n");
+        assert_eq!(collect(&r, "zh").cells[12], Off);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn cmd_run_times_out_instead_of_wedging_panel() {
+        // A hung probe (sleep 5) must be killed at the deadline
+        // and reported unknown, for both capture and status forms.
+        for capture in [true, false] {
+            let started = std::time::Instant::now();
+            let out = cmd_run(
+                "sleep",
+                &["5"],
+                std::time::Duration::from_millis(150),
+                capture,
+            );
+            assert!(out.is_none(), "capture={capture}: {out:?}");
+            assert!(
+                started.elapsed() < std::time::Duration::from_secs(3),
+                "capture={capture} blocked {:?}",
+                started.elapsed()
+            );
+        }
+        // Fast commands still answer normally.
+        let (ok, out) = cmd_run("uname", &["-s"], CMD_TIMEOUT, true).unwrap();
+        assert!(ok && !out.trim().is_empty(), "{out:?}");
+        assert!(cmd_ok("true", &[]));
+        assert!(!cmd_ok("false", &[]));
+        assert!(!cmd_ok("abox-no-such-prog-xyz", &[]));
+        assert_eq!(cmd_out("abox-no-such-prog-xyz", &[]), "");
+    }
+}

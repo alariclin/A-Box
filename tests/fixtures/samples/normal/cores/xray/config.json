@@ -1,0 +1,12 @@
+{
+  // sample xray config
+  "log": {"loglevel": "warning"},
+  "inbounds": [
+    {"tag": "vision-in", "protocol": "vless", "port": 443, "listen": "0.0.0.0"},
+    {"tag": "ss-in", "protocol": "shadowsocks", "port": 8443},
+    {"tag": "api", "protocol": "dokodemo-door", "port": 10085, "listen": "127.0.0.1"}
+  ],
+  /* block comment */
+  "outbounds": [{"tag": "direct", "protocol": "freedom"}],
+  "routing": {"rules": []}
+}

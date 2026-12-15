@@ -1,0 +1,25 @@
+{
+  "version": 2,
+  "rules": [
+    {
+      "id": "r1",
+      "match": [
+        {
+          "type": "domain_suffix",
+          "value": "example.com"
+        }
+      ],
+      "domains": [
+        "example.com"
+      ],
+      "action": "direct",
+      "owner": "custom",
+      "order": 0
+    }
+  ],
+  "presets": {
+    "warp": "streaming",
+    "split": {}
+  },
+  "rule_seq": 1
+}

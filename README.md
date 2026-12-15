@@ -1,10 +1,10 @@
 <div align="center">
   <img src="icon.webp" width="230" alt="A-Box">
   <h1>A-Box</h1>
-  <p><b>One-click deployment and management toolkit for Linux network services</b> — single Bash script · Xray / sing-box / Hysteria 2 · six-language menu</p>
+  <p><b>One-click deployment and management toolkit for Linux network services</b> — Rust binary v0.1.195 · Xray / sing-box / Hysteria 2 · six-language menu</p>
   <p>
     <img src="https://img.shields.io/badge/license-GPLv3-blue" alt="license">
-    <img src="https://img.shields.io/badge/script-Bash-green" alt="bash">
+    <img src="https://img.shields.io/badge/Rust-0.1.195-green" alt="rust">
     <img src="https://img.shields.io/badge/platform-Linux-orange" alt="platform">
   </p>
   <p>
@@ -44,28 +44,28 @@ Mainland blacklist (toolbox item 19):
 
 ## What it is
 
-A-Box is a single-file Bash script (`install.sh`, about 112,390 lines) that deploys and maintains proxy and network services on a Linux VPS. It installs and configures Xray, sing-box and the official Hysteria 2 server, generates client configurations, and provides day-to-day operations — firewall rules, Fail2ban protection, DNS settings, backups, upgrades and diagnostics — from one interactive menu in six languages. Nothing is deployed before you pick it in the menu, and destructive actions ask for confirmation.
+A-Box 0.1.195 is a Rust program shipped as a static musl binary for x86_64 and aarch64 (about 3.4–3.9 MB, depending on architecture). The pinned `install.sh` is only a thin bootstrap: it detects the architecture, downloads the matching signed binary from the `abox-ota` release, verifies it, and runs it. A-Box deploys and maintains proxy and network services on a Linux VPS: it installs and configures Xray, sing-box and the official Hysteria 2 server, generates client configurations, and provides day-to-day operations — firewall rules, Fail2ban protection, DNS settings, backups, upgrades and diagnostics — from one interactive menu in six languages. Nothing is deployed before you pick it in the menu, and destructive actions ask for confirmation.
 
 ## Quick start
 
-Official source, pinned to an immutable commit:
+Official source, pinned to an immutable commit. This downloads the thin bootstrap only; the bootstrap then fetches the signed Rust binary for your architecture from the `abox-ota` release, verifies it, and runs it:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
-Third-party mirror of the same pinned file (transport only, not an official endpoint). Do not run it directly: download it, verify it byte-for-byte against the official source, then run it. Only use the mirror when you trust the proxy; never run an unverified mirror file in production:
+Third-party mirror of the same pinned bootstrap (transport only, not an official endpoint). Do not run it directly: download it, verify it byte-for-byte against the official source, then run it. Only use the mirror when you trust the proxy; never run an unverified mirror file in production:
 
 ```bash
-curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.sh &&
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/98925dd561290867ae30be31a1b0c23fc5fbff11/install.sh -o A-Box.official.sh &&
+curl -fsSL https://gh-proxy.com/https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.sh &&
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/PIN_COMMIT/install.sh -o A-Box.official.sh &&
 cmp A-Box.sh A-Box.official.sh && sudo bash A-Box.sh
 ```
 
-- On a fresh Alpine system, first run `apk add --no-cache bash curl sudo`.
-- After the first run, type `ab` (or `abox`) to reopen the menu; both shortcuts work, and an older `sb` shortcut, if present, is left untouched.
-- If `ab` is already taken by another program, the installer asks whether to use `abox`, enter a custom name, or keep `sb`. You can change the launch shortcut later from Toolbox item 17 (Custom shortcut).
-- For production use, verify the downloaded file through an independent trusted channel before running it.
+- The bootstrap needs only a POSIX shell, `curl` or `wget`, and `sha256sum`; the Rust binary itself is static musl with no runtime dependencies. On a fresh Alpine system, `apk add --no-cache curl sudo` is enough (BusyBox `wget`/`sha256sum` also work). If `python3`/`openssl` are missing, the bootstrap cannot check the Ed25519 signature and explicitly downgrades to SHA-256 + HTTPS + the pinned commit — it says so on screen and never claims the signature was verified.
+- To reopen the menu, run `sudo bash A-Box.sh` again. No `ab` / `abox` / `sb` launch shortcut is promised in this version; do not rely on one existing.
+- Arguments pass through the bootstrap to the Rust binary, for example `sudo bash A-Box.sh --lang en` (see Command line below).
+- For production use, verify the downloaded bootstrap through an independent trusted channel before running it, and check that signature verification of the binary succeeded (not the downgraded path above).
 
 ## Main menu
 
@@ -84,9 +84,9 @@ The Xray 3-in-1 combines Vision (TCP 443), Shadowsocks-2022 (TCP/UDP 8443) and H
 | 11 | Toolbox | 16 | Wipe nodes & reset environment (delete one / wipe all / reset) |
 | 12 | View node configs & links | 17 | Monthly traffic quota |
 | 13 | User guide & manual | 18 | More protocols (submenu below) |
-| 14 | Update core & script (OTA) | 19 | Language settings |
-| 15 | VPS optimization | 20 | Uninstall script & cores |
-| 0 | Exit | R | One-click Reality (shortcut key) |
+| 14 | Update cores & A-Box (OTA) | 19 | Language settings |
+| 15 | VPS optimization | 20 | Uninstall A-Box & cores |
+| 0 | Exit | | |
 
 ### More protocols (menu 18)
 
@@ -141,7 +141,7 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 
 **WARP & split routing.** One-click Cloudflare WARP egress as a native WireGuard outbound/endpoint, with streaming, CN-direct and global presets, plus custom domain routing rules and multi-host SOCKS5 outbounds. Anonymous WARP registration requires explicit enablement: interactive use asks for confirmation first, and automation must set `ABOX_WARP_ENABLE=1` (an existing persisted account needs no new consent).
 
-**Mainland blacklist (opt-in, off by default).** When an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. in the full tier 198 essential domains (60 essential + 138 suggested) plus optional packs (Kaspersky, Lenovo, HoYoverse, Geetest, mainland AI) are let through; an essential-only tier and strict preset-off are also available, and Hong Kong/Taiwan/Macau are not blocked unless you turn that on and keep working. It covers every protocol (Xray, sing-box, Hysteria 2, Shadowsocks-2022) from the same Loyalsoldier Geo data, updated weekly; turning it off restores your configs exactly. Note: Shadowsocks-2022 is one tier weaker -- the let-through list cannot be done on that protocol, so push/update domains may be blocked when they go through it. Manage it in toolbox item 19, or answer the question during deployment. It cannot be combined with the CN-direct preset. The preset whitelist can also be turned off in the same menu for strict block-everything, at the cost of possible connectivity-check, push and system-update breakage.
+**Mainland blacklist (opt-in, off by default).** When an app on your phone or computer quietly reports data (location, device, usage) to a mainland server, the connection is cut right here on the server. The cost: mainland websites and apps will not open through this node. In the full tier 198 essential domains (60 essential + 138 suggested) plus optional packs (Kaspersky, Lenovo, HoYoverse, Geetest, mainland AI) are let through; an essential-only tier and strict preset-off are also available, and Hong Kong/Taiwan/Macau are not blocked unless you turn that on and keep working. It covers every protocol (Xray, sing-box, Hysteria 2, Shadowsocks-2022) from the same Loyalsoldier Geo data, updated weekly; turning it off restores your configs exactly. Note: Shadowsocks-2022 is one tier weaker -- the let-through list cannot be done on that protocol, so push/update domains may be blocked when they go through it. Manage it in toolbox item 19, or answer the question during deployment. It cannot be combined with the CN-direct preset. The preset whitelist can also be turned off in the same menu for strict block-everything, at the cost of possible connectivity-check, push and system-update breakage.
 
 **Specified-IP access (toolbox item 16).** Pick a deployed proxy port (VLESS, Hysteria 2, TUIC, AnyTLS, ShadowTLS, Snell, Shadowsocks, SOCKS5, Trojan and the rest) and only the IPs on your list may connect to that port; every other IP cannot connect, and ports you do not pick are unaffected. On a landing server list the frontend node IP, for direct use list your local egress IP — a wrong entry locks you out, so every change is a trial that must be confirmed within the time limit or it is automatically undone, and the current SSH source IP can be added in one pick. Native iptables/ip6tables backend only; UFW, firewalld and native nftables are refused explicitly rather than written under. This is not the mainland block above: that controls where traffic goes, this controls who may connect in.
 
@@ -157,37 +157,37 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 
 **Native companion selection.** `ABOX_SS_IMPL` and `ABOX_HY2_IMPL` preselect the Shadowsocks / Hysteria implementation for combo deployments: `native` uses the standalone companion core (shadowsocks-rust / official Hysteria), `builtin` uses the sing-box built-in inbound. Empty (the default) asks interactively and defaults to `native` without a terminal; an invalid value is a hard error. For a private Wallos deployment, putting Cloudflare Access in front of the tunnel hostname is recommended so the login page is not publicly reachable.
 
-**Backup, upgrades, OTA.** Configuration backup/restore uses a versioned manifest with a recovery key (`--export-backup-key`). Core upgrades keep existing node parameters; the script's own OTA update shows the SHA-256 and asks for explicit confirmation. Xray Geo data can be updated separately.
+**Backup, upgrades, OTA.** Configuration backup/restore uses a versioned manifest with a recovery key (`--export-backup-key`). Core upgrades keep existing node parameters. A-Box's own OTA update downloads from the `abox-ota` release and verifies fail-closed before installing: the Ed25519-signed meta (`abox-ota-meta-v1` protocol), the binary's SHA-256, architecture match, expiry, and an anti-rollback sequence — any check failing refuses the update. The first install through the bootstrap applies the same checks, subject to the explicit downgrade note in Quick start. Xray Geo data can be updated separately.
 
-**Core versions.** Xray, sing-box, Hysteria and shadowsocks-rust all default to the latest official stable release (`auto-stable`; draft/prerelease tags excluded). There is no cooling-off period; adoption still requires SHA-256 manifest verification, a binary version probe, a config check and a health gate. After an upstream download failure, automatic recovery tries the same-tag versioned mirror first, then the current verified mirror version, which may be older. If no usable upstream or mirror candidate exists, installation is refused; there is no automatic fixed-pin fallback. An explicit `pinned` policy selects the compatibility default configured in `install.sh`; an explicit version override instead requests its specified tag and takes precedence over policy. Mirror recovery for either must match the selected tag. Xray >= `v26.9.8` has a REALITY ML-KEM ClientHello requirement that can break client interoperability, so client handshakes must still be verified when adopting a new Xray release. Argo cloudflared and the Wallos HTTPS frontend Caddy install the latest stable release after digest/checksum cross-verification, falling back to the verified floors cloudflared `2026.12.0` and Caddy `2.11.9`. Ed25519 signature verification is enforced where signatures are published (see `docs/SIGNING.md`). Superseded assets in `core-binaries` are pruned on mirror refresh; historical compatibility-pin mappings do not guarantee availability, so this release is not a multi-version rollback store.
+**Core versions.** Xray, sing-box, Hysteria and shadowsocks-rust all default to the latest official stable release (`auto-stable`; draft/prerelease tags excluded). There is no cooling-off period; adoption still requires SHA-256 manifest verification, a binary version probe, a config check and a health gate. After an upstream download failure, automatic recovery tries the same-tag versioned mirror first, then the current verified mirror version, which may be older. If no usable upstream or mirror candidate exists, installation is refused; there is no automatic fixed-pin fallback. An explicit `pinned` policy selects the compatibility default built into the Rust binary; an explicit version override instead requests its specified tag and takes precedence over policy. Mirror recovery for either must match the selected tag. Xray >= `v26.9.8` has a REALITY ML-KEM ClientHello requirement that can break client interoperability, so client handshakes must still be verified when adopting a new Xray release. Argo cloudflared and the Wallos HTTPS frontend Caddy install the latest stable release after digest/checksum cross-verification, falling back to the verified floors cloudflared `2026.12.0` and Caddy `2.11.9`. Ed25519 signature verification is enforced where signatures are published (see `docs/SIGNING.md`). Superseded assets in `core-binaries` are pruned on mirror refresh; historical compatibility-pin mappings do not guarantee availability, so this release is not a multi-version rollback store.
 
-**SNI candidates.** The repository ships a seed list of 4,092 candidate hostnames (`data/sni-candidates.txt`). The toolbox can test them from the target VPS (full or mini test) and records the results. A listed hostname is only a candidate: it is not a guarantee that it works from your network or suits a specific REALITY deployment. The workflow fails closed when no valid list is available.
+**SNI candidates.** The repository ships a seed list of 4,088 candidate hostnames (`data/sni-candidates.txt`, embedded in the Rust binary). The toolbox can test them from the target VPS (full or mini test) and records the results. A listed hostname is only a candidate: it is not a guarantee that it works from your network or suits a specific REALITY deployment. The workflow fails closed when no valid list is available.
 
 ## Command line
 
 | Command | Purpose |
 |---|---|
-| `sudo bash A-Box.sh` | Open the interactive menu |
+| `sudo bash A-Box.sh` | Open the interactive menu (bootstrap downloads and verifies the signed Rust binary first) |
 | `sudo bash A-Box.sh --help` | Show command-line help |
 | `sudo bash A-Box.sh --lang zh` / `zh-tw` / `en` / `ja` / `ru` / `fa` | Start with a given UI language |
-| `sudo bash A-Box.sh --self-test` | Run the built-in self-tests |
-| `sudo bash A-Box.sh --status` | Show managed services and configuration status |
-| `sudo bash A-Box.sh --start` / `--stop` | Start or stop the managed services |
-| `sudo bash A-Box.sh --version` | Show the script build identifier |
-| `sudo bash A-Box.sh --vless-enc enable|disable|status` | Manage VLESS native encryption (separate opt-in inbounds, Xray clients only) |
+| `sudo bash A-Box.sh --self-test` | Run the built-in self-tests (compatibility alias) |
+| `sudo bash A-Box.sh --status` | Show managed services and configuration status (alias of `status`) |
+| `sudo bash A-Box.sh --start` / `--stop` | Start or stop the managed services (compatibility aliases) |
+| `sudo bash A-Box.sh --version` | Show the A-Box version (0.1.195) and build identifier |
+| `sudo bash A-Box.sh --vless-enc enable\|disable\|status` | Manage VLESS native encryption (alias of `vless-enc`; separate opt-in inbounds, Xray clients only) |
 | `sudo bash A-Box.sh deploy\|policy\|upgrade --manifest FILE (--plan\|--apply) [--json]` | Scripted deploy/policy/upgrade from a JSON manifest (secrets in a separate 0600 file) |
-| `sudo bash A-Box.sh --export-backup-key /secure/path.key` | Export the backup recovery key |
-| `sudo bash A-Box.sh --convert-legacy-backup OLD.tar.gz /root/converted` | Convert a legacy backup to the current format |
+| `sudo bash A-Box.sh --export-backup-key /secure/path.key` | Export the backup recovery key (compatibility alias) |
+| `sudo bash A-Box.sh --convert-legacy-backup OLD.tar.gz /root/converted` | Convert a legacy backup to the current format (compatibility alias) |
 
-A passing self-test does not replace a real installation or a client connectivity test.
+`--self-test`, `--status`, `--start` / `--stop`, `--vless-enc`, `--export-backup-key` and `--convert-legacy-backup` are compatibility aliases for the Rust binary's native commands. A passing self-test does not replace a real installation or a client connectivity test.
 
 ## System requirements
 
-Tested systems (14): Debian 10 / 11 / 12 / 13, Ubuntu 20.04 / 22.04 / 24.04, Rocky Linux 8 / 9, AlmaLinux 8 / 9, Fedora 40, Alpine 3.18 / 3.19. The 14-system matrix is run by the external VPS test script `vps-all-systems-test.sh` on real VPS hosts, not by GitHub CI; CI runs Bash syntax, ShellCheck, the built-in self-test on ubuntu-latest, and a Debian/Alpine fixture-compatibility matrix.
+Systems (14): Debian 10 / 11 / 12 / 13, Ubuntu 20.04 / 22.04 / 24.04, Rocky Linux 8 / 9, AlmaLinux 8 / 9, Fedora 40, Alpine 3.18 / 3.19. The Rust static musl binary passed a 14-system container matrix over this list, and the same build passed a 159/159 functional matrix on three real machines — Ubuntu (S1), Debian 13 (S2) and aarch64 (Osaka) — run in a sandbox root with high ports. That matrix did not verify a real `--live` deployment, systemd start/stop, or host firewall changes, so test on your own VPS before production use; the 14-system result is not a claim that every listed system was live-deployed.
 
 | Item | Requirement |
 |---|---|
-| Init system | systemd or OpenRC |
+| Init system | systemd or OpenRC (static musl binary, no glibc or runtime dependency) |
 | CPU | amd64 / x86_64 or arm64 / aarch64 |
 | Privileges | root, or sudo |
 | Network | Access to the OS package repositories and to GitHub / upstream release endpoints; the ports you deploy must be reachable (open them in your cloud provider's firewall as well) |
@@ -204,7 +204,7 @@ Tested systems (14): Debian 10 / 11 / 12 / 13, Ubuntu 20.04 / 22.04 / 24.04, Roc
 
 Use this project only on servers, networks and systems that you own, manage, or have explicit permission to operate, and only in compliance with the laws and regulations that apply to you — including local rules on encryption, proxying and network access. It is intended for systems administration, network testing and research in authorised environments. Do not use it for unauthorised access, attacks, abuse, or evading lawful oversight.
 
-The software is provided "as is", without warranty of any kind. Review the script before running it, and keep recoverable backups before maintenance or upgrades. You are responsible for the legal, operational and security consequences of using it.
+The software is provided "as is", without warranty of any kind. Review the bootstrap before running it, confirm the binary signature check passed, and keep recoverable backups before maintenance or upgrades. You are responsible for the legal, operational and security consequences of using it.
 
 ## Feedback and license
 

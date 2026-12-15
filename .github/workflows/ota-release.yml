@@ -149,8 +149,9 @@ jobs:
           fi
 
           asset_exists() {
-            gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
-              --jq '.assets[].name' | grep -qx "$1"
+            local names
+            names="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name')"
+            grep -qx "$1" <<<"$names"
           }
 
           # Immutable upload: identical digest = skip, different

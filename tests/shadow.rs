@@ -39,7 +39,11 @@ fn samples() -> PathBuf {
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(bin()).args(args).output().unwrap();
+    let out = Command::new(bin())
+        .args(args)
+        .env("ABOX_RS_ALLOW_NONROOT_STATE", "1")
+        .output()
+        .unwrap();
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),

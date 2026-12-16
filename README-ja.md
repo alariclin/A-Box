@@ -50,7 +50,7 @@ A-Box は Linux VPS 上でプロキシおよびネットワークサービスの
 VPS 上で次を実行してください：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/92a9c8b7e80016c7a78738f2fec1455f348cd3c6/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/f7bb8049ff277ef24fe97f1a5a5d7bfa326991bf/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 - サードパーティミラーは転送経路にすぎず公式の入口ではありません。ダウンロード後、上記の公式ソースとバイト単位で照合（`cmp`）してから実行してください。インストーラーは実行前に署名済みダウンロードを検証し、`python3`/`openssl` がなく検証を降格する場合は画面に明示します。

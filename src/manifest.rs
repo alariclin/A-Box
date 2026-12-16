@@ -45,17 +45,35 @@ fn is_null_or_bool(v: Option<&Value>) -> bool {
 }
 
 fn secret_key_found(v: &Value, path: &str, out: &mut Vec<String>) {
+    // H-19: segment-wise keyword match (split on non-alphanumeric
+    // and camelCase humps are not split, so "privatekey" is a
+    // listed whole segment; "author"/"passage" never match).
+    fn is_secret_key(k: &str) -> bool {
+        let lk = k.to_lowercase();
+        if lk.contains("password")
+            || lk.contains("secret")
+            || lk.contains("token")
+            || lk.contains("private_key")
+            || lk.contains("privatekey")
+            || lk.contains("credential")
+            || lk.contains("decryption")
+            || lk.contains("apikey")
+            || lk.contains("api_key")
+            || lk.contains("uuid")
+        {
+            return true;
+        }
+        lk.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| {
+            matches!(
+                seg,
+                "psk" | "auth" | "pass" | "cookie" | "bearer" | "session"
+            )
+        })
+    }
     match v {
         Value::Object(map) => {
             for (k, val) in map {
-                let lk = k.to_lowercase();
-                if k != "secrets_file"
-                    && (lk.contains("password")
-                        || lk.contains("secret")
-                        || lk.contains("token")
-                        || lk.contains("private_key")
-                        || lk.contains("uuid"))
-                {
+                if k != "secrets_file" && is_secret_key(k) {
                     out.push(format!("{path}.{k}"));
                 }
                 secret_key_found(val, &format!("{path}.{k}"), out);
@@ -77,6 +95,7 @@ pub fn valid_domain(v: &str) -> bool {
     }
     v.split('.').all(|label| {
         !label.is_empty()
+            && label.len() <= 63
             && label
                 .bytes()
                 .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
@@ -93,20 +112,12 @@ fn valid_cidr(v: &str) -> bool {
         return false;
     }
     let p: u32 = pfx.parse().unwrap_or(999);
-    if ip.contains(':') {
-        p <= 128 && ip.bytes().all(|b| b.is_ascii_hexdigit() || b == b':')
-    } else {
-        if p > 32 {
-            return false;
-        }
-        let parts: Vec<&str> = ip.split('.').collect();
-        parts.len() == 4
-            && parts.iter().all(|o| {
-                !o.is_empty()
-                    && o.len() <= 3
-                    && o.bytes().all(|b| b.is_ascii_digit())
-                    && o.parse::<u32>().map(|n| n <= 255).unwrap_or(false)
-            })
+    // N-31: real address parse (::::/64 was accepted by the
+    // charset check; ::ffff:1.2.3.4/128 was rejected).
+    match ip.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(_)) => p <= 32,
+        Ok(std::net::IpAddr::V6(_)) => p <= 128,
+        Err(_) => false,
     }
 }
 
@@ -229,9 +240,11 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
         .and_then(|v| v.as_str())
         .unwrap_or("xray");
     if deploy.get("core").map(|v| !v.is_null()).unwrap_or(false)
-        && !matches!(core, "xray" | "singbox" | "hysteria")
+        && !matches!(core, "xray" | "singbox" | "hysteria" | "shadowsocks")
     {
-        problems.push(format!("deploy.core '{core}' not in xray|singbox|hysteria"));
+        problems.push(format!(
+            "deploy.core '{core}' not in xray|singbox|hysteria|shadowsocks"
+        ));
     }
     let mode = deploy.get("mode").and_then(|v| v.as_str()).unwrap_or("ALL");
     if deploy.get("mode").map(|v| !v.is_null()).unwrap_or(false)
@@ -241,6 +254,25 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
     }
     if mode == "XHTTP" && core != "xray" {
         problems.push("deploy.mode XHTTP requires deploy.core xray".into());
+    }
+    // N-62: core/mode pairing aligned with envfile for the cores
+    // deploy supports. (SOCKS remains envfile-legacy only: deploy
+    // has no SOCKS sole-inbound, so manifest does not accept it.)
+    if deploy.get("core").map(|v| !v.is_null()).unwrap_or(false)
+        && deploy.get("mode").map(|v| !v.is_null()).unwrap_or(false)
+    {
+        let ok_pair = matches!(
+            (core, mode),
+            ("xray", "VISION" | "XHTTP" | "SS" | "ALL" | "VLESS_SS")
+                | ("singbox", "VISION" | "SS" | "VLESS_SS" | "HY2" | "ALL")
+                | ("hysteria", "HY2")
+                | ("shadowsocks", "SS")
+        );
+        if !ok_pair {
+            problems.push(format!(
+                "deploy core/mode pair {core}/{mode} is not a legal topology"
+            ));
+        }
     }
     if !is_null_or_bool(deploy.get("cn_block")) {
         problems.push("deploy.cn_block must be null|true|false".into());
@@ -253,9 +285,10 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
             None => problems.push("deploy.ports must be an object".into()),
             Some(map) => {
                 for (k, v) in map {
+                    // N-32: integer only (443.0 is not a port).
                     let ok = v
-                        .as_f64()
-                        .map(|n| n.fract() == 0.0 && (1.0..=65535.0).contains(&n))
+                        .as_u64()
+                        .map(|n| (1..=65535).contains(&n))
                         .unwrap_or(false);
                     if !ok {
                         problems.push(format!("deploy.ports.{k} must be integer 1-65535"));

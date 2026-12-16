@@ -41,7 +41,17 @@ fn main() {
             continue;
         }
         if let Some((k, v)) = t.split_once('=') {
-            let v = v.trim().trim_matches('"');
+            // N-68: strip a trailing TOML comment (outside quotes)
+            // so `build = "..." # release` parses.
+            let v = v.trim();
+            let v = if let Some(rest) = v.strip_prefix('"') {
+                match rest.find('"') {
+                    Some(end) => &rest[..end],
+                    None => rest,
+                }
+            } else {
+                v.split('#').next().unwrap_or(v).trim()
+            };
             match k.trim() {
                 "build" => build = Some(v.to_string()),
                 "build_epoch" => epoch = Some(v.to_string()),
@@ -86,7 +96,10 @@ fn main() {
     // --features fault-injection harness builds; a plain
     // release (production) binary has no env kill/ENOSPC gate.
     println!("cargo::rustc-check-cfg=cfg(fault_injection)");
-    if env::var("PROFILE").as_deref() != Ok("release") {
+    // H-06: key on the debug flag, not the profile name -- a
+    // custom release-like profile must not inherit fault hooks
+    // merely for not being named "release".
+    if env::var("DEBUG").as_deref() == Ok("true") {
         println!("cargo:rustc-cfg=fault_injection");
     }
     println!("cargo:rustc-env=ABOX_BUILD={build}");

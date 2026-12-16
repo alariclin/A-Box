@@ -109,7 +109,7 @@ fn patrol_switch_syncs_config_link_env_and_subscription() {
             "patrol",
             "--force",
             "--tier",
-            "old.example.com=N,new.example.com=A",
+            "old.example.com=D,new.example.com=A",
             "--json",
         ],
     );
@@ -160,7 +160,10 @@ fn user_guard_hot_removes_newly_blocked_from_disk() {
 #[test]
 fn probe_reports_deep_sockets_and_argo_drift_offline() {
     let r = root("probe");
-    write(&r.join("etc/systemd/system/sing-box.service"), "[Unit]\n");
+    write(
+        &r.join("etc/systemd/system/sing-box.service"),
+        "# Managed by A-Box\n[Unit]\n",
+    );
     write(
         &r.join("etc/sing-box/config.json"),
         r#"{"inbounds":[{"type":"vless","tag":"vision","listen_port":443,"tls":{"enabled":true}}]}"#,
@@ -169,9 +172,19 @@ fn probe_reports_deep_sockets_and_argo_drift_offline() {
         &r.join("etc/ddr/.argo-state"),
         "mode=temp\nuuid=11111111-1111-4111-8111-111111111111\nvmess_port=10001\nvless_port=10002\nvmess_domain=old-lake-1111.trycloudflare.com\nvless_domain=old-lake-2222.trycloudflare.com\n",
     );
+    // N-51: banner must be fresh vs the state mtime (allocated
+    // after the recorded domains); backdate state, timestamp log.
+    let state = fs::File::options()
+        .write(true)
+        .open(r.join("etc/ddr/.argo-state"))
+        .unwrap();
+    state
+        .set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+        .unwrap();
+    drop(state);
     write(
         &r.join("etc/ddr/argo-vmess.log"),
-        "INF https://new-lake-3333.trycloudflare.com registered\n",
+        "2026-12-14T00:00:00Z INF https://new-lake-3333.trycloudflare.com registered\n",
     );
     let o = run(&r, &["guard", "probe", "--json"]);
     assert!(o.status.success(), "{}", out(&o));

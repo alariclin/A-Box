@@ -119,8 +119,22 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 /// Parse UTCTime (tag 0x17, YYMMDDHHMMSSZ) or GeneralizedTime (0x18).
+/// Strict shape (H-09): exactly the digit field plus a trailing Z
+/// (or fractional seconds then Z for GeneralizedTime), with real
+/// calendar ranges -- a month-13 / hour-99 / trailing-garbage time
+/// is not a validity epoch.
 fn parse_time(tag: u8, s: &str) -> Option<i64> {
     let digits: String = s.chars().take_while(|c| c.is_ascii_digit()).collect();
+    let tail = &s[digits.len()..];
+    let tail_ok = tail == "Z"
+        || (tag == 0x18
+            && tail.len() > 2
+            && tail.starts_with('.')
+            && tail.ends_with('Z')
+            && tail[1..tail.len() - 1].bytes().all(|b| b.is_ascii_digit()));
+    if !tail_ok {
+        return None;
+    }
     let (year, rest) = match tag {
         0x17 => {
             if digits.len() < 12 {
@@ -137,13 +151,25 @@ fn parse_time(tag: u8, s: &str) -> Option<i64> {
         }
         _ => return None,
     };
+    if rest.len() != 10 {
+        return None;
+    }
     let mo: u32 = rest[0..2].parse().ok()?;
     let da: u32 = rest[2..4].parse().ok()?;
     let hh: i64 = rest[4..6].parse().ok()?;
     let mi: i64 = rest[6..8].parse().ok()?;
     let ss: i64 = rest[8..10].parse().ok()?;
-    // Only Zulu (and naive-as-Zulu) is handled; offsets are rare in
-    // server certs and Bash+openssl would be the arbiter there.
+    let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+    let dim = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => return None,
+    };
+    if da == 0 || da > dim || hh > 23 || mi > 59 || ss > 60 {
+        return None;
+    }
     Some(days_from_civil(year, mo, da) * 86400 + hh * 3600 + mi * 60 + ss)
 }
 
@@ -186,8 +212,9 @@ pub fn cert_days_remaining(pem_or_der: &[u8], now_epoch: i64) -> Option<i64> {
         _ => pem_or_der.to_vec(),
     };
     let (_, na) = validity_epochs(&der)?;
-    // Bash: days = (epoch - now) / 86400 with truncating division.
-    Some((na - now_epoch) / 86400)
+    // Floor division (N-25): expired 60s ago is -1 day, not the
+    // truncating 0 that also means "expires today".
+    Some((na - now_epoch).div_euclid(86400))
 }
 
 // ------------------------------------------------- name facts (XHTTP-CDN)
@@ -711,10 +738,18 @@ pub fn normalize_pin(pin: &str) -> Option<String> {
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
-    // A colon form must be exactly XX:XX:... (31 colons); a plain
-    // form must have none. Mixed/short-group forms are rejected.
-    if pin.contains(':') && pin.len() != 64 + 31 {
-        return None;
+    // A colon form must be exactly XX:XX:... (32 groups of 2);
+    // a plain form must have none. Trailing-colon padding to the
+    // same total length is rejected (H-21).
+    if pin.contains(':') {
+        let groups: Vec<&str> = pin.split(':').collect();
+        if groups.len() != 32
+            || !groups
+                .iter()
+                .all(|g| g.len() == 2 && g.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return None;
+        }
     }
     let bytes: Vec<u8> = (0..32)
         .map(|i| u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok())
@@ -1652,9 +1687,9 @@ fn check_dir_chain(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn check_target(path: &Path) -> io::Result<Option<(u32, u32)>> {
+fn check_target(path: &Path) -> io::Result<Option<(u32, u32, u32)>> {
     match fs::symlink_metadata(path) {
-        Ok(m) if m.file_type().is_file() => Ok(Some((m.uid(), m.gid()))),
+        Ok(m) if m.file_type().is_file() => Ok(Some((m.uid(), m.gid(), m.mode() & 0o7777))),
         Ok(_) => Err(invalid(format!(
             "cert target {} is not a regular file (symlink refused)",
             path.display()
@@ -1742,7 +1777,7 @@ pub fn generate_self_signed_cert_atomically(
     // we are root; a failed chown aborts before any rename.
     if unsafe { libc::geteuid() } == 0 {
         for (tmp_file, owner) in [(&key_tmp, key_owner), (&cert_tmp, cert_owner)] {
-            if let Some((uid, gid)) = owner {
+            if let Some((uid, gid, _mode)) = owner {
                 // fchown on an O_NOFOLLOW handle: path chown would
                 // follow a tmp file swapped for a symlink.
                 let f = open_regular_nofollow(tmp_file)?;
@@ -1780,22 +1815,38 @@ pub fn generate_self_signed_cert_atomically(
         }
     }
 
+    // Key is always 0600; the cert keeps its previous mode (N-25:
+    // a 0640 group-readable cert must not be tightened under the
+    // service that reads it via the group). Fresh pair: 0600 both.
+    let cert_mode = cert_owner.map(|(_, _, m)| m).unwrap_or(0o600);
     let commit = (|| -> io::Result<()> {
         fs::rename(&key_tmp, key)?;
         fs::rename(&cert_tmp, cert)?;
         // chmod through O_NOFOLLOW handles: path chmod would
         // follow a target swapped for a symlink after the rename.
-        for p in [key, cert] {
+        for (p, mode) in [(key, 0o600), (cert, cert_mode)] {
             let f = open_regular_nofollow(p)?;
-            f.set_permissions(fs::Permissions::from_mode(0o600))?;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
             f.sync_all()?;
         }
         fsync_dir(dir)
     })();
     if let Err(e) = commit {
-        let rb = restore_or_remove(key_bak.as_deref(), key)
-            .and_then(|()| restore_or_remove(cert_bak.as_deref(), cert))
-            .and_then(|()| fsync_dir(dir));
+        // Every rollback step runs (N-25): a failed key restore
+        // must not skip the cert restore.
+        let mut rb: io::Result<()> = Ok(());
+        for step in [
+            restore_or_remove(key_bak.as_deref(), key),
+            restore_or_remove(cert_bak.as_deref(), cert),
+            fsync_dir(dir),
+        ] {
+            if let Err(se) = step {
+                rb = match rb {
+                    Ok(()) => Err(se),
+                    Err(prev) => Err(io::Error::new(prev.kind(), format!("{prev}; also {se}"))),
+                };
+            }
+        }
         return match rb {
             Ok(()) => Err(e),
             Err(rb_e) => {
@@ -2489,5 +2540,21 @@ mod leg_g_tests {
         assert!(cert_cdn_facts(b"not a cert").is_none());
         assert!(cert_cdn_facts(&der[..der.len() / 2]).is_none());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    #[test]
+    fn h21_normalize_pin_colon_groups() {
+        let hex = "ab".repeat(32);
+        assert!(normalize_pin(&hex).is_some());
+        let colon = (0..32).map(|_| "AB").collect::<Vec<_>>().join(":");
+        assert!(normalize_pin(&colon).is_some());
+        let trailing = format!("{hex}{}", ":".repeat(31));
+        assert_eq!(normalize_pin(&trailing), None);
+        let short_group = format!("A:{}", "AB:".repeat(30));
+        assert_eq!(normalize_pin(&short_group), None);
     }
 }

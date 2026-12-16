@@ -25,6 +25,9 @@ mod ed25519;
 #[path = "../src/envfile.rs"]
 mod envfile;
 #[allow(dead_code)]
+#[path = "../src/inflate.rs"]
+mod inflate;
+#[allow(dead_code)]
 #[path = "../src/jsonc.rs"]
 mod jsonc;
 #[allow(dead_code)]
@@ -153,16 +156,16 @@ fn asset_urls_all_cores_and_arches() {
     assert_eq!(x.asset_name, "Xray-linux-arm64-v8a.zip");
 
     let s = core::asset_spec(CoreKind::SingBox, "1.12.0", Arch::X86_64).unwrap();
-    assert_eq!(s.asset_name, "sing-box-1.12.0-linux-amd64.tar.gz");
+    assert_eq!(s.asset_name, "sing-box-1.12.0-linux-amd64-glibc.tar.gz");
     assert_eq!(
         s.member.as_deref(),
-        Some("sing-box-1.12.0-linux-amd64/sing-box")
+        Some("sing-box-1.12.0-linux-amd64-glibc/sing-box")
     );
     assert!(s
         .url
         .contains("SagerNet/sing-box/releases/download/v1.12.0/"));
     let s = core::asset_spec(CoreKind::SingBox, "v1.12.0", Arch::Aarch64).unwrap();
-    assert_eq!(s.asset_name, "sing-box-1.12.0-linux-arm64.tar.gz");
+    assert_eq!(s.asset_name, "sing-box-1.12.0-linux-arm64-glibc.tar.gz");
 
     let h = core::asset_spec(CoreKind::Hysteria, "app/v2.9.2", Arch::X86_64).unwrap();
     assert_eq!(h.tag, "app/v2.9.2");
@@ -320,11 +323,11 @@ fn install_tar_gz_singbox_and_tar_xz_shadowsocks_and_raw_hysteria() {
         &root,
         "tar.gz",
         &[
-            ("sing-box-1.12.0-linux-amd64/sing-box", &sb_bin),
-            ("sing-box-1.12.0-linux-amd64/LICENSE", b"mit"),
+            ("sing-box-1.12.0-linux-amd64-glibc/sing-box", &sb_bin),
+            ("sing-box-1.12.0-linux-amd64-glibc/LICENSE", b"mit"),
         ],
     );
-    let r = core::install_core(&root, &spec, &archive, None).unwrap();
+    let r = core::install_core_allow_unverified(&root, &spec, &archive).unwrap();
     assert_eq!(r.bin_rel, "usr/local/bin/sing-box");
     assert_eq!(fs::read(root.join(&r.bin_rel)).unwrap(), sb_bin);
 
@@ -335,7 +338,7 @@ fn install_tar_gz_singbox_and_tar_xz_shadowsocks_and_raw_hysteria() {
         "tar.xz",
         &[("ssserver", &ss_bin), ("sslocal", &elf("sslocal"))],
     );
-    let r = core::install_core(&root, &spec, &archive, None).unwrap();
+    let r = core::install_core_allow_unverified(&root, &spec, &archive).unwrap();
     assert_eq!(r.bin_rel, "usr/local/bin/ssserver");
     assert_eq!(fs::read(root.join(&r.bin_rel)).unwrap(), ss_bin);
 
@@ -343,7 +346,7 @@ fn install_tar_gz_singbox_and_tar_xz_shadowsocks_and_raw_hysteria() {
     let raw = root.join("hysteria-linux-amd64");
     fs::write(&raw, &hy_bin).unwrap();
     let spec = core::asset_spec(CoreKind::Hysteria, "2.9.2", Arch::X86_64).unwrap();
-    let r = core::install_core(&root, &spec, &raw, None).unwrap();
+    let r = core::install_core_allow_unverified(&root, &spec, &raw).unwrap();
     assert_eq!(r.bin_rel, "usr/local/bin/hysteria");
     assert_eq!(fs::read(root.join(&r.bin_rel)).unwrap(), hy_bin);
 }

@@ -234,11 +234,18 @@ impl SocksSpec {
             "mixed" => return Err(invalid("mixed inbound is sing-box only (xray: socks)")),
             other => return Err(invalid(format!("SOCKS_PROTO '{other}' not in socks|mixed"))),
         }
-        if self.listen.parse::<std::net::IpAddr>().is_err() {
-            return Err(invalid(format!(
-                "listen {:?} is not an IP literal",
-                self.listen
-            )));
+        let listen_ip = self
+            .listen
+            .parse::<std::net::IpAddr>()
+            .map_err(|_| invalid(format!("listen {:?} is not an IP literal", self.listen)))?;
+        // N-20: an unauthenticated SOCKS5 on a public listen is
+        // an open relay for the whole internet. Noauth is
+        // loopback-only; public listen requires user+pass.
+        if self.user.is_empty() && !listen_ip.is_loopback() {
+            return Err(invalid(
+                "socks5 without --user/--pass is loopback-only; \
+                 set credentials for a public listen",
+            ));
         }
         Ok(())
     }
@@ -318,10 +325,26 @@ fn skeleton(core: CoreKind) -> Value {
     }
 }
 
-fn port_of(ib: &Value) -> Option<u64> {
-    ib.get("port")
+/// (lo, hi) port span of an inbound: xray port may be a range
+/// string "20000-30000" (port-hopping style), which a plain
+/// u64 read missed entirely in collision checks (N-20).
+fn port_span(ib: &Value) -> Option<(u64, u64)> {
+    if let Some(n) = ib
+        .get("port")
         .and_then(|v| v.as_u64())
         .or_else(|| ib.get("listen_port").and_then(|v| v.as_u64()))
+    {
+        return Some((n, n));
+    }
+    let text = ib.get("port").and_then(|v| v.as_str())?;
+    let (a, b) = text.split_once('-')?;
+    let lo: u64 = a.trim().parse().ok()?;
+    let hi: u64 = b.trim().parse().ok()?;
+    (lo >= 1 && lo <= hi && hi <= 65535).then_some((lo, hi))
+}
+
+fn spans_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
+    a.0 <= b.1 && b.0 <= a.1
 }
 
 /// (tcp, udp) bind transports of an inbound. Shadowsocks binds
@@ -333,9 +356,25 @@ fn transports(ib: &Value) -> (bool, bool) {
         .and_then(|v| v.as_str())
         .or_else(|| ib.get("protocol").and_then(|v| v.as_str()));
     match kind {
-        Some("hysteria2" | "tuic" | "hysteria") => (false, true),
-        Some("shadowsocks") => (true, true),
-        _ => (true, false),
+        Some("hysteria2" | "tuic" | "hysteria" | "wireguard") => (false, true),
+        // socks/mixed bind UDP too (xray udp:true, sing-box
+        // socks UDP associate); snell likewise. Treating them
+        // as TCP-only missed UDP collisions (N-20).
+        Some("shadowsocks" | "socks" | "mixed" | "snell") => (true, true),
+        _ => {
+            // Explicit network pin (xray settings.network /
+            // sing-box network) narrows the bind.
+            let net = ib
+                .pointer("/settings/network")
+                .or_else(|| ib.get("network"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            match net {
+                "udp" => (false, true),
+                "tcp,udp" | "udp,tcp" => (true, true),
+                _ => (true, false),
+            }
+        }
     }
 }
 
@@ -359,9 +398,10 @@ pub fn check_cross_core_collision(
     target: CoreKind,
     inbound: &Value,
 ) -> io::Result<()> {
-    let Some(new_port) = port_of(inbound) else {
+    let Some(new_span) = port_span(inbound) else {
         return Ok(());
     };
+    let new_port = new_span.0;
     let new_tag = inbound.get("tag").and_then(|v| v.as_str()).unwrap_or("");
     let new_udp = transports(inbound).1;
     let collide = |core_name: &str, other_tag: &str| {
@@ -374,12 +414,21 @@ pub fn check_cross_core_collision(
             continue;
         }
         let rel = core.config_rel();
+        // N-54: only NotFound (and an empty file) skip; any other
+        // read error means the other core's ports are unknown.
         let text = match crate::safe_open::read_capped_string(
             root.join(rel),
             crate::safe_open::CAP_CONFIG_BYTES,
         ) {
             Ok(t) if !t.trim().is_empty() => t,
-            _ => continue,
+            Ok(_) => continue,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("{rel} unreadable ({e}); refusing to guess its ports are free"),
+                ))
+            }
         };
         let cfg = crate::jsonc::parse_jsonc(&text).map_err(|e| {
             io::Error::new(
@@ -389,7 +438,9 @@ pub fn check_cross_core_collision(
         })?;
         if let Some(inbounds) = cfg.get("inbounds").and_then(|v| v.as_array()) {
             for ib in inbounds {
-                if port_of(ib) == Some(new_port) && transports_overlap(ib, inbound) {
+                if port_span(ib).is_some_and(|sp| spans_overlap(sp, new_span))
+                    && transports_overlap(ib, inbound)
+                {
                     return Err(collide(
                         core.name(),
                         ib.get("tag").and_then(|v| v.as_str()).unwrap_or("?"),
@@ -401,14 +452,40 @@ pub fn check_cross_core_collision(
     if target != CoreKind::Shadowsocks {
         // ssserver binds TCP+UDP on server_port: any new inbound
         // on that number collides.
-        if let Ok(text) = crate::safe_open::read_capped_string(
+        match crate::safe_open::read_capped_string(
             root.join(CoreKind::Shadowsocks.config_rel()),
             crate::safe_open::CAP_CONFIG_BYTES,
         ) {
-            if let Ok(cfg) = crate::jsonc::parse_jsonc(&text) {
-                if cfg.get("server_port").and_then(|v| v.as_u64()) == Some(new_port) {
+            Ok(text) if !text.trim().is_empty() => {
+                // Present-but-unparseable: its port is unknown,
+                // not free (fail closed like the JSON cores).
+                let cfg = crate::jsonc::parse_jsonc(&text).map_err(|e| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{} unparseable ({e}); refusing to guess its ports are free",
+                            CoreKind::Shadowsocks.config_rel()
+                        ),
+                    )
+                })?;
+                if cfg
+                    .get("server_port")
+                    .and_then(|v| v.as_u64())
+                    .is_some_and(|p| spans_overlap((p, p), new_span))
+                {
                     return Err(collide("shadowsocks", "ss-in"));
                 }
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{} unreadable ({e}); refusing to guess its ports are free",
+                        CoreKind::Shadowsocks.config_rel()
+                    ),
+                ))
             }
         }
     }
@@ -416,13 +493,32 @@ pub fn check_cross_core_collision(
         // Native hysteria listen: ":443" or ":443,20000-30000"
         // (port hopping). Top-level line only; trafficStats
         // listen is loopback TCP and indented.
-        if let Ok(text) = crate::safe_open::read_capped_string(
+        let hy2_text = match crate::safe_open::read_capped_string(
             root.join(CoreKind::Hysteria.config_rel()),
             crate::safe_open::CAP_CONFIG_BYTES,
         ) {
+            Ok(t) => Some(t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "{} unreadable ({e}); refusing to guess its ports are free",
+                        CoreKind::Hysteria.config_rel()
+                    ),
+                ))
+            }
+        };
+        if let Some(text) = hy2_text {
             for line in text.lines() {
                 let Some(rest) = line.strip_prefix("listen:") else {
                     continue;
+                };
+                // N-54: strip a trailing YAML comment before
+                // unquoting (`listen: :25303 # hy2`).
+                let rest = match rest.find(" #") {
+                    Some(i) => &rest[..i],
+                    None => rest,
                 };
                 let spec = rest.trim().trim_matches(['"', '\'']);
                 let Some((_, ports)) = spec.rsplit_once(':') else {
@@ -435,9 +531,11 @@ pub fn check_cross_core_collision(
                             let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) else {
                                 continue;
                             };
-                            (a..=b).contains(&new_port)
+                            spans_overlap((a, b), new_span)
                         }
-                        None => part.parse::<u64>() == Ok(new_port),
+                        None => part
+                            .parse::<u64>()
+                            .is_ok_and(|p| spans_overlap((p, p), new_span)),
                     };
                     if hit {
                         return Err(collide("hysteria", "hy2-in"));
@@ -483,13 +581,16 @@ pub fn merge_inbound(cfg: &mut Value, inbound: Value) -> io::Result<bool> {
     // the xray api inbound on its configured port): merging
     // would produce a config that cannot bind. UDP-only types
     // (hysteria2/tuic) may share a number with TCP inbounds.
-    if let Some(new_port) = port_of(&inbound) {
+    if let Some(new_span) = port_span(&inbound) {
         for ib in inbounds.iter() {
             let other_tag = ib.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-            if other_tag != tag && port_of(ib) == Some(new_port) && transports_overlap(ib, &inbound)
+            if other_tag != tag
+                && port_span(ib).is_some_and(|sp| spans_overlap(sp, new_span))
+                && transports_overlap(ib, &inbound)
             {
                 return Err(invalid(format!(
-                    "inbound {tag} port {new_port} collides with existing inbound {other_tag}"
+                    "inbound {tag} port {} collides with existing inbound {other_tag}",
+                    new_span.0
                 )));
             }
         }
@@ -518,10 +619,20 @@ pub fn remove_inbound(cfg: &mut Value, tag: &str) -> bool {
 
 fn load_or_skeleton(root: &Path, core: CoreKind) -> io::Result<Value> {
     let rel = core.config_rel();
+    // N-20: only a genuinely absent (or empty) config gets a
+    // skeleton. A present-but-unreadable config (invalid UTF-8,
+    // permission, oversize) must fail closed -- the old `_ =>`
+    // arm silently replaced it with a skeleton, destroying
+    // every existing inbound.
     match crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES) {
         Ok(text) if !text.trim().is_empty() => crate::jsonc::parse_jsonc(&text)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{rel}: {e}"))),
-        _ => Ok(skeleton(core)),
+        Ok(_) => Ok(skeleton(core)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(skeleton(core)),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("{rel} unreadable ({e}); refusing to overwrite it with a skeleton"),
+        )),
     }
 }
 
@@ -712,11 +823,37 @@ pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<S
         return Err(invalid("core must be xray|sing-box"));
     }
     let rel = core.config_rel().to_string();
-    let mut cfg = load_or_skeleton(root, core)?;
-    // No short-circuit: every tag must be removed, not just the first hit.
+    // N-20: remove must be side-effect-free when there is
+    // nothing to remove: no skeleton config, no .env, no
+    // subscription files created on a never-deployed core, and
+    // .env/link are only cleared once the tag is gone from
+    // BOTH cores (the other core may still serve it).
+    let config_exists = root.join(&rel).is_file();
+    let mut cfg = if config_exists {
+        load_or_skeleton(root, core)?
+    } else {
+        skeleton(core)
+    };
     let mut removed = false;
     for tag in tags {
         removed = remove_inbound(&mut cfg, tag) || removed;
+    }
+    let other = if core == CoreKind::Xray {
+        CoreKind::SingBox
+    } else {
+        CoreKind::Xray
+    };
+    let still_elsewhere = config_tags(root, other)
+        .iter()
+        .any(|t| tags.contains(&t.as_str()));
+    if !removed && !config_exists && !still_elsewhere {
+        // Nothing deployed anywhere: still clear a stale .env
+        // record / link if they exist, but create nothing.
+        let env_exists = root.join("etc/ddr/.env").is_file();
+        let sub_exists = !subscription::read_existing(root).trim().is_empty();
+        if !env_exists && !sub_exists {
+            return Ok(vec![format!("{kind} absent from {rel}; nothing to remove")]);
+        }
     }
     let cfg_text = format!(
         "{}\n",
@@ -727,26 +864,33 @@ pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<S
         crate::safe_open::CAP_CONFIG_BYTES,
     )
     .unwrap_or_default();
-    let env_text = env_lossless_edit_checked(&env_cur, &env_pairs)?;
-    // Strip only the add-on main identity (prefix holds its
-    // fragment now); same-scheme registry-user links survive.
     let scheme = if prefix == "Trojan-Reality" {
         "trojan"
     } else {
         "socks5"
     };
-    let sub_text = subscription::strip(&subscription::read_existing(root), &[(scheme, prefix)]);
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
-        tx.write_owned(
-            &rel,
-            cfg_text.as_bytes(),
-            0o600,
-            tx::owned_for_rel(root, &rel),
-        )?;
-        tx.write("etc/ddr/.env", env_text.as_bytes(), 0o600)?;
-        for (rel2, data) in subscription::files(&sub_text) {
-            tx.write(&rel2, &data, 0o600)?;
+        if removed {
+            tx.write_owned(
+                &rel,
+                cfg_text.as_bytes(),
+                0o600,
+                tx::owned_for_rel(root, &rel),
+            )?;
+        }
+        if !still_elsewhere {
+            let env_text = env_lossless_edit_checked(&env_cur, &env_pairs)?;
+            if root.join("etc/ddr/.env").is_file() || !env_text.trim().is_empty() {
+                tx.write("etc/ddr/.env", env_text.as_bytes(), 0o600)?;
+            }
+            let sub_text =
+                subscription::strip(&subscription::read_existing(root), &[(scheme, prefix)]);
+            if !sub_text.trim().is_empty() || !subscription::read_existing(root).trim().is_empty() {
+                for (rel2, data) in subscription::files(&sub_text) {
+                    tx.write(&rel2, &data, 0o600)?;
+                }
+            }
         }
         Ok(())
     })();
@@ -758,8 +902,13 @@ pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<S
         }
     }
     Ok(vec![format!(
-        "{kind} {} from {rel}; .env cleared",
-        if removed { "removed" } else { "absent" }
+        "{kind} {} from {rel}{}",
+        if removed { "removed" } else { "absent" },
+        if still_elsewhere {
+            "; still present in the other core, .env/link kept"
+        } else {
+            "; .env cleared"
+        }
     )])
 }
 
@@ -1070,7 +1219,7 @@ pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result
         .find_map(|l| l.strip_prefix("MODE="))
         .unwrap_or("")
         .trim()
-        .trim_matches('"')
+        .trim_matches(['"', '\''])
         .to_string();
     if !cur_mode.is_empty() {
         let mut set: Vec<&str> = remaining.iter().map(|s| s.as_str()).collect();
@@ -1372,5 +1521,64 @@ mod cross_core_collision_tests {
         assert!(check_cross_core_collision(&dir, CoreKind::SingBox, &free).is_ok());
         assert!(check_cross_core_collision(&dir, CoreKind::Xray, &trojan).is_ok());
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    use std::path::PathBuf;
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-proto-fixc-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(r: &Path, rel: &str, data: &str) {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+    #[test]
+    fn n54_cross_core_read_errors_and_spans() {
+        // ss config is a directory: read error must fail closed.
+        let r = scratch("ssdir");
+        std::fs::create_dir_all(r.join("etc/shadowsocks/config.json")).unwrap();
+        let ib = serde_json::json!({"type":"tuic","tag":"tuic-in","port":25303});
+        assert!(check_cross_core_collision(&r, CoreKind::SingBox, &ib).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+        // xray config is a directory.
+        let r = scratch("xdir");
+        std::fs::create_dir_all(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(check_cross_core_collision(&r, CoreKind::SingBox, &ib).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+        // hy2 config is a directory (new inbound is UDP).
+        let r = scratch("hdir");
+        std::fs::create_dir_all(r.join("etc/hysteria/config.yaml")).unwrap();
+        assert!(check_cross_core_collision(&r, CoreKind::SingBox, &ib).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+        // hy2 listen with trailing comment.
+        let r = scratch("hy2comment");
+        write(&r, "etc/hysteria/config.yaml", "listen: :25303 # hy2\n");
+        assert!(check_cross_core_collision(&r, CoreKind::SingBox, &ib).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+        // New inbound port span tail vs ss single port.
+        let r = scratch("span-ss");
+        write(&r, "etc/shadowsocks/config.json", "{\"server_port\":25315}");
+        let span = serde_json::json!({"type":"hysteria2","tag":"hy2-in","port":"25310-25320"});
+        assert!(check_cross_core_collision(&r, CoreKind::SingBox, &span).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+        // New span tail vs hy2 hopping range.
+        let r = scratch("span-hy2");
+        write(
+            &r,
+            "etc/hysteria/config.yaml",
+            "listen: :25300,25318-25330\n",
+        );
+        assert!(check_cross_core_collision(&r, CoreKind::SingBox, &span).is_err());
+        // Non-overlapping span passes.
+        write(&r, "etc/hysteria/config.yaml", "listen: :25400\n");
+        assert!(check_cross_core_collision(&r, CoreKind::SingBox, &span).is_ok());
+        let _ = std::fs::remove_dir_all(&r);
     }
 }

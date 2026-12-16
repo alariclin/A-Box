@@ -15,6 +15,7 @@ decoder (src/i18n.rs, no dependencies) can verify integrity
 before trusting a single string. Only the language actually
 used is decompressed at runtime.
 """
+import ast
 import re
 import struct
 import sys
@@ -36,7 +37,7 @@ def blob(lines, name):
     for l in section(lines, name):
         l = l.strip().rstrip(",")
         if l.startswith('"'):
-            parts.append(eval(l))  # Rust string literal; escapes are Python-compatible here
+            parts.append(ast.literal_eval(l))  # Rust string literal; escapes are Python-compatible here
     return "".join(parts).encode()
 
 

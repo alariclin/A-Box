@@ -298,6 +298,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--label",
     "--limit",
     "--limit-gb",
+    "--libc",
     "--link-index",
     "--listen",
     "--manifest",
@@ -340,6 +341,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--since",
     "--sni",
     "--src",
+    "--ssh-port",
     "--ss-port",
     "--ssl-mode",
     "--stats-fixture",
@@ -368,8 +370,10 @@ const VALUE_FLAGS: &[&str] = &[
     "--verify",
     "--vision-port",
     "--vless-domain",
+    "--vless-log",
     "--vless-port",
     "--vmess-domain",
+    "--vmess-log",
     "--vmess-port",
     "--vnstat",
     "--wait-secs",
@@ -387,10 +391,73 @@ fn has_json_flag(args: &[String]) -> bool {
             prev_was_value_flag = false;
             continue;
         }
+        if a == "--" {
+            // Everything after `--` is positional, never a flag.
+            return false;
+        }
         if a == "--json" {
             return true;
         }
         prev_was_value_flag = VALUE_FLAGS.contains(&a.as_str());
+    }
+    false
+}
+
+/// Canonical form of a root/state path for the prod gate
+/// (N-21): `--root //`, `--root /tmp/../`, `--root .` from `/`,
+/// and a symlink to `/` all ARE the production root, whatever
+/// the spelling. Existing prefix is canonicalized (symlinks
+/// resolved); the non-existing tail is normalized lexically.
+fn normalize_root_path(path: &std::path::Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("/"))
+            .join(path)
+    };
+    // Longest existing prefix -> canonical; append the rest.
+    let mut prefix = abs.clone();
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    loop {
+        if let Ok(canon) = std::fs::canonicalize(&prefix) {
+            let mut out = canon;
+            for comp in tail.iter().rev() {
+                if comp == ".." {
+                    out.pop();
+                } else if comp != "." {
+                    out.push(comp);
+                }
+            }
+            return out;
+        }
+        match prefix.file_name() {
+            Some(name) => {
+                tail.push(name.to_os_string());
+                prefix.pop();
+            }
+            None => return abs,
+        }
+    }
+}
+
+/// Value-aware flag presence: a flag spelling in value position
+/// (`--family --dry-run`) or after `--` is data, not a flag.
+fn has_flag(args: &[String], flag: &str) -> bool {
+    let mut prev_was_value_flag = false;
+    for a in args {
+        if prev_was_value_flag {
+            prev_was_value_flag = false;
+            continue;
+        }
+        if a == "--" {
+            return false;
+        }
+        if a == flag {
+            return true;
+        }
+        prev_was_value_flag = VALUE_FLAGS.contains(&a.as_str())
+            || matches!(a.as_str(), "--root" | "--state-dir" | "--lang");
     }
     false
 }
@@ -420,22 +487,90 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
     };
     let mut rest = Vec::new();
     let mut i = 0;
+    let mut positional_only = false;
+    // N-21: sensitive globals (--root/--state-dir/--live) stop
+    // being honoured once argv leaves the known grammar: after
+    // an unknown flag (whose value we cannot know -- a --root
+    // there is that flag's data) or past the second positional
+    // (command + subcommand; further positionals are data).
+    // Known value/boolean flags keep the established trailing
+    // forms working (`health traffic --period X --live`,
+    // `guard probe --root / --live` cron lines). --json/--lang
+    // stay position-independent (display-only, value-protected).
+    const KNOWN_BOOL_FLAGS: &[&str] = &[
+        "--allow-downgrade",
+        "--allow-unverified-archive",
+        "--apply",
+        "--cap-drop",
+        "--cn-block",
+        "--cn-block-refresh",
+        "--connect-timeout",
+        "--doh",
+        "--dot",
+        "--dry-run",
+        "--force",
+        "--force-family",
+        "--help",
+        "--import-recovery-key",
+        "--keep-state",
+        "--max-filesize",
+        "--mini",
+        "--no-asn",
+        "--no-cn-block",
+        "--now",
+        "--plan",
+        "--remove",
+        "--restart",
+        "--security-opt",
+        "--skip-tls",
+        "--sni-test",
+        "--start",
+        "--status",
+        "--stop",
+        "--system",
+        "--user-guard-tick",
+        "--version",
+        "--vless-enc",
+        "--write",
+        "--xray-config-autorecover",
+        "--yes",
+    ];
+    let mut positionals = 0usize;
+    let mut seen_unknown_flag = false;
+    let sensitive_ok =
+        |positionals: usize, seen_unknown_flag: bool| !seen_unknown_flag && positionals <= 2;
     while i < args.len() {
+        if positional_only {
+            rest.push(args[i].clone());
+            i += 1;
+            continue;
+        }
+        if args[i] == "--" {
+            positional_only = true;
+            rest.push(args[i].clone());
+            i += 1;
+            continue;
+        }
         // A value-flag's next token is its value verbatim, even
         // when it spells a global flag (--pass --live).
-        if VALUE_FLAGS.contains(&args[i].as_str()) && i + 1 < args.len() {
+        // --version is a standalone command first, a value flag
+        // after a command (`wallos install --version 1.0.0`):
+        // its value must not count as a positional/global.
+        if (VALUE_FLAGS.contains(&args[i].as_str()) || (args[i] == "--version" && positionals >= 1))
+            && i + 1 < args.len()
+        {
             rest.push(args[i].clone());
             rest.push(args[i + 1].clone());
             i += 2;
             continue;
         }
         match args[i].as_str() {
-            "--root" if i + 1 < args.len() => {
+            "--root" if i + 1 < args.len() && sensitive_ok(positionals, seen_unknown_flag) => {
                 g.root = PathBuf::from(&args[i + 1]);
                 g.root_explicit = true;
                 i += 2;
             }
-            "--state-dir" if i + 1 < args.len() => {
+            "--state-dir" if i + 1 < args.len() && sensitive_ok(positionals, seen_unknown_flag) => {
                 g.state_dir = PathBuf::from(&args[i + 1]);
                 g.state_explicit = true;
                 i += 2;
@@ -450,8 +585,16 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
                 g.lang_explicit = true;
                 i += 1;
             }
-            "--live" => {
+            "--live" if sensitive_ok(positionals, seen_unknown_flag) => {
                 g.live = true;
+                i += 1;
+            }
+            "--json" => {
+                // Stripped in every position (N-08): --json before
+                // or between command/subcommand used to be parsed
+                // as the command itself. Value position is safe:
+                // the VALUE_FLAGS branch above consumes it first.
+                g.json = true;
                 i += 1;
             }
             "--force-fallback" => {
@@ -459,11 +602,20 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
                 i += 1;
             }
             _ => {
+                if args[i].starts_with('-') && args[i].len() > 1 {
+                    if !KNOWN_BOOL_FLAGS.contains(&args[i].as_str()) {
+                        seen_unknown_flag = true;
+                    }
+                } else {
+                    positionals += 1;
+                }
                 rest.push(args[i].clone());
                 i += 1;
             }
         }
     }
+    g.root = normalize_root_path(&g.root);
+    g.state_dir = normalize_root_path(&g.state_dir);
     (g, rest)
 }
 
@@ -474,7 +626,9 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
     // caller always gets the standard envelope (JSON consistency).
     let mut manifest_path: Option<String> = None;
     let mut mode: Option<String> = None;
-    let mut json_out = has_json_flag(args);
+    // extract_globals already stripped --json into g.json; the
+    // strict grammar still accepts it here for direct callers.
+    let mut json_out = g.json || has_json_flag(args);
     let argv_err = |json_out: bool| {
         if json_out {
             emit(
@@ -508,7 +662,9 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
                 json_out = true;
                 i += 1;
             }
-            _ => return 2,
+            // N-10: unknown parameter goes through argv_err
+            // too (was a silent rc2 even with --json).
+            _ => return argv_err(json_out),
         }
     }
     let (Some(manifest_path), Some(mode)) = (manifest_path, mode) else {
@@ -547,7 +703,7 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
     };
     let (problems, unknown) = manifest::validate(&m);
     if !problems.is_empty() {
-        if std::env::var("ABOX_RS_VERBOSE").is_ok_and(|v| v == "1") {
+        if !json_out && std::env::var("ABOX_RS_VERBOSE").is_ok_and(|v| v == "1") {
             for p in &problems {
                 eprintln!("manifest: {p}");
             }
@@ -570,7 +726,7 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
         Err(e) => {
             // Missing state dir = nothing deployed (Bash plan reads
             // defaults). Other errors surface in detail via verbose.
-            if std::env::var("ABOX_RS_VERBOSE").is_ok_and(|v| v == "1") {
+            if !json_out && std::env::var("ABOX_RS_VERBOSE").is_ok_and(|v| v == "1") {
                 eprintln!("state: {e}");
             }
             return plan_with_empty(cmd, &m, json_out, &unknown);
@@ -674,12 +830,29 @@ fn prod_apply_allowed(g: &Global) -> bool {
 
 /// Live system actions (systemctl/firewall/curl) run for real only
 /// when BOTH --live AND ABOX_RS_ALLOW_LIVE=1 are set (the env alone
-/// never opens live: extract_globals defaults live=false); root=/ live
-/// additionally needs the prod-apply approval env. Default = record.
+/// never opens live: extract_globals defaults live=false).
+/// Root=/ live additionally needs the prod-apply approval env.
+/// A sandbox root (root != /) is staging: live actions there act
+/// on the HOST (sysctl --system, swapoff /swapfile, systemctl,
+/// firewall) while files land in the sandbox, so they need the
+/// explicit ABOX_RS_ALLOW_SANDBOX_LIVE=1 approval (N-27, test
+/// machines that intentionally live-apply a sandbox root).
+/// Default = record only.
 fn live_allowed(g: &Global) -> bool {
     g.live
         && std::env::var("ABOX_RS_ALLOW_LIVE").ok().as_deref() == Some("1")
         && prod_apply_allowed(g)
+        && (g.root.as_path() == std::path::Path::new("/")
+            || std::env::var("ABOX_RS_ALLOW_SANDBOX_LIVE").ok().as_deref() == Some("1"))
+}
+
+/// True when the operator asked for live on a sandbox root but
+/// the sandbox-live approval is missing (for the warning line).
+fn sandbox_live_unapproved(g: &Global) -> bool {
+    g.live
+        && std::env::var("ABOX_RS_ALLOW_LIVE").ok().as_deref() == Some("1")
+        && g.root.as_path() != std::path::Path::new("/")
+        && std::env::var("ABOX_RS_ALLOW_SANDBOX_LIVE").ok().as_deref() != Some("1")
 }
 
 fn make_executor(g: &Global) -> Box<dyn apply::Executor> {
@@ -1037,6 +1210,9 @@ fn deploy_converge(
                 .into_bytes();
             }
             "etc/hysteria/config.yaml" => {
+                if cn_on {
+                    cnblock::check_hy2_geo_readable(root)?;
+                }
                 let text = String::from_utf8_lossy(data).into_owned();
                 *data = cnblock::inject_hy2_yaml(&text, cn_on, &policy)?.into_bytes();
             }
@@ -1085,10 +1261,20 @@ fn deploy_converge(
         let _ = tx::chown_service_config(root, rel);
     }
     // Post-commit: SS unit --acl wiring (idempotent sync) and
-    // ownership records. Failures are notes; the deploy itself is
-    // already committed and must not be reported as rolled back.
+    // ownership records. With cn-block ON a sync failure is a
+    // partial failure (N-04): the deploy committed but the
+    // mainland block may not be enforced -- never report ordinary
+    // success. With cn-block off it stays a note.
     match cnblock::sync_configs(root) {
         Ok(notes) => changed.extend(notes),
+        Err(e) if cn_on => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "PARTIAL(rc5): deploy committed but cn-block sync failed: {e};                      mainland block may not be enforced on every core"
+                ),
+            ));
+        }
         Err(e) => changed.push(format!("cn-block sync after commit: {e}")),
     }
     // Registry users (incl. legacy Bash tags) must have live
@@ -1222,7 +1408,7 @@ fn deploy_converge(
         };
         if live_allowed(g) {
             let mut exec = make_executor(g);
-            let notes = bootstrap_guard::reality_verify_deploy(
+            let verify = bootstrap_guard::reality_verify_deploy(
                 root,
                 &mut *exec,
                 init == schema::Init::Systemd,
@@ -1235,8 +1421,20 @@ fn deploy_converge(
                 &secrets.reality_public_key,
                 &secrets.reality_short_id,
                 &secrets.uuid,
-            )
-            .map_err(|e| {
+            );
+            // N-42: publish desired BEFORE propagating a verify
+            // failure. The config is committed and running
+            // (possibly SNI-switched by the verify loop); leaving
+            // desired at the old generation silently forks
+            // desired from live and autorecover then judges the
+            // new live config against a stale desired. A publish
+            // failure leaves the pending marker the probe tick
+            // now retries.
+            if spec.core == core::CoreKind::Xray && !autorecover::publish_desired_best_effort(root)
+            {
+                changed.push("note:desired-config publish pending (guard will retry)".into());
+            }
+            let notes = verify.map_err(|e| {
                 std::io::Error::new(
                     e.kind(),
                     format!("deploy configs committed but reality verification failed: {e}"),
@@ -1362,19 +1560,25 @@ fn rollback_legacy_guarded(root: &std::path::Path) -> std::io::Result<Vec<String
         })
         .unwrap_or_default();
     gens.sort();
-    let cur_seq: i64 = crate::safe_open::read_capped_string(
-        root.join("etc/ddr/.ota-seq"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .ok()
-    .and_then(|t| t.trim().parse().ok())
-    .unwrap_or(0);
-    let cursor: Option<i64> = crate::safe_open::read_capped_string(
+    // N-41: corrupt .ota-seq fails closed here too (shared
+    // ota_current), never a guessed 0 candidate selection.
+    let (cur_seq, _cur_version) = apply::ota_current(root)?;
+    let cursor: Option<i64> = match crate::safe_open::read_capped_string(
         root.join("etc/ddr/.ota-rollback-gen"),
         crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .ok()
-    .and_then(|t| t.trim().parse().ok());
+    ) {
+        Ok(t) => Some(t.trim().parse::<i64>().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    ".ota-rollback-gen is corrupt ({:?}); refusing rollback until it is fixed or removed manually",
+                    t.trim()
+                ),
+            )
+        })?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let gen = gens
         .iter()
         .rev()
@@ -1398,6 +1602,81 @@ fn rollback_legacy_guarded(root: &std::path::Path) -> std::io::Result<Vec<String
         }
     }
     apply::rollback_to_legacy(root)
+}
+
+/// SSH port(s) for the firewall anti-lockout accept (N-27):
+/// explicit --ssh-port (comma list) wins; live runs probe
+/// ss/sshd -T; otherwise the root's sshd_config (+ .d drop-ins)
+/// Port lines; default 22 only when nothing says otherwise.
+fn discover_ssh_ports(
+    g: &Global,
+    arg: &dyn Fn(&str) -> Option<String>,
+    exec: &mut dyn apply::Executor,
+) -> std::io::Result<Vec<u16>> {
+    if let Some(raw) = arg("--ssh-port") {
+        let mut ports = Vec::new();
+        for tok in raw.split(',') {
+            match tok.trim().parse::<u32>() {
+                Ok(n) if (1..=65535).contains(&n) => ports.push(n as u16),
+                _ => {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidInput,
+                        format!("bad --ssh-port entry {tok:?} (want 1-65535)"),
+                    ))
+                }
+            }
+        }
+        if ports.is_empty() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "bad --ssh-port (empty)",
+            ));
+        }
+        ports.sort_unstable();
+        ports.dedup();
+        return Ok(ports);
+    }
+    if live_allowed(g) {
+        let ss = exec
+            .run_status(&["ss", "-tlnp"], b"")
+            .map(|(_, o)| o)
+            .unwrap_or_default();
+        let sshd_t = exec
+            .run_status(&["sshd", "-T"], b"")
+            .map(|(_, o)| o)
+            .unwrap_or_default();
+        let ports = probe::ssh_ports_discover(&ss, &sshd_t);
+        if !ports.is_empty() {
+            return Ok(ports);
+        }
+    }
+    let mut ports = Vec::new();
+    let mut files = vec![g.root.join("etc/ssh/sshd_config")];
+    if let Ok(rd) = std::fs::read_dir(g.root.join("etc/ssh/sshd_config.d")) {
+        let mut drop: Vec<PathBuf> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+            .collect();
+        drop.sort();
+        files.extend(drop);
+    }
+    for f in files {
+        if let Ok(text) =
+            crate::safe_open::read_capped_string(&f, crate::safe_open::CAP_CONFIG_BYTES)
+        {
+            for p in probe::ssh_ports_from_config(&text) {
+                if !ports.contains(&p) {
+                    ports.push(p);
+                }
+            }
+        }
+    }
+    if ports.is_empty() {
+        ports.push(22);
+    }
+    ports.sort_unstable();
+    Ok(ports)
 }
 
 fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
@@ -1470,10 +1749,10 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
             )),
         },
         "service" => {
-            let cores: Vec<&str> = arg("--cores")
-                .map(|s| Box::leak(s.into_boxed_str()) as &str)
-                .map(|s| s.split(',').collect())
-                .unwrap_or_else(|| vec!["xray"]);
+            let cores_owned: Vec<String> = arg("--cores")
+                .map(|s| s.split(',').map(|x| x.to_string()).collect())
+                .unwrap_or_else(|| vec!["xray".to_string()]);
+            let cores: Vec<&str> = cores_owned.iter().map(|s| s.as_str()).collect();
             let init = match arg("--init") {
                 Some(v) => match schema::Init::parse(&v) {
                     Ok(i) => i,
@@ -1577,7 +1856,10 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         .ok_or_else(|| std::io::Error::other("no firewall backend detected"))?,
                     None => apply::live::FwBackend::Iptables(apply::live::IptablesVariant::Unknown),
                 };
-                let spec = apply::live::FwSpec::new(&ports, &srcs)?;
+                // N-27: SSH accept follows the real sshd port(s),
+                // never a hardcoded 22 that locks out non-22 SSH.
+                let ssh_ports = discover_ssh_ports(g, &arg, &mut *exec)?;
+                let spec = apply::live::FwSpec::with_ssh_ports(&ports, &srcs, &ssh_ports)?;
                 if args.iter().any(|a| a == "--remove") {
                     apply::live::remove_firewall_live(&g.root, backend, &spec, &mut *exec)
                 } else {
@@ -1634,13 +1916,40 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
             };
             (|| -> std::io::Result<Vec<String>> {
                 let kind = core::CoreKind::parse(&name)?;
-                let spec = core::asset_spec(kind, &version, arch)?;
+                // Libc from the TARGET root, not the build env
+                // (N-06); --libc overrides explicitly.
+                let libc = match arg("--libc") {
+                    Some(v) => core::Libc::parse(&v)?,
+                    None => core::Libc::detect_at(&g.root)?,
+                };
+                let spec = core::asset_spec_libc(kind, &version, arch, libc)?;
+                let allow_unverified = args.iter().any(|a| a == "--allow-unverified-archive");
+                let mut sha = arg("--sha256");
+                let mut notes: Vec<String> = Vec::new();
                 let archive = match arg("--archive") {
-                    Some(a) => PathBuf::from(a),
+                    Some(a) => {
+                        if sha.is_none() && !allow_unverified {
+                            return Err(werr(
+                                "core install refused: --sha256 is required for a local                                  archive (or --allow-unverified-archive if you vouch for it)",
+                            ));
+                        }
+                        PathBuf::from(a)
+                    }
                     None => {
                         if !live_allowed(g) {
                             return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied,
                                 "core download requires --live + ABOX_RS_ALLOW_LIVE=1 (or --archive FILE)"));
+                        }
+                        if allow_unverified {
+                            return Err(werr(
+                                "--allow-unverified-archive never applies to downloads;                                  pass --sha256 or use the upstream digest",
+                            ));
+                        }
+                        // No --sha256: fetch the upstream-published
+                        // digest BEFORE downloading (fail-closed).
+                        if sha.is_none() {
+                            sha = Some(core::fetch_asset_digest(&mut *exec, &spec)?);
+                            notes.push("archive sha256 taken from upstream release digest".into());
                         }
                         let dest = g.root.join("etc/ddr/.core-download").join(&spec.asset_name);
                         if let Some(parent) = dest.parent() {
@@ -1650,9 +1959,17 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         dest
                     }
                 };
-                let sha = arg("--sha256");
-                let rep = core::install_core(&g.root, &spec, &archive, sha.as_deref())?;
-                Ok(vec![format!(
+                let rep = match &sha {
+                    Some(sha) => core::install_core(&g.root, &spec, &archive, Some(sha))?,
+                    None => {
+                        notes.push(
+                            "WARNING: installed from a local archive WITHOUT sha256                              verification (--allow-unverified-archive)"
+                                .into(),
+                        );
+                        core::install_core_allow_unverified(&g.root, &spec, &archive)?
+                    }
+                };
+                notes.push(format!(
                     "{} {} ({}) -> {} sha256={} unchanged={} history={} registry={}",
                     rep.core.name(),
                     rep.version,
@@ -1662,7 +1979,8 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                     rep.unchanged,
                     rep.history_rel.as_deref().unwrap_or("-"),
                     rep.registry_rel
-                )])
+                ));
+                Ok(notes)
             })()
         }
         "svc" => {
@@ -1735,6 +2053,8 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
     if g.suppress_output {
         return match result {
             Ok(_) => 0,
+            Err(e) if e.to_string().contains("PARTIAL(rc5)") => 5,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => 2,
             Err(_) => 4,
         };
     }
@@ -1758,7 +2078,16 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 Some(json!({"lines": changed, "exec": exec.log()})),
             )
         }
-        Err(e) => emit(g.json, 4, cmd, &format!("{cmd} failed, rolled back: {e}")),
+        Err(e) if e.to_string().contains("PARTIAL(rc5)") => {
+            emit(g.json, 5, cmd, &format!("{cmd} partial failure: {e}"))
+        }
+        // N-27: not every failure rolled back (invalid input never
+        // started a transaction; a post-commit failure did not
+        // roll back either). rc2 = argv/input, rc4 = operation.
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => {
+            emit(g.json, 2, cmd, &format!("{cmd} invalid input: {e}"))
+        }
+        Err(e) => emit(g.json, 4, cmd, &format!("{cmd} failed: {e}")),
     }
 }
 
@@ -1969,6 +2298,97 @@ fn wsvc(
     Ok(())
 }
 
+/// Config rel that proves a core is deployed under root.
+fn core_unit_config_rel(unit: &str) -> Option<&'static str> {
+    match unit {
+        "xray" => Some("usr/local/etc/xray/config.json"),
+        "sing-box" => Some("etc/sing-box/config.json"),
+        "hysteria" => Some("etc/hysteria/config.yaml"),
+        "shadowsocks" => Some("etc/shadowsocks/config.json"),
+        _ => None,
+    }
+}
+
+/// N-15: after writing a running core's config, restart every
+/// affected core that is actually deployed (config present).
+/// Writing the file alone left the old process serving the old
+/// config -- worst for users remove/disable, where a revoked
+/// user kept access until an unrelated restart. Offline the
+/// exact would-run argv is reported; a live restart failure is
+/// an error naming that the running core still uses the old
+/// config, never a silent success.
+fn restart_cores_present(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    units: &[&str],
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut seen: Vec<&str> = Vec::new();
+    for unit in units {
+        if seen.contains(unit) {
+            continue;
+        }
+        seen.push(unit);
+        match core_unit_config_rel(unit) {
+            Some(rel) if g.root.join(rel).is_file() => {
+                wsvc(g, exec, init, "restart", unit, notes).map_err(|e| {
+                    werr(format!(
+                        "config written but restarting {unit} failed (running core still uses the old config): {e}"
+                    ))
+                })?;
+            }
+            _ => notes.push(format!(
+                "{unit} config absent under root; restart skipped (nothing deployed to restart)"
+            )),
+        }
+    }
+    Ok(())
+}
+
+/// Snapshot deployed core config bytes before a write, so the
+/// restart leg can fire only for cores whose config actually
+/// changed (a periodic cn-block refresh / geo tick that
+/// changed nothing must not bounce every core).
+fn core_config_snapshot(root: &std::path::Path, units: &[&str]) -> Vec<(String, Option<Vec<u8>>)> {
+    units
+        .iter()
+        .map(|unit| {
+            let bytes = core_unit_config_rel(unit).and_then(|rel| {
+                crate::safe_open::read_capped(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
+                    .ok()
+            });
+            (unit.to_string(), bytes)
+        })
+        .collect()
+}
+
+/// Restart exactly the cores whose config bytes differ from
+/// `before` (and that are deployed now).
+fn restart_changed_cores(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    before: &[(String, Option<Vec<u8>>)],
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let after = core_config_snapshot(
+        &g.root,
+        &before.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(),
+    );
+    let mut changed: Vec<&str> = Vec::new();
+    for ((unit, old), (_, new)) in before.iter().zip(after.iter()) {
+        if old != new && new.is_some() {
+            changed.push(unit.as_str());
+        }
+    }
+    if changed.is_empty() {
+        notes.push("core configs unchanged; restart not needed".into());
+        return Ok(());
+    }
+    restart_cores_present(g, exec, init, &changed, notes)
+}
+
 // ---- N23/N24/N25/N29 guarded menu legs (main.rs only) ----
 // Each helper is executor-injected so fixtures can prove the
 // argv/order/rollback behaviour with a RecordExecutor; the menu
@@ -1986,42 +2406,62 @@ fn core_restart_argv(init: schema::Init, unit: &str) -> Vec<String> {
     }
 }
 
-/// Inbound ports from the core's own config under root (health
-/// ports leg). Empty = unknown, never a pass.
-fn core_config_ports(root: &std::path::Path, kind: core::CoreKind) -> Vec<u16> {
+/// Transport of one expected inbound socket (N-11). `Any` is
+/// for inbounds whose config does not pin one transport
+/// (snell, shadowsocks/socks without an explicit network):
+/// either socket proves the core bound the port, and demanding
+/// a specific one false-reds the upgrade health gate into
+/// rolling back a good binary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PortProto {
+    Tcp,
+    Udp,
+    Any,
+}
+
+/// Inbound sockets from the core's own config under root:
+/// (port, transport, specific listen IP). Empty = unknown,
+/// never a pass. Protocol-aware like the health diag leg:
+/// hysteria2/tuic/wireguard and kcp/quic transports are
+/// UDP-only and must never be TCP-connect probed.
+fn core_config_ports(
+    root: &std::path::Path,
+    kind: core::CoreKind,
+) -> Vec<(u16, PortProto, Option<std::net::IpAddr>)> {
     let rel = kind.config_rel();
     let Ok(text) =
         crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
     else {
         return Vec::new();
     };
-    let mut ports: Vec<u16> = Vec::new();
-    let mut push = |p: u64| {
-        if (1..=65535).contains(&p) && !ports.contains(&(p as u16)) {
-            ports.push(p as u16);
+    let mut ports: Vec<(u16, PortProto, Option<std::net::IpAddr>)> = Vec::new();
+    let mut push = |p: u64, proto: PortProto, listen: Option<std::net::IpAddr>| {
+        if (1..=65535).contains(&p) {
+            let e = (p as u16, proto, listen);
+            if !ports.contains(&e) {
+                ports.push(e);
+            }
         }
     };
     match kind {
         core::CoreKind::Hysteria => {
-            for line in text.lines() {
-                let line = line.trim();
-                if let Some(rest) = line.strip_prefix("listen:") {
-                    if let Some(p) = rest
-                        .trim()
-                        .trim_matches(|c| c == '"' || c == '\'')
-                        .rsplit(':')
-                        .next()
-                        .and_then(|v| v.trim().parse::<u64>().ok())
-                    {
-                        push(p);
-                    }
-                }
+            // Shared parser (N-34): top-level listen only
+            // (trafficStats excluded), quotes/comment/hopping.
+            for p in health::hy2_listen_ports(&text) {
+                push(p as u64, PortProto::Udp, None);
             }
         }
         core::CoreKind::Shadowsocks => {
             if let Ok(cfg) = jsonc::parse_jsonc(&text) {
                 if let Some(p) = cfg.get("server_port").and_then(|v| v.as_u64()) {
-                    push(p);
+                    // shadowsocks-rust mode: tcp_only/udp_only/
+                    // tcp_and_udp (default both).
+                    let proto = match cfg.get("mode").and_then(|v| v.as_str()) {
+                        Some("tcp_only") => PortProto::Tcp,
+                        Some("udp_only") => PortProto::Udp,
+                        _ => PortProto::Any,
+                    };
+                    push(p, proto, None);
                 }
             }
         }
@@ -2029,12 +2469,74 @@ fn core_config_ports(root: &std::path::Path, kind: core::CoreKind) -> Vec<u16> {
             if let Ok(cfg) = jsonc::parse_jsonc(&text) {
                 if let Some(arr) = cfg.get("inbounds").and_then(|v| v.as_array()) {
                     for ib in arr {
-                        if let Some(p) = ib
-                            .get("port")
-                            .or_else(|| ib.get("listen_port"))
-                            .and_then(|v| v.as_u64())
-                        {
-                            push(p);
+                        let proto_name = ib
+                            .get("protocol")
+                            .or_else(|| ib.get("type"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let network = ib
+                            .get("network")
+                            .or_else(|| ib.pointer("/settings/network"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let transport = ib
+                            .pointer("/streamSettings/network")
+                            .or_else(|| ib.pointer("/streamSettings/method"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let proto = match proto_name.as_str() {
+                            "hysteria2" | "hysteria" | "tuic" | "wireguard" => PortProto::Udp,
+                            "snell" => PortProto::Any,
+                            "shadowsocks" | "socks" | "mixed" | "dokodemo-door" => {
+                                match network.as_str() {
+                                    "udp" => PortProto::Udp,
+                                    "tcp" => PortProto::Tcp,
+                                    _ => PortProto::Any,
+                                }
+                            }
+                            _ if matches!(
+                                transport.as_str(),
+                                "kcp" | "mkcp" | "quic" | "hysteria"
+                            ) =>
+                            {
+                                PortProto::Udp
+                            }
+                            _ if network == "udp" => PortProto::Udp,
+                            _ => PortProto::Tcp,
+                        };
+                        let listen = ib
+                            .get("listen")
+                            .and_then(|v| v.as_str())
+                            .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                            .filter(|ip| !ip.is_unspecified());
+                        // Port may be a number or an xray range
+                        // string ("443-445" / "443,8443"): every
+                        // named port is expected to listen.
+                        let raw = ib.get("port").or_else(|| ib.get("listen_port"));
+                        match raw {
+                            Some(v) if v.as_u64().is_some() => {
+                                push(v.as_u64().unwrap_or(0), proto, listen)
+                            }
+                            Some(v) if v.as_str().is_some() => {
+                                for part in v.as_str().unwrap_or("").split(',') {
+                                    let part = part.trim();
+                                    if let Some((a, b)) = part.split_once('-') {
+                                        if let (Ok(a), Ok(b)) =
+                                            (a.trim().parse::<u64>(), b.trim().parse::<u64>())
+                                        {
+                                            for p in a..=b.min(a + 1024) {
+                                                push(p, proto, listen);
+                                            }
+                                        }
+                                    } else if let Ok(p) = part.parse::<u64>() {
+                                        push(p, proto, listen);
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2045,11 +2547,13 @@ fn core_config_ports(root: &std::path::Path, kind: core::CoreKind) -> Vec<u16> {
 }
 
 /// Health-gate observations for one core after a restart:
-/// config parses, service active, inbound ports listening
-/// (TCP connect; Hysteria is UDP-only so `ss -uln`). The TLS
-/// smoke leg is skipped by design (health gate = config /
-/// service / ports, never proxy traffic). Service+ports retry
-/// briefly: a just-restarted core needs a moment to bind.
+/// config parses, service active, inbound sockets listening
+/// (TCP connect for TCP inbounds, `ss -uln` local column for
+/// UDP inbounds -- N-11: TCP-probing a UDP-only hy2/tuic port
+/// false-reds and rolls back a good upgrade). The TLS smoke
+/// leg is skipped by design (health gate = config / service /
+/// ports, never proxy traffic). Service+ports retry briefly:
+/// a just-restarted core needs a moment to bind.
 fn core_health_input(
     root: &std::path::Path,
     exec: &mut dyn apply::Executor,
@@ -2078,21 +2582,69 @@ fn core_health_input(
         .ok();
         ports_listening = if ports.is_empty() {
             None
-        } else if kind == core::CoreKind::Hysteria {
-            exec.run_status(&["ss", "-uln"], b"").ok().map(|(_, out)| {
-                ports.iter().all(|p| {
-                    out.split_whitespace()
-                        .any(|tok| tok.ends_with(&format!(":{p}")))
-                })
-            })
         } else {
-            Some(ports.iter().all(|p| {
-                std::net::TcpStream::connect_timeout(
-                    &std::net::SocketAddr::from(([127, 0, 0, 1], *p)),
-                    std::time::Duration::from_millis(300),
-                )
-                .is_ok()
-            }))
+            // One ss snapshot per attempt when any UDP/Any
+            // socket is expected; only the Local column counts
+            // (health::ss_local_ports, N-33/N-34: `ss -uln` has
+            // no Netid column, Local is field 4 -- field 5 is
+            // Peer and must never fake a listener). ss failure
+            // = unknown for UDP legs.
+            let udp_set: Option<std::collections::HashSet<u16>> =
+                if ports.iter().any(|(_, pr, _)| *pr != PortProto::Tcp) {
+                    exec.run_status(&["ss", "-uln"], b"")
+                        .ok()
+                        .and_then(|(ok, out)| {
+                            if !ok {
+                                return None;
+                            }
+                            Some(health::ss_local_ports(&out).into_iter().collect())
+                        })
+                } else {
+                    None
+                };
+            let tcp_ok = |p: u16, listen: Option<std::net::IpAddr>| {
+                let addrs: Vec<std::net::IpAddr> = match listen {
+                    Some(ip) => vec![ip],
+                    None => vec![
+                        std::net::IpAddr::from([127, 0, 0, 1]),
+                        std::net::IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+                    ],
+                };
+                addrs.iter().any(|ip| {
+                    std::net::TcpStream::connect_timeout(
+                        &std::net::SocketAddr::new(*ip, p),
+                        std::time::Duration::from_millis(300),
+                    )
+                    .is_ok()
+                })
+            };
+            let mut any_false = false;
+            let mut any_unknown = false;
+            for (p, proto, listen) in &ports {
+                let leg: Option<bool> = match proto {
+                    PortProto::Tcp => Some(tcp_ok(*p, *listen)),
+                    PortProto::Udp => udp_set.as_ref().map(|set| set.contains(p)),
+                    PortProto::Any => {
+                        if tcp_ok(*p, *listen) {
+                            Some(true)
+                        } else {
+                            udp_set.as_ref().map(|set| set.contains(p))
+                        }
+                    }
+                };
+                match leg {
+                    Some(false) => any_false = true,
+                    None => any_unknown = true,
+                    Some(true) => {}
+                }
+            }
+            if any_false {
+                Some(false)
+            } else if any_unknown {
+                None
+            } else {
+                Some(true)
+            }
         };
         if service_running == Some(true) && ports_listening == Some(true) {
             break;
@@ -2145,7 +2697,7 @@ fn core_upgrade_guarded(
     }
     let kind = core::CoreKind::parse(core_name)?;
     let arch = core::Arch::detect().unwrap_or(core::Arch::X86_64);
-    let spec = core::asset_spec(kind, version, arch)?;
+    let spec = core::asset_spec_libc(kind, version, arch, core::Libc::detect_at(root)?)?;
     let archive_path: PathBuf = match archive {
         Some(a) => a.to_path_buf(),
         None => {
@@ -2242,10 +2794,14 @@ fn specip_commit(
         .ok()
         .filter(|p| *p != 0)
         .ok_or_else(|| werr(format!("specified-IP: bad port {port}")))?;
-    // Pre-validate BOTH directions before any write: enabling
-    // validates the new list, disabling validates the old list
-    // that the --remove leg must parse.
-    if enabled {
+    // Pre-validate the enabling direction before any write.
+    // N-57: disabling must always be possible, even with a dirty
+    // saved list -- the firewall --remove leg then carries only
+    // the entries that still parse, and the dirty remainder is
+    // named in the note (its rules, if any were ever installed
+    // from a then-valid list, may need manual removal).
+    let mut dirty_prev: Vec<String> = Vec::new();
+    let prev_valid: Vec<String> = if enabled {
         if allow.is_empty() {
             return Err(werr(
                 "名单为空，不能启用指定 IP 模式（先添加 IP，否则会把自己锁在外面）",
@@ -2253,15 +2809,33 @@ fn specip_commit(
         }
         apply::live::FwSpec::new(&[port16], allow)
             .map_err(|e| werr(format!("指定 IP 名单不合法，未保存：{e}")))?;
-    } else if !prev_allow.is_empty() {
-        apply::live::FwSpec::new(&[port16], prev_allow)
-            .map_err(|e| werr(format!("旧指定 IP 名单不合法，未清空：{e}")))?;
-    }
+        prev_allow.to_vec()
+    } else {
+        let mut valid = Vec::new();
+        for entry in prev_allow {
+            if apply::live::FwSpec::new(&[port16], std::slice::from_ref(entry)).is_ok() {
+                valid.push(entry.clone());
+            } else {
+                dirty_prev.push(entry.clone());
+            }
+        }
+        valid
+    };
     let env_path = root.join("etc/ddr/.env");
-    let env_existed = env_path.exists();
+    let env_existed = std::fs::symlink_metadata(&env_path).is_ok();
+    // N-57: only NotFound means an empty .env; any other read
+    // error (invalid UTF-8, directory, oversize) refuses instead
+    // of overwriting the file with a one-key replacement.
     let cur_env =
-        crate::safe_open::read_capped_string(&env_path, crate::safe_open::CAP_CONFIG_BYTES)
-            .unwrap_or_default();
+        match crate::safe_open::read_capped_string(&env_path, crate::safe_open::CAP_CONFIG_BYTES) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(werr(format!(
+                    "etc/ddr/.env 读取失败（{e}），未保存指定 IP 名单（拒绝覆盖原文件）"
+                )))
+            }
+        };
     let whitelist = if enabled {
         allow.join(" ")
     } else {
@@ -2269,7 +2843,10 @@ fn specip_commit(
     };
     let out_env =
         apply::env_lossless_edit_checked(&cur_env, &[("SS_WHITELIST_IP".to_string(), whitelist)])?;
-    tx::atomic_write(&env_path, out_env.as_bytes(), 0o600)?;
+    {
+        let _lock = tx::acquire_lock(root)?;
+        tx::atomic_write(&env_path, out_env.as_bytes(), 0o600)?;
+    }
     let port_s = port.to_string();
     let (argv, ok_note, offline_note): (Option<Vec<String>>, &str, &str) = if enabled {
         (
@@ -2282,7 +2859,7 @@ fn specip_commit(
             "指定 IP 名单已保存并下发防火墙规则",
             "指定 IP 名单已保存；防火墙规则未下发（需 live 双门）",
         )
-    } else if prev_allow.is_empty() {
+    } else if prev_valid.is_empty() {
         (
             None,
             "指定 IP 模式已关闭（名单本为空）",
@@ -2294,7 +2871,7 @@ fn specip_commit(
                 "--ports".into(),
                 port_s,
                 "--allow".into(),
-                prev_allow.join(","),
+                prev_valid.join(","),
                 "--remove".into(),
             ]),
             "已全开放：名单清空且防火墙限制规则已移除",
@@ -2322,11 +2899,18 @@ fn specip_commit(
         }
     }
     let _ = std::fs::remove_file(root.join("etc/ddr/specified-ip.json"));
-    Ok(vec![if live {
+    let mut notes = vec![if live {
         ok_note.to_string()
     } else {
         offline_note.to_string()
-    }])
+    }];
+    if !dirty_prev.is_empty() {
+        notes.push(format!(
+            "旧名单含不合法条目已强制清空：{}（如曾下发对应防火墙规则需人工核对移除）",
+            dirty_prev.join(" ")
+        ));
+    }
+    Ok(notes)
 }
 
 const TUNE_REL: &str = "etc/sysctl.d/99-A-Box-tune.conf";
@@ -2969,7 +3553,13 @@ fn wdisk(root: &std::path::Path) -> Option<(u64, u64)> {
             return None;
         }
         let fr = st.f_frsize as u64;
-        Some((st.f_blocks as u64 * fr, st.f_bavail as u64 * fr))
+        if fr == 0 {
+            return None;
+        }
+        Some((
+            (st.f_blocks as u64).saturating_mul(fr),
+            (st.f_bavail as u64).saturating_mul(fr),
+        ))
     }
 }
 fn wmeminfo(root: &std::path::Path) -> (u64, u64) {
@@ -3030,7 +3620,7 @@ fn guard_cmd(
     init: schema::Init,
 ) -> std::io::Result<Vec<String>> {
     let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
-    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let has = |flag: &str| has_flag(args, flag);
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let root = &g.root;
     let live = live_allowed(g);
@@ -3141,13 +3731,24 @@ fn acme_find_cert(
     root: &std::path::Path,
     domain: &str,
 ) -> Option<(String, wallos_acme::CertAssessment, bool)> {
-    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: usize) {
+        // N-27: never follow symlinked dirs/files (a planted link
+        // must not supply the "issued" cert), bounded depth.
+        if depth > 6 {
+            return;
+        }
         if let Ok(rd) = std::fs::read_dir(dir) {
             for e in rd.flatten() {
                 let p = e.path();
-                if p.is_dir() {
-                    walk(&p, out);
-                } else if p.extension().is_some_and(|x| x == "crt") {
+                let Ok(m) = std::fs::symlink_metadata(&p) else {
+                    continue;
+                };
+                if m.file_type().is_symlink() {
+                    continue;
+                }
+                if m.is_dir() {
+                    walk(&p, out, depth + 1);
+                } else if m.is_file() && p.extension().is_some_and(|x| x == "crt") {
                     out.push(p);
                 }
             }
@@ -3155,10 +3756,13 @@ fn acme_find_cert(
     }
     let mut files = Vec::new();
     for rel in ["etc/hysteria/acme", "etc/sing-box/acme"] {
-        walk(&root.join(rel), &mut files);
+        walk(&root.join(rel), &mut files, 0);
     }
     files.sort();
-    let mut best: Option<(String, wallos_acme::CertAssessment, bool)> = None;
+    // Rank: covers domain, then currently valid, then latest
+    // notAfter (N-27: an expired covering cert must not shadow a
+    // valid one).
+    let mut best: Option<(String, wallos_acme::CertAssessment, bool, i64)> = None;
     for p in files {
         let Ok(bytes) = crate::safe_open::read_capped(&p, crate::safe_open::CAP_LARGE_BYTES) else {
             continue;
@@ -3195,15 +3799,25 @@ fn acme_find_cert(
             .strip_prefix(root)
             .map(|r| r.to_string_lossy().into_owned())
             .unwrap_or_else(|_| p.to_string_lossy().into_owned());
+        let valid_now = matches!(
+            assessment.status,
+            wallos_acme::CertStatus::Valid | wallos_acme::CertStatus::RenewalDue
+        );
         let better = match &best {
             None => true,
-            Some((_, _, best_covers)) => covers && !best_covers,
+            Some((_, ba, best_covers, best_na)) => {
+                let best_valid = matches!(
+                    ba.status,
+                    wallos_acme::CertStatus::Valid | wallos_acme::CertStatus::RenewalDue
+                );
+                (covers, valid_now, na) > (*best_covers, best_valid, *best_na)
+            }
         };
         if better {
-            best = Some((rel, assessment, covers));
+            best = Some((rel, assessment, covers, na));
         }
     }
-    best
+    best.map(|(rel, a, covers, _)| (rel, a, covers))
 }
 
 /// Verify issuance after a live restart: poll for a cert covering
@@ -3508,6 +4122,8 @@ struct SniRadarOpts {
     verify_limit: usize,
     topn: usize,
     no_asn: bool,
+    /// Suppress stderr progress (N-10: --json single envelope).
+    quiet: bool,
 }
 
 /// Built-in SNI radar (Bash `run_builtin_sni_radar`): stage 1
@@ -3562,10 +4178,12 @@ fn sni_radar(root: &std::path::Path, opts: &SniRadarOpts) -> std::io::Result<Vec
     }
     let (tls13_flag, http2_flag) = probe::sni_curl_features();
     let total = candidates.len();
-    eprintln!(
-        "[*] SNI {profile}: {total} candidates | concurrency={} | timeout={}s | deep-check={} | display={}",
-        opts.concurrency, opts.timeout_s, opts.verify_limit, opts.topn
-    );
+    if !opts.quiet {
+        eprintln!(
+            "[*] SNI {profile}: {total} candidates | concurrency={} | timeout={}s | deep-check={} | display={}",
+            opts.concurrency, opts.timeout_s, opts.verify_limit, opts.topn
+        );
+    }
     // Stage 1: batched concurrency, Bash wait-per-batch shape.
     struct Stage1 {
         domain: String,
@@ -3616,10 +4234,12 @@ fn sni_radar(root: &std::path::Path, opts: &SniRadarOpts) -> std::io::Result<Vec
         });
         processed += chunk.len();
         stage1.extend(results.into_iter().flatten());
-        eprintln!(
-            "\r[*] Stage 1 progress: {processed}/{total} tested | valid={}",
-            stage1.len()
-        );
+        if !opts.quiet {
+            eprintln!(
+                "\r[*] Stage 1 progress: {processed}/{total} tested | valid={}",
+                stage1.len()
+            );
+        }
     }
     if stage1.is_empty() {
         return Err(werr(format!(
@@ -3641,9 +4261,11 @@ fn sni_radar(root: &std::path::Path, opts: &SniRadarOpts) -> std::io::Result<Vec
             None => ("unknown".to_string(), "unknown".to_string()),
         }
     };
-    eprintln!(
-        "[*] Stage 2: OpenSSL verification + ASN/topology scoring. VPS {vps_asn}/{vps_country}"
-    );
+    if !opts.quiet {
+        eprintln!(
+            "[*] Stage 2: OpenSSL verification + ASN/topology scoring. VPS {vps_asn}/{vps_country}"
+        );
+    }
     struct Row {
         cand: health::SniCandidate,
         stage1: Stage1,
@@ -3653,7 +4275,7 @@ fn sni_radar(root: &std::path::Path, opts: &SniRadarOpts) -> std::io::Result<Vec
     }
     let mut rows: Vec<Row> = Vec::new();
     for (i, s1) in stage1.into_iter().take(opts.verify_limit).enumerate() {
-        if i == 0 || (i + 1) % 20 == 0 {
+        if !opts.quiet && (i == 0 || (i + 1) % 20 == 0) {
             eprintln!("\r[*] Stage 2 progress: {}/{}", i + 1, opts.verify_limit);
         }
         let check = probe::sni_openssl_check(&s1.domain, s1.ip, opts.timeout_s);
@@ -3821,6 +4443,14 @@ fn wired_cmd(
                         ),
                     };
                 let mut notes = winbounds(root, rel, singbox, vec![], &tags, &strip, &[], &[])?;
+                // N-15: removal must reach the running core.
+                restart_cores_present(
+                    g,
+                    exec,
+                    init,
+                    &[if singbox { "sing-box" } else { "xray" }],
+                    &mut notes,
+                )?;
                 notes.push(format!("{cmd} removed (ENC pair file kept for vless-enc)"));
                 return Ok(notes);
             }
@@ -4354,7 +4984,39 @@ fn wired_cmd(
                 Ok(notes)
             }
             "remove" => {
-                let mut notes = winbounds(
+                // N-12 order: stop the tunnels first (a failure
+                // here leaves a coherent still-configured
+                // tunnel), then delete the WS inbounds and
+                // restart sing-box so the running process drops
+                // them (N-15), and delete state/token LAST --
+                // the fixed-tunnel token is unrecoverable, so
+                // it must survive every earlier failure and a
+                // re-run can finish the removal.
+                // Preflight: state/token must be deletable
+                // (regular files) before anything changes, so
+                // a malformed token path cannot strand a
+                // half-removed tunnel.
+                for rel in ["etc/ddr/.argo-state", "etc/ddr/.argo-token"] {
+                    match std::fs::symlink_metadata(root.join(rel)) {
+                        Ok(m) if m.file_type().is_file() => {}
+                        Ok(_) => {
+                            return Err(werr(format!(
+                                "argo remove: {rel} is not a regular file; refusing before any change (fix or remove it manually, then re-run)"
+                            )))
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => return Err(e),
+                    }
+                }
+                let mut notes = Vec::new();
+                for u in ["argo-vmess", "argo-vless", "argo"] {
+                    wsvc(g, exec, init, "disable-now", u, &mut notes).map_err(|e| {
+                        werr(format!(
+                            "argo remove: disabling {u} failed ({e}); tunnel may still be running, nothing deleted yet -- fix and re-run remove"
+                        ))
+                    })?;
+                }
+                notes.extend(winbounds(
                     root,
                     sb,
                     true,
@@ -4363,11 +5025,9 @@ fn wired_cmd(
                     &[("vmess", "VMess-Argo"), ("vless", "VLESS-Argo")],
                     &[],
                     &[],
-                )?;
+                )?);
+                restart_cores_present(g, exec, init, &["sing-box"], &mut notes)?;
                 wdelete(root, &["etc/ddr/.argo-state", "etc/ddr/.argo-token"])?;
-                for u in ["argo-vmess", "argo-vless", "argo"] {
-                    wsvc(g, exec, init, "disable-now", u, &mut notes)?;
-                }
                 notes.push("argo removed (units kept on disk, disabled live)".into());
                 Ok(notes)
             }
@@ -4776,9 +5436,29 @@ fn wired_cmd(
                 })
                 .collect::<std::io::Result<Vec<_>>>()?;
             let kept = proto2::merge_routing_state_rules(&prev_state, &owner, &new_state_rules);
+            // N-13 existence discipline (same as routing_sync):
+            // only cores with a config on disk are written or
+            // restarted. The old path unconditionally created
+            // xray+sing-box configs -- ghost deployments on a
+            // machine with neither core, and a warp-out
+            // reference spliced into a core that never had the
+            // outbound.
+            let x_present = root.join(xr).is_file();
+            let s_present = root.join(sb).is_file();
+            if !x_present && !s_present {
+                return Err(werr(
+                    "warp: no xray or sing-box config deployed under root; deploy a core first (refusing to create ghost core configs)",
+                ));
+            }
             let mut xcfg = wcfg(root, xr, false)?;
             let mut scfg = wcfg(root, sb, true)?;
             let mut notes = Vec::new();
+            if !x_present {
+                notes.push("xray config absent; warp rules applied to sing-box only".into());
+            }
+            if !s_present {
+                notes.push("sing-box config absent; warp rules applied to xray only".into());
+            }
             if pairs.iter().any(|(_, o)| o == "warp-out") {
                 match arg("--profile") {
                     Some(f) => {
@@ -4792,7 +5472,14 @@ fn wired_cmd(
                             .map_err(|e| werr(e.to_string()))?;
                         let so: Value = serde_json::from_str(&prof.render_singbox_outbound_json())
                             .map_err(|e| werr(e.to_string()))?;
-                        for (cfg, ob) in [(&mut xcfg, xo), (&mut scfg, so)] {
+                        let mut targets: Vec<(&mut Value, Value)> = Vec::new();
+                        if x_present {
+                            targets.push((&mut xcfg, xo));
+                        }
+                        if s_present {
+                            targets.push((&mut scfg, so));
+                        }
+                        for (cfg, ob) in targets {
                             let arr = cfg
                                 .as_object_mut()
                                 .ok_or_else(|| werr("core config not object"))?
@@ -4811,19 +5498,33 @@ fn wired_cmd(
                         ));
                     }
                     None => {
-                        let has_warp = xcfg
-                            .get("outbounds")
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
-                                a.iter().any(|o| {
-                                    o.get("tag").and_then(|v| v.as_str()) == Some("warp-out")
+                        // Per present core: a warp-out in only
+                        // one core must not splice a ghost
+                        // reference into the other (and a
+                        // sing-box-only warp-out is not
+                        // "missing" just because xray lacks it).
+                        let has_warp = |cfg: &Value| {
+                            cfg.get("outbounds")
+                                .and_then(|v| v.as_array())
+                                .map(|a| {
+                                    a.iter().any(|o| {
+                                        o.get("tag").and_then(|v| v.as_str()) == Some("warp-out")
+                                    })
                                 })
-                            })
-                            .unwrap_or(false);
-                        if !has_warp {
-                            return Err(werr(
-                                "warp-out outbound missing: pass --profile wgcf.conf",
-                            ));
+                                .unwrap_or(false)
+                        };
+                        let mut missing: Vec<&str> = Vec::new();
+                        if x_present && !has_warp(&xcfg) {
+                            missing.push("xray");
+                        }
+                        if s_present && !has_warp(&scfg) {
+                            missing.push("sing-box");
+                        }
+                        if !missing.is_empty() {
+                            return Err(werr(format!(
+                                "warp-out outbound missing in {}: pass --profile wgcf.conf",
+                                missing.join(" and ")
+                            )));
                         }
                     }
                 }
@@ -4884,8 +5585,9 @@ fn wired_cmd(
             // Bash truth: .routing-state (outbounds/presets kept)
             // + per-core applied records carrying absorbed sets.
             let new_state = schema::routing_state_with_rules(routing_state, kept);
-            let mut write_set: Vec<(String, Vec<u8>, u32)> = vec![
-                (
+            let mut write_set: Vec<(String, Vec<u8>, u32)> = Vec::new();
+            if x_present {
+                write_set.push((
                     xr.into(),
                     format!(
                         "{}\n",
@@ -4893,8 +5595,10 @@ fn wired_cmd(
                     )
                     .into_bytes(),
                     0o600,
-                ),
-                (
+                ));
+            }
+            if s_present {
+                write_set.push((
                     sb.into(),
                     format!(
                         "{}\n",
@@ -4902,24 +5606,30 @@ fn wired_cmd(
                     )
                     .into_bytes(),
                     0o600,
-                ),
-                (
-                    schema::ROUTING_REL.into(),
-                    format!(
-                        "{}\n",
-                        serde_json::to_string_pretty(&new_state).map_err(std::io::Error::other)?
-                    )
-                    .into_bytes(),
-                    0o600,
-                ),
-            ];
+                ));
+            }
+            write_set.push((
+                schema::ROUTING_REL.into(),
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&new_state).map_err(std::io::Error::other)?
+                )
+                .into_bytes(),
+                0o600,
+            ));
             for (rel, bytes) in schema::applied_records(&new_state, &mx.absorbed, &ms.absorbed) {
                 write_set.push((rel, bytes, 0o600));
             }
             notes.extend(wwrite(root, &write_set)?);
             notes.push(format!("warp rules owner={owner} count={} (managed rules rebuilt; foreign routing rules preserved)", rules.len()));
-            wsvc(g, exec, init, "restart", "xray", &mut notes)?;
-            wsvc(g, exec, init, "restart", "sing-box", &mut notes)?;
+            let mut restart_units: Vec<&str> = Vec::new();
+            if x_present {
+                restart_units.push("xray");
+            }
+            if s_present {
+                restart_units.push("sing-box");
+            }
+            restart_cores_present(g, exec, init, &restart_units, &mut notes)?;
             Ok(notes)
         }
         "guard" => guard_cmd(args, g, exec, init),
@@ -5175,33 +5885,25 @@ fn wired_cmd(
                         }
                     }
                 }
-                // Hysteria core YAML: `listen: :PORT` (UDP).
+                // Hysteria core YAML: top-level `listen:` (UDP),
+                // shared parser (N-34: trafficStats indented
+                // listen excluded, single quotes / comments /
+                // port-hopping anchor handled).
                 if let Ok(yaml) = crate::safe_open::read_capped_string(
                     root.join("etc/hysteria/config.yaml"),
                     crate::safe_open::CAP_CONFIG_BYTES,
                 ) {
-                    for line in yaml.lines() {
-                        let line = line.trim();
-                        if let Some(rest) = line.strip_prefix("listen:") {
-                            if let Some(p) = rest
-                                .trim()
-                                .trim_matches('"')
-                                .rsplit(':')
-                                .next()
-                                .and_then(|v| v.trim().parse::<u16>().ok())
-                                .filter(|p| *p >= 1)
-                            {
-                                ports.push((p, health::Proto::Udp, None));
-                            }
-                        }
+                    for p in health::hy2_listen_ports(&yaml) {
+                        ports.push((p, health::Proto::Udp, None));
                     }
                 }
                 ports.sort_by_key(|(p, proto, _)| (*p, format!("{proto:?}")));
                 ports.dedup();
                 // Live UDP evidence from `ss -uln` (whitelisted
                 // shape); absence of the tool = unknown, not down.
-                // Only the Local column (field 5) counts: a peer
-                // port token must not fake a listener (leg1).
+                // Only the Local column counts (N-33: `-uln` has
+                // no Netid column, Local is field 4; field 5 is
+                // Peer and must not fake a listener).
                 let udp_listening: Option<std::collections::HashSet<u16>> = if live_allowed(g) {
                     exec.run_status(&["ss", "-uln"], b"")
                         .ok()
@@ -5209,17 +5911,7 @@ fn wired_cmd(
                             if !ok {
                                 return None;
                             }
-                            let mut set = std::collections::HashSet::new();
-                            for line in out.lines().skip(1) {
-                                if let Some(local) = line.split_whitespace().nth(4) {
-                                    if let Some(p) =
-                                        local.rsplit(':').next().and_then(|v| v.parse::<u16>().ok())
-                                    {
-                                        set.insert(p);
-                                    }
-                                }
-                            }
-                            Some(set)
+                            Some(health::ss_local_ports(&out).into_iter().collect())
                         })
                 } else {
                     None
@@ -5309,6 +6001,7 @@ fn wired_cmd(
                         health::CoreKind::Xray,
                         health::CoreKind::SingBox,
                         health::CoreKind::Hysteria,
+                        health::CoreKind::Shadowsocks,
                     ]
                     .into_iter()
                     .filter(|k| root.join(k.config_path().trim_start_matches('/')).is_file())
@@ -5318,8 +6011,9 @@ fn wired_cmd(
                     }
                     deployed
                 } else {
-                    vec![health::CoreKind::parse(&core_name)
-                        .ok_or_else(|| werr("health gate --core xray|sing-box|hysteria|all"))?]
+                    vec![health::CoreKind::parse(&core_name).ok_or_else(|| {
+                        werr("health gate --core xray|sing-box|hysteria|hy2|shadowsocks|all")
+                    })?]
                 };
                 let flag = |name: &str| -> Option<bool> {
                     arg(name).map(|v| matches!(v.as_str(), "1" | "true" | "yes"))
@@ -5328,6 +6022,10 @@ fn wired_cmd(
                 let mut notes = Vec::new();
                 for kind in kinds {
                     let rel = kind.config_path().trim_start_matches('/');
+                    // N-47: shadowsocks has no TLS inbound; its TLS
+                    // leg is skipped explicitly, never fake-passed
+                    // by an empty tls_smoke_all target list.
+                    let no_tls = kind == health::CoreKind::Shadowsocks;
                     let input = health::HealthGateInput {
                         config_ok: flag("--config-ok").or_else(|| {
                             if !root.join(rel).is_file() {
@@ -5367,36 +6065,45 @@ fn wired_cmd(
                             }
                         }),
                         ports_listening: flag("--ports"),
-                        tls_smoke_ok: flag("--tls").or_else(|| {
-                            if live_allowed(g) && !has("--skip-tls") {
-                                let cfg = wcfg(root, rel, rel == sb).ok()?;
-                                let core = if kind == health::CoreKind::SingBox {
-                                    "singbox"
-                                } else {
-                                    kind.unit_name()
-                                };
-                                Some(
-                                    probe::tls_smoke_all(
-                                        core,
-                                        &cfg,
-                                        std::time::Duration::from_secs(5),
+                        tls_smoke_ok: if no_tls {
+                            None
+                        } else {
+                            flag("--tls").or_else(|| {
+                                if live_allowed(g) && !has("--skip-tls") {
+                                    let cfg = wcfg(root, rel, rel == sb).ok()?;
+                                    let core = if kind == health::CoreKind::SingBox {
+                                        "singbox"
+                                    } else {
+                                        kind.unit_name()
+                                    };
+                                    Some(
+                                        probe::tls_smoke_all(
+                                            core,
+                                            &cfg,
+                                            std::time::Duration::from_secs(5),
+                                        )
+                                        .is_ok(),
                                     )
-                                    .is_ok(),
-                                )
-                            } else {
-                                None
-                            }
-                        }),
-                        skip_tls_probe: has("--skip-tls"),
+                                } else {
+                                    None
+                                }
+                            })
+                        },
+                        skip_tls_probe: has("--skip-tls") || no_tls,
                     };
                     let verdict = health::health_gate(&input);
                     notes.push(format!(
-                        "health gate {}: {}",
+                        "health gate {}: {}{}",
                         kind.unit_name(),
                         if verdict.is_green() {
                             "green".to_string()
                         } else {
                             format!("{verdict:?}")
+                        },
+                        if no_tls {
+                            " (tls_smoke skipped: shadowsocks has no TLS inbound)"
+                        } else {
+                            ""
                         }
                     ));
                     verdicts.push(verdict);
@@ -5523,7 +6230,24 @@ fn wired_cmd(
             "probe-tls" => {
                 let core_name = arg("--core").unwrap_or_else(|| "xray".into());
                 let kind = health::CoreKind::parse(&core_name)
-                    .ok_or_else(|| werr("health probe-tls --core xray|sing-box|hysteria"))?;
+                    .ok_or_else(|| werr("health probe-tls --core xray|sing-box"))?;
+                // N-47: no TCP TLS inbound to smoke-probe; refuse
+                // explicitly instead of passing an empty target
+                // list (shadowsocks) or dying in the YAML parser
+                // (hysteria QUIC/UDP).
+                match kind {
+                    health::CoreKind::Shadowsocks => {
+                        return Err(werr(
+                            "health probe-tls: shadowsocks has no TLS inbound to probe; use health gate --core shadowsocks",
+                        ));
+                    }
+                    health::CoreKind::Hysteria => {
+                        return Err(werr(
+                            "health probe-tls: hysteria has no TCP TLS inbound to probe (QUIC/UDP); use health gate --core hy2",
+                        ));
+                    }
+                    _ => {}
+                }
                 let rel = kind.config_path().trim_start_matches('/');
                 let cfg = wcfg(root, rel, rel == sb)?;
                 let core = if kind == health::CoreKind::SingBox {
@@ -5698,6 +6422,7 @@ fn wired_cmd(
                     verify_limit: num("--verify", &format!("{pfx}_VERIFY"), verify_d, 1, 2048)?,
                     topn: num("--top", &format!("{pfx}_TOPN"), topn_d, 1, 200)?,
                     no_asn: has("--no-asn"),
+                    quiet: g.json,
                 };
                 sni_radar(root, &opts)
             }
@@ -5766,7 +6491,10 @@ fn wired_cmd(
                         "health traffic --period YYYY-MM (--live | --vnstat FILE | --oneline LINE)",
                     ));
                 }
-                let t = if has("--live") {
+                // N-09: --live is a global consumed by
+                // extract_globals into g.live; it never appears
+                // in args, so has("--live") was a dead branch.
+                let t = if g.live {
                     vnstat_live_month(g, arg("--iface").as_deref(), year, month).map_err(werr)?
                 } else if let Some(f) = arg("--vnstat") {
                     health::parse_vnstat_month(
@@ -6449,58 +7177,28 @@ fn wired_cmd(
                             msgs.iter().map(|m| m.channel()).collect::<Vec<_>>()
                         )));
                     }
-                    // Live send via curl --config on stdin so secret
-                    // URLs/tokens never appear in argv.
+                    // Live send: curl --config stdin carries ONLY
+                    // the validated secret URL; payload rides argv
+                    // (ops::notify_curl_plan, N-01). The old shape
+                    // spliced chat_id/text/body into the config,
+                    // where a newline injected arbitrary curl
+                    // directives.
                     let mut notes = Vec::new();
                     let mut failures: Vec<String> = Vec::new();
                     for m in &msgs {
-                        let esc = |v: &str| v.replace('\\', "\\\\").replace('"', "\\\"");
-                        let config = match m {
-                            ops::NotifyMessage::Telegram {
-                                token,
-                                chat_id,
-                                text,
-                            } => format!(
-                                "{}data-urlencode = \"chat_id={}\"\ndata-urlencode = \"text={}\"\n",
-                                ops::curl_config_url_line(&ops::telegram_api_url(token)),
-                                esc(chat_id),
-                                esc(text)
-                            ),
-                            ops::NotifyMessage::Ntfy {
-                                url,
-                                title_header,
-                                body,
-                            } => format!(
-                                "{}header = \"Title: {}\"\ndata-binary = \"{}\"\n",
-                                ops::curl_config_url_line(url),
-                                esc(title_header),
-                                esc(body)
-                            ),
-                            ops::NotifyMessage::Webhook { url, json_payload } => format!(
-                                "{}header = \"Content-Type: application/json\"\ndata-binary = \"{}\"\n",
-                                ops::curl_config_url_line(url),
-                                esc(json_payload)
-                            ),
-                            ops::NotifyMessage::Email { .. } => {
-                                failures.push(
-                                    "email: no send backend (SMTP not configured)".into(),
-                                );
+                        if matches!(m, ops::NotifyMessage::Email { .. }) {
+                            failures.push("email: no send backend (SMTP not configured)".into());
+                            continue;
+                        }
+                        let (argv, config) = match ops::notify_curl_plan(m, 15) {
+                            Ok(v) => v,
+                            Err(e) => {
+                                failures.push(format!("{}: {e}", m.channel()));
                                 continue;
                             }
                         };
-                        match exec.run_stdin(
-                            &[
-                                "curl",
-                                "-fsS",
-                                "--max-time",
-                                "15",
-                                "--max-filesize",
-                                "1048576",
-                                "--config",
-                                "-",
-                            ],
-                            config.as_bytes(),
-                        ) {
+                        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                        match exec.run_stdin(&refs, config.as_bytes()) {
                             Ok(_) => notes.push(format!("notify sent via {}", m.channel())),
                             Err(e) => failures.push(format!("{}: {e}", m.channel())),
                         }
@@ -6634,11 +7332,41 @@ fn wired_cmd(
                 std::fs::create_dir_all(root.join("opt/wallos/logos"))?;
                 let state_text =
                     wallos_acme::wallos_state_text(&spec).map_err(|e| werr(e.to_string()))?;
+                // N-14: remove the same-name container BEFORE
+                // docker run (reinstall used to conflict), and
+                // before any state write so a docker failure
+                // cannot fork state from the running container.
+                // Absent container (first install) is not an
+                // error; a real docker failure surfaces at run.
+                let mut notes = Vec::new();
+                if let Err(e) = wlive(
+                    g,
+                    exec,
+                    &["docker", "rm", "-f", wallos_acme::WALLOS_CONTAINER],
+                    "docker rm wallos",
+                    &mut notes,
+                ) {
+                    notes.push(format!(
+                        "docker rm wallos: {e} (no existing container? continuing to docker run)"
+                    ));
+                }
+                // Prior state/compose bytes, restored if the
+                // container start fails after the write.
+                let prior_state = crate::safe_open::read_capped(
+                    root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .ok();
+                let prior_compose = crate::safe_open::read_capped(
+                    root.join("opt/wallos/docker-compose.yml"),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                )
+                .ok();
                 // Save the outgoing generation (state/compose +
                 // db/logos snapshot) before overwriting, so
                 // `wallos rollback` has a real target.
                 let saved_prev = wallos_snapshot_prev(root, &state_text)?;
-                let mut notes = wwrite(
+                notes.extend(wwrite(
                     root,
                     &[
                         (
@@ -6654,7 +7382,7 @@ fn wired_cmd(
                             0o600,
                         ),
                     ],
-                )?;
+                )?);
                 if saved_prev {
                     notes.push(
                         "previous wallos generation saved (.abox-state.prev + .prev-data); `wallos rollback` restores it"
@@ -6663,7 +7391,24 @@ fn wired_cmd(
                 }
                 let argv = wallos_run_argv(&spec);
                 let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-                wlive(g, exec, &argv_ref, "docker run wallos", &mut notes)?;
+                if let Err(e) = wlive(g, exec, &argv_ref, "docker run wallos", &mut notes) {
+                    // State must not claim a version whose
+                    // container never started: restore the
+                    // prior generation's state/compose.
+                    let restore = |rel: &str, bytes: &Option<Vec<u8>>| match bytes {
+                        Some(b) => {
+                            let _ = tx::atomic_write(&root.join(rel), b, 0o600);
+                        }
+                        None => {
+                            let _ = std::fs::remove_file(root.join(rel));
+                        }
+                    };
+                    restore("opt/wallos/.abox-state", &prior_state);
+                    restore("opt/wallos/docker-compose.yml", &prior_compose);
+                    return Err(werr(format!(
+                        "wallos install: docker run failed ({e}); prior state/compose restored, container may be absent -- fix docker and re-run install"
+                    )));
+                }
                 Ok(notes)
             }
             "rollback" => {
@@ -7132,7 +7877,7 @@ fn wired_cmd(
             }
             let domain = pick("--domain", "HY2_DOMAIN");
             let token = pick("--token", "HY2_ACME_DNS_CF_API_TOKEN");
-            let acme_type = pick("--type", "HY2_ACME_TYPE");
+            let acme_type = pick("--type", "HY2_ACME_TYPE").trim().to_ascii_lowercase();
             let provider = pick("--provider", "HY2_ACME_DNS_PROVIDER");
             // HTTP-01 must not carry stale provider/token from .env.
             let (provider, token) = if acme_type == "dns" {
@@ -7405,11 +8150,18 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
         || (cmd == "uninstall" && has("--dry-run"))
         || (matches!(cmd, "argo" | "xhttp-cdn" | "warp" | "wallos")
             && matches!(args.first().map(|s| s.as_str()), Some("status") | None))
-        || (cmd == "health" && !has("--write"))
+        || (cmd == "health"
+            && (matches!(
+                args.first().map(|s| s.as_str()),
+                Some("diag" | "gate" | "sni-rank" | "probe-sni" | "traffic" | "speed") | None
+            ) || (args.first().map(|s| s.as_str()) == Some("sni-run") && !has("--write"))))
         || (cmd == "ops" && matches!(args.first().map(|s| s.as_str()), Some("qr" | "audit")))
         || (cmd == "ops"
             && matches!(args.first().map(|s| s.as_str()), Some("swap" | "cron"))
-            && args.get(1).map(|s| s.as_str()) != Some("apply"))
+            && matches!(
+                args.get(1).map(|s| s.as_str()),
+                Some("plan" | "status") | None
+            ))
         || (cmd == "guard"
             && args.first().map(|s| s.as_str()) == Some("autoupdate")
             && args.get(1).map(|s| s.as_str()) == Some("status"))
@@ -7509,7 +8261,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 if has("--dry-run") {
                     return uninstall::uninstall_plan(&g.root, &family, init, &opts);
                 }
-                let report = match family.as_str() {
+                let mut report = match family.as_str() {
                     "full" => uninstall::uninstall_full(&g.root, init, &opts, &mut *exec)?,
                     "all" => {
                         let mut total = uninstall::UninstallReport::default();
@@ -7532,6 +8284,42 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                     }
                     srv => uninstall::uninstall_family(&g.root, srv, init, &opts, &mut *exec)?,
                 };
+                if family == "full" {
+                    // N-30: strip A-Box guard blocks from the user
+                    // crontab too (live only; record mode notes).
+                    if live_allowed(g) {
+                        match exec.run_status_stderr(&["crontab", "-l"], b"") {
+                            Ok((ok, out, err)) => {
+                                match ops::crontab_read_result(ok, &out, &err)
+                                    .and_then(|cur| ops::merge_crontab(&cur, &[], "/etc/ddr"))
+                                {
+                                    Ok(merged) => {
+                                        if exec
+                                            .run_stdin(&["crontab", "-"], merged.as_bytes())
+                                            .is_ok()
+                                        {
+                                            report.notes.push(
+                                                "stripped A-Box blocks from user crontab".into(),
+                                            );
+                                        } else {
+                                            report.notes.push(
+                                                "crontab strip failed: crontab - rejected".into(),
+                                            );
+                                        }
+                                    }
+                                    Err(e) => {
+                                        report.notes.push(format!("crontab strip skipped: {e}"))
+                                    }
+                                }
+                            }
+                            Err(e) => report.notes.push(format!("crontab strip skipped: {e}")),
+                        }
+                    } else {
+                        report.notes.push(
+                            "user crontab A-Box blocks not stripped (needs live gate)".into(),
+                        );
+                    }
+                }
                 if !report.kept_drifted.is_empty() && !opts.force {
                     // Honest partial: files kept, caller sees rc4.
                     let lines = uninstall::report_lines(&report);
@@ -7554,7 +8342,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         if state == "unknown" {
                             return Err(std::io::Error::new(
                                 std::io::ErrorKind::InvalidData,
-                                "cn_block=unknown (policy file present but unreadable/corrupt;                                  fix or remove etc/ddr/.cn-block-policy.json, then re-run cn-block on|off)",
+                                "cn_block=unknown (policy file present but unreadable/corrupt; fix or remove etc/ddr/.cn-block-policy.json, then re-run cn-block on|off)",
                             ));
                         }
                         let policy = schema::load_policy(&g.root);
@@ -7646,10 +8434,17 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             crate::safe_open::CAP_CONFIG_BYTES,
                         )
                         .ok();
+                        let before = core_config_snapshot(
+                            &g.root,
+                            &["xray", "sing-box", "hysteria", "shadowsocks"],
+                        );
                         schema::merge_policy(&g.root, &updates, now_epoch())?;
                         match cnblock::sync_configs(&g.root) {
                             Ok(n) => {
                                 notes.extend(n);
+                                // N-15: the switch must reach
+                                // the running cores now.
+                                restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
                                 Ok(notes)
                             }
                             Err(e) => {
@@ -7668,13 +8463,33 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             }
                         }
                     }
-                    "derive" => cnblock::derive_artifacts(
-                        &g.root,
-                        arg("--geo-dir")
-                            .as_deref()
-                            .unwrap_or("usr/local/share/xray"),
-                    ),
-                    "sync" => cnblock::sync_configs(&g.root),
+                    "derive" => {
+                        // Derived artifacts are referenced by
+                        // the sing-box/ss configs; restart the
+                        // cores whose config the derive+sync
+                        // surface touches if bytes changed.
+                        let before = core_config_snapshot(
+                            &g.root,
+                            &["xray", "sing-box", "hysteria", "shadowsocks"],
+                        );
+                        let mut notes = cnblock::derive_artifacts(
+                            &g.root,
+                            arg("--geo-dir")
+                                .as_deref()
+                                .unwrap_or("usr/local/share/xray"),
+                        )?;
+                        restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                        Ok(notes)
+                    }
+                    "sync" => {
+                        let before = core_config_snapshot(
+                            &g.root,
+                            &["xray", "sing-box", "hysteria", "shadowsocks"],
+                        );
+                        let mut notes = cnblock::sync_configs(&g.root)?;
+                        restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                        Ok(notes)
+                    }
                     _ => Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
                         "cn-block on|off|status|derive|sync",
@@ -7731,13 +8546,18 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         Ok(lines)
                     }
                     "add" => {
-                        let protocol = arg("--protocol").unwrap_or_else(|| {
-                            if core_name == "hy2" {
-                                "hysteria2".into()
-                            } else {
-                                "vless".into()
-                            }
-                        });
+                        // N-19: derive the protocol from the live
+                        // inbound; never guess vless for a hy2/ss/
+                        // trojan tag.
+                        let protocol = match arg("--protocol") {
+                            Some(p) => p,
+                            None => users::live_inbound_protocol(&g.root, &core_name, &tag)
+                                .ok_or_else(|| {
+                                    werr(format!(
+                                        "cannot derive protocol for {core_name}/{tag} from the live config; pass --protocol"
+                                    ))
+                                })?,
+                        };
                         // N29: an illegal --quota-gb is an
                         // error, never silently "no quota".
                         let quota = match arg("--quota-gb") {
@@ -7762,6 +8582,10 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             name,
                             row.get("uuid").and_then(|v| v.as_str()).unwrap_or("")
                         )];
+                        let before = core_config_snapshot(
+                            &g.root,
+                            &[service::unit_name(&core_name).unwrap_or("xray")],
+                        );
                         match users::sync_users(&g.root, &core_name, &tag) {
                             Ok(n) => notes.extend(n),
                             Err(e) => {
@@ -7776,10 +8600,22 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                 ));
                             }
                         }
+                        // N-15: restart the core so the change
+                        // (above all a revocation) reaches the
+                        // running process, not just the file.
+                        // shadowsocks-rust is registry-only
+                        // (single password, config untouched).
+                        if core_name != "shadowsocks" {
+                            restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                        }
                         refresh(&mut notes)?;
                         Ok(notes)
                     }
                     "remove" => {
+                        let before = core_config_snapshot(
+                            &g.root,
+                            &[service::unit_name(&core_name).unwrap_or("xray")],
+                        );
                         let removed = users::remove_user(&g.root, &core_name, &tag, &name)?;
                         if !removed {
                             return Err(werr(format!(
@@ -7797,10 +8633,22 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                 )
                             },
                         )?);
+                        // N-15: restart the core so the change
+                        // (above all a revocation) reaches the
+                        // running process, not just the file.
+                        // shadowsocks-rust is registry-only
+                        // (single password, config untouched).
+                        if core_name != "shadowsocks" {
+                            restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                        }
                         refresh(&mut notes)?;
                         Ok(notes)
                     }
                     "disable" | "enable" => {
+                        let before = core_config_snapshot(
+                            &g.root,
+                            &[service::unit_name(&core_name).unwrap_or("xray")],
+                        );
                         let done = users::set_user_disabled(
                             &g.root,
                             &core_name,
@@ -7824,33 +8672,56 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                 )
                             },
                         )?);
+                        // N-15: restart the core so the change
+                        // (above all a revocation) reaches the
+                        // running process, not just the file.
+                        // shadowsocks-rust is registry-only
+                        // (single password, config untouched).
+                        if core_name != "shadowsocks" {
+                            restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                        }
                         refresh(&mut notes)?;
                         Ok(notes)
                     }
-                    "sync" => users::sync_users(&g.root, &core_name, &tag),
+                    "sync" => {
+                        let before = core_config_snapshot(
+                            &g.root,
+                            &[service::unit_name(&core_name).unwrap_or("xray")],
+                        );
+                        let mut notes = users::sync_users(&g.root, &core_name, &tag)?;
+                        if core_name != "shadowsocks" {
+                            restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                        }
+                        Ok(notes)
+                    }
                     "links" => {
                         let secrets = core::load_secrets(&g.root);
                         let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(443);
                         // Bash derives the link host from .env
                         // LINK_IP when not passed (same fallback as
                         // subscription rebuild); --server overrides.
-                        let server = arg("--server").unwrap_or_else(|| {
-                            crate::envfile::parse_env(
-                                &crate::safe_open::read_capped_string(
-                                    g.root.join("etc/ddr/.env"),
-                                    crate::safe_open::CAP_CONFIG_BYTES,
+                        // N-28: an explicitly empty --server
+                        // means "not given" (menu used to pass
+                        // it), fall back to LINK_IP too.
+                        let server = arg("--server")
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                crate::envfile::parse_env(
+                                    &crate::safe_open::read_capped_string(
+                                        g.root.join("etc/ddr/.env"),
+                                        crate::safe_open::CAP_CONFIG_BYTES,
+                                    )
+                                    .unwrap_or_default(),
                                 )
-                                .unwrap_or_default(),
-                            )
-                            .get("LINK_IP")
-                            .to_string()
-                        });
+                                .get("LINK_IP")
+                                .to_string()
+                            });
                         let server = if server == "N/A" {
                             String::new()
                         } else {
                             server
                         };
-                        users::user_links(
+                        users::user_links_filtered(
                             &g.root,
                             &core_name,
                             &tag,
@@ -7859,6 +8730,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             &arg("--sni").unwrap_or_else(|| "www.microsoft.com".into()),
                             &secrets.reality_public_key,
                             &secrets.reality_short_id,
+                            &arg("--name").unwrap_or_default(),
                         )
                     }
                     _ => Err(std::io::Error::new(
@@ -7868,7 +8740,22 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 }
             }
             "geo-update" => {
-                if let Some(dir) = arg("--from-dir") {
+                // N-15/N-38: new geo data only takes effect after
+                // a restart of every core that reads it or its
+                // derived artifacts: xray + hysteria (dat pair /
+                // cn ACL), sing-box (abox-cn.json rule-set),
+                // shadowsocks (ss-cn.acl).
+                let geo_before: Vec<Option<Vec<u8>>> = ["geosite.dat", "geoip.dat"]
+                    .iter()
+                    .map(|f| {
+                        crate::safe_open::read_capped(
+                            g.root.join("usr/local/share/xray").join(f),
+                            crate::safe_open::CAP_LARGE_BYTES,
+                        )
+                        .ok()
+                    })
+                    .collect();
+                let geo_result = if let Some(dir) = arg("--from-dir") {
                     let geosite = crate::safe_open::read_capped(
                         PathBuf::from(&dir).join("geosite.dat"),
                         crate::safe_open::CAP_LARGE_BYTES,
@@ -7885,7 +8772,30 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         std::io::ErrorKind::PermissionDenied,
                         "geo download requires --live + ABOX_RS_ALLOW_LIVE=1 (or --from-dir DIR)",
                     ))
+                };
+                let mut notes = geo_result?;
+                let geo_after: Vec<Option<Vec<u8>>> = ["geosite.dat", "geoip.dat"]
+                    .iter()
+                    .map(|f| {
+                        crate::safe_open::read_capped(
+                            g.root.join("usr/local/share/xray").join(f),
+                            crate::safe_open::CAP_LARGE_BYTES,
+                        )
+                        .ok()
+                    })
+                    .collect();
+                if geo_before != geo_after {
+                    restart_cores_present(
+                        g,
+                        &mut *exec,
+                        init,
+                        &["xray", "hysteria", "sing-box", "shadowsocks"],
+                        &mut notes,
+                    )?;
+                } else {
+                    notes.push("geo data unchanged; restart not needed".into());
                 }
+                Ok(notes)
             }
             "subscription" => {
                 toolbox::rebuild_subscription(&g.root, &arg("--server").unwrap_or_default())
@@ -7988,7 +8898,10 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 let core_name = arg("--core").unwrap_or_else(|| "xray".into());
                 let core = core::CoreKind::parse(&core_name)?;
                 if args.first().map(|s| s.as_str()) == Some("remove") {
-                    proto::remove_addon(&g.root, core, "trojan")
+                    let before = core_config_snapshot(&g.root, &[core.name()]);
+                    let mut notes = proto::remove_addon(&g.root, core, "trojan")?;
+                    restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                    Ok(notes)
                 } else if has("--cert") || has("--key") {
                     Err(std::io::Error::new(
                         std::io::ErrorKind::InvalidInput,
@@ -8062,14 +8975,20 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         listen: arg("--listen").unwrap_or_else(|| "::".into()),
                         server,
                     };
-                    proto::apply_trojan(&g.root, &spec)
+                    let before = core_config_snapshot(&g.root, &[core.name()]);
+                    let mut notes = proto::apply_trojan(&g.root, &spec)?;
+                    restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                    Ok(notes)
                 }
             }
             "socks5" | "socks" => {
                 let core_name = arg("--core").unwrap_or_else(|| "xray".into());
                 let core = core::CoreKind::parse(&core_name)?;
                 if args.first().map(|s| s.as_str()) == Some("remove") {
-                    proto::remove_addon(&g.root, core, "socks5")
+                    let before = core_config_snapshot(&g.root, &[core.name()]);
+                    let mut notes = proto::remove_addon(&g.root, core, "socks5")?;
+                    restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                    Ok(notes)
                 } else {
                     let spec = proto::SocksSpec {
                         core,
@@ -8087,7 +9006,10 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         listen: arg("--listen").unwrap_or_else(|| "::".into()),
                         server: arg("--server").unwrap_or_default(),
                     };
-                    proto::apply_socks(&g.root, &spec)
+                    let before = core_config_snapshot(&g.root, &[core.name()]);
+                    let mut notes = proto::apply_socks(&g.root, &spec)?;
+                    restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                    Ok(notes)
                 }
             }
             "inbound" => {
@@ -8226,28 +9148,30 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
             _ => Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, "cmd")),
         }
     })();
+    // health diag: exit code carries the verdict (fail=1,
+    // inconclusive=3), not a blanket success -- also when output
+    // is suppressed (N-32: cron-quiet must not swallow the rc).
+    let diag_rc = |lines: &[String]| -> i32 {
+        if cmd == "health" && matches!(args.first().map(|s| s.as_str()), Some("diag") | None) {
+            lines
+                .iter()
+                .find_map(|l| l.strip_prefix("diag_json="))
+                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+                .and_then(|v| v.get("exit_code").and_then(|x| x.as_i64()))
+                .unwrap_or(0) as i32
+        } else {
+            0
+        }
+    };
     if g.suppress_output {
         return match result {
-            Ok(_) => 0,
+            Ok(lines) => diag_rc(&lines),
             Err(_) => 4,
         };
     }
     match result {
         Ok(lines) => {
-            // health diag: exit code carries the verdict
-            // (fail=1, inconclusive=3), not a blanket success.
-            let rc = if cmd == "health"
-                && matches!(args.first().map(|s| s.as_str()), Some("diag") | None)
-            {
-                lines
-                    .iter()
-                    .find_map(|l| l.strip_prefix("diag_json="))
-                    .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                    .and_then(|v| v.get("exit_code").and_then(|x| x.as_i64()))
-                    .unwrap_or(0) as i32
-            } else {
-                0
-            };
+            let rc = diag_rc(&lines);
             emit_lines(g.json, rc, cmd, &lines)
         }
         Err(e) => emit(g.json, 4, cmd, &format!("{cmd} failed: {e}")),
@@ -8317,9 +9241,12 @@ fn status(g: &Global) -> i32 {
                         json!({"build": state::BUILD, "installed": false, "core": "", "mode": ""}),
                     )
                 } else {
+                    // N-60: a true load error is ok:false + rc4
+                    // (text status keeps the Bash exit-0 contract;
+                    // not-installed above stays ok:true rc0).
                     emit_payload(
                         true,
-                        0,
+                        4,
                         "status",
                         &e,
                         json!({"build": state::BUILD, "error": e}),
@@ -8335,7 +9262,7 @@ fn status(g: &Global) -> i32 {
                     println!("State: {e}");
                 }
             }
-            0 // Bash --status is hard-coded exit 0.
+            0 // Bash --status text mode is hard-coded exit 0 (N-60: JSON true errors returned 4 above).
         }
     }
 }
@@ -8658,12 +9585,29 @@ impl MenuCtx<'_> {
     }
 
     fn ask_secret(&mut self, prompt: &str) -> Option<String> {
+        // N-32: Ctrl+C during a no-echo prompt must restore the
+        // terminal before dying, or the shell inherits ECHO off.
+        struct SavedTermios(std::cell::UnsafeCell<Option<libc::termios>>);
+        unsafe impl Sync for SavedTermios {}
+        static SAVED: SavedTermios = SavedTermios(std::cell::UnsafeCell::new(None));
+        extern "C" fn restore_and_reraise(sig: libc::c_int) {
+            unsafe {
+                if let Some(t) = *SAVED.0.get() {
+                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+                }
+                libc::signal(sig, libc::SIG_DFL);
+                libc::raise(sig);
+            }
+        }
         let mut saved: Option<libc::termios> = None;
         unsafe {
             if libc::isatty(libc::STDIN_FILENO) == 1 {
                 let mut t: libc::termios = std::mem::zeroed();
                 if libc::tcgetattr(libc::STDIN_FILENO, &mut t) == 0 {
                     saved = Some(t);
+                    *SAVED.0.get() = Some(t);
+                    libc::signal(libc::SIGINT, restore_and_reraise as *const () as usize);
+                    libc::signal(libc::SIGTERM, restore_and_reraise as *const () as usize);
                     t.c_lflag &= !libc::ECHO;
                     libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
                 }
@@ -8673,6 +9617,9 @@ impl MenuCtx<'_> {
         if let Some(t) = saved {
             unsafe {
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+                *SAVED.0.get() = None;
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                libc::signal(libc::SIGTERM, libc::SIG_DFL);
             }
             println!();
         }
@@ -8734,6 +9681,24 @@ impl MenuCtx<'_> {
     fn not_impl(&mut self, reason: &str) {
         println!("{}", self.theme.yellow(&format!("未实现：{reason}")));
         self.pause();
+    }
+
+    /// N-28: menu direct writes take the same dual-version lock
+    /// as CLI writes; a held lock refuses the write loudly
+    /// instead of racing a concurrent deploy/CLI.
+    fn menu_write_lock(&mut self) -> Option<tx::Lock> {
+        match tx::acquire_lock(self.root()) {
+            Ok(l) => Some(l),
+            Err(e) => {
+                println!(
+                    "{}",
+                    self.theme
+                        .red(&format!("另一进程正在写入（锁被占用），未保存：{e}"))
+                );
+                self.pause();
+                None
+            }
+        }
     }
 
     fn gate_refused(&mut self) -> bool {
@@ -9312,6 +10277,9 @@ impl MenuCtx<'_> {
                             "socks" | "mixed" => {
                                 self.run_phase("socks5", &["remove", "--core", core], true)
                             }
+                            _ if tag == "xhttp-cdn" => {
+                                self.run_phase("xhttp-cdn", &["remove"], true)
+                            }
                             _ if tag.ends_with("-ws-in") => {
                                 self.run_phase("argo", &["remove"], true)
                             }
@@ -9360,6 +10328,7 @@ impl MenuCtx<'_> {
     }
 
     fn save_traffic_limit(&self, gb: &str, mode: &str) -> std::io::Result<()> {
+        let _lock = tx::acquire_lock(self.root())?;
         let cur = crate::safe_open::read_capped_string(
             self.root().join("etc/ddr/.env"),
             crate::safe_open::CAP_CONFIG_BYTES,
@@ -9373,8 +10342,13 @@ impl MenuCtx<'_> {
             ],
         )?;
         tx::atomic_write(&self.root().join("etc/ddr/.env"), out.as_bytes(), 0o600)?;
-        let _ = std::fs::remove_file(self.root().join("etc/ddr/traffic-limit.json"));
-        Ok(())
+        // N-28: legacy json removal failure is an error, not a
+        // silent "cleared" (NotFound = already gone).
+        match std::fs::remove_file(self.root().join("etc/ddr/traffic-limit.json")) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        }
     }
 
     fn page_traffic(&mut self) -> bool {
@@ -9455,9 +10429,11 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
-                    let _ = self.save_traffic_limit("", "total");
-                    let _ = std::fs::remove_file(self.root().join("etc/ddr/traffic-limit.json"));
-                    println!("{}", self.theme.green("流量上限已解除"));
+                    // N-28: report the real outcome.
+                    match self.save_traffic_limit("", "total") {
+                        Ok(()) => println!("{}", self.theme.green("流量上限已解除")),
+                        Err(e) => println!("{}", self.theme.red(&format!("解除流量上限失败：{e}"))),
+                    }
                     self.pause();
                 }
             }
@@ -9573,7 +10549,8 @@ impl MenuCtx<'_> {
                 true,
             ),
             "socks5" => {
-                let Some(user) = self.ask("用户名（回车免认证）：") else {
+                let Some(user) = self.ask("用户名（回车免认证，仅本机 loopback）：")
+                else {
                     return true;
                 };
                 let mut args = vec!["--core", core, "--port", &port, "--server", &server];
@@ -9584,6 +10561,9 @@ impl MenuCtx<'_> {
                     };
                     pass = p;
                     args.extend(["--user", &user, "--pass", &pass]);
+                } else {
+                    // N-20: noauth SOCKS5 is loopback-only.
+                    args.extend(["--listen", "127.0.0.1"]);
                 }
                 self.run_phase("socks5", &args, true);
             }
@@ -9815,6 +10795,7 @@ impl MenuCtx<'_> {
                         )
                     ))
                 );
+                let mut backup_failed = false;
                 match self.confirm(menu_pages::trx(&self.lang, "bk_create_prompt")) {
                     Some(true) => {
                         if !self.gate_refused() {
@@ -9832,6 +10813,7 @@ impl MenuCtx<'_> {
                                     ))
                                 ),
                                 Err(e) => {
+                                    backup_failed = true;
                                     println!("{}", self.theme.red(&format!("备份失败：{e}")))
                                 }
                             }
@@ -9842,6 +10824,21 @@ impl MenuCtx<'_> {
                         self.theme.yellow(menu_pages::trx(&self.lang, "bk_skipped"))
                     ),
                     None => return true,
+                }
+                // N-57: a failed pre-uninstall backup defaults to
+                // abort; continuing needs an explicit second
+                // confirmation that names the missing backup.
+                if backup_failed {
+                    match self.confirm_yn("备份已失败，继续卸载将没有备份可恢复。仍要继续卸载吗？")
+                    {
+                        Some(true) => {}
+                        Some(false) => {
+                            println!("{}", self.theme.yellow("已取消（备份失败）"));
+                            self.pause();
+                            return false;
+                        }
+                        None => return true,
+                    }
                 }
                 match self.confirm_yn(menu_pages::trx(
                     &self.lang,
@@ -9982,6 +10979,7 @@ impl MenuCtx<'_> {
     /// configs + restart (routing_sync). State-only saves left
     /// the cores routing by deleted/reordered rules.
     fn save_routing_rules(&self, rules: Vec<Value>) -> std::io::Result<Vec<String>> {
+        let _lock = tx::acquire_lock(self.root())?;
         let mut exec = make_executor(self.g);
         routing_sync(
             self.g,
@@ -10128,12 +11126,20 @@ impl MenuCtx<'_> {
                     }
                     let (mem_kb, _) = wmeminfo(self.root());
                     let size = ops::zram_size_mb(mem_kb);
-                    let conf = ops::render_zram_conf(size, "zstd");
+                    let conf = ops::render_zram_generator_conf(size, "zstd");
                     let r = tx::atomic_write(
                         &self.root().join("etc/systemd/zram-generator.conf"),
                         conf.as_bytes(),
                         0o644,
-                    );
+                    )
+                    .and_then(|()| {
+                        // Recorded config the swap apply path parses.
+                        tx::atomic_write(
+                            &self.root().join("etc/ddr/zram.conf"),
+                            ops::render_zram_conf(size, "zstd").as_bytes(),
+                            0o600,
+                        )
+                    });
                     self.report(r.map(|_| {
                         vec![format!(
                             "zram 配置已写入 etc/systemd/zram-generator.conf（{size} MB）；宿主机启用需 live 双门"
@@ -10269,7 +11275,13 @@ impl MenuCtx<'_> {
                 if self.gate_refused() {
                     return false;
                 }
-                self.report(dns::apply_dns(self.root(), &spec));
+                // N-24: menu apply goes through the same live
+                // backend gate as `dns set` (DoT/DoH need an
+                // active resolved >= 245); no menu bypass.
+                let mut exec = make_executor(self.g);
+                let r = dns_live_gate_check(self.g, &mut *exec, &spec)
+                    .and_then(|()| dns::apply_dns(self.root(), &spec));
+                self.report(r);
                 false
             }
         }
@@ -10399,13 +11411,41 @@ impl MenuCtx<'_> {
                 Flow::Choice(4) => {
                     if live_allowed(self.g) {
                         let mut exec = make_executor(self.g);
-                        let r = exec
-                            .run_status(&["timedatectl", "set-ntp", "true"], b"")
-                            .map(|(ok, _)| vec![format!("NTP enable requested: ok={ok}")]);
+                        // N-58: ok=false is an error, never a
+                        // success report; OpenRC enables ntpd/
+                        // chronyd via rc-update + rc-service.
+                        let r = match schema::Init::detect(self.root()) {
+                            schema::Init::OpenRc => {
+                                let svc = ["ntpd", "chronyd"].into_iter().find(|svc| {
+                                    self.root().join(format!("etc/init.d/{svc}")).exists()
+                                });
+                                match svc {
+                                    Some(svc) => exec
+                                        .run(&["rc-update", "add", svc, "default"])
+                                        .and_then(|()| exec.run(&["rc-service", svc, "start"]))
+                                        .map(|()| vec![format!("NTP enabled via OpenRC {svc}")]),
+                                    None => Err(werr(
+                                        "OpenRC 上未找到 ntpd/chronyd 服务（etc/init.d），请先安装 openntpd/chrony",
+                                    )),
+                                }
+                            }
+                            schema::Init::Systemd => exec
+                                .run_status(&["timedatectl", "set-ntp", "true"], b"")
+                                .and_then(|(ok, out)| {
+                                    if ok {
+                                        Ok(vec!["NTP enabled via timedatectl".to_string()])
+                                    } else {
+                                        Err(werr(format!(
+                                            "timedatectl set-ntp true failed: {}",
+                                            out.trim()
+                                        )))
+                                    }
+                                }),
+                        };
                         self.report(r);
                     } else {
                         self.not_impl(
-                            "启用 NTP 需宿主机 timedatectl，live 双门未开（--live + ABOX_RS_ALLOW_LIVE=1）",
+                            "启用 NTP 需 live 双门（--live + ABOX_RS_ALLOW_LIVE=1）；systemd 走 timedatectl，OpenRC 走 ntpd/chronyd",
                         );
                     }
                 }
@@ -10451,7 +11491,15 @@ impl MenuCtx<'_> {
             if self.gate_refused() {
                 return false;
             }
-            self.report(toolbox::apply_timezone(self.root(), &zones[i - 1], false));
+            // N-58 hardening: live systemd hosts notify timedated;
+            // sandbox/OpenRC keep the file method.
+            let use_timedatectl =
+                live_allowed(self.g) && schema::Init::detect(self.root()) == schema::Init::Systemd;
+            self.report(toolbox::apply_timezone(
+                self.root(),
+                &zones[i - 1],
+                use_timedatectl,
+            ));
         }
         false
     }
@@ -10647,9 +11695,13 @@ impl MenuCtx<'_> {
                         // .env SNI keys must follow the switch
                         // (apply_sni_switch maps only the legacy
                         // `vision` tag; real tag is vless-in).
+                        // N-28: same mapping as bootstrap_guard
+                        // (xhttp -> XHTTP_SNI only; vision/vless-in
+                        // -> VISION_SNI+VLESS_SNI; other tags none).
                         let env_keys: &[&str] = match tag.as_str() {
-                            "xhttp" => &["XHTTP_SNI", "VLESS_SNI"],
-                            _ => &["VISION_SNI", "VLESS_SNI"],
+                            "xhttp" => &["XHTTP_SNI"],
+                            "vision" | "vless-in" => &["VISION_SNI", "VLESS_SNI"],
+                            _ => &[],
                         };
                         let cur_env = crate::safe_open::read_capped_string(
                             self.root().join("etc/ddr/.env"),
@@ -10706,6 +11758,9 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     let dest = self
                         .root()
                         .join("etc/ddr/backups")
@@ -10732,7 +11787,14 @@ impl MenuCtx<'_> {
                     if src.is_empty() {
                         continue;
                     }
-                    self.run_domain("restore", &["--src", &src]);
+                    // N-28: one path rule everywhere on this page:
+                    // absolute as-is, relative under the root.
+                    let src_path = if std::path::Path::new(&src).is_absolute() {
+                        src.clone()
+                    } else {
+                        self.root().join(&src).display().to_string()
+                    };
+                    self.run_domain("restore", &["--src", &src_path]);
                 }
                 Flow::Choice(3) => {
                     let Some(dest) = self.ask(menu_pages::trx(&self.lang, "bk_key_dest")) else {
@@ -10744,8 +11806,14 @@ impl MenuCtx<'_> {
                     // Export the backup HMAC recovery key (Bash
                     // export_backup_recovery_key): dest must not
                     // exist, fingerprint shown for separate record.
+                    // N-28: absolute as-is (same rule as convert),
+                    // relative under the root; report shows the
+                    // real path either way.
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     let dst = if std::path::Path::new(&dest).is_absolute() {
-                        self.root().join(dest.trim_start_matches('/'))
+                        std::path::PathBuf::from(&dest)
                     } else {
                         self.root().join(&dest)
                     };
@@ -10823,24 +11891,15 @@ impl MenuCtx<'_> {
                     // (staging is removed afterwards either way).
                     let trust_src = self.root().join(apply::BACKUP_KEY_REL);
                     if trust_src.is_file() {
-                        let dst = staging.join(apply::BACKUP_KEY_REL);
-                        if let Some(parent) = dst.parent() {
-                            let _ = std::fs::create_dir_all(parent);
-                        }
-                        if std::fs::copy(&trust_src, &dst).is_ok() {
-                            #[cfg(unix)]
-                            {
-                                use std::os::unix::fs::PermissionsExt;
-                                let _ = std::fs::set_permissions(
-                                    &dst,
-                                    std::fs::Permissions::from_mode(0o600),
-                                );
-                            }
-                        }
+                        copy_key_atomic(&trust_src, &staging.join(apply::BACKUP_KEY_REL));
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     let r = apply::backup_restore(&staging, &legacy_path)
                         .and_then(|_| backup_create_nonempty(&staging, &out_path));
                     let mut key_note = String::new();
+                    let mut key_saved = false;
                     if r.is_ok() {
                         if let Some(name) = out_path.file_name() {
                             let src_key = staging
@@ -10848,18 +11907,25 @@ impl MenuCtx<'_> {
                                 .join(format!("{}.key", name.to_string_lossy()));
                             let dst_dir = self.root().join(apply::RECOVERY_KEYS_REL);
                             let dst_key = dst_dir.join(format!("{}.key", name.to_string_lossy()));
-                            if src_key.is_file()
-                                && std::fs::create_dir_all(&dst_dir).is_ok()
-                                && std::fs::copy(&src_key, &dst_key).is_ok()
-                            {
+                            if src_key.is_file() && copy_key_atomic(&src_key, &dst_key) {
                                 key_note = format!("；恢复密钥已保存到 {}", dst_key.display());
+                                key_saved = true;
                             } else {
-                                key_note = "；警告：恢复密钥未能保存，转换包可能无法验证".into();
+                                key_note = "；错误：恢复密钥未能保存，转换包可能无法验证".into();
                             }
                         }
                     }
                     let _ = std::fs::remove_dir_all(&staging);
                     match r {
+                        // N-28: no key = red partial failure.
+                        Ok(files) if !key_saved => println!(
+                            "{}",
+                            self.theme.red(&format!(
+                                "旧版备份已转换但恢复密钥未保存（部分失败）：{}（{} 个文件）{key_note}",
+                                out_path.display(),
+                                files.len()
+                            ))
+                        ),
                         Ok(files) => println!(
                             "{}",
                             self.theme.green(&format!(
@@ -10878,6 +11944,9 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     // Separated recovery keys live in
                     // root/A-Box-backup-keys/*.key (apply.rs
                     // RECOVERY_KEYS_REL) plus legacy single-file
@@ -10999,16 +12068,17 @@ impl MenuCtx<'_> {
     }
 
     fn page_notify(&mut self) -> bool {
-        let Some(token) = self.ask("Telegram Bot Token（回车跳过）：") else {
+        let Some(token) = self.ask_secret("Telegram Bot Token（回车=保留已保存，输入不回显）：")
+        else {
             return true;
         };
-        let Some(chat) = self.ask("Telegram Chat ID（回车跳过）：") else {
+        let Some(chat) = self.ask("Telegram Chat ID（回车=保留已保存）：") else {
             return true;
         };
         let Some(ntfy) = self.ask("ntfy URL（回车跳过）：") else {
             return true;
         };
-        if token.is_empty() && ntfy.is_empty() {
+        if token.is_empty() && chat.is_empty() && ntfy.is_empty() {
             self.not_impl("未填写任何通知渠道（Telegram/ntfy 至少填一个）");
             return false;
         }
@@ -11026,7 +12096,20 @@ impl MenuCtx<'_> {
         .filter(|v: &Value| v.is_object())
         .unwrap_or_else(|| json!({}));
         if !token.is_empty() || !chat.is_empty() {
-            cfg["telegram"] = json!({"bot_token": token, "chat_id": chat});
+            // N-28: merge per field; filling only the token must
+            // not erase the saved chat_id (and vice versa).
+            let old_tok = cfg["telegram"]["bot_token"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            let old_chat = cfg["telegram"]["chat_id"]
+                .as_str()
+                .unwrap_or("")
+                .to_string();
+            cfg["telegram"] = json!({
+                "bot_token": if token.is_empty() { old_tok } else { token },
+                "chat_id": if chat.is_empty() { old_chat } else { chat },
+            });
         }
         if !ntfy.is_empty() {
             cfg["ntfy_url"] = json!(ntfy);
@@ -11036,6 +12119,9 @@ impl MenuCtx<'_> {
             serde_json::to_string_pretty(&cfg)
                 .expect("serializing a serde_json::Value cannot fail")
         );
+        let Some(_lock) = self.menu_write_lock() else {
+            return false;
+        };
         let r = tx::atomic_write(
             &self.root().join("etc/ddr/.notify.json"),
             body.as_bytes(),
@@ -11150,14 +12236,22 @@ impl MenuCtx<'_> {
                         let unit = service::unit_name(core).ok_or_else(|| {
                             werr(format!("unknown core {core}; change not applied"))
                         })?;
+                        let _lock = tx::acquire_lock(&root)?;
                         let mut reg = users::load_registry(&root, core, tag)?.ok_or_else(|| {
                             std::io::Error::new(std::io::ErrorKind::NotFound, "registry")
                         })?;
                         let mut found = false;
+                        let mut hy2_login = String::new();
                         if let Some(us) = reg["users"].as_array_mut() {
                             for u in us.iter_mut() {
                                 if u.get("name").and_then(|v| v.as_str()) == Some(name.as_str()) {
                                     found = true;
+                                    hy2_login = u
+                                        .get("login")
+                                        .and_then(|v| v.as_str())
+                                        .filter(|l| !l.is_empty())
+                                        .unwrap_or(&name)
+                                        .to_string();
                                     match n {
                                         3 => {
                                             u["quota_gb"] =
@@ -11176,6 +12270,38 @@ impl MenuCtx<'_> {
                                         _ => {
                                             u["used_up"] = json!(0);
                                             u["used_down"] = json!(0);
+                                            // N-57: re-baseline on the
+                                            // next stats sighting instead
+                                            // of re-billing old counters.
+                                            u["baseline_stale"] = json!(true);
+                                        }
+                                    }
+                                    // N-57: resetting traffic or
+                                    // raising quota above usage
+                                    // clears a quota block in the
+                                    // same period (expired/window/
+                                    // disabled untouched).
+                                    if matches!(n, 3 | 6)
+                                        && u.get("blocked").and_then(|v| v.as_str())
+                                            == Some("quota")
+                                    {
+                                        let used = u
+                                            .get("used_up")
+                                            .and_then(|v| v.as_i64())
+                                            .unwrap_or(0)
+                                            .saturating_add(
+                                                u.get("used_down")
+                                                    .and_then(|v| v.as_i64())
+                                                    .unwrap_or(0),
+                                            );
+                                        let quota_gb = u
+                                            .get("quota_gb")
+                                            .and_then(|v| v.as_f64())
+                                            .unwrap_or(0.0);
+                                        if quota_gb <= 0.0
+                                            || (used as f64) < quota_gb * 1073741824.0
+                                        {
+                                            u["blocked"] = json!("");
                                         }
                                     }
                                 }
@@ -11186,6 +12312,15 @@ impl MenuCtx<'_> {
                                 std::io::ErrorKind::NotFound,
                                 format!("user {name}"),
                             ));
+                        }
+                        // N-57: menu reset also clears the hy2
+                        // cumulative ledger for this user.
+                        if n == 6 && core == "hy2" {
+                            bootstrap_guard::hy2_traffic_reset_user(
+                                &root,
+                                &[hy2_login.as_str(), name.as_str()],
+                            )
+                            .map_err(|e| werr(format!("hy2 累计流量清零失败，未保存重置：{e}")))?;
                         }
                         users::write_registry(&root, &reg)?;
                         let mut notes = users::sync_users(&root, core, tag).map_err(|e| {
@@ -11217,17 +12352,32 @@ impl MenuCtx<'_> {
                     self.report(r);
                 }
                 Flow::Choice(7) => {
-                    let Some(_name) = self.ask(menu_pages::trx(&self.lang, "mu_pick")) else {
+                    let Some(name) = self.ask(menu_pages::trx(&self.lang, "mu_pick")) else {
                         return true;
                     };
-                    let Some(server) = self.ask("服务器域名/IP（回车占位）：") else {
+                    let Some(server) = self.ask("服务器域名/IP（回车=用 .env LINK_IP）：")
+                    else {
                         return true;
                     };
-                    self.run_phase(
-                        "users",
-                        &["links", "--core", core, "--tag", tag, "--server", &server],
-                        false,
-                    );
+                    // N-28: name filter + prod gate both apply;
+                    // empty server omitted, not passed as host.
+                    let mut argv: Vec<String> = vec![
+                        "links".into(),
+                        "--core".into(),
+                        core.to_string(),
+                        "--tag".into(),
+                        tag.to_string(),
+                    ];
+                    if !name.is_empty() {
+                        argv.push("--name".into());
+                        argv.push(name);
+                    }
+                    if !server.is_empty() {
+                        argv.push("--server".into());
+                        argv.push(server);
+                    }
+                    let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+                    self.run_phase("users", &refs, true);
                 }
                 Flow::Choice(8) => {
                     let Some(name) = self.ask(menu_pages::trx(&self.lang, "mu_pick")) else {
@@ -11478,6 +12628,19 @@ impl MenuCtx<'_> {
                         }
                         3 => entry["enabled"] = json!(true),
                         _ => {
+                            // N-57: clearing the list is
+                            // irreversible; confirm first.
+                            match self
+                                .confirm_yn("关闭指定 IP 模式并清空名单（全开放，名单不可恢复）？")
+                            {
+                                Some(true) => {}
+                                Some(false) => {
+                                    println!("{}", self.theme.yellow("已取消"));
+                                    self.pause();
+                                    continue;
+                                }
+                                None => return true,
+                            }
                             entry["enabled"] = json!(false);
                             allow.clear();
                         }
@@ -11538,6 +12701,9 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     let script =
                         "#!/bin/sh\n# Managed by A-Box\nexec /usr/local/bin/abox-rs \"$@\"\n";
                     let r = tx::atomic_write(
@@ -11553,6 +12719,9 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     let script =
                         "#!/bin/sh\n# Managed by A-Box\nexec /usr/local/bin/abox-rs \"$@\"\n";
                     let mut r = Ok(());
@@ -11591,6 +12760,9 @@ impl MenuCtx<'_> {
                     .map(|t| has_managed_marker(&t))
                     .unwrap_or(false);
                     if managed {
+                        let Some(_lock) = self.menu_write_lock() else {
+                            continue;
+                        };
                         let r = std::fs::remove_file(&path);
                         self.report(r.map(|_| vec![format!("快捷命令 {name} 已删除")]));
                     } else {
@@ -11692,12 +12864,21 @@ impl MenuCtx<'_> {
                         &json!({"ip_merge_apnic": !cur}),
                         now_epoch(),
                     );
-                    self.report(r.map(|_| {
-                        vec![format!(
-                            "IP 名单融合已{}",
-                            if cur { "关闭" } else { "开启" }
-                        )]
-                    }));
+                    match r {
+                        Ok(_) => {
+                            println!(
+                                "{}",
+                                self.theme.green(&format!(
+                                    "IP 名单融合已{}",
+                                    if cur { "关闭" } else { "开启" }
+                                ))
+                            );
+                            // N-24: the toggle takes effect now,
+                            // not at some future derive.
+                            self.run_phase("cn-block", &["derive"], true);
+                        }
+                        Err(e) => self.report(Err::<Vec<String>, _>(e)),
+                    }
                 }
             }
         }
@@ -11712,9 +12893,15 @@ impl MenuCtx<'_> {
                 Flow::Choice(n) => {
                     let new_lang = ["zh", "zh-tw", "en", "ja", "ru", "fa"][(n - 1) as usize];
                     self.lang = new_lang.to_string();
-                    // Always persist (even without explicit --root:
-                    // root defaults to / so etc/ddr/.lang is the
-                    // production path; sandbox root writes inside).
+                    // N-21: persisting writes etc/ddr/.lang under
+                    // the root; on the production root that needs
+                    // the same approval as every other write.
+                    if self.gate_refused() {
+                        continue;
+                    }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     match i18n::save_lang(self.root(), &self.lang) {
                         Ok(()) => println!(
                             "{}",
@@ -12355,6 +13542,21 @@ fn menu(g: &Global) -> i32 {
 /// (deep-audit leg1, 2026-12-13). Each alias maps onto the existing
 /// Rust internal; no new behaviour is invented here.
 fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
+    // N-32: extra args are a usage error, never silently dropped
+    // (a typo'd cron line must not run the wrong thing green).
+    let max_args = match cmd {
+        "--export-backup-key" | "--vless-enc" => 1,
+        "--convert-legacy-backup" => 2,
+        _ => 0,
+    };
+    if args.len() > max_args {
+        return emit(
+            g.json,
+            2,
+            cmd,
+            &format!("usage: {cmd} takes at most {max_args} argument(s)"),
+        );
+    }
     let argv = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     match cmd {
         "--user-guard-tick" => phase5_cmd("guard", &argv(&["tick"]), g),
@@ -12410,7 +13612,13 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
             // Bash B6 quiet per-minute probe; the guard probe leg
             // owns argo temp-domain drift repair.
             if !g.root.join("etc/ddr/.argo-state").exists() {
-                return 0;
+                // Cron-quiet without --json; the single-envelope
+                // contract still applies with it (N-10).
+                return if g.json {
+                    emit(true, 0, cmd, "argo not configured; nothing to refresh")
+                } else {
+                    0
+                };
             }
             phase5_cmd("guard", &argv(&["probe"]), g)
         }
@@ -12475,9 +13683,20 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
             let inner = if g.json { &quiet } else { g };
             let mut rc = 0;
             let mut results = Vec::new();
-            for unit in &units {
-                let r = domain_cmd("svc", &argv(&["--action", action, "--unit", unit]), inner);
-                results.push(json!({"unit": unit, "exit_code": r}));
+            for (unit, unit_init) in &units {
+                let r = domain_cmd(
+                    "svc",
+                    &argv(&[
+                        "--action",
+                        action,
+                        "--unit",
+                        unit,
+                        "--init",
+                        unit_init.name(),
+                    ]),
+                    inner,
+                );
+                results.push(json!({"unit": unit, "init": unit_init.name(), "exit_code": r}));
                 if r != 0 {
                     rc = r;
                 }
@@ -12556,14 +13775,30 @@ fn has_managed_marker(text: &str) -> bool {
         .any(|l| l.trim_end_matches('\r') == "# Managed by A-Box")
 }
 
-/// A-Box managed systemd units under root (exact marker, same gate
-/// as Bash service_file_is_abox_managed).
-fn managed_units(root: &std::path::Path) -> Vec<String> {
-    let mut units = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(root.join("etc/systemd/system")) {
-        for e in rd.flatten() {
-            let name = e.file_name().to_string_lossy().into_owned();
-            if let Some(unit) = name.strip_suffix(".service") {
+/// A-Box managed units under root (exact marker, same gate as
+/// Bash service_file_is_abox_managed), with the init family
+/// each unit belongs to. N-16: OpenRC hosts keep units in
+/// etc/init.d; scanning only etc/systemd/system made
+/// --stop/--start report "no managed units" rc0 while every
+/// OpenRC service kept running. Both trees are scanned; a
+/// unit present in both is acted on once, via the root's
+/// detected init.
+fn managed_units(root: &std::path::Path) -> Vec<(String, schema::Init)> {
+    let scan = |dir: &str, suffix: Option<&str>| -> Vec<String> {
+        let mut names = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(root.join(dir)) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().into_owned();
+                let unit = match suffix {
+                    Some(sfx) => match name.strip_suffix(sfx) {
+                        Some(u) => u.to_string(),
+                        None => continue,
+                    },
+                    None => name,
+                };
+                if unit.is_empty() || unit.contains('/') {
+                    continue;
+                }
                 let managed = crate::safe_open::read_capped_string_nofollow(
                     e.path(),
                     crate::safe_open::CAP_CONFIG_BYTES,
@@ -12571,18 +13806,51 @@ fn managed_units(root: &std::path::Path) -> Vec<String> {
                 .map(|t| has_managed_marker(&t))
                 .unwrap_or(false);
                 if managed {
-                    units.push(unit.to_string());
+                    names.push(unit);
                 }
             }
         }
+        names
+    };
+    let systemd = scan("etc/systemd/system", Some(".service"));
+    let openrc = scan("etc/init.d", None);
+    let detected = schema::Init::detect(root);
+    let mut units: Vec<(String, schema::Init)> = Vec::new();
+    for unit in &systemd {
+        let init = if openrc.contains(unit) {
+            detected
+        } else {
+            schema::Init::Systemd
+        };
+        units.push((unit.clone(), init));
     }
-    units.sort();
+    for unit in &openrc {
+        if !systemd.contains(unit) {
+            units.push((unit.clone(), schema::Init::OpenRc));
+        }
+    }
+    units.sort_by(|a, b| a.0.cmp(&b.0));
     units
 }
 
 /// Bash --convert-legacy-backup: restore the legacy bundle into a
 /// staging root and re-backup as manifest v4 + HMAC (same leg as
 /// toolbox 13 option 4).
+/// Copy a key file at exactly 0600 via atomic_write (H-07:
+/// fs::copy leaves the mode to umask, and a half-copied key is
+/// worse than none).
+fn copy_key_atomic(src: &std::path::Path, dst: &std::path::Path) -> bool {
+    let Ok(bytes) = crate::safe_open::read_capped(src, crate::safe_open::CAP_CONFIG_BYTES) else {
+        return false;
+    };
+    if let Some(parent) = dst.parent() {
+        if std::fs::create_dir_all(parent).is_err() {
+            return false;
+        }
+    }
+    tx::atomic_write(dst, &bytes, 0o600).is_ok()
+}
+
 fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
     let resolve = |v: &str| {
         let p = PathBuf::from(v);
@@ -12624,21 +13892,12 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
     let _ = std::fs::remove_dir_all(&staging);
     let trust_src = g.root.join(apply::BACKUP_KEY_REL);
     if trust_src.is_file() {
-        let dst = staging.join(apply::BACKUP_KEY_REL);
-        if let Some(parent) = dst.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if std::fs::copy(&trust_src, &dst).is_ok() {
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::PermissionsExt;
-                let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o600));
-            }
-        }
+        copy_key_atomic(&trust_src, &staging.join(apply::BACKUP_KEY_REL));
     }
     let r = apply::backup_restore(&staging, &legacy_path)
         .and_then(|_| backup_create_nonempty(&staging, &out_path));
     let mut key_note = String::new();
+    let mut key_saved = false;
     if r.is_ok() {
         if let Some(name) = out_path.file_name() {
             let src_key = staging
@@ -12646,19 +13905,29 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
                 .join(format!("{}.key", name.to_string_lossy()));
             let dst_dir = g.root.join(apply::RECOVERY_KEYS_REL);
             let dst_key = dst_dir.join(format!("{}.key", name.to_string_lossy()));
-            if src_key.is_file()
-                && std::fs::create_dir_all(&dst_dir).is_ok()
-                && std::fs::copy(&src_key, &dst_key).is_ok()
-            {
+            if src_key.is_file() && copy_key_atomic(&src_key, &dst_key) {
                 key_note = format!("; recovery key saved to {}", dst_key.display());
+                key_saved = true;
             } else {
                 key_note =
-                    "; warning: recovery key not saved, converted bundle may not verify".into();
+                    "; ERROR: recovery key not saved, converted bundle may not verify".into();
             }
         }
     }
     let _ = std::fs::remove_dir_all(&staging);
     match r {
+        // N-28: bundle without its separated key is a partial
+        // failure (rc5), never a green rc0.
+        Ok(files) if !key_saved => emit(
+            g.json,
+            5,
+            "--convert-legacy-backup",
+            &format!(
+                "legacy backup converted to manifest v4 + HMAC: {} ({} files){key_note}",
+                out_path.display(),
+                files.len()
+            ),
+        ),
         Ok(files) => emit(
             g.json,
             0,
@@ -12717,13 +13986,49 @@ fn self_test(g: &Global) -> i32 {
             !i18n::tr(lang, "main_command").is_empty(),
         );
     }
-    // Config generation for every deploy preset into a scratch root.
-    let scratch = std::env::temp_dir().join(format!(
-        "abox-selftest-{}-{}",
-        std::process::id(),
-        now_epoch()
-    ));
-    let _ = std::fs::create_dir_all(&scratch);
+    // Config generation for every deploy preset into a scratch
+    // root. H-07: unpredictable name, O_EXCL create at 0700 --
+    // a predictable pid+epoch dir in /tmp could be pre-planted
+    // as a symlink farm by another local user.
+    let scratch = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut made = None;
+        for _ in 0..16 {
+            let mut rnd = [0u8; 8];
+            let ok = std::fs::File::open("/dev/urandom")
+                .and_then(|mut f| {
+                    use std::io::Read;
+                    f.read_exact(&mut rnd)
+                })
+                .is_ok();
+            if !ok {
+                break;
+            }
+            let cand = std::env::temp_dir().join(format!(
+                "abox-selftest-{}",
+                rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
+            ));
+            match std::fs::DirBuilder::new().mode(0o700).create(&cand) {
+                Ok(()) => {
+                    made = Some(cand);
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(_) => break,
+            }
+        }
+        match made {
+            Some(p) => p,
+            None => {
+                return emit(
+                    g.json,
+                    4,
+                    "--self-test",
+                    "cannot create private self-test scratch dir",
+                )
+            }
+        }
+    };
     let mut sg = Global {
         root: scratch.clone(),
         root_explicit: true,
@@ -12814,9 +14119,11 @@ fn run() -> i32 {
         }
     }
     let (mut g, rest) = extract_globals(&args);
-    // --json anywhere (shadow commands); fusion re-parses it strictly.
-    if has_json_flag(&rest) {
-        g.json = true;
+    if sandbox_live_unapproved(&g) {
+        eprintln!(
+            "note: --live with a sandbox --root records host actions only; \
+             set ABOX_RS_ALLOW_SANDBOX_LIVE=1 to really run them against this host"
+        );
     }
     let Some(cmd) = rest.first().map(|s| s.as_str()) else {
         // Bash: '' and --lang enter main_loop (deep-audit leg1).
@@ -13011,7 +14318,7 @@ mod n22_29_tests {
     fn n23_core_upgrade_digest_restart_health_green() {
         let (r, archive, sha) = hy2_fixture("n23green");
         let mut exec = apply::RecordExecutor::new()
-            .respond("ss -uln", "udp UNCONN 0 0 0.0.0.0:18443 0.0.0.0:*");
+            .respond("ss -uln", "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:18443 0.0.0.0:*");
         let notes = core_upgrade_guarded(
             &r,
             &mut exec,
@@ -13048,7 +14355,7 @@ mod n22_29_tests {
         let (r, archive, sha) = hy2_fixture("n23red");
         // Port never listening -> health gate red -> rollback.
         let mut exec = apply::RecordExecutor::new()
-            .respond("ss -uln", "udp UNCONN 0 0 0.0.0.0:9999 0.0.0.0:*");
+            .respond("ss -uln", "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:9999 0.0.0.0:*");
         let err = core_upgrade_guarded(
             &r,
             &mut exec,
@@ -13486,5 +14793,129 @@ mod wcfg_tests {
         // Missing file still yields the default object config.
         assert!(wcfg(&root, "absent.json", true).unwrap().is_object());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod neon_v198_fix2_tests {
+    use super::*;
+
+    #[test]
+    fn n21_prod_root_spellings_normalize_to_slash() {
+        for spelling in ["//", "/tmp/../", "/./"] {
+            assert_eq!(
+                normalize_root_path(std::path::Path::new(spelling)),
+                PathBuf::from("/"),
+                "{spelling}"
+            );
+        }
+        let (g, _rest) = extract_globals(&[
+            "--root".to_string(),
+            "//".to_string(),
+            "lang".to_string(),
+            "set".to_string(),
+            "en".to_string(),
+        ]);
+        assert_eq!(g.root, PathBuf::from("/"));
+    }
+
+    #[test]
+    fn n21_globals_after_unknown_flag_are_data() {
+        let (_g, rest) = extract_globals(&[
+            "users".to_string(),
+            "list".to_string(),
+            "--bogus".to_string(),
+            "--root".to_string(),
+            "/nonexistent-xyz".to_string(),
+        ]);
+        assert!(rest.iter().any(|a| a == "--root"), "{rest:?}");
+        // Established trailing form still works.
+        let (g, _rest) = extract_globals(&[
+            "health".to_string(),
+            "traffic".to_string(),
+            "--period".to_string(),
+            "2026-12".to_string(),
+            "--live".to_string(),
+        ]);
+        assert!(g.live);
+    }
+
+    #[test]
+    fn n21_has_flag_value_aware() {
+        let args: Vec<String> = ["--family", "--dry-run"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(!has_flag(&args, "--dry-run"));
+        let args: Vec<String> = ["--family", "xray", "--dry-run"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(has_flag(&args, "--dry-run"));
+    }
+
+    fn root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-v198fix2-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(r.join("etc/sing-box")).unwrap();
+        r
+    }
+
+    // N-11: sing-box UDP-only inbound (hy2 exclusive port) must
+    // be probed via `ss -uln`, never TCP connect (false red ->
+    // rollback of a good upgrade).
+    #[test]
+    fn n11_singbox_udp_inbound_health_via_ss() {
+        let r = root("n11");
+        std::fs::write(
+            r.join("etc/sing-box/config.json"),
+            r#"{"inbounds":[{"type":"hysteria2","tag":"hy2-in","listen":"::","listen_port":18443}],"outbounds":[]}"#,
+        )
+        .unwrap();
+        let mut exec = apply::RecordExecutor::new()
+            .respond("ss -uln", "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:18443 0.0.0.0:*");
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::SingBox,
+        );
+        assert_eq!(input.ports_listening, Some(true), "{input:?}");
+        assert!(
+            apply::Executor::log(&exec).iter().any(|l| l == "ss -uln"),
+            "{:?}",
+            apply::Executor::log(&exec)
+        );
+        // UDP port absent from ss output = genuinely down.
+        let mut exec = apply::RecordExecutor::new()
+            .respond("ss -uln", "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:9999 0.0.0.0:*");
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::SingBox,
+        );
+        assert_eq!(input.ports_listening, Some(false), "{input:?}");
+        // N-34: a Peer token carrying the target port must not
+        // fake a listener (Local is 9999, Peer is 203.0.113.7:18443).
+        let mut exec = apply::RecordExecutor::new().respond(
+            "ss -uln",
+            "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:9999 203.0.113.7:18443",
+        );
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::SingBox,
+        );
+        assert_eq!(input.ports_listening, Some(false), "{input:?}");
+        let _ = std::fs::remove_dir_all(&r);
     }
 }

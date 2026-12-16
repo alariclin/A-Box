@@ -215,7 +215,7 @@ fn install_zip_with_busybox_unzip() {
     let old_path = std::env::var("PATH").unwrap_or_default();
     std::env::set_var("PATH", format!("{}:{old_path}", fakebin.display()));
     let spec = core::asset_spec(core::CoreKind::Xray, "26.11.9", core::Arch::X86_64).unwrap();
-    let res = core::install_core(&r, &spec, &zip_path, None);
+    let res = core::install_core_allow_unverified(&r, &spec, &zip_path);
     std::env::set_var("PATH", old_path);
     let rep = res.unwrap();
     assert_eq!(rep.bin_rel, "usr/local/bin/xray");
@@ -734,7 +734,7 @@ fn zip_pure_rust_extract() {
     let old_path = std::env::var("PATH").unwrap_or_default();
     std::env::set_var("PATH", &empty);
     let spec = core::asset_spec(core::CoreKind::Xray, "26.11.9", core::Arch::X86_64).unwrap();
-    let res = core::install_core(&r, &spec, &zip_path, None);
+    let res = core::install_core_allow_unverified(&r, &spec, &zip_path);
     std::env::set_var("PATH", old_path);
     res.unwrap();
     assert_eq!(fs::read(r.join("usr/local/bin/xray")).unwrap(), elf);
@@ -771,10 +771,17 @@ fn musl_singbox_asset() {
 fn firewalld_already_enabled_tolerated() {
     let r = root("fwdok");
     let spec = FwSpec::new(&[443], &["203.0.113.7/32".into()]).unwrap();
-    let mut rec = RecordExecutor::new().fail_on(
-        "firewall-cmd",
-        "Warning: ALREADY_ENABLED: rich rule already enabled",
-    );
+    // ALREADY_ENABLED on the ADD steps is tolerated (legacy-drop
+    // remove steps in the same apply succeed normally).
+    let mut rec = RecordExecutor::new()
+        .fail_on(
+            "firewall-cmd --add-rich-rule",
+            "Warning: ALREADY_ENABLED: rich rule already enabled",
+        )
+        .fail_on(
+            "firewall-cmd --permanent --add-rich-rule",
+            "Warning: ALREADY_ENABLED: rich rule already enabled",
+        );
     live::apply_firewall_live(&r, FwBackend::Firewalld, &spec, &mut rec).unwrap();
 }
 

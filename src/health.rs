@@ -385,10 +385,11 @@ pub fn sni_fit_tier(
     same_country: bool,
     cdn_penalty: i64,
 ) -> SniTier {
-    if tls13 == Check::Unknown || alpn == "unknown" || san == Check::Unknown {
-        SniTier::U
-    } else if tls13 != Check::Yes || alpn != "h2" || san != Check::Yes {
+    // N-66: a definite failure (D) beats an unknown (U).
+    if tls13 == Check::No || san == Check::No || (alpn != "unknown" && alpn != "h2") {
         SniTier::D
+    } else if tls13 == Check::Unknown || alpn == "unknown" || san == Check::Unknown {
+        SniTier::U
     } else if cdn_penalty >= 300 {
         SniTier::R
     } else if asn_match {
@@ -432,14 +433,14 @@ impl SniCandidate {
         if self.alpn != "h2" {
             add += 700;
         }
-        add += self.cdn_penalty;
+        add = add.saturating_add(self.cdn_penalty);
         if self.same_country {
-            add -= 250;
+            add = add.saturating_sub(250);
         }
         add
     }
     pub fn adjusted_score(&self) -> i64 {
-        self.raw_score + self.stage2_adjustment()
+        self.raw_score.saturating_add(self.stage2_adjustment())
     }
     pub fn tier(&self) -> SniTier {
         sni_fit_tier(
@@ -565,19 +566,37 @@ pub fn parse_vnstat_month(
             .find(|i| i.get("name").and_then(Value::as_str) == Some(name))
             .ok_or_else(|| TrafficError::Malformed(format!("interface {name} not in document")))?,
     };
+    // N-46: the selected entry must carry a real interface name.
+    // (Which interface `None` selects stays interfaces[0] Bash
+    // parity; a nameless entry is not a vnStat document at all.)
+    if entry
+        .get("name")
+        .and_then(Value::as_str)
+        .is_none_or(|n| n.is_empty())
+    {
+        return Err(TrafficError::Malformed(
+            "selected interface has no name".into(),
+        ));
+    }
     let traffic = entry
         .get("traffic")
         .filter(|t| t.is_object())
         .ok_or_else(|| TrafficError::Malformed("no traffic object".into()))?;
-    let series = |key: &str| -> Vec<&Value> {
-        traffic
-            .get(key)
-            .and_then(Value::as_array)
-            .map(|a| a.iter().collect())
-            .unwrap_or_default()
+    // N-46: a present-but-non-array series (incl. null) is a
+    // malformed document, never an empty one: swallowing it read
+    // quota as 0 (fail-open) on version drift/corruption. Only an
+    // absent key is the fresh-database empty series.
+    let series = |key: &str| -> Result<Vec<&Value>, TrafficError> {
+        match traffic.get(key) {
+            None => Ok(Vec::new()),
+            Some(Value::Array(a)) => Ok(a.iter().collect()),
+            Some(_) => Err(TrafficError::Malformed(format!(
+                "traffic.{key} is not an array"
+            ))),
+        }
     };
-    let month_series = series("month");
-    let months_series = series("months");
+    let month_series = series("month")?;
+    let months_series = series("months")?;
     // R35b-M1: empty series + named interface + traffic object is a
     // fresh database and reads as 0. (The structural checks above
     // already refused the {} / no-interfaces shapes that must not.)
@@ -629,7 +648,8 @@ pub fn parse_vnstat_month(
 /// stalled daemon reporting last month must not read as current),
 /// fields 9/10/11 are month rx/tx/total. With `b` they are plain
 /// byte counts; without it real vnStat prints human units
-/// (`70.05 GiB`, S1 live), so KiB/MiB/GiB/TiB values are accepted
+/// (`70.05 GiB`, S1 live; `512 B` on a fresh box), so
+/// B/KiB/MiB/GiB/TiB/PiB/EiB values are accepted
 /// and converted to bytes. The total field is cross-checked
 /// against rx+tx; Bash trusts it, refusing a mismatch is a
 /// Rust-side hardening, noted here. Unit values are display-rounded
@@ -684,12 +704,14 @@ pub fn parse_vnstat_oneline(
 fn parse_oneline_counter(s: &str, field: &str) -> Result<(u64, u128, bool), TrafficError> {
     let bad = || TrafficError::BadCounter(format!("{field}={s}"));
     let s = s.trim();
-    let (num, multiplier, had_unit) = match ["KiB", "MiB", "GiB", "TiB"]
+    // Longest suffix first so plain "B" never strips the tail of
+    // KiB..EiB (N-46).
+    let (num, multiplier, had_unit) = match ["EiB", "PiB", "TiB", "GiB", "MiB", "KiB", "B"]
         .iter()
         .enumerate()
         .find_map(|(i, unit)| {
             s.strip_suffix(unit)
-                .map(|n| (n, 1024u128.pow(i as u32 + 1)))
+                .map(|n| (n, 1024u128.pow(6 - i as u32)))
         }) {
         Some((n, m)) => (n.trim_end(), m, true),
         None => (s, 1, false),
@@ -713,7 +735,8 @@ fn parse_oneline_counter(s: &str, field: &str) -> Result<(u64, u128, bool), Traf
     let denom = 10u128.pow(frac_part.len() as u32);
     let bytes = mantissa
         .checked_mul(multiplier)
-        .map(|v| (v + denom / 2) / denom)
+        .and_then(|v| v.checked_add(denom / 2))
+        .map(|v| v / denom)
         .ok_or_else(bad)?;
     let bytes = u64::try_from(bytes).map_err(|_| bad())?;
     let quantum_micro = multiplier * 1_000_000 / denom;
@@ -969,12 +992,14 @@ impl ServiceCheck {
     }
 }
 
-/// Bash cert inventory: days = (not_after - now) / 86400 with
-/// truncating division, alert when days < 14.
+/// Cert inventory: floor days = (not_after - now) div_euclid
+/// 86400, alert when days < 14. Floor (not Bash truncating
+/// division, N-45): a cert expired an hour ago is -1/Fail, not
+/// 0/Warn; same convention as cert.rs and wallos_acme (N-25).
 pub const CERT_WARN_DAYS: i64 = 14;
 
 pub fn cert_days_left(not_after_epoch: i64, now_epoch: i64) -> i64 {
-    (not_after_epoch - now_epoch) / 86_400
+    not_after_epoch.saturating_sub(now_epoch).div_euclid(86_400)
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -1158,7 +1183,7 @@ impl DiagReport {
                     x.path.clone(),
                     format!(
                         "certificate expired {} day(s) ago",
-                        -x.days_left.unwrap_or(0)
+                        x.days_left.unwrap_or(0).unsigned_abs()
                     ),
                     "renew or replace the certificate and restart the affected core",
                 ),
@@ -1227,37 +1252,63 @@ impl DiagReport {
             };
             push(&code, x.status, x.name.clone(), x.detail.clone(), next);
         }
+        // N-43: worst first (Fail > Warn > Unknown), stable within
+        // a severity, so findings[0]/conclusion "first" names the
+        // most severe issue instead of whichever section ran first.
+        out.sort_by_key(|f| std::cmp::Reverse(f.status.severity()));
         out
     }
 
     pub fn conclusion(&self) -> String {
         let findings = self.findings();
-        match self.overall() {
-            CheckStatus::Pass => "healthy: all recorded checks passed".into(),
-            CheckStatus::Warn => format!(
-                "warning: {} issue(s) need attention; first: {}",
-                findings.len(),
-                findings.first().map(|f| f.code.as_str()).unwrap_or("unknown")
-            ),
-            CheckStatus::Unknown => format!(
-                "inconclusive: {} check(s) could not be determined; do not treat this as healthy or as proof of external blocking",
-                findings.len()
-            ),
-            CheckStatus::Fail => format!(
+        let (p, w, f, u) = self.counts();
+        // Counts, not overall() severity (N-43): Warn outranks
+        // Unknown in severity, but any undetermined check makes
+        // the verdict inconclusive per the documented contract.
+        if f > 0 {
+            format!(
                 "fault found: {} issue(s); first: {}",
                 findings.len(),
-                findings.first().map(|f| f.code.as_str()).unwrap_or("unknown")
-            ),
+                findings
+                    .first()
+                    .map(|x| x.code.as_str())
+                    .unwrap_or("unknown")
+            )
+        } else if u > 0 || p + w + f + u == 0 {
+            let warn_note = if w > 0 {
+                format!("; {w} warning(s) also need attention")
+            } else {
+                String::new()
+            };
+            format!(
+                "inconclusive: {u} check(s) could not be determined{warn_note}; do not treat this as healthy or as proof of external blocking"
+            )
+        } else if w > 0 {
+            format!(
+                "warning: {} issue(s) need attention; first: {}",
+                findings.len(),
+                findings
+                    .first()
+                    .map(|x| x.code.as_str())
+                    .unwrap_or("unknown")
+            )
+        } else {
+            "healthy: all recorded checks passed".into()
         }
     }
 
     /// Stable process exit mapping for `health diag`:
-    /// pass/warn=0, fail=1, unknown/inconclusive=3.
+    /// pass/warn=0, fail=1, unknown/inconclusive=3. Any Unknown
+    /// is inconclusive even beside a Warn (N-43); an empty report
+    /// is inconclusive too (no evidence is not a green light).
     pub fn exit_code(&self) -> i32 {
-        match self.overall() {
-            CheckStatus::Pass | CheckStatus::Warn => 0,
-            CheckStatus::Fail => 1,
-            CheckStatus::Unknown => 3,
+        let (p, w, f, u) = self.counts();
+        if f > 0 {
+            1
+        } else if u > 0 || p + w + f + u == 0 {
+            3
+        } else {
+            0
         }
     }
 
@@ -1410,15 +1461,19 @@ pub enum CoreKind {
     Xray,
     SingBox,
     Hysteria,
+    Shadowsocks,
 }
 
 impl CoreKind {
-    /// Bash gate argument names: xray | singbox | hysteria.
+    /// Gate argument names, aligned with core::CoreKind::parse
+    /// (N-47: hy2 alias and shadowsocks were refused here while
+    /// every other surface accepted them).
     pub fn parse(s: &str) -> Option<CoreKind> {
         match s {
             "xray" => Some(CoreKind::Xray),
             "singbox" | "sing-box" => Some(CoreKind::SingBox),
-            "hysteria" => Some(CoreKind::Hysteria),
+            "hysteria" | "hy2" => Some(CoreKind::Hysteria),
+            "shadowsocks" | "ssserver" | "ss" => Some(CoreKind::Shadowsocks),
             _ => None,
         }
     }
@@ -1427,6 +1482,7 @@ impl CoreKind {
             CoreKind::Xray => "/usr/local/etc/xray/config.json",
             CoreKind::SingBox => "/etc/sing-box/config.json",
             CoreKind::Hysteria => "/etc/hysteria/config.yaml",
+            CoreKind::Shadowsocks => "/etc/shadowsocks/config.json",
         }
     }
     pub fn binary_path(&self) -> &'static str {
@@ -1434,6 +1490,7 @@ impl CoreKind {
             CoreKind::Xray => "/usr/local/bin/xray",
             CoreKind::SingBox => "/usr/local/bin/sing-box",
             CoreKind::Hysteria => "/usr/local/bin/hysteria",
+            CoreKind::Shadowsocks => "/usr/local/bin/ssserver",
         }
     }
     /// systemd/OpenRC unit name (singbox -> sing-box, P1-1).
@@ -1442,10 +1499,14 @@ impl CoreKind {
             CoreKind::Xray => "xray",
             CoreKind::SingBox => "sing-box",
             CoreKind::Hysteria => "hysteria",
+            CoreKind::Shadowsocks => "shadowsocks",
         }
     }
     /// Config-check argv the caller runs for the config leg;
-    /// `None` for Hysteria (existence check only, as in Bash).
+    /// `None` for Hysteria/Shadowsocks (binary+config existence
+    /// only: neither ships a standalone check subcommand the
+    /// executor whitelist could run; offline the JSON config
+    /// still parses through the caller's config leg).
     pub fn config_check_argv(&self) -> Option<Vec<&'static str>> {
         match self {
             CoreKind::Xray => Some(vec![
@@ -1461,7 +1522,7 @@ impl CoreKind {
                 "-c",
                 "/etc/sing-box/config.json",
             ]),
-            CoreKind::Hysteria => None,
+            CoreKind::Hysteria | CoreKind::Shadowsocks => None,
         }
     }
 }
@@ -1549,6 +1610,92 @@ pub fn services_all_running(services: &[ServiceCheck]) -> Option<bool> {
 /// Every core green; an empty set is not green.
 pub fn all_cores_green(verdicts: &[HealthVerdict]) -> bool {
     !verdicts.is_empty() && verdicts.iter().all(HealthVerdict::is_green)
+}
+
+/// Local listening ports from `ss` output (N-33/N-34). The Local
+/// column index depends on the invocation: single-protocol
+/// `ss -uln`/`-tln` has no Netid column (Local is field 4,
+/// 0-indexed 3), while `ss -tuln` prepends Netid (Local is
+/// field 5, 0-indexed 4). Reading field 5 of `-uln` output reads
+/// the Peer column: real UDP listeners judge down and a peer
+/// token can fake a listener. The header, when present, pins the
+/// column by the `Local` token position; headerless output falls
+/// back to the first token shape (Netid word = shifted columns).
+/// Only the Local column counts, never Peer.
+pub fn ss_local_ports(text: &str) -> Vec<u16> {
+    let mut local_idx: Option<usize> = None;
+    let mut ports: Vec<u16> = Vec::new();
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.is_empty() {
+            continue;
+        }
+        if local_idx.is_none() {
+            if let Some(i) = fields.iter().position(|f| *f == "Local") {
+                local_idx = Some(i);
+                continue;
+            }
+        }
+        let idx = match local_idx {
+            Some(i) => i,
+            None => {
+                // Headerless: `udp UNCONN ...` / `tcp LISTEN ...`
+                // carry Netid; `UNCONN ...` / `LISTEN ...` do not.
+                if matches!(
+                    fields[0],
+                    "udp" | "tcp" | "udp6" | "tcp6" | "u_dgr" | "u_str"
+                ) {
+                    4
+                } else {
+                    3
+                }
+            }
+        };
+        if let Some(local) = fields.get(idx) {
+            if let Some(p) = local
+                .rsplit(':')
+                .next()
+                .and_then(|v| v.trim_end_matches(']').parse::<u16>().ok())
+            {
+                if p > 0 && !ports.contains(&p) {
+                    ports.push(p);
+                }
+            }
+        }
+    }
+    ports
+}
+
+/// Anchor ports of the top-level `listen:` values in a hysteria
+/// config.yaml (N-34). Indented lines (trafficStats listen, a TCP
+/// stats endpoint) are not inbounds and never count. Values may
+/// be single/double-quoted, carry a trailing `#` comment, and use
+/// port hopping `:443,20000-30000` (first port is the anchor the
+/// socket binds). One shared parser for the upgrade health gate,
+/// health diag, and probe expected-sockets so the copies cannot
+/// drift apart again.
+pub fn hy2_listen_ports(text: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    for line in text.lines() {
+        // Top-level only: any indentation means a nested block.
+        let Some(rest) = line.strip_prefix("listen:") else {
+            continue;
+        };
+        let rest = rest.split('#').next().unwrap_or("").trim();
+        let rest = rest.trim_matches(|c| c == '"' || c == '\'');
+        let anchor = rest.split(',').next().unwrap_or("").trim();
+        let anchor = anchor.trim_matches(|c| c == '"' || c == '\'');
+        if let Some(p) = anchor
+            .rsplit(':')
+            .next()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+        {
+            if p > 0 && !ports.contains(&p) {
+                ports.push(p);
+            }
+        }
+    }
+    ports
 }
 
 // ============================================================ speed stats
@@ -1774,11 +1921,20 @@ pub fn valid_public_ip(s: &str) -> bool {
             if seg[0] & 0xe000 != 0x2000 {
                 return false; // outside global unicast 2000::/3
             }
-            // Documentation / benchmarking / ORCHID / NAT64 well-known.
-            !(seg[0] == 0x2001 && seg[1] == 0x0db8)
+            // Special-purpose inside 2000::/3 (H-21): documentation
+            // 2001:db8::/32 + 3fff::/16 (RFC 9637 /20 within),
+            // benchmarking 2001:2::/48, Teredo 2001::/32, AMT
+            // 2001:3::/32, ORCHIDv1 2001:10::/28, ORCHIDv2
+            // 2001:20::/28. (NAT64 64:ff9b::/96 is outside
+            // 2000::/3 and already refused above -- N-66 dead code
+            // removed.)
+            seg[0] != 0x3fff
+                && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
                 && !(seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] & 0xff00 == 0)
+                && !(seg[0] == 0x2001 && seg[1] == 0x0000)
+                && !(seg[0] == 0x2001 && seg[1] == 0x0003)
+                && !(seg[0] == 0x2001 && seg[1] & 0xfff0 == 0x0010)
                 && !(seg[0] == 0x2001 && seg[1] & 0xfff0 == 0x0020)
-                && !(seg[0] == 0x0064 && seg[1] == 0xff9b)
         }
     }
 }
@@ -1874,12 +2030,17 @@ pub fn test_script_structural_ok(data: &[u8]) -> Result<(), String> {
     let text = String::from_utf8_lossy(data);
     let first = text.lines().next().unwrap_or("");
     // ^#!.*(bash|env[[:space:]]+bash)([[:space:]]|$)
+    // H-21: only the first interpreter counts; a trailing
+    // comment mentioning bash does not make it a bash script.
     let shebang_ok = first.starts_with("#!") && {
-        let rest = &first[2..];
-        rest.split_whitespace()
-            .any(|tok| tok == "bash" || tok.ends_with("/bash"))
-            || rest.contains("env bash")
-            || rest.contains("env\tbash")
+        let mut toks = first[2..].split_whitespace();
+        match toks.next() {
+            Some(tok) if tok == "bash" || tok.ends_with("/bash") => true,
+            Some(tok) if tok == "env" || tok.ends_with("/env") => toks
+                .find(|t| !t.starts_with('-'))
+                .is_some_and(|t| t == "bash" || t.ends_with("/bash")),
+            _ => false,
+        }
     };
     if !shebang_ok {
         return Err(format!("test script shebang is not bash: {first:?}"));
@@ -1983,9 +2144,24 @@ pub fn parse_ip_info_json(text: &str) -> Option<IpInfo> {
             }
         },
         hosting: flag("hosting", &sec, "hosting"),
-        proxy: flag("proxy", &sec, "proxy")
-            .or_else(|| sec.get("vpn").and_then(Value::as_bool))
-            .or_else(|| sec.get("tor").and_then(Value::as_bool)),
+        // N-44: proxy/vpn/tor at top level and under security are
+        // one combined flag; any true wins. The old or_else chain
+        // short-circuited on proxy=false and never read vpn/tor
+        // (top-level vpn/tor were not read at all).
+        proxy: {
+            let flags = [
+                flag("proxy", &sec, "proxy"),
+                flag("vpn", &sec, "vpn"),
+                flag("tor", &sec, "tor"),
+            ];
+            if flags.contains(&Some(true)) {
+                Some(true)
+            } else if flags.contains(&Some(false)) {
+                Some(false)
+            } else {
+                None
+            }
+        },
         mobile: flag("mobile", &sec, "mobile"),
     })
 }
@@ -1993,8 +2169,15 @@ pub fn parse_ip_info_json(text: &str) -> Option<IpInfo> {
 /// Datacenter-org keyword heuristic, used only when the provider
 /// gives no hosting flag; the verdict labels it a heuristic.
 pub fn org_looks_datacenter(org: &str) -> bool {
-    let o = org.to_ascii_lowercase();
-    [
+    // H-21: whole-token match (MyCloudy/Serverius/Notamazon are
+    // not cloud/server/amazon).
+    let tokens: Vec<String> = org
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(|t| t.to_string())
+        .collect();
+    const KEYS: &[&str] = &[
         "amazon",
         "google",
         "microsoft",
@@ -2010,12 +2193,13 @@ pub fn org_looks_datacenter(org: &str) -> bool {
         "cloud",
         "hosting",
         "datacenter",
-        "data center",
         "server",
         "vps",
-    ]
-    .iter()
-    .any(|k| o.contains(k))
+    ];
+    tokens.iter().any(|t| KEYS.contains(&t.as_str()))
+        || tokens
+            .windows(2)
+            .any(|w| w[0] == "data" && w[1] == "center")
 }
 
 /// Human verdict lines for toolbox 3's built-in leg. Streaming
@@ -2093,7 +2277,14 @@ impl BenchReport {
 pub fn valid_timezone_name_shape(tz: &str) -> bool {
     !tz.is_empty()
         && tz.split('/').all(|part| {
+            // H-21: a component may not start/end with '-' or be
+            // all punctuation ("-Foo/Bar", "-", "Foo/-Bar").
             !part.is_empty()
+                && part
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphanumeric())
+                && !part.ends_with('-')
                 && part
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'+' | b'-'))
@@ -2176,6 +2367,43 @@ mod tests {
             same_country: false,
             cdn_penalty: 0,
         }
+    }
+
+    #[test]
+    fn n33_ss_local_ports_real_formats_peer_never_counts() {
+        // Real `ss -uln` (no Netid, Local = field 4).
+        let uln = "State Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
+                   UNCONN 0 0 127.0.0.1:18443 0.0.0.0:*\n\
+                   UNCONN 0 0 0.0.0.0:9999 203.0.113.7:18444\n";
+        assert_eq!(ss_local_ports(uln), vec![18443, 9999]);
+        // Headerless single-protocol rows.
+        assert_eq!(
+            ss_local_ports("UNCONN 0 0 0.0.0.0:18443 0.0.0.0:*\n"),
+            vec![18443]
+        );
+        // `ss -tuln` Netid shape (Local = field 5).
+        let tuln = "Netid State Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
+                    udp UNCONN 0 0 0.0.0.0:18443 0.0.0.0:*\n\
+                    tcp LISTEN 0 4096 0.0.0.0:443 0.0.0.0:*\n";
+        assert_eq!(ss_local_ports(tuln), vec![18443, 443]);
+        assert_eq!(
+            ss_local_ports("udp UNCONN 0 0 [::]:18443 [::]:*\n"),
+            vec![18443]
+        );
+    }
+
+    #[test]
+    fn n34_hy2_listen_ports_top_level_quotes_hopping() {
+        let yaml = "listen: ':18444,20000-20010' # main\n\
+                    trafficStats:\n  listen: 127.0.0.1:29173\n\
+                    auth:\n  type: password\n";
+        assert_eq!(hy2_listen_ports(yaml), vec![18444]);
+        assert_eq!(hy2_listen_ports("listen: :443\n"), vec![443]);
+        assert_eq!(
+            hy2_listen_ports("listen: \"0.0.0.0:8443\" # x\n"),
+            vec![8443]
+        );
+        assert!(hy2_listen_ports("trafficStats:\n  listen: 127.0.0.1:29173\n").is_empty());
     }
 
     #[test]
@@ -2456,7 +2684,9 @@ mod tests {
         assert!(text.contains("port 443/tcp"));
         assert!(text.contains("overall=fail"));
         assert_eq!(report.to_json()["overall"], "fail");
-        assert_eq!(cert_days_left(100_000 - 90_000, 100_000), -1);
+        // Floor days (N-45): expired 25h ago is -2, was -1 under
+        // truncating division.
+        assert_eq!(cert_days_left(100_000 - 90_000, 100_000), -2);
         assert_eq!(
             CertCheck {
                 path: "x".into(),
@@ -2549,5 +2779,226 @@ mod tests {
             median_throughput_mbps(&[(125_000_000, 10.0), (100, 0.0), (250_000_000, 10.0)]),
             Some(150.0)
         );
+    }
+
+    // ---- Neon round-2 fix batch B (N-43..N-47) regressions ----
+
+    #[test]
+    fn n43_diag_warn_plus_unknown_is_inconclusive_and_sorted() {
+        // Warn (service not enabled) + Unknown (port not probed):
+        // the documented contract is inconclusive=3, never exit 0.
+        let report = DiagReport {
+            ports: vec![PortCheck {
+                port: 443,
+                proto: Proto::Tcp,
+                listening: None,
+                owner: None,
+            }],
+            services: vec![ServiceCheck {
+                name: "xray".into(),
+                active: Some(true),
+                enabled: Some(false),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(report.exit_code(), 3);
+        assert!(
+            report.conclusion().contains("inconclusive"),
+            "{}",
+            report.conclusion()
+        );
+        // Findings sort Fail > Warn > Unknown (stable within a
+        // severity); conclusion "first" names the worst finding.
+        let findings = report.findings();
+        let codes: Vec<&str> = findings.iter().map(|f| f.code.as_str()).collect();
+        assert_eq!(codes, ["service_not_enabled", "port_state_unknown"]);
+        let report = DiagReport {
+            ports: vec![PortCheck {
+                port: 443,
+                proto: Proto::Tcp,
+                listening: None,
+                owner: None,
+            }],
+            services: vec![ServiceCheck {
+                name: "xray".into(),
+                active: Some(false),
+                enabled: Some(true),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(report.exit_code(), 1);
+        assert!(
+            report.conclusion().contains("first: service_down"),
+            "{}",
+            report.conclusion()
+        );
+        // Pure warn stays exit 0; empty stays inconclusive.
+        let report = DiagReport {
+            services: vec![ServiceCheck {
+                name: "xray".into(),
+                active: Some(true),
+                enabled: Some(false),
+            }],
+            ..Default::default()
+        };
+        assert_eq!(report.exit_code(), 0);
+        assert_eq!(DiagReport::default().exit_code(), 3);
+    }
+
+    #[test]
+    fn n44_ip_info_proxy_vpn_tor_any_true_wins() {
+        let info = parse_ip_info_json(
+            r#"{"ip":"192.0.2.1","security":{"proxy":false,"vpn":true,"tor":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.proxy, Some(true));
+        let info =
+            parse_ip_info_json(r#"{"ip":"192.0.2.1","proxy":false,"security":{"tor":true}}"#)
+                .unwrap();
+        assert_eq!(info.proxy, Some(true));
+        // Top-level vpn/tor are read too.
+        let info = parse_ip_info_json(r#"{"ip":"192.0.2.1","vpn":true}"#).unwrap();
+        assert_eq!(info.proxy, Some(true));
+        let info = parse_ip_info_json(r#"{"ip":"192.0.2.1","tor":false,"proxy":false}"#).unwrap();
+        assert_eq!(info.proxy, Some(false));
+        let info = parse_ip_info_json(r#"{"ip":"192.0.2.1"}"#).unwrap();
+        assert_eq!(info.proxy, None);
+    }
+
+    #[test]
+    fn n45_cert_days_left_floor_negative_and_saturating() {
+        // Expired one hour ago is Fail (-1 floor days), not Warn (0).
+        assert_eq!(cert_days_left(100_000 - 3_600, 100_000), -1);
+        assert_eq!(
+            CertCheck {
+                path: "x".into(),
+                days_left: Some(cert_days_left(100_000 - 3_600, 100_000)),
+                san: None
+            }
+            .status(),
+            CheckStatus::Fail
+        );
+        // Still-valid partial day floors toward zero days left.
+        assert_eq!(cert_days_left(100_000 + 3_600, 100_000), 0);
+        // Extremes saturate instead of overflowing (hardening).
+        assert!(cert_days_left(i64::MIN, 1) < 0);
+        assert!(cert_days_left(i64::MAX, -1) > 0);
+        let report = DiagReport {
+            certs: vec![CertCheck {
+                path: "x".into(),
+                days_left: Some(i64::MIN),
+                san: None,
+            }],
+            ..Default::default()
+        };
+        assert!(report.findings()[0].detail.contains("9223372036854775808"));
+    }
+
+    #[test]
+    fn n46_vnstat_units_and_malformed_month_fail_visible() {
+        // Plain --oneline on a fresh box prints "512 B"; PiB/EiB
+        // are real vnStat units too.
+        let line = "1;eth0;2026-12-11;1;2;3;4;2026-12;512 B;512 B;1.00 KiB";
+        let t = parse_vnstat_oneline(line, 2026, 12).unwrap();
+        assert_eq!((t.rx_bytes, t.tx_bytes), (512, 512));
+        let pib = 1024u64.pow(5);
+        let line = "1;eth0;2026-12-11;1;2;3;4;2026-12;1.00 PiB;0 B;1.00 PiB";
+        let t = parse_vnstat_oneline(line, 2026, 12).unwrap();
+        assert_eq!(t.rx_bytes, pib);
+        let line = "1;eth0;2026-12-11;1;2;3;4;2026-12;1.00 EiB;0 B;1.00 EiB";
+        let t = parse_vnstat_oneline(line, 2026, 12).unwrap();
+        assert_eq!(t.rx_bytes, 1024u64.pow(6));
+        // Present-but-non-array month/months is malformed, never
+        // a silent 0 (fail-open quota read).
+        for bad in [
+            r#"{"interfaces":[{"name":"eth0","traffic":{"month":"bad"}}]}"#,
+            r#"{"interfaces":[{"name":"eth0","traffic":{"month":null}}]}"#,
+            r#"{"interfaces":[{"name":"eth0","traffic":{"months":"bad","month":[]}}]}"#,
+            // Selected interface without a name is not trusted.
+            r#"{"interfaces":[{"traffic":{"month":[{"date":{"year":2026,"month":12},"rx":10,"tx":20}]}}]}"#,
+        ] {
+            assert!(parse_vnstat_month(bad, None, 2026, 12).is_err(), "{bad}");
+        }
+        // Absent series (fresh DB) still reads 0.
+        let empty = r#"{"interfaces":[{"name":"eth0","traffic":{}}]}"#;
+        assert_eq!(
+            parse_vnstat_month(empty, None, 2026, 12)
+                .unwrap()
+                .total_bytes(),
+            0
+        );
+    }
+
+    #[test]
+    fn n47_health_corekind_shadowsocks_and_hy2_alias() {
+        let ss = CoreKind::parse("shadowsocks").unwrap();
+        assert_eq!(ss.config_path(), "/etc/shadowsocks/config.json");
+        assert_eq!(ss.binary_path(), "/usr/local/bin/ssserver");
+        assert_eq!(ss.unit_name(), "shadowsocks");
+        assert!(ss.config_check_argv().is_none());
+        assert_eq!(CoreKind::parse("ss"), Some(ss));
+        assert_eq!(CoreKind::parse("hy2"), Some(CoreKind::Hysteria));
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    #[test]
+    fn n66_tier_no_beats_unknown_and_h21_hardening() {
+        use Check::*;
+        assert_eq!(sni_fit_tier(No, "unknown", Yes, true, true, 0), SniTier::D);
+        assert_eq!(sni_fit_tier(Yes, "unknown", No, true, true, 0), SniTier::D);
+        assert_eq!(
+            sni_fit_tier(Unknown, "unknown", Yes, true, true, 0),
+            SniTier::U
+        );
+        // H-18 saturating adjusted score
+        let mut c = SniCandidate {
+            domain: "example.com".into(),
+            raw_score: i64::MAX - 10,
+            tls13: Check::Yes,
+            alpn: "h2".into(),
+            san: Check::Yes,
+            asn_match: false,
+            same_country: false,
+            cdn_penalty: 0,
+        };
+        c.tls13 = Check::No;
+        assert_eq!(c.adjusted_score(), i64::MAX);
+        // H-21 special IPv6
+        for ip in [
+            "2001::1",
+            "2001:10::1",
+            "2001:1f::1",
+            "2001:3::1",
+            "3fff::1",
+            "2001:20::1",
+        ] {
+            assert!(!valid_public_ip(ip), "{ip}");
+        }
+        assert!(valid_public_ip("2606:4700:4700::1111"));
+        // org whole-word
+        assert!(!org_looks_datacenter("MyCloudy Ltd"));
+        assert!(!org_looks_datacenter("Serverius"));
+        assert!(!org_looks_datacenter("Notamazon"));
+        assert!(org_looks_datacenter("Amazon.com, Inc."));
+        assert!(org_looks_datacenter("Example Cloud Hosting"));
+        // timezone shape
+        assert!(!valid_timezone_name_shape("-Foo/Bar"));
+        assert!(!valid_timezone_name_shape("-"));
+        assert!(!valid_timezone_name_shape("Foo/-Bar"));
+        assert!(valid_timezone_name_shape("America/Port-au-Prince"));
+        assert!(valid_timezone_name_shape("Etc/GMT+12"));
+        // shebang first interpreter only
+        let mk = |s: &str| {
+            let mut v = s.as_bytes().to_vec();
+            v.resize(2000, b'x');
+            v
+        };
+        assert!(test_script_structural_ok(&mk("#!/bin/bash\n")).is_ok());
+        assert!(test_script_structural_ok(&mk("#!/usr/bin/env bash\n")).is_ok());
+        assert!(test_script_structural_ok(&mk("#! /usr/bin/python3 # env bash\n")).is_err());
+        assert!(test_script_structural_ok(&mk("#!/bin/sh # bash\n")).is_err());
     }
 }

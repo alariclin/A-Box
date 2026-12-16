@@ -29,6 +29,11 @@ def fnv1a64(data):
 
 def main():
     text = open(sys.argv[1], encoding="utf-8").read()
+    # H-22: start at the blob literal so quoted strings in
+    # comments above it are not counted as hosts.
+    blob_start = text.find("blob: concat!(")
+    if blob_start >= 0:
+        text = text[blob_start:]
     blob_part, _, offsets_part = text.partition("offsets: &[")
     hosts = re.findall(r'"([a-z0-9.\-]+)"', blob_part)
     offsets = [int(x) for x in re.findall(r"\d+", offsets_part)]
@@ -132,7 +137,7 @@ def main():
     out.append("            ));")
     out.append("        }")
     out.append("        let suffixes = &plain[pos..];")
-    out.append("        if meta.iter().map(|m| m.1).sum::<usize>() != suffixes.len() {")
+    out.append("        if meta.iter().try_fold(0usize, |a, m| a.checked_add(m.1)) != Some(suffixes.len()) {")
     out.append("            return None;")
     out.append("        }")
     out.append("        let mut blob: Vec<u8> = Vec::new();")

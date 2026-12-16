@@ -9,6 +9,7 @@ mod argo_cdn;
 #[allow(dead_code)]
 #[path = "../src/bootstrap_guard.rs"]
 mod bootstrap_guard;
+#[allow(dead_code)]
 #[path = "../src/cert.rs"]
 mod cert;
 #[allow(dead_code)]
@@ -456,6 +457,11 @@ fn i18n_full_table() {
 #[test]
 fn deploy_stack_cli_end_to_end() {
     let r = root("stack");
+    // --cn-block with Hy2 needs the geo pair (N-04 fail-closed);
+    // the menu flow runs geo-update before deploy-stack.
+    fs::create_dir_all(r.join("usr/local/share/xray")).unwrap();
+    fs::write(r.join("usr/local/share/xray/geoip.dat"), b"geoip").unwrap();
+    fs::write(r.join("usr/local/share/xray/geosite.dat"), b"geosite").unwrap();
     let bin = env!("CARGO_BIN_EXE_abox-rs");
     let out = Command::new(bin)
         .args([

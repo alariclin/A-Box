@@ -312,13 +312,37 @@ fn n3_traffic_stop_writes_desired_and_probe_does_not_resurrect() {
         let r = root(if openrc { "n3openrc" } else { "n3systemd" });
         write(&r, "etc/ddr/.env", "TRAFFIC_LIMIT_GB=10\n");
         if openrc {
-            write(&r, "etc/init.d/xray", "#!/sbin/openrc-run\n");
-            write(&r, "etc/init.d/hysteria", "#!/sbin/openrc-run\n");
-            write(&r, "etc/init.d/shadowsocks", "#!/sbin/openrc-run\n");
+            write(
+                &r,
+                "etc/init.d/xray",
+                "#!/sbin/openrc-run\n# Managed by A-Box\n",
+            );
+            write(
+                &r,
+                "etc/init.d/hysteria",
+                "#!/sbin/openrc-run\n# Managed by A-Box\n",
+            );
+            write(
+                &r,
+                "etc/init.d/shadowsocks",
+                "#!/sbin/openrc-run\n# Managed by A-Box\n",
+            );
         } else {
-            write(&r, "etc/systemd/system/xray.service", "[Service]\n");
-            write(&r, "etc/systemd/system/hysteria.service", "[Service]\n");
-            write(&r, "etc/systemd/system/shadowsocks.service", "[Service]\n");
+            write(
+                &r,
+                "etc/systemd/system/xray.service",
+                "# Managed by A-Box\n[Service]\n",
+            );
+            write(
+                &r,
+                "etc/systemd/system/hysteria.service",
+                "# Managed by A-Box\n[Service]\n",
+            );
+            write(
+                &r,
+                "etc/systemd/system/shadowsocks.service",
+                "# Managed by A-Box\n[Service]\n",
+            );
         }
         write(&r, "etc/hysteria/config.yaml", "listen: :8443\n");
         let fixture = r.join("traffic.json");

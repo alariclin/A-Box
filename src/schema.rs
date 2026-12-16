@@ -99,7 +99,9 @@ impl Init {
             if Path::new("/run/systemd/system").is_dir() {
                 return Init::Systemd;
             }
-            if Path::new("/sbin/openrc-run").exists() || Path::new("/etc/init.d").is_dir() {
+            // N-30: /etc/init.d exists on systemd hosts too
+            // (sysvinit compat); only real OpenRC markers count.
+            if Path::new("/sbin/openrc-run").exists() || Path::new("/run/openrc").is_dir() {
                 return Init::OpenRc;
             }
             return Init::Systemd;
@@ -287,6 +289,27 @@ pub fn serialize_managed(rows: &[ManagedRow]) -> String {
 }
 
 pub fn load_managed(root: &Path) -> io::Result<(Vec<ManagedRow>, Vec<String>)> {
+    // H-16: refuse a symlinked ancestor (etc/ or etc/ddr/) under
+    // root, not just a symlinked leaf.
+    {
+        let mut cur = root.to_path_buf();
+        for comp in ["etc", "ddr"] {
+            cur.push(comp);
+            match fs::symlink_metadata(&cur) {
+                Ok(m) if m.file_type().is_symlink() => {
+                    return Err(invalid_data(format!(
+                        "managed manifest ancestor is a symlink: {}",
+                        cur.display()
+                    )))
+                }
+                Ok(_) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    return Ok((Vec::new(), Vec::new()))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
     let path = root.join(MANAGED_REL);
     let meta = match fs::symlink_metadata(&path) {
         Ok(m) => m,
@@ -571,7 +594,10 @@ pub fn verify_family(root: &Path, srv: &str, init: Init) -> io::Result<Drift> {
     for r in &recorded {
         let abs = root.join(r.path.trim_start_matches('/'));
         match fs::symlink_metadata(&abs) {
-            Err(_) => drift.missing.push(r.path.clone()),
+            // N-67: only NotFound is missing; ELOOP/EACCES/etc are
+            // a type/permission mismatch, never "missing".
+            Err(e) if e.kind() == io::ErrorKind::NotFound => drift.missing.push(r.path.clone()),
+            Err(_) => drift.type_mismatch.push(r.path.clone()),
             Ok(m) => {
                 let want_dir = r.kind == 'D';
                 if m.file_type().is_symlink() || m.is_dir() != want_dir {
@@ -607,6 +633,15 @@ pub fn verify_family(root: &Path, srv: &str, init: Init) -> io::Result<Drift> {
 }
 
 fn collect_paths(root: &Path, logical: &str, out: &mut Vec<ManagedRow>) {
+    collect_paths_depth(root, logical, out, 0)
+}
+
+fn collect_paths_depth(root: &Path, logical: &str, out: &mut Vec<ManagedRow>, depth: usize) {
+    // H-09: bounded recursion (a deep planted tree must not
+    // stack-overflow the ownership scan).
+    if depth > 32 {
+        return;
+    }
     let abs = root.join(logical.trim_start_matches('/'));
     let Ok(meta) = fs::symlink_metadata(&abs) else {
         return;
@@ -624,13 +659,16 @@ fn collect_paths(root: &Path, logical: &str, out: &mut Vec<ManagedRow>) {
     });
     if kind == 'D' {
         if let Ok(rd) = fs::read_dir(&abs) {
+            // Non-UTF8 names cannot round-trip through the TSV
+            // registry; skip them instead of inventing a lossy
+            // path that would never match (H-09).
             let mut names: Vec<String> = rd
                 .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .filter_map(|e| e.file_name().into_string().ok())
                 .collect();
             names.sort();
             for n in names {
-                collect_paths(root, &format!("{logical}/{n}"), out);
+                collect_paths_depth(root, &format!("{logical}/{n}"), out, depth + 1);
             }
         }
     }
@@ -931,5 +969,52 @@ mod legf_tests {
         // Absent tree -> empty, no panic.
         let _ = fs::remove_dir_all(&dir);
         assert!(runtime_cleanup_paths(&dir).is_empty());
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    #[test]
+    fn n67_h16_verify_eloop_and_managed_ancestor() {
+        let d = std::env::temp_dir().join(format!("abox-schema-fixc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("etc/ddr")).unwrap();
+        std::fs::create_dir_all(d.join("usr/local")).unwrap();
+        // Managed manifest with one xray file row.
+        let rows = vec![ManagedRow {
+            kind: 'F',
+            srv: "xray".into(),
+            path: "/usr/local/etc/xray/config.json".into(),
+            hash: "0".repeat(64),
+        }];
+        write_managed(&d, &rows).unwrap();
+        // ELOOP ancestor: usr/local/etc -> itself
+        std::os::unix::fs::symlink("etc", d.join("usr/local/etc")).unwrap();
+        let drift = verify_family(&d, "xray", Init::Systemd).unwrap();
+        assert!(
+            drift.missing.is_empty(),
+            "ELOOP must not be missing: {drift:?}"
+        );
+        assert!(!drift.type_mismatch.is_empty(), "{drift:?}");
+        let _ = std::fs::remove_dir_all(&d);
+        // load_managed ancestor symlink refused
+        let d = std::env::temp_dir().join(format!("abox-schema-fixc2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("elsewhere")).unwrap();
+        std::fs::create_dir_all(d.join("etc")).unwrap();
+        std::fs::write(d.join("elsewhere/.managed-core-files.tsv"), "").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(
+                d.join("elsewhere/.managed-core-files.tsv"),
+                std::fs::Permissions::from_mode(0o600),
+            )
+            .unwrap();
+        }
+        std::os::unix::fs::symlink(d.join("elsewhere"), d.join("etc/ddr")).unwrap();
+        assert!(load_managed(&d).is_err(), "ancestor symlink must refuse");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

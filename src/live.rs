@@ -82,6 +82,23 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     // `sysctl --system` only (reload /etc/sysctl.d after writing
     // 99-A-Box-tune.conf); no -w/-p/key reads or writes pass.
     "sysctl",
+    // N-05: exact shapes only (validate_guard_argv):
+    // `systemd --version`, sing-box config check, and the abox-*
+    // system identity creators (N-03).
+    "systemd",
+    "sing-box",
+    "useradd",
+    "groupadd",
+    "adduser",
+    "addgroup",
+];
+
+/// The only service identities A-Box may create (N-03 whitelist).
+pub const ABOX_SERVICE_USERS: &[&str] = &[
+    "abox-xray",
+    "abox-singbox",
+    "abox-hysteria",
+    "abox-shadowsocks",
 ];
 
 pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
@@ -106,11 +123,17 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
             || (base == "wgcf"
                 && (*prog == "/usr/local/bin/wgcf" || prog.ends_with("/usr/local/bin/wgcf")))
             || (base == "xray"
-                && (*prog == "/usr/local/bin/xray" || prog.ends_with("/usr/local/bin/xray")));
+                && (*prog == "/usr/local/bin/xray" || prog.ends_with("/usr/local/bin/xray")))
+            || (base == "sing-box"
+                && (*prog == "/usr/local/bin/sing-box"
+                    || prog.ends_with("/usr/local/bin/sing-box")));
         if managed
             && !matches!(
                 *prog,
-                "/usr/local/bin/xray" | "/usr/local/bin/cloudflared" | "/usr/local/bin/wgcf"
+                "/usr/local/bin/xray"
+                    | "/usr/local/bin/sing-box"
+                    | "/usr/local/bin/cloudflared"
+                    | "/usr/local/bin/wgcf"
             )
         {
             // Sandbox-prefixed managed path (leg2 residual 5): the
@@ -122,7 +145,44 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
             // (spawn will fail honestly; RecordExecutor tests use
             // fictional sandbox paths).
             use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            if let Ok(m) = std::fs::metadata(prog) {
+            // H-02: symlink_metadata (never follow the final link)
+            // and every existing ancestor must be a real directory
+            // owned by root/euid -- a symlinked parent redirects
+            // the exec to a planted tree.
+            {
+                let mut cur = std::path::PathBuf::new();
+                let comps: Vec<&str> = prog.split('/').filter(|c| !c.is_empty()).collect();
+                for comp in &comps[..comps.len().saturating_sub(1)] {
+                    cur.push("/");
+                    cur.push(comp);
+                    match std::fs::symlink_metadata(&cur) {
+                        Ok(m) => {
+                            let euid = unsafe { libc::geteuid() };
+                            if m.file_type().is_symlink()
+                                || !m.is_dir()
+                                || (m.uid() != 0 && m.uid() != euid)
+                            {
+                                return Err(io::Error::new(
+                                    io::ErrorKind::InvalidInput,
+                                    format!(
+                                        "managed program {prog} ancestor {} untrusted; refusing",
+                                        cur.display()
+                                    ),
+                                ));
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => break,
+                        Err(_) => break,
+                    }
+                }
+            }
+            if let Ok(m) = std::fs::symlink_metadata(prog) {
+                if m.file_type().is_symlink() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("managed program {prog} is a symlink; refusing"),
+                    ));
+                }
                 let euid = unsafe { libc::geteuid() };
                 if !m.is_file()
                     || (m.uid() != 0 && m.uid() != euid)
@@ -156,13 +216,37 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
             format!("program not whitelisted: {prog}"),
         ));
     }
+    // Control characters are refused everywhere EXCEPT CR/LF
+    // inside a curl data value (N-05): notify payloads ride argv
+    // by design (N-01) and a Telegram text / ntfy body legitimately
+    // contains newlines. In argv position they are inert data;
+    // headers, URLs and every other program stay strict.
+    let mut prev: Option<&str> = None;
     for a in argv {
-        if a.bytes().any(|b| b == 0 || (b < 0x20 && b != b'\t')) {
+        let curl_data_value = base == "curl"
+            && (matches!(
+                prev,
+                Some(
+                    "--data-urlencode"
+                        | "--data-binary"
+                        | "--data-raw"
+                        | "--data-ascii"
+                        | "--data"
+                        | "-d"
+                )
+            ) || a.starts_with("--data-urlencode=")
+                || a.starts_with("--data-binary=")
+                || a.starts_with("--data-raw=")
+                || a.starts_with("--data="));
+        if a.bytes().any(|b| {
+            b == 0 || (b < 0x20 && b != b'\t' && !(curl_data_value && matches!(b, b'\n' | b'\r')))
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "control character in argv",
             ));
         }
+        prev = Some(a);
     }
     if base == "docker" {
         validate_wallos_docker_argv(argv)?;
@@ -212,6 +296,31 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
             "--negotiate",
             "--ntlm",
             "--aws-sigv4",
+            "--proxy-user",
+            "--proxy-header",
+            "--cookie",
+            "--cert-type",
+            "--key-type",
+            "--pass",
+            "--tls-max",
+            "--ciphers",
+            "--curves",
+            "--dns-interface",
+            "--ftp-account",
+            "--mail-from",
+            "--mail-rcpt",
+            "--sasl-authzid",
+            "--service-name",
+            "--socks5-basic",
+            "--socks5-gssapi",
+            "--telnet-option",
+            "--tftp-blksize",
+            "--tlsauthtype",
+            "--tlspassword",
+            "--tlsuser",
+            "--upload-flags",
+            "--use-ascii",
+            "--variable",
         ];
         let mut it = argv[1..].iter().peekable();
         while let Some(a) = it.next() {
@@ -228,13 +337,19 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
                 continue;
             }
             if CURL_REFUSED.contains(&long)
-                || matches!(*a, "-T" | "-F" | "-J" | "-O" | "-D" | "-c" | "-x")
+                || matches!(
+                    *a,
+                    "-T" | "-F" | "-J" | "-O" | "-D" | "-c" | "-x" | "-E" | "-b" | "-U"
+                )
                 || (a.starts_with('-')
                     && !a.starts_with("--")
                     && a.len() > 2
-                    && a[1..]
-                        .chars()
-                        .any(|c| matches!(c, 'T' | 'F' | 'O' | 'J' | 'K' | 'x')))
+                    && a[1..].chars().any(|c| {
+                        matches!(
+                            c,
+                            'T' | 'F' | 'O' | 'J' | 'K' | 'x' | 'D' | 'c' | 'E' | 'b' | 'U'
+                        )
+                    }))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -256,7 +371,9 @@ fn validate_guard_argv(base: &str, argv: &[&str]) -> io::Result<()> {
     let ok = match base {
         "crontab" => args == ["-l"] || args == ["-"],
         "sshd" => args == ["-t"] || args == ["-T"],
-        "apt-get" => args == ["install", "-y", "unattended-upgrades"],
+        // N-50: `apt-get update` (exact, no options) so a fresh /
+        // stale-lists box can actually install unattended-upgrades.
+        "apt-get" => args == ["update"] || args == ["install", "-y", "unattended-upgrades"],
         "dnf" => args == ["install", "-y", "dnf-automatic"],
         "vnstat" => args == ["--json"],
         "date" => args == ["+%Y-%m %H:%M"],
@@ -265,7 +382,74 @@ fn validate_guard_argv(base: &str, argv: &[&str]) -> io::Result<()> {
             ["-tlnp"] | ["-ulnp"] | ["-tln"] | ["-uln"] | ["-tulnp"]
         ),
         "chmod" => args == ["600", "/swapfile"],
-        "fallocate" => args == ["-l", "2G", "/swapfile"],
+        // Caller builds "{}M" from SWAP_SIZE_MIB=2048 (N-05: the
+        // validator only knew 2G, live swap creation always died).
+        "fallocate" => args == ["-l", "2G", "/swapfile"] || args == ["-l", "2048M", "/swapfile"],
+        "systemd" => args == ["--version"],
+        "sing-box" => {
+            args.len() == 3
+                && args[0] == "check"
+                && args[1] == "-c"
+                && (args[2] == "/etc/sing-box/config.json"
+                    || args[2].ends_with("/etc/sing-box/config.json"))
+                && !args[2].split('/').any(|c| c == "..")
+        }
+        "groupadd" => {
+            args.len() == 2 && args[0] == "--system" && ABOX_SERVICE_USERS.contains(&args[1])
+        }
+        "addgroup" => {
+            args.len() == 2
+                && matches!(args[0], "-S" | "--system")
+                && ABOX_SERVICE_USERS.contains(&args[1])
+        }
+        "useradd" => {
+            let shell_ok = matches!(
+                args.get(5).copied(),
+                Some("/usr/sbin/nologin" | "/sbin/nologin" | "/bin/false")
+            );
+            args.len() == 9
+                && args[..5]
+                    == [
+                        "--system",
+                        "--no-create-home",
+                        "--home-dir",
+                        "/nonexistent",
+                        "--shell",
+                    ]
+                && shell_ok
+                && args[6] == "--gid"
+                && args[7] == args[8]
+                && ABOX_SERVICE_USERS.contains(&args[8])
+        }
+        "adduser" => {
+            let shell_ok = |v: Option<&str>| {
+                matches!(
+                    v,
+                    Some("/usr/sbin/nologin" | "/sbin/nologin" | "/bin/false")
+                )
+            };
+            // BusyBox/Alpine shape.
+            (args.len() == 8
+                && args[..4] == ["-S", "-D", "-H", "-s"]
+                && shell_ok(args.get(4).copied())
+                && args[5] == "-G"
+                && args[6] == args[7]
+                && ABOX_SERVICE_USERS.contains(&args[7]))
+                // Debian adduser shape.
+                || (args.len() == 9
+                    && args[..5]
+                        == [
+                            "--system",
+                            "--no-create-home",
+                            "--home",
+                            "/nonexistent",
+                            "--shell",
+                        ]
+                    && shell_ok(args.get(5).copied())
+                    && args[6] == "--ingroup"
+                    && args[7] == args[8]
+                    && ABOX_SERVICE_USERS.contains(&args[8]))
+        }
         "mkswap" | "swapon" | "swapoff" => args == ["/swapfile"],
         "timedatectl" => args == ["set-ntp", "true"],
         "sysctl" => args == ["--system"],
@@ -332,15 +516,32 @@ fn validate_guard_argv(base: &str, argv: &[&str]) -> io::Result<()> {
                     || (args.len() == 3 && args[1] == "--now" && unit_ok(args[2]))))
         }
         "tar" => {
-            (args.len() == 2 && args[0] == "-tf" && !args[1].starts_with('-'))
-                || (args.len() == 5
-                    && args[0] == "-xf"
-                    && !args[1].starts_with('-')
-                    && args[2] == "-C"
-                    && !args[3].starts_with('-')
-                    && !args[4].starts_with('-')
-                    && !args[4].starts_with('/')
-                    && !args[4].split('/').any(|c| c == ".."))
+            // --force-local first (N-25): a colon in the archive
+            // path is never remote-shell syntax. Legacy shapes
+            // without it stay valid for recorded plans.
+            let a: &[&str] = if args.first() == Some(&"--force-local") {
+                &args[1..]
+            } else {
+                args
+            };
+            (a.len() == 2 && a[0] == "-tf" && !a[1].starts_with('-'))
+                || (a.len() == 5
+                    && a[0] == "-xf"
+                    && !a[1].starts_with('-')
+                    && a[2] == "-C"
+                    && !a[3].starts_with('-')
+                    && !a[4].starts_with('-')
+                    && !a[4].starts_with('/')
+                    && !a[4].split('/').any(|c| c == ".."))
+                || (a.len() == 6
+                    && a[0] == "-xf"
+                    && !a[1].starts_with('-')
+                    && a[2] == "-C"
+                    && !a[3].starts_with('-')
+                    && a[4] == "--"
+                    && !a[5].starts_with('-')
+                    && !a[5].starts_with('/')
+                    && !a[5].split('/').any(|c| c == ".."))
         }
         "unzip" => {
             (args.len() == 2 && matches!(args[0], "-Z1" | "-l") && !args[1].starts_with('-'))
@@ -358,11 +559,21 @@ fn validate_guard_argv(base: &str, argv: &[&str]) -> io::Result<()> {
                 && args[2]
                     .parse::<u32>()
                     .is_ok_and(|n| (1..=10_000_000).contains(&n)))
-                || (args.len() == 7
+                // Strict Reality SNI patrol probe (N-39): the one
+                // s_client shape bootstrap_guard::sni_probe_tier
+                // builds -- ALPN h2 + hostname/chain verification
+                // pinned. (The old 7-arg expectation matched no
+                // caller; the 6-arg caller was refused forever.)
+                || (args.len() == 11
                     && args[0] == "s_client"
                     && args[1] == "-connect"
                     && args[3] == "-servername"
-                    && args[5] == "-brief"
+                    && args[5] == "-alpn"
+                    && args[6] == "h2"
+                    && args[7] == "-verify_hostname"
+                    && args[8] == args[4]
+                    && args[9] == "-verify_return_error"
+                    && args[10] == "-brief"
                     && args[2].ends_with(":443")
                     && !args[2].starts_with('-')
                     && !args[4].starts_with('-'))
@@ -588,7 +799,32 @@ fn wallos_volume_dir<'a>(spec: &'a str, leaf: &str, container_path: &str) -> Opt
     Some(dir)
 }
 
+/// The only environment pair an Executor may inject (N-50):
+/// apt must never block on a debconf prompt, and hardened_command
+/// clears the inherited environment, so the caller cannot pass
+/// it through. Anything else is refused, never silently dropped
+/// or forwarded.
+fn validate_exec_env(envs: &[(&str, &str)]) -> io::Result<()> {
+    for (k, v) in envs {
+        if (*k, *v) != ("DEBIAN_FRONTEND", "noninteractive") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("executor env {k} refused (only DEBIAN_FRONTEND=noninteractive)"),
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub trait Executor {
+    /// Run argv with validated extra environment pairs (see
+    /// validate_exec_env). Default: validate, then run_stdin
+    /// (test doubles that never exec a real apt); Record logs the
+    /// pairs, Real sets them on the child.
+    fn run_env(&mut self, argv: &[&str], envs: &[(&str, &str)]) -> io::Result<String> {
+        validate_exec_env(envs)?;
+        self.run_stdin(argv, b"")
+    }
     /// Run argv (no shell), feed stdin, return stdout on success.
     /// Default delegates to run() and drops stdin/stdout, so legacy
     /// impls that only define run() keep compiling; Record/Real
@@ -719,6 +955,21 @@ impl Executor for RecordExecutor {
             None => Ok(String::new()),
         }
     }
+    fn run_env(&mut self, argv: &[&str], envs: &[(&str, &str)]) -> io::Result<String> {
+        validate_exec_env(envs)?;
+        let out = self.run_stdin(argv, b"")?;
+        if !envs.is_empty() {
+            let prefix = envs
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(" ");
+            if let Some(last) = self.0.iter_mut().rev().find(|e| !e.starts_with('\u{1}')) {
+                *last = format!("{prefix} {}", last.clone());
+            }
+        }
+        Ok(out)
+    }
     fn run_in_dir(&mut self, dir: &Path, argv: &[&str]) -> io::Result<String> {
         let out = self.run_stdin(argv, b"")?;
         if let Some(last) = self.0.iter_mut().rev().find(|e| !e.starts_with('\u{1}')) {
@@ -811,9 +1062,26 @@ impl RealExecutor {
         stdin: &[u8],
         dir: Option<&Path>,
     ) -> io::Result<(i32, String, String)> {
+        self.spawn_collect_env(argv, stdin, dir, &[])
+    }
+    fn spawn_collect_env(
+        &mut self,
+        argv: &[&str],
+        stdin: &[u8],
+        dir: Option<&Path>,
+        envs: &[(&str, &str)],
+    ) -> io::Result<(i32, String, String)> {
         validate_argv(argv)?;
+        validate_exec_env(envs)?;
         self.log.push(argv.join(" "));
         let mut cmd = crate::safe_open::hardened_command(argv[0]);
+        for (k, v) in envs {
+            cmd.env(k, v);
+        }
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
         cmd.args(&argv[1..]);
         if let Some(dir) = dir {
             cmd.current_dir(dir);
@@ -847,6 +1115,7 @@ impl RealExecutor {
             match child.try_wait() {
                 Ok(Some(st)) => break st,
                 Ok(None) if Instant::now() >= deadline => {
+                    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                     let _ = child.kill();
                     let _ = child.wait();
                     // Do NOT join the pipe threads: a grandchild that
@@ -861,6 +1130,7 @@ impl RealExecutor {
                 }
                 Ok(None) => std::thread::sleep(Duration::from_millis(10)),
                 Err(e) => {
+                    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                     let _ = child.kill();
                     let _ = child.wait();
                     return Err(e);
@@ -916,6 +1186,18 @@ impl RealExecutor {
 }
 
 impl Executor for RealExecutor {
+    fn run_env(&mut self, argv: &[&str], envs: &[(&str, &str)]) -> io::Result<String> {
+        let (code, stdout, stderr) = self.spawn_collect_env(argv, b"", None, envs)?;
+        if code == 0 {
+            Ok(stdout)
+        } else {
+            let tail: String = stderr.trim().chars().take(512).collect();
+            Err(io::Error::other(format!(
+                "{} failed: {tail}",
+                argv.join(" ")
+            )))
+        }
+    }
     fn run_stdin(&mut self, argv: &[&str], stdin: &[u8]) -> io::Result<String> {
         let (code, stdout, stderr) = self.spawn_collect(argv, stdin)?;
         if code == 0 {
@@ -1029,8 +1311,14 @@ impl FwBackend {
 #[derive(Clone, Debug)]
 pub struct FwSpec {
     pub proxy_ports: Vec<u16>,
+    /// Union of all per-port sources (compat / gating).
     pub allowed_sources: Vec<String>,
-    pub ssh_port: u16,
+    /// Per-port allowed sources (N-02): different ports may carry
+    /// different specified-IP lists; the registry merges by port.
+    /// An entry with empty sources = explicitly unrestricted port.
+    pub port_sources: Vec<(u16, Vec<String>)>,
+    /// Every SSH port that must stay reachable (N-27).
+    pub ssh_ports: Vec<u16>,
 }
 
 impl FwSpec {
@@ -1042,9 +1330,19 @@ impl FwSpec {
         allowed_sources: &[String],
         ssh_port: u16,
     ) -> io::Result<Self> {
-        if ssh_port == 0 || proxy_ports.contains(&0) {
+        Self::with_ssh_ports(proxy_ports, allowed_sources, &[ssh_port])
+    }
+    pub fn with_ssh_ports(
+        proxy_ports: &[u16],
+        allowed_sources: &[String],
+        ssh_ports: &[u16],
+    ) -> io::Result<Self> {
+        if ssh_ports.is_empty() || ssh_ports.contains(&0) || proxy_ports.contains(&0) {
             return Err(io::Error::new(io::ErrorKind::InvalidInput, "port 0"));
         }
+        let mut ssh_ports: Vec<u16> = ssh_ports.to_vec();
+        ssh_ports.sort_unstable();
+        ssh_ports.dedup();
         let mut ports: Vec<u16> = proxy_ports.to_vec();
         ports.sort_unstable();
         ports.dedup();
@@ -1056,11 +1354,53 @@ impl FwSpec {
             }
         }
         Ok(Self {
+            port_sources: ports.iter().map(|p| (*p, sources.clone())).collect(),
             proxy_ports: ports,
             allowed_sources: sources,
-            ssh_port,
+            ssh_ports,
         })
     }
+    /// Build from a per-port map (registry merge / remove-restore).
+    pub fn from_port_sources(
+        map: &std::collections::BTreeMap<u16, Vec<String>>,
+        ssh_ports: &[u16],
+    ) -> io::Result<Self> {
+        if ssh_ports.is_empty() || ssh_ports.contains(&0) || map.contains_key(&0) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "port 0"));
+        }
+        let mut ssh_ports: Vec<u16> = ssh_ports.to_vec();
+        ssh_ports.sort_unstable();
+        ssh_ports.dedup();
+        let mut port_sources = Vec::new();
+        let mut union: Vec<String> = Vec::new();
+        for (port, sources) in map {
+            let mut dedup: Vec<String> = Vec::new();
+            for s in sources {
+                validate_source(s)?;
+                if !dedup.contains(s) {
+                    dedup.push(s.clone());
+                }
+                if !union.contains(s) {
+                    union.push(s.clone());
+                }
+            }
+            port_sources.push((*port, dedup));
+        }
+        Ok(Self {
+            proxy_ports: map.keys().copied().collect(),
+            allowed_sources: union,
+            port_sources,
+            ssh_ports,
+        })
+    }
+    pub fn sources_for(&self, port: u16) -> &[String] {
+        self.port_sources
+            .iter()
+            .find(|(p, _)| *p == port)
+            .map(|(_, s)| s.as_slice())
+            .unwrap_or(&[])
+    }
+    #[allow(dead_code)]
     fn v4_sources(&self) -> Vec<&str> {
         self.allowed_sources
             .iter()
@@ -1076,7 +1416,14 @@ impl FwSpec {
             .collect()
     }
     fn restricted(&self) -> bool {
-        !self.allowed_sources.is_empty()
+        self.port_sources.iter().any(|(_, s)| !s.is_empty())
+    }
+    fn restricted_ports(&self) -> Vec<u16> {
+        self.port_sources
+            .iter()
+            .filter(|(_, s)| !s.is_empty())
+            .map(|(p, _)| *p)
+            .collect()
     }
 }
 
@@ -1110,6 +1457,11 @@ pub struct FwStep {
     pub tolerate_already_enabled_only: bool,
     /// If this check argv exits 0, skip the main argv (ensure-jump).
     pub check_argv: Option<Vec<String>>,
+    /// Skip when `<bin> -S INPUT` shows `-j ABOX` as the FIRST
+    /// INPUT rule (N-02: existence anywhere is not enough -- an
+    /// allowPort ACCEPT head-inserted before the jump bypassed
+    /// the whole ABOX chain).
+    pub check_first_jump: Option<String>,
 }
 
 impl FwStep {
@@ -1121,6 +1473,7 @@ impl FwStep {
             tolerate_not_exist_only: false,
             tolerate_already_enabled_only: false,
             check_argv: None,
+            check_first_jump: None,
         }
     }
     fn tolerated_already_enabled(mut self) -> Self {
@@ -1146,11 +1499,21 @@ pub struct FwPlan {
 
 pub const REGISTRY_REL: &str = "etc/ddr/.firewall-native.rules";
 
+#[allow(dead_code)] // public registry renderer (tests / callers)
 pub fn registry_text(backend: FwBackend, spec: &FwSpec) -> String {
+    registry_text_rows(backend, spec, &[], &[])
+}
+
+fn registry_text_rows(
+    backend: FwBackend,
+    spec: &FwSpec,
+    allow_rows: &[String],
+    other_rows: &[String],
+) -> String {
     let mut out = format!("# backend={}\n", backend.name());
-    for p in &spec.proxy_ports {
+    for (p, sources) in &spec.port_sources {
         for proto in ["tcp", "udp"] {
-            for s in &spec.allowed_sources {
+            for s in sources {
                 out.push_str(&format!(
                     "specified-ip|{}|{p}|{proto}|{s}\n",
                     backend.name()
@@ -1158,7 +1521,60 @@ pub fn registry_text(backend: FwBackend, spec: &FwSpec) -> String {
             }
         }
     }
+    for row in allow_rows.iter().chain(other_rows.iter()) {
+        out.push_str(row);
+        out.push('\n');
+    }
     out
+}
+
+/// Parsed firewall registry (N-02): per-port specified-IP sources
+/// plus preserved allowPort / unknown rows. The registry is the
+/// ownership truth for apply-merge and remove-restore; a caller
+/// spec alone never proves what is actually enforced.
+#[derive(Default)]
+struct Registry {
+    backend: Option<FwBackend>,
+    port_sources: std::collections::BTreeMap<u16, Vec<String>>,
+    allow_rows: Vec<String>,
+    other_rows: Vec<String>,
+}
+
+fn parse_registry(text: &str) -> Registry {
+    let mut reg = Registry::default();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Some(name) = line.strip_prefix("# backend=") {
+            reg.backend = FwBackend::parse(name);
+            continue;
+        }
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() == 5 && parts[0] == "specified-ip" {
+            if reg.backend.is_none() {
+                reg.backend = FwBackend::parse(parts[1]);
+            }
+            if let Ok(port) = parts[2].parse::<u16>() {
+                if port > 0 && validate_source(parts[4]).is_ok() {
+                    let entry = reg.port_sources.entry(port).or_default();
+                    if !entry.iter().any(|x| x == parts[4]) {
+                        entry.push(parts[4].to_string());
+                    }
+                    continue;
+                }
+            }
+            reg.other_rows.push(line.to_string());
+        } else if parts.first() == Some(&"allow") {
+            if !reg.allow_rows.iter().any(|r| r == line) {
+                reg.allow_rows.push(line.to_string());
+            }
+        } else if !line.starts_with('#') {
+            reg.other_rows.push(line.to_string());
+        }
+    }
+    reg
 }
 
 /// Read our own firewall registry under root, N31-hardened: a
@@ -1250,20 +1666,21 @@ pub fn generate(backend: FwBackend, spec: &FwSpec) -> FwPlan {
     }
 }
 
-fn iptables_restore_text(spec: &FwSpec, sources: &[&str]) -> String {
+fn iptables_restore_text(spec: &FwSpec, v6: bool) -> String {
     // Dedicated ABOX chain, flushed on each restore: re-apply is
     // idempotent and never touches the user's own INPUT rules.
+    // Per-port sources (N-02); a restricted port drops in BOTH
+    // families even when its sources are single-family.
     let mut out = String::from("*filter\n:ABOX - [0:0]\n-F ABOX\n");
-    out.push_str(&format!(
-        "-A ABOX -p tcp --dport {} -j ACCEPT\n",
-        spec.ssh_port
-    ));
-    for p in &spec.proxy_ports {
-        for s in sources {
+    for p in &spec.ssh_ports {
+        out.push_str(&format!("-A ABOX -p tcp --dport {p} -j ACCEPT\n"));
+    }
+    for (p, sources) in &spec.port_sources {
+        for s in sources.iter().filter(|s| s.contains(':') == v6) {
             out.push_str(&format!("-A ABOX -p tcp -s {s} --dport {p} -j ACCEPT\n"));
             out.push_str(&format!("-A ABOX -p udp -s {s} --dport {p} -j ACCEPT\n"));
         }
-        if spec.restricted() {
+        if !sources.is_empty() {
             out.push_str(&format!("-A ABOX -p tcp --dport {p} -j DROP\n"));
             out.push_str(&format!("-A ABOX -p udp --dport {p} -j DROP\n"));
         }
@@ -1277,67 +1694,79 @@ fn gen_iptables(backend: FwBackend, spec: &FwSpec) -> FwPlan {
     let files = vec![
         (
             "etc/ddr/iptables.v4".to_string(),
-            iptables_restore_text(spec, &spec.v4_sources()),
+            iptables_restore_text(spec, false),
         ),
         (
             "etc/ddr/iptables.v6".to_string(),
-            iptables_restore_text(spec, &spec.v6_sources()),
+            iptables_restore_text(spec, true),
         ),
     ];
-    let ensure_jump = |bin: &str| FwStep {
-        argv: vec![
-            bin.into(),
-            "-I".into(),
-            "INPUT".into(),
-            "1".into(),
-            "-j".into(),
-            "ABOX".into(),
-        ],
-        stdin: None,
-        tolerate_failure: false,
-        tolerate_not_exist_only: false,
-        tolerate_already_enabled_only: false,
-        check_argv: Some(vec![
-            bin.into(),
-            "-C".into(),
-            "INPUT".into(),
-            "-j".into(),
-            "ABOX".into(),
-        ]),
+    // Jump position re-asserted on EVERY apply (N-02): delete any
+    // existing jump, then insert at INPUT 1. Both steps skip only
+    // when `-S INPUT` proves the jump is already first -- the old
+    // `-C` existence check let an allowPort ACCEPT sit in front
+    // of the jump and bypass the chain forever.
+    let jump_steps = |bin: &str| -> Vec<FwStep> {
+        let mut del = FwStep::new(&[bin, "-D", "INPUT", "-j", "ABOX"]).tolerated_not_exist();
+        del.check_first_jump = Some(bin.to_string());
+        let mut ins = FwStep::new(&[bin, "-I", "INPUT", "1", "-j", "ABOX"]);
+        ins.check_first_jump = Some(bin.to_string());
+        vec![del, ins]
     };
+    let mut steps = vec![
+        FwStep::new(&[v4restore, "--noflush", "/etc/ddr/iptables.v4"]),
+        FwStep::new(&[v6restore, "--noflush", "/etc/ddr/iptables.v6"]),
+    ];
+    steps.extend(jump_steps(v4bin));
+    steps.extend(jump_steps(v6bin));
     FwPlan {
         backend,
         files,
-        steps: vec![
-            FwStep::new(&[v4restore, "--noflush", "/etc/ddr/iptables.v4"]),
-            FwStep::new(&[v6restore, "--noflush", "/etc/ddr/iptables.v6"]),
-            ensure_jump(v4bin),
-            ensure_jump(v6bin),
-        ],
+        steps,
     }
 }
 
 fn gen_nftables(spec: &FwSpec) -> FwPlan {
-    let ports = spec
-        .proxy_ports
-        .iter()
-        .map(u16::to_string)
-        .collect::<Vec<_>>()
-        .join(", ");
     let mut body = String::from(
         "# A-Box specified-IP (nftables). add+flush makes re-apply idempotent.\n\
          add table inet abox\nflush table inet abox\n\
          table inet abox {\n    chain input {\n        \
          type filter hook input priority -10; policy accept;\n",
     );
-    body.push_str(&format!(
-        "        tcp dport {} accept comment \"abox-ssh\"\n",
-        spec.ssh_port
-    ));
-    if spec.restricted() && !spec.proxy_ports.is_empty() {
-        for (family, sources) in [("ip", spec.v4_sources()), ("ip6", spec.v6_sources())] {
-            if !sources.is_empty() {
+    for p in &spec.ssh_ports {
+        body.push_str(&format!(
+            "        tcp dport {p} accept comment \"abox-ssh\"\n"
+        ));
+    }
+    let restricted = spec.restricted_ports();
+    if !restricted.is_empty() {
+        // Group ports by identical per-family source set (N-02):
+        // uniform specs keep the single-set shape, mixed per-port
+        // lists get one accept pair per group.
+        for (family, v6) in [("ip", false), ("ip6", true)] {
+            let mut groups: Vec<(Vec<String>, Vec<u16>)> = Vec::new();
+            for (port, sources) in &spec.port_sources {
+                let fam: Vec<String> = sources
+                    .iter()
+                    .filter(|x| x.contains(':') == v6)
+                    .cloned()
+                    .collect();
+                if fam.is_empty() {
+                    continue;
+                }
+                if let Some((_, ports)) = groups.iter_mut().find(|(srcs, _)| *srcs == fam) {
+                    ports.push(*port);
+                } else {
+                    groups.push((fam, vec![*port]));
+                }
+            }
+            for (sources, ports) in groups {
                 let set = sources.join(", ");
+                let ports = ports
+                    .iter()
+                    .map(u16::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 body.push_str(&format!(
                     "        {family} saddr {{ {set} }} tcp dport {{ {ports} }} accept\n"
                 ));
@@ -1346,6 +1775,11 @@ fn gen_nftables(spec: &FwSpec) -> FwPlan {
                 ));
             }
         }
+        let ports = restricted
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
         body.push_str(&format!("        tcp dport {{ {ports} }} drop\n"));
         body.push_str(&format!("        udp dport {{ {ports} }} drop\n"));
     }
@@ -1358,17 +1792,23 @@ fn gen_nftables(spec: &FwSpec) -> FwPlan {
 }
 
 fn ufw_cmds(spec: &FwSpec) -> Vec<Vec<String>> {
-    let mut cmds = vec![vec![
-        "ufw".into(),
-        "allow".into(),
-        format!("{}/tcp", spec.ssh_port),
-        "comment".into(),
-        "abox-ssh".into(),
-    ]];
+    let mut cmds: Vec<Vec<String>> = spec
+        .ssh_ports
+        .iter()
+        .map(|p| {
+            vec![
+                "ufw".into(),
+                "allow".into(),
+                format!("{p}/tcp"),
+                "comment".into(),
+                "abox-ssh".into(),
+            ]
+        })
+        .collect();
     if spec.restricted() {
-        for p in &spec.proxy_ports {
+        for (p, sources) in &spec.port_sources {
             for proto in ["tcp", "udp"] {
-                for s in &spec.allowed_sources {
+                for s in sources {
                     cmds.push(vec![
                         "ufw".into(),
                         "allow".into(),
@@ -1386,8 +1826,10 @@ fn ufw_cmds(spec: &FwSpec) -> Vec<Vec<String>> {
                 }
             }
         }
-        // Deny AFTER allows: ufw is first-match.
-        for p in &spec.proxy_ports {
+        // Deny AFTER allows: ufw is first-match. Restricted
+        // ports only (per-port sources, N-02).
+        for p in spec.restricted_ports() {
+            let p = &p;
             for proto in ["tcp", "udp"] {
                 cmds.push(vec![
                     "ufw".into(),
@@ -1439,32 +1881,40 @@ fn gen_ufw(spec: &FwSpec) -> FwPlan {
 }
 
 fn firewalld_rich_rules(spec: &FwSpec) -> Vec<String> {
-    // Rich-rule priority: lower first. SSH -100, source accept -50,
-    // drop +100, so ordering never depends on insertion order.
+    firewalld_rich_rules_prio(spec, "-40")
+}
+
+/// Rich rules with a chosen drop priority. Current shape: SSH
+/// -100, source accept -50, drop -40. The drop MUST be negative
+/// (N-02): firewalld evaluates negative-priority rich rules
+/// before other primitives (the deploy-time --add-port accept)
+/// and positive ones after, so the old drop=+100 sat behind
+/// add-port and specified-IP was bypassed on every normal deploy.
+/// "-100" variant exists only to revoke legacy rules.
+fn firewalld_rich_rules_prio(spec: &FwSpec, drop_prio: &str) -> Vec<String> {
     let mut rules = Vec::new();
     for family in ["ipv4", "ipv6"] {
-        rules.push(format!(
-            "rule priority=\"-100\" family=\"{family}\" port port=\"{}\" protocol=\"tcp\" accept",
-            spec.ssh_port
-        ));
+        for p in &spec.ssh_ports {
+            rules.push(format!(
+                "rule priority=\"-100\" family=\"{family}\" port port=\"{p}\" protocol=\"tcp\" accept"
+            ));
+        }
     }
-    if spec.restricted() {
-        for s in &spec.allowed_sources {
+    for (p, sources) in &spec.port_sources {
+        for s in sources {
             let family = if s.contains(':') { "ipv6" } else { "ipv4" };
-            for p in &spec.proxy_ports {
-                for proto in ["tcp", "udp"] {
-                    rules.push(format!(
-                        "rule priority=\"-50\" family=\"{family}\" source address=\"{s}\" \
-                         port port=\"{p}\" protocol=\"{proto}\" accept"
-                    ));
-                }
+            for proto in ["tcp", "udp"] {
+                rules.push(format!(
+                    "rule priority=\"-50\" family=\"{family}\" source address=\"{s}\" \
+                     port port=\"{p}\" protocol=\"{proto}\" accept"
+                ));
             }
         }
-        for family in ["ipv4", "ipv6"] {
-            for p in &spec.proxy_ports {
+        if !sources.is_empty() {
+            for family in ["ipv4", "ipv6"] {
                 for proto in ["tcp", "udp"] {
                     rules.push(format!(
-                        "rule priority=\"100\" family=\"{family}\" \
+                        "rule priority=\"{drop_prio}\" family=\"{family}\" \
                          port port=\"{p}\" protocol=\"{proto}\" drop"
                     ));
                 }
@@ -1472,6 +1922,30 @@ fn firewalld_rich_rules(spec: &FwSpec) -> Vec<String> {
         }
     }
     rules
+}
+
+/// Revocation steps for legacy firewalld drop rules (priority
+/// 100, pre-N-02) for the given ports.
+fn firewalld_legacy_drop_removes(spec: &FwSpec) -> Vec<FwStep> {
+    let mut steps = Vec::new();
+    for r in firewalld_rich_rules_prio(spec, "100") {
+        if !r.contains(" drop") {
+            continue;
+        }
+        steps.push(
+            FwStep::new(&["firewall-cmd", &format!("--remove-rich-rule={r}")])
+                .tolerated_not_exist(),
+        );
+        steps.push(
+            FwStep::new(&[
+                "firewall-cmd",
+                "--permanent",
+                &format!("--remove-rich-rule={r}"),
+            ])
+            .tolerated_not_exist(),
+        );
+    }
+    steps
 }
 
 fn gen_firewalld(spec: &FwSpec) -> FwPlan {
@@ -1525,9 +1999,9 @@ pub fn generate_remove(backend: FwBackend, spec: &FwSpec) -> Vec<FwStep> {
         }
         FwBackend::Ufw => {
             let mut steps = Vec::new();
-            for p in &spec.proxy_ports {
+            for (p, sources) in &spec.port_sources {
                 for proto in ["tcp", "udp"] {
-                    for s in &spec.allowed_sources {
+                    for s in sources {
                         steps.push(
                             FwStep::new(&[
                                 "ufw",
@@ -1545,6 +2019,9 @@ pub fn generate_remove(backend: FwBackend, spec: &FwSpec) -> Vec<FwStep> {
                             ])
                             .tolerated_not_exist(),
                         );
+                    }
+                    if sources.is_empty() {
+                        continue;
                     }
                     steps.push(
                         FwStep::new(&[
@@ -1616,6 +2093,7 @@ fn rooted_steps(root: &Path, steps: &[FwStep]) -> Vec<FwStep> {
             tolerate_not_exist_only: st.tolerate_not_exist_only,
             tolerate_already_enabled_only: st.tolerate_already_enabled_only,
             check_argv: st.check_argv.as_ref().map(|c| c.iter().map(&map).collect()),
+            check_first_jump: st.check_first_jump.clone(),
         })
         .collect()
 }
@@ -1627,8 +2105,12 @@ fn rooted_steps(root: &Path, steps: &[FwStep]) -> Vec<FwStep> {
 /// directory"), ufw ("Could not delete non-existent rule") and
 /// firewalld (NOT_ENABLED / not enabled).
 pub fn is_not_exist_error(e: &io::Error) -> bool {
+    // A spawn NotFound (binary missing) is NOT "rule absent"
+    // (N-27): tolerating it made removal fake-succeed. Its OS
+    // message even contains "No such file or directory", so the
+    // kind check must refuse before the text needles run.
     if e.kind() == io::ErrorKind::NotFound {
-        return true;
+        return false;
     }
     let m = e.to_string().to_ascii_lowercase();
     [
@@ -1657,6 +2139,17 @@ pub fn is_already_enabled_error(e: &io::Error) -> bool {
 
 fn run_steps(exec: &mut dyn Executor, steps: &[FwStep], what: &str) -> io::Result<()> {
     for (i, step) in steps.iter().enumerate() {
+        if let Some(bin) = &step.check_first_jump {
+            if let Ok((true, out)) = exec.run_status(&[bin, "-S", "INPUT"], b"") {
+                let first = out
+                    .lines()
+                    .find(|l| l.starts_with("-A INPUT"))
+                    .map(str::trim);
+                if first == Some("-A INPUT -j ABOX") {
+                    continue; // jump already first: position proven
+                }
+            }
+        }
         if let Some(check) = &step.check_argv {
             let refs: Vec<&str> = check.iter().map(String::as_str).collect();
             if let Ok((true, _)) = exec.run_status(&refs, b"") {
@@ -1715,13 +2208,171 @@ fn gate_ip6_steps(root: &Path, spec: &FwSpec, steps: Vec<FwStep>) -> Vec<FwStep>
 /// Persist generated files + registry in one tx, then live-apply.
 /// Err after commit = partial (caller rc5); SSH-first ordering in
 /// every backend means a mid-apply failure cannot lock out SSH.
+/// Persist generated files + registry in one tx, then live-apply.
+/// Err after commit = partial (caller rc5); SSH-first ordering in
+/// every backend means a mid-apply failure cannot lock out SSH.
+///
+/// Registry merge (N-02): the new spec replaces the source list
+/// for ITS ports only; restrictions on other ports and allowPort
+/// rows survive. Revoked sources (same port, old list) are removed
+/// from ufw/firewalld after the new rules land; iptables/nft
+/// flush-replace the whole merged set. A backend switch first
+/// removes the old backend's specified-IP rules.
 pub fn apply_firewall_live(
     root: &Path,
     backend: FwBackend,
     spec: &FwSpec,
     exec: &mut dyn Executor,
 ) -> io::Result<Vec<String>> {
-    let plan = generate(backend, spec);
+    let existing = read_registry_text(root)?.unwrap_or_default();
+    let old = parse_registry(&existing);
+    let mut merged_map = old.port_sources.clone();
+    for (port, sources) in &spec.port_sources {
+        if sources.is_empty() {
+            merged_map.remove(port);
+        } else {
+            merged_map.insert(*port, sources.clone());
+        }
+    }
+    let merged = FwSpec::from_port_sources(&merged_map, &spec.ssh_ports)?;
+    let plan = generate(backend, &merged);
+
+    // Reconciliation steps.
+    let mut pre_steps: Vec<FwStep> = Vec::new();
+    let mut post_steps: Vec<FwStep> = Vec::new();
+    if let Some(old_backend) = old.backend {
+        if old_backend != backend && !old.port_sources.is_empty() {
+            let old_spec = FwSpec::from_port_sources(&old.port_sources, &spec.ssh_ports)?;
+            pre_steps.extend(generate_remove(old_backend, &old_spec));
+            if old_backend == FwBackend::Firewalld {
+                pre_steps.extend(firewalld_legacy_drop_removes(&old_spec));
+            }
+        }
+    }
+    if backend == FwBackend::Firewalld {
+        // Revoke sources dropped from re-applied ports + legacy
+        // priority=100 drops (now superseded by -40).
+        let mut revoked_map: std::collections::BTreeMap<u16, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for (port, _) in &spec.port_sources {
+            if let Some(old_sources) = old.port_sources.get(port) {
+                let kept = merged.sources_for(*port);
+                let revoked: Vec<String> = old_sources
+                    .iter()
+                    .filter(|s| !kept.contains(s))
+                    .cloned()
+                    .collect();
+                if !revoked.is_empty() {
+                    revoked_map.insert(*port, revoked);
+                }
+            }
+        }
+        if !revoked_map.is_empty() {
+            let revoked = FwSpec::from_port_sources(&revoked_map, &spec.ssh_ports)?;
+            // Only the accept rules: generate_remove would also
+            // drop the (still wanted) -40 drop for the port.
+            for r in firewalld_rich_rules(&revoked) {
+                if !r.contains(" accept") || r.contains("priority=\"-100\"") {
+                    continue;
+                }
+                post_steps.push(
+                    FwStep::new(&["firewall-cmd", &format!("--remove-rich-rule={r}")])
+                        .tolerated_not_exist(),
+                );
+                post_steps.push(
+                    FwStep::new(&[
+                        "firewall-cmd",
+                        "--permanent",
+                        &format!("--remove-rich-rule={r}"),
+                    ])
+                    .tolerated_not_exist(),
+                );
+            }
+        }
+        // Ports cleared by this apply (empty sources): their -40
+        // drop (and legacy +100) must go too, or the port stays
+        // blocked with no registry row to remove it by.
+        let cleared_map: std::collections::BTreeMap<u16, Vec<String>> = spec
+            .port_sources
+            .iter()
+            .filter(|(port, sources)| sources.is_empty() && old.port_sources.contains_key(port))
+            .filter_map(|(port, _)| old.port_sources.get(port).map(|s| (*port, s.clone())))
+            .collect();
+        if !cleared_map.is_empty() {
+            let cleared = FwSpec::from_port_sources(&cleared_map, &spec.ssh_ports)?;
+            for r in firewalld_rich_rules(&cleared) {
+                if !r.contains(" drop") {
+                    continue;
+                }
+                post_steps.push(
+                    FwStep::new(&["firewall-cmd", &format!("--remove-rich-rule={r}")])
+                        .tolerated_not_exist(),
+                );
+                post_steps.push(
+                    FwStep::new(&[
+                        "firewall-cmd",
+                        "--permanent",
+                        &format!("--remove-rich-rule={r}"),
+                    ])
+                    .tolerated_not_exist(),
+                );
+            }
+            post_steps.extend(firewalld_legacy_drop_removes(&cleared));
+        }
+        post_steps.extend(firewalld_legacy_drop_removes(&merged));
+    }
+    if backend == FwBackend::Ufw {
+        // Revoke old allows for re-applied ports (deny stays: the
+        // merged plan re-prepends it ahead of everything).
+        for (port, _) in &spec.port_sources {
+            if let Some(old_sources) = old.port_sources.get(port) {
+                let kept = merged.sources_for(*port);
+                for s in old_sources.iter().filter(|s| !kept.contains(s)) {
+                    for proto in ["tcp", "udp"] {
+                        post_steps.push(
+                            FwStep::new(&[
+                                "ufw",
+                                "--force",
+                                "delete",
+                                "allow",
+                                "proto",
+                                proto,
+                                "from",
+                                s,
+                                "to",
+                                "any",
+                                "port",
+                                &port.to_string(),
+                            ])
+                            .tolerated_not_exist(),
+                        );
+                    }
+                }
+                if kept.is_empty() {
+                    for proto in ["tcp", "udp"] {
+                        post_steps.push(
+                            FwStep::new(&[
+                                "ufw",
+                                "--force",
+                                "delete",
+                                "deny",
+                                "proto",
+                                proto,
+                                "from",
+                                "any",
+                                "to",
+                                "any",
+                                "port",
+                                &port.to_string(),
+                            ])
+                            .tolerated_not_exist(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
     let mut tx = Tx::begin(root)?;
     let mut changed = Vec::new();
     let r = (|| -> io::Result<()> {
@@ -1738,7 +2389,7 @@ pub fn apply_firewall_live(
         }
         tx.write(
             REGISTRY_REL,
-            registry_text(plan.backend, spec).as_bytes(),
+            registry_text_rows(plan.backend, &merged, &old.allow_rows, &old.other_rows).as_bytes(),
             0o600,
         )?;
         changed.push(REGISTRY_REL.into());
@@ -1751,37 +2402,119 @@ pub fn apply_firewall_live(
             return Err(e);
         }
     }
-    let steps = gate_ip6_steps(root, spec, rooted_steps(root, &plan.steps));
+    let mut steps = pre_steps;
+    steps.extend(plan.steps.iter().cloned());
+    steps.extend(post_steps);
+    let steps = gate_ip6_steps(root, &merged, rooted_steps(root, &steps));
     run_steps(exec, &steps, "firewall apply")?;
     Ok(changed)
 }
 
-/// Live-remove first (files stay for retry on failure), then delete
-/// generated files + registry in one tx.
+/// Live-remove first (files stay for retry on failure), then
+/// persist the retained state. The registry is the truth (N-02):
+/// the removed set is restored from registry rows, so a wrong
+/// caller --ports/--allow cannot leave orphans; removing one port
+/// retains restrictions on the others (re-applied for the
+/// flush-style backends) and allowPort rows always survive.
+/// Empty caller ports = remove every registered restriction.
 pub fn remove_firewall_live(
     root: &Path,
     backend: FwBackend,
     spec: &FwSpec,
     exec: &mut dyn Executor,
 ) -> io::Result<Vec<String>> {
-    let steps = gate_ip6_steps(
-        root,
-        spec,
-        rooted_steps(root, &generate_remove(backend, spec)),
-    );
+    let existing = read_registry_text(root)?.unwrap_or_default();
+    let reg = parse_registry(&existing);
+    let backend = reg.backend.unwrap_or(backend);
+    let (removed, retained) = if reg.port_sources.is_empty() {
+        (
+            spec.clone(),
+            FwSpec::from_port_sources(&Default::default(), &spec.ssh_ports)?,
+        )
+    } else {
+        let target: Vec<u16> = if spec.proxy_ports.is_empty() {
+            reg.port_sources.keys().copied().collect()
+        } else {
+            spec.proxy_ports
+                .iter()
+                .copied()
+                .filter(|p| reg.port_sources.contains_key(p))
+                .collect()
+        };
+        let removed_map: std::collections::BTreeMap<u16, Vec<String>> = target
+            .iter()
+            .filter_map(|p| reg.port_sources.get(p).map(|s| (*p, s.clone())))
+            .collect();
+        let retained_map: std::collections::BTreeMap<u16, Vec<String>> = reg
+            .port_sources
+            .iter()
+            .filter(|(p, _)| !target.contains(p))
+            .map(|(p, s)| (*p, s.clone()))
+            .collect();
+        (
+            FwSpec::from_port_sources(&removed_map, &spec.ssh_ports)?,
+            FwSpec::from_port_sources(&retained_map, &spec.ssh_ports)?,
+        )
+    };
+    let mut steps = generate_remove(backend, &removed);
+    if backend == FwBackend::Firewalld {
+        steps.extend(firewalld_legacy_drop_removes(&removed));
+    }
+    // Flush-style backends: removing the chain/table also removed
+    // retained restrictions; re-apply them. firewalld likewise
+    // re-asserts retained rules (already-enabled tolerated). ufw
+    // retained rules were never touched and prepend would
+    // duplicate, so it is excluded.
+    let retained_plan = if retained.restricted() && backend != FwBackend::Ufw {
+        let plan = generate(backend, &retained);
+        steps.extend(plan.steps.iter().cloned());
+        Some(plan)
+    } else {
+        None
+    };
+    let gate_spec = if retained.restricted() {
+        &retained
+    } else {
+        &removed
+    };
+    let steps = gate_ip6_steps(root, gate_spec, rooted_steps(root, &steps));
     run_steps(exec, &steps, "firewall remove")?;
-    let plan = generate(backend, spec);
+
     let mut tx = Tx::begin(root)?;
     let mut changed = Vec::new();
     let r = (|| -> io::Result<()> {
-        for (rel, _) in &plan.files {
-            tx.delete(rel)?;
-            changed.push(rel.clone());
-            if let Some(name) = rel.strip_prefix("etc/ddr/fw/") {
-                tx.delete(&format!("etc/ddr/.tx/fw/{name}"))?;
+        match &retained_plan {
+            Some(plan) => {
+                for (rel, content) in &plan.files {
+                    tx.write(rel, content.as_bytes(), 0o600)?;
+                    changed.push(rel.clone());
+                }
+            }
+            None => {
+                if !retained.restricted() {
+                    let plan = generate(backend, &removed);
+                    for (rel, _) in &plan.files {
+                        tx.delete(rel)?;
+                        changed.push(rel.clone());
+                        if let Some(name) = rel.strip_prefix("etc/ddr/fw/") {
+                            tx.delete(&format!("etc/ddr/.tx/fw/{name}"))?;
+                        }
+                    }
+                }
             }
         }
-        tx.delete(REGISTRY_REL)?;
+        if retained.port_sources.is_empty()
+            && reg.allow_rows.is_empty()
+            && reg.other_rows.is_empty()
+        {
+            tx.delete(REGISTRY_REL)?;
+        } else {
+            tx.write(
+                REGISTRY_REL,
+                registry_text_rows(backend, &retained, &reg.allow_rows, &reg.other_rows).as_bytes(),
+                0o600,
+            )?;
+        }
         changed.push(REGISTRY_REL.into());
         Ok(())
     })();
@@ -1860,6 +2593,19 @@ fn contains_bounded(hay: &str, needle: &str) -> bool {
     })
 }
 
+/// Does a normalized port spec ("443" / "20000:20100") cover port?
+fn port_spec_covers(spec: &str, port: u16) -> bool {
+    match spec.split_once(':') {
+        Some((lo, hi)) => {
+            let (Ok(lo), Ok(hi)) = (lo.parse::<u16>(), hi.parse::<u16>()) else {
+                return false;
+            };
+            (lo..=hi).contains(&port)
+        }
+        None => spec.parse::<u16>() == Ok(port),
+    }
+}
+
 /// Deploy-time port opening (Bash allowPort + save_firewall_rules):
 /// open each (spec, proto) on the detected backend and record
 /// ownership in the native registry, preserving existing rows.
@@ -1924,6 +2670,67 @@ pub fn allow_ports_live(
         }
     }
     let mut steps: Vec<FwStep> = Vec::new();
+    // Specified-IP interplay (N-02): opening a restricted port
+    // must never bypass the restriction. iptables: re-assert the
+    // ABOX jump at INPUT 1 first (an old head-inserted ACCEPT may
+    // sit in front of it), and the ACCEPT below APPENDS, so the
+    // chain's DROP wins for non-listed sources. firewalld: ensure
+    // the -40 drop exists and revoke legacy +100 drops before
+    // --add-port. ufw: the prepended deny already shadows an
+    // appended allow.
+    let reg = parse_registry(&existing_registry);
+    let restricted_overlap: Vec<u16> = reg
+        .port_sources
+        .keys()
+        .copied()
+        .filter(|port| norm.iter().any(|(spec, _)| port_spec_covers(spec, *port)))
+        .collect();
+    if !restricted_overlap.is_empty() {
+        match backend {
+            FwBackend::Iptables(_) => {
+                let (v4, v6, _, _) = backend.iptables_bins();
+                for bin in [v4, v6] {
+                    if bin == v6 && !ipv6_enabled(root) {
+                        continue;
+                    }
+                    let mut del =
+                        FwStep::new(&[bin, "-D", "INPUT", "-j", "ABOX"]).tolerated_not_exist();
+                    del.check_first_jump = Some(bin.to_string());
+                    let mut ins = FwStep::new(&[bin, "-I", "INPUT", "1", "-j", "ABOX"]);
+                    ins.check_first_jump = Some(bin.to_string());
+                    steps.push(del);
+                    steps.push(ins);
+                }
+            }
+            FwBackend::Firewalld => {
+                let overlap_map: std::collections::BTreeMap<u16, Vec<String>> = restricted_overlap
+                    .iter()
+                    .filter_map(|p| reg.port_sources.get(p).map(|s| (*p, s.clone())))
+                    .collect();
+                if let Ok(overlap) = FwSpec::from_port_sources(&overlap_map, &[22]) {
+                    for r in firewalld_rich_rules(&overlap) {
+                        if !r.contains(" drop") {
+                            continue;
+                        }
+                        steps.push(
+                            FwStep::new(&["firewall-cmd", &format!("--add-rich-rule={r}")])
+                                .tolerated_already_enabled(),
+                        );
+                        steps.push(
+                            FwStep::new(&[
+                                "firewall-cmd",
+                                "--permanent",
+                                &format!("--add-rich-rule={r}"),
+                            ])
+                            .tolerated_already_enabled(),
+                        );
+                    }
+                    steps.extend(firewalld_legacy_drop_removes(&overlap));
+                }
+            }
+            _ => {}
+        }
+    }
     for (spec, proto) in &norm {
         match backend {
             FwBackend::Ufw => steps.push(FwStep::new(&[
@@ -1962,9 +2769,12 @@ pub fn allow_ports_live(
                     if bin == v6 && !ipv6_enabled(root) {
                         continue;
                     }
+                    // Append, never head-insert (N-02): an ACCEPT
+                    // in front of the ABOX jump bypasses
+                    // specified-IP DROP entirely.
                     let mut step = FwStep::new(&[
                         bin,
-                        "-I",
+                        "-A",
                         "INPUT",
                         "-p",
                         proto,
@@ -2504,6 +3314,54 @@ mod legf_tests {
             vec!["timedatectl", "set-ntp", "false"],
             vec!["timedatectl", "set-timezone", "UTC"],
             vec!["timedatectl"],
+        ] {
+            assert!(validate_argv(&bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn q54_validate_argv_curl_self_check() {
+        // Legit shapes used by the codebase stay allowed.
+        for ok in [
+            vec![
+                "curl",
+                "-fsSL",
+                "--proto",
+                "=https",
+                "https://example.com/x",
+            ],
+            vec![
+                "curl",
+                "-fL",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+                "230",
+                "-o",
+                "/tmp/x",
+                "https://example.com/x",
+            ],
+            vec!["curl", "-s", "-w", "%{http_code}", "https://example.com/"],
+            vec![
+                "curl",
+                "-H",
+                "Accept: application/json",
+                "https://example.com/",
+            ],
+        ] {
+            assert!(validate_argv(&ok).is_ok(), "{ok:?}");
+        }
+        // H-02/Q5-4: combined short options that read/write files
+        // or carry credentials are refused, alone and combined.
+        for bad in [
+            vec!["curl", "-sD", "/tmp/h", "https://example.com/"],
+            vec!["curl", "-sc", "/tmp/cookies", "https://example.com/"],
+            vec!["curl", "-sE", "/etc/ssl/key.pem", "https://example.com/"],
+            vec!["curl", "-sb", "/tmp/cookies", "https://example.com/"],
+            vec!["curl", "-sU", "user:pass", "https://example.com/"],
+            vec!["curl", "-D", "/tmp/h", "https://example.com/"],
+            vec!["curl", "--proxy-user", "user:pass", "https://example.com/"],
+            vec!["curl", "--cookie", "/tmp/cookies", "https://example.com/"],
         ] {
             assert!(validate_argv(&bad).is_err(), "{bad:?}");
         }

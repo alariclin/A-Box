@@ -155,26 +155,120 @@ pub enum Libc {
 }
 
 impl Libc {
-    pub fn detect() -> Libc {
-        if cfg!(target_env = "musl") {
-            return Libc::Musl;
+    pub fn parse(name: &str) -> io::Result<Libc> {
+        match name {
+            "gnu" | "glibc" => Ok(Libc::Gnu),
+            "musl" => Ok(Libc::Musl),
+            other => Err(invalid(format!("unsupported libc {other} (want gnu|musl)"))),
         }
-        // Running a gnu-built abox-rs on a musl host (or vice versa):
-        // the musl loader / Alpine os-release is the ground truth.
-        if std::path::Path::new("/lib/ld-musl-x86_64.so.1").exists()
-            || std::path::Path::new("/lib/ld-musl-aarch64.so.1").exists()
-        {
-            return Libc::Musl;
-        }
-        if let Ok(os) = crate::safe_open::read_capped_string(
-            "/etc/os-release",
-            crate::safe_open::CAP_CONFIG_BYTES,
-        ) {
-            if os.lines().any(|l| l == "ID=alpine" || l == "ID=\"alpine\"") {
-                return Libc::Musl;
+    }
+
+    /// Probe ONE root's libc from evidence inside it: musl loader /
+    /// Alpine os-release => Musl; glibc loader / known glibc distro
+    /// => Gnu; no evidence => None. Never cfg!(target_env): the
+    /// shipped abox-rs is a static musl binary, so the build env
+    /// says nothing about the host (N-06 -- it used to pick musl
+    /// assets on every glibc host).
+    fn probe_root(root: &Path) -> Option<Libc> {
+        for rel in [
+            "lib/ld-musl-x86_64.so.1",
+            "lib/ld-musl-aarch64.so.1",
+            "usr/lib/ld-musl-x86_64.so.1",
+            "usr/lib/ld-musl-aarch64.so.1",
+        ] {
+            if root.join(rel).exists() {
+                return Some(Libc::Musl);
             }
         }
-        Libc::Gnu
+        for rel in [
+            "lib64/ld-linux-x86-64.so.2",
+            "lib/ld-linux-x86-64.so.2",
+            "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+            "lib64/ld-linux-aarch64.so.1",
+            "usr/lib/ld-linux-x86-64.so.2",
+            "usr/lib64/ld-linux-x86-64.so.2",
+        ] {
+            if root.join(rel).exists() {
+                return Some(Libc::Gnu);
+            }
+        }
+        let os = crate::safe_open::read_capped_string(
+            root.join("etc/os-release"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .ok()?;
+        let mut id = "";
+        let mut id_like = "";
+        for line in os.lines() {
+            if let Some(v) = line.strip_prefix("ID=") {
+                id = v.trim_matches('"');
+            } else if let Some(v) = line.strip_prefix("ID_LIKE=") {
+                id_like = v.trim_matches('"');
+            }
+        }
+        if id == "alpine" || id_like.split_whitespace().any(|x| x == "alpine") {
+            return Some(Libc::Musl);
+        }
+        const GLIBC_IDS: &[&str] = &[
+            "debian",
+            "ubuntu",
+            "centos",
+            "rhel",
+            "fedora",
+            "rocky",
+            "almalinux",
+            "arch",
+            "manjaro",
+            "opensuse",
+            "sles",
+            "amzn",
+            "ol",
+            "kali",
+            "raspbian",
+            "linuxmint",
+            "pop",
+            "elementary",
+            "zorin",
+            "gentoo",
+            "void",
+            "nixos",
+        ];
+        if GLIBC_IDS.contains(&id)
+            || id_like
+                .split_whitespace()
+                .any(|x| GLIBC_IDS.contains(&x) || x == "rhel" || x == "fedora")
+        {
+            return Some(Libc::Gnu);
+        }
+        None
+    }
+
+    /// Libc of the target root (N-06). Evidence inside `root` wins;
+    /// a staging/sandbox root without evidence falls back to the
+    /// host it will run on (this machine); no evidence anywhere is
+    /// fail-closed Err, never a guessed asset family.
+    pub fn detect_at(root: &Path) -> io::Result<Libc> {
+        if let Some(l) = Self::probe_root(root) {
+            return Ok(l);
+        }
+        if root != Path::new("/") {
+            if let Some(l) = Self::probe_root(Path::new("/")) {
+                return Ok(l);
+            }
+        }
+        Err(invalid(
+            "cannot determine target libc (no musl/glibc loader or known \
+             os-release under root); pass --libc gnu|musl explicitly",
+        ))
+    }
+
+    /// Host libc. Kept for callers without a root; fail-closed
+    /// internally, Gnu only as the documented last resort for the
+    /// asset_spec convenience wrapper (prefer detect_at).
+    #[allow(dead_code)] // convenience wrapper; detect_at is preferred
+    pub fn detect() -> Libc {
+        Self::detect_at(Path::new("/")).unwrap_or(Libc::Gnu)
     }
     fn triple(self) -> &'static str {
         match self {
@@ -250,6 +344,7 @@ fn normalize_version(core: CoreKind, input: &str) -> io::Result<String> {
 ///   shadowsocks-v<ver>.{x86_64,aarch64}-unknown-linux-{gnu,musl}.tar.xz
 ///   (libc chosen by Libc::detect / asset_spec_libc),
 ///   member `ssserver`.
+#[allow(dead_code)] // host-libc convenience; asset_spec_libc is preferred
 pub fn asset_spec(core: CoreKind, version: &str, arch: Arch) -> io::Result<AssetSpec> {
     asset_spec_libc(core, version, arch, Libc::detect())
 }
@@ -278,7 +373,13 @@ pub fn asset_spec_libc(
         ),
         (CoreKind::SingBox, a) => {
             let a = if a == Arch::X86_64 { "amd64" } else { "arm64" };
-            let suffix = if libc == Libc::Musl { "-musl" } else { "" };
+            // Bash asset naming: -musl on Alpine, -glibc elsewhere
+            // (the bare name was the pre-split upstream shape).
+            let suffix = if libc == Libc::Musl {
+                "-musl"
+            } else {
+                "-glibc"
+            };
             (
                 "SagerNet/sing-box",
                 format!("v{ver}"),
@@ -352,6 +453,9 @@ pub fn download(exec: &mut dyn Executor, spec: &AssetSpec, dest: &Path) -> io::R
     }
     // curl writes to an unpredictable O_EXCL tmp, renamed over
     // dest only after success (leg2 residual 4 swap race).
+    if let Some(parent) = dest.parent() {
+        crate::safe_open::check_free_space(parent, 64 << 20)?;
+    }
     let tmp = crate::safe_open::create_download_tmp(dest)?;
     let tmp_s = tmp.to_string_lossy().into_owned();
     let max_filesize = MAX_ARCHIVE_BYTES.to_string();
@@ -364,6 +468,12 @@ pub fn download(exec: &mut dyn Executor, spec: &AssetSpec, dest: &Path) -> io::R
         "=https",
         "--retry",
         "3",
+        // N-29: bounded connect/total (executor budget is 240s;
+        // a hung mirror must not hold the install lock forever).
+        "--connect-timeout",
+        "15",
+        "--max-time",
+        "230",
         "--max-filesize",
         &max_filesize,
         "-o",
@@ -388,9 +498,72 @@ pub fn download(exec: &mut dyn Executor, spec: &AssetSpec, dest: &Path) -> io::R
     Ok(())
 }
 
+/// GitHub repo for a core's releases (digest lookup).
+fn core_repo(core: CoreKind) -> &'static str {
+    match core {
+        CoreKind::Xray => "XTLS/Xray-core",
+        CoreKind::SingBox => "SagerNet/sing-box",
+        CoreKind::Hysteria => "apernet/hysteria",
+        CoreKind::Shadowsocks => "shadowsocks/shadowsocks-rust",
+    }
+}
+
+/// Extract `sha256:<hex>` digest for `asset_name` from a GitHub
+/// release JSON document. Pure; None when absent/malformed.
+pub fn parse_release_digest(release_json: &str, asset_name: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(release_json).ok()?;
+    for asset in v.get("assets")?.as_array()? {
+        if asset.get("name").and_then(|n| n.as_str()) == Some(asset_name) {
+            let d = asset.get("digest").and_then(|d| d.as_str())?;
+            let hex = d.strip_prefix("sha256:")?;
+            if hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Some(hex.to_ascii_lowercase());
+            }
+            return None;
+        }
+    }
+    None
+}
+
+/// Fetch the upstream-published digest for the asset from the
+/// GitHub releases API (N-06: live download without --sha256 is
+/// verified against this, fail-closed when unavailable).
+pub fn fetch_asset_digest(exec: &mut dyn Executor, spec: &AssetSpec) -> io::Result<String> {
+    let url = format!(
+        "https://api.github.com/repos/{}/releases/tags/{}",
+        core_repo(spec.core),
+        spec.tag.replace('/', "%2F")
+    );
+    let out = exec.run_stdin(
+        &[
+            "curl",
+            "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
+            "--max-time",
+            "30",
+            "--max-filesize",
+            "4194304",
+            "-H",
+            "Accept: application/vnd.github+json",
+            &url,
+        ],
+        b"",
+    )?;
+    parse_release_digest(&out, &spec.asset_name).ok_or_else(|| {
+        invalid_data(format!(
+            "upstream release {} publishes no sha256 digest for {}; \
+             pass --sha256 explicitly",
+            spec.tag, spec.asset_name
+        ))
+    })
+}
+
 /// Verify a file against an expected sha256 hex digest (case-insensitive,
-/// must be exactly 64 hex chars). None = caller opted out (documented
-/// at the call site; upstream .dgst/checksum fetch is a wiring concern).
+/// must be exactly 64 hex chars). None = compute-only (callers that
+/// install must go through install_core, which refuses None).
 pub fn verify_sha256(path: &Path, expected: Option<&str>) -> io::Result<String> {
     // O_NOFOLLOW handle + fstat: no symlink_metadata-then-read race,
     // and the digest streams in 64 KiB chunks (Q7) instead of
@@ -561,243 +734,13 @@ fn crc32(data: &[u8]) -> u32 {
     !crc
 }
 
-struct BitReader<'a> {
-    data: &'a [u8],
-    pos: usize,
-    bit: u32,
-}
-impl<'a> BitReader<'a> {
-    fn bits(&mut self, n: u32) -> io::Result<u32> {
-        let mut v = 0u32;
-        for i in 0..n {
-            let byte = *self
-                .data
-                .get(self.pos)
-                .ok_or_else(|| invalid_data("inflate: truncated"))?;
-            v |= (((byte >> self.bit) & 1) as u32) << i;
-            self.bit += 1;
-            if self.bit == 8 {
-                self.bit = 0;
-                self.pos += 1;
-            }
-        }
-        Ok(v)
-    }
-    fn align_byte(&mut self) {
-        if self.bit != 0 {
-            self.bit = 0;
-            self.pos += 1;
-        }
-    }
-}
-
-struct Huffman {
-    counts: [u16; 16],
-    symbols: Vec<u16>,
-}
-impl Huffman {
-    fn new(lengths: &[u8]) -> io::Result<Huffman> {
-        let mut counts = [0u16; 16];
-        for &l in lengths {
-            if l > 15 {
-                return Err(invalid_data("inflate: bad code length"));
-            }
-            counts[l as usize] += 1;
-        }
-        counts[0] = 0;
-        // Kraft inequality: an over-subscribed code (sum 2^-len > 1)
-        // has no valid prefix assignment; puff-style decode would
-        // index symbols out of the intended range. Reject it.
-        // Incomplete codes stay legal (RFC1951 one-code distance).
-        let mut left: i32 = 1;
-        for &count in &counts[1..16] {
-            left <<= 1;
-            left -= count as i32;
-            if left < 0 {
-                return Err(invalid_data("inflate: over-subscribed huffman code"));
-            }
-        }
-        let mut offs = [0u16; 16];
-        for i in 1..16 {
-            offs[i] = offs[i - 1] + counts[i - 1];
-        }
-        let total: usize = counts.iter().map(|&c| c as usize).sum();
-        let mut symbols = vec![0u16; total];
-        for (sym, &l) in lengths.iter().enumerate() {
-            if l != 0 {
-                symbols[offs[l as usize] as usize] = sym as u16;
-                offs[l as usize] += 1;
-            }
-        }
-        Ok(Huffman { counts, symbols })
-    }
-    fn decode(&self, br: &mut BitReader) -> io::Result<u16> {
-        let (mut code, mut first, mut index) = (0i32, 0i32, 0i32);
-        for len in 1..16 {
-            code |= br.bits(1)? as i32;
-            let count = self.counts[len] as i32;
-            if code - count < first {
-                let at = index + (code - first);
-                return self
-                    .symbols
-                    .get(usize::try_from(at).unwrap_or(usize::MAX))
-                    .copied()
-                    .ok_or_else(|| invalid_data("inflate: bad huffman code"));
-            }
-            index += count;
-            first = (first + count) << 1;
-            code <<= 1;
-        }
-        Err(invalid_data("inflate: bad huffman code"))
-    }
-}
-
-const LENGTH_BASE: [u32; 29] = [
-    3, 4, 5, 6, 7, 8, 9, 10, 11, 13, 15, 17, 19, 23, 27, 31, 35, 43, 51, 59, 67, 83, 99, 115, 131,
-    163, 195, 227, 258,
-];
-const LENGTH_EXTRA: [u32; 29] = [
-    0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 1, 1, 2, 2, 2, 2, 3, 3, 3, 3, 4, 4, 4, 4, 5, 5, 5, 5, 0,
-];
-const DIST_BASE: [u32; 30] = [
-    1, 2, 3, 4, 5, 7, 9, 13, 17, 25, 33, 49, 65, 97, 129, 193, 257, 385, 513, 769, 1025, 1537,
-    2049, 3073, 4097, 6145, 8193, 12289, 16385, 24577,
-];
-const DIST_EXTRA: [u32; 30] = [
-    0, 0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4, 5, 5, 6, 6, 7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13,
-    13,
-];
-
+/// Raw DEFLATE inflate with output cap, via the shared
+/// table-driven decoder (Q4 merge, measured 2026-12-15:
+/// Huffman path 4.2x the old bit-by-bit decoder on 8MiB,
+/// stored path bulk-copy; NLEN verified there).
 fn inflate(data: &[u8], limit: usize) -> io::Result<Vec<u8>> {
-    let mut br = BitReader {
-        data,
-        pos: 0,
-        bit: 0,
-    };
-    let mut out: Vec<u8> = Vec::new();
-    loop {
-        let last = br.bits(1)?;
-        match br.bits(2)? {
-            0 => {
-                br.align_byte();
-                let len = u16::from_le_bytes([
-                    *data
-                        .get(br.pos)
-                        .ok_or_else(|| invalid_data("inflate: truncated"))?,
-                    *data
-                        .get(br.pos + 1)
-                        .ok_or_else(|| invalid_data("inflate: truncated"))?,
-                ]) as usize;
-                br.pos += 4; // LEN + NLEN
-                let end = br.pos + len;
-                if end > data.len() || out.len() + len > limit {
-                    return Err(invalid_data("inflate: stored block out of bounds"));
-                }
-                out.extend_from_slice(&data[br.pos..end]);
-                br.pos = end;
-            }
-            kind @ (1 | 2) => {
-                let (lit, dist) = if kind == 1 {
-                    let mut lit_len = [8u8; 288];
-                    lit_len[144..256].fill(9);
-                    lit_len[256..280].fill(7);
-                    (Huffman::new(&lit_len)?, Huffman::new(&[5u8; 30])?)
-                } else {
-                    let hlit = br.bits(5)? as usize + 257;
-                    let hdist = br.bits(5)? as usize + 1;
-                    let hclen = br.bits(4)? as usize + 4;
-                    const ORDER: [usize; 19] = [
-                        16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
-                    ];
-                    let mut cl = [0u8; 19];
-                    for &i in ORDER.iter().take(hclen) {
-                        cl[i] = br.bits(3)? as u8;
-                    }
-                    let cl_huff = Huffman::new(&cl)?;
-                    let mut lengths = vec![0u8; hlit + hdist];
-                    let mut i = 0;
-                    while i < lengths.len() {
-                        let sym = cl_huff.decode(&mut br)?;
-                        match sym {
-                            0..=15 => {
-                                lengths[i] = sym as u8;
-                                i += 1;
-                            }
-                            16 => {
-                                if i == 0 {
-                                    return Err(invalid_data("inflate: repeat with no prev"));
-                                }
-                                let prev = lengths[i - 1];
-                                let rep = 3 + br.bits(2)? as usize;
-                                if i + rep > lengths.len() {
-                                    return Err(invalid_data("inflate: repeat overflow"));
-                                }
-                                lengths[i..i + rep].fill(prev);
-                                i += rep;
-                            }
-                            17 => {
-                                let rep = 3 + br.bits(3)? as usize;
-                                if i + rep > lengths.len() {
-                                    return Err(invalid_data("inflate: repeat overflow"));
-                                }
-                                i += rep;
-                            }
-                            18 => {
-                                let rep = 11 + br.bits(7)? as usize;
-                                if i + rep > lengths.len() {
-                                    return Err(invalid_data("inflate: repeat overflow"));
-                                }
-                                i += rep;
-                            }
-                            _ => return Err(invalid_data("inflate: bad length symbol")),
-                        }
-                    }
-                    (
-                        Huffman::new(&lengths[..hlit])?,
-                        Huffman::new(&lengths[hlit..])?,
-                    )
-                };
-                loop {
-                    let sym = lit.decode(&mut br)?;
-                    match sym {
-                        0..=255 => {
-                            out.push(sym as u8);
-                            if out.len() > limit {
-                                return Err(invalid_data("inflate: output over limit"));
-                            }
-                        }
-                        256 => break,
-                        257..=285 => {
-                            let idx = (sym - 257) as usize;
-                            let len = LENGTH_BASE[idx] + br.bits(LENGTH_EXTRA[idx])?;
-                            let dsym = dist.decode(&mut br)? as usize;
-                            if dsym >= 30 {
-                                return Err(invalid_data("inflate: bad distance symbol"));
-                            }
-                            let d = (DIST_BASE[dsym] + br.bits(DIST_EXTRA[dsym])?) as usize;
-                            if d > out.len() || out.len() + len as usize > limit {
-                                return Err(invalid_data("inflate: distance out of bounds"));
-                            }
-                            let start = out.len() - d;
-                            if d >= len as usize {
-                                out.extend_from_within(start..start + len as usize);
-                            } else {
-                                for k in 0..len as usize {
-                                    let b = out[start + k];
-                                    out.push(b);
-                                }
-                            }
-                        }
-                        _ => return Err(invalid_data("inflate: bad literal symbol")),
-                    }
-                }
-            }
-            _ => return Err(invalid_data("inflate: reserved block type")),
-        }
-        if last == 1 {
-            return Ok(out);
-        }
-    }
+    crate::inflate::inflate_limit(data, limit)
+        .ok_or_else(|| invalid_data("inflate: corrupt or over limit"))
 }
 
 fn u16le(d: &[u8], o: usize) -> io::Result<u16> {
@@ -982,7 +925,7 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
     let extracted = match spec.archive {
         ArchiveKind::Zip => unreachable!("handled above"),
         ArchiveKind::TarGz | ArchiveKind::TarXz => {
-            let listing = run_capture(&["tar", "-tf", &archive_s])?;
+            let listing = run_capture(&["tar", "--force-local", "-tf", &archive_s])?;
             // GNU tar writes ./ssserver for some upstream tarballs;
             // requesting the bare member then fails "Not found in
             // archive". Match normalized, extract by actual name,
@@ -999,7 +942,16 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
                 )));
             }
             // GNU/BSD tar auto-detect gz/xz from content with -xf.
-            run_capture(&["tar", "-xf", &archive_s, "-C", &dir_s, actual[0]])?;
+            run_capture(&[
+                "tar",
+                "--force-local",
+                "-xf",
+                &archive_s,
+                "-C",
+                &dir_s,
+                "--",
+                actual[0],
+            ])?;
             dir.0.join(member)
         }
         ArchiveKind::Raw => unreachable!("member is None for raw"),
@@ -1046,6 +998,34 @@ pub struct InstallReport {
 /// retains the previous binary in core-history and atomically swaps
 /// in the new one (0755). Any failure leaves the old binary untouched.
 pub fn install_core(
+    root: &Path,
+    spec: &AssetSpec,
+    archive: &Path,
+    expected_sha256: Option<&str>,
+) -> io::Result<InstallReport> {
+    // N-06 fail-closed: no expected digest, no install. TLS alone
+    // never vouches for a core binary. The explicit opt-out is
+    // install_core_allow_unverified (local archive, operator-flagged).
+    let Some(expected) = expected_sha256 else {
+        return Err(invalid(
+            "core install refused: expected archive SHA-256 is required              (--sha256, or the upstream release digest on live download;              --allow-unverified-archive only for a local archive you trust)",
+        ));
+    };
+    install_core_inner(root, spec, archive, Some(expected))
+}
+
+/// Explicit unverified install for a LOCAL archive the operator
+/// vouches for (CLI --allow-unverified-archive). Never used for
+/// downloads.
+pub fn install_core_allow_unverified(
+    root: &Path,
+    spec: &AssetSpec,
+    archive: &Path,
+) -> io::Result<InstallReport> {
+    install_core_inner(root, spec, archive, None)
+}
+
+fn install_core_inner(
     root: &Path,
     spec: &AssetSpec,
     archive: &Path,
@@ -2297,7 +2277,10 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
                 "method": secrets.ss_method()?,
                 "password": secrets.require_password()?,
                 "network": "tcp,udp"
-            }
+            },
+            // N-29: same sniffing as vless-in; without it the
+            // domain cn-block rules never see SS traffic domains.
+            "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}
         }));
     }
     if inbounds.is_empty() {
@@ -2402,6 +2385,15 @@ pub fn singbox_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value>
                 "alternative_http_port": 80
             });
             if spec.acme_challenge() == "dns" {
+                // N-29: DNS-01 must not also open HTTP/TLS-ALPN
+                // challenge listeners (sing-box docs fields
+                // disable_http_challenge/disable_tls_alpn_challenge,
+                // checked 2026-12-15); drop the alt port too.
+                acme.as_object_mut()
+                    .expect("acme object")
+                    .remove("alternative_http_port");
+                acme["disable_http_challenge"] = json!(true);
+                acme["disable_tls_alpn_challenge"] = json!(true);
                 acme["dns01_challenge"] = json!({
                     "provider": "cloudflare",
                     "api_token": spec.acme_token
@@ -3349,11 +3341,11 @@ pub fn acme_timer_files() -> Vec<(String, Vec<u8>)> {
             // --live alone never opens live: the renew run also
             // needs both env gates, baked into the unit (same
             // pattern as the guard cron lines in ops.rs).
-            b"[Unit]\nDescription=A-Box ACME certificate renewal check\nAfter=network-online.target\n\n[Service]\nType=oneshot\nEnvironment=ABOX_RS_ALLOW_LIVE=1\nEnvironment=ABOX_RS_ALLOW_PROD_APPLY=1\nExecStart=/usr/local/bin/abox-rs acme renew --root / --live\n".to_vec(),
+            b"# Managed by A-Box\n[Unit]\nDescription=A-Box ACME certificate renewal check\nAfter=network-online.target\n\n[Service]\nType=oneshot\nEnvironment=ABOX_RS_ALLOW_LIVE=1\nEnvironment=ABOX_RS_ALLOW_PROD_APPLY=1\nExecStart=/usr/local/bin/abox-rs acme renew --root / --live\n".to_vec(),
         ),
         (
             "etc/systemd/system/abox-acme-renew.timer".into(),
-            b"[Unit]\nDescription=Daily A-Box ACME renewal check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n".to_vec(),
+            b"# Managed by A-Box\n[Unit]\nDescription=Daily A-Box ACME renewal check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n".to_vec(),
         ),
     ]
 }
@@ -3741,20 +3733,16 @@ mod leg_d_tests {
     use super::*;
 
     #[test]
-    fn leg_d_huffman_oversubscribed_rejected() {
-        // 3 codes of length 1: Kraft sum 3/2 > 1.
-        assert!(Huffman::new(&[1, 1, 1]).is_err());
-        // 5 codes of length 2: Kraft sum 5/4 > 1.
-        assert!(Huffman::new(&[2, 2, 2, 2, 2]).is_err());
-        // 1x len1 + 3x len2: 1/2 + 3/4 > 1.
-        assert!(Huffman::new(&[1, 2, 2, 2]).is_err());
-        // Complete codes still accepted.
-        assert!(Huffman::new(&[1, 1]).is_ok());
-        assert!(Huffman::new(&[2, 2, 2, 2]).is_ok());
-        assert!(Huffman::new(&[1, 2, 3, 3]).is_ok());
-        // Incomplete single code (RFC1951 allows one-code distance).
-        assert!(Huffman::new(&[1]).is_ok());
-        assert!(Huffman::new(&[0, 0]).is_ok());
+    fn leg_d_inflate_stored_nlen_and_limit() {
+        // Q4 merge: shared decoder verifies NLEN (old core
+        // decoder did not) and enforces the output cap.
+        let mut good = vec![1u8, 3, 0, 0xfc, 0xff];
+        good.extend_from_slice(b"abc");
+        assert_eq!(inflate(&good, 16).unwrap(), b"abc");
+        let mut bad = good.clone();
+        bad[3] = 0x00; // NLEN no longer complements LEN
+        assert!(inflate(&bad, 16).is_err());
+        assert!(inflate(&good, 2).is_err());
     }
 
     #[test]

@@ -69,6 +69,15 @@ struct Huffman {
 
 impl Huffman {
     fn new(lengths: &[u8]) -> Option<Huffman> {
+        Self::new_inner(lengths, false)
+    }
+    /// Distance tree may be all-zero when the block has no
+    /// matches (RFC 1951 allows one distance code of zero bits);
+    /// decoding from it then fails, as it must.
+    fn new_allow_empty(lengths: &[u8]) -> Option<Huffman> {
+        Self::new_inner(lengths, true)
+    }
+    fn new_inner(lengths: &[u8], allow_empty: bool) -> Option<Huffman> {
         let mut counts = [0u16; 16];
         for &l in lengths {
             if l > 15 {
@@ -76,7 +85,7 @@ impl Huffman {
             }
             counts[l as usize] += 1;
         }
-        if counts[0] as usize == lengths.len() {
+        if counts[0] as usize == lengths.len() && !allow_empty {
             return None;
         }
         let mut left: i32 = 1;
@@ -96,6 +105,7 @@ impl Huffman {
         // Canonical codes, for table construction.
         let mut next_code = [0u32; 16];
         let mut code: u32 = 0;
+        counts[0] = 0; // H-13: explicit, not math-cancellation luck
         for len in 1..16 {
             code = (code + counts[len - 1] as u32) << 1;
             next_code[len] = code;
@@ -219,8 +229,22 @@ fn inflate_block(
 
 /// Decompress raw DEFLATE stream; `expected` is the exact output size.
 pub fn inflate(data: &[u8], expected: usize) -> Option<Vec<u8>> {
+    let out = inflate_limit(data, expected)?;
+    if out.len() == expected {
+        Some(out)
+    } else {
+        None
+    }
+}
+
+/// Decompress raw DEFLATE stream with an output cap (zip entries:
+/// exact size is checked by the caller against the header).
+/// Initial allocation is capped so a huge limit does not
+/// pre-allocate hundreds of MiB for a small archive.
+pub fn inflate_limit(data: &[u8], limit: usize) -> Option<Vec<u8>> {
+    let expected = limit;
     let mut b = Bits::new(data);
-    let mut out: Vec<u8> = Vec::with_capacity(expected);
+    let mut out: Vec<u8> = Vec::with_capacity(expected.min(1 << 20));
     loop {
         let last = b.bits(1)?;
         let btype = b.bits(2)?;
@@ -240,8 +264,22 @@ pub fn inflate(data: &[u8], expected: usize) -> Option<Vec<u8>> {
                 if len > expected.saturating_sub(out.len()) {
                     return None;
                 }
-                for _ in 0..len {
-                    out.push(b.bits(8)? as u8);
+                // Bulk copy: drain whole bytes already in the
+                // bit buffer, then slice-copy the rest (the
+                // byte-at-a-time bits(8) loop was 20x slower
+                // than the old core.rs stored path, measured
+                // 2026-12-15).
+                let mut remaining = len;
+                while remaining > 0 && b.bitcnt >= 8 {
+                    out.push((b.bitbuf & 0xFF) as u8);
+                    b.bitbuf >>= 8;
+                    b.bitcnt -= 8;
+                    remaining -= 1;
+                }
+                if remaining > 0 {
+                    let end = b.pos.checked_add(remaining)?;
+                    out.extend_from_slice(b.data.get(b.pos..end)?);
+                    b.pos = end;
                 }
             }
             1 => {
@@ -307,7 +345,7 @@ pub fn inflate(data: &[u8], expected: usize) -> Option<Vec<u8>> {
                     return None;
                 }
                 let lit = Huffman::new(&lengths[..hlit])?;
-                let dist = Huffman::new(&lengths[hlit..])?;
+                let dist = Huffman::new_allow_empty(&lengths[hlit..])?;
                 inflate_block(&mut b, &mut out, &lit, &dist, expected)?;
             }
             _ => return None,
@@ -319,11 +357,7 @@ pub fn inflate(data: &[u8], expected: usize) -> Option<Vec<u8>> {
             break;
         }
     }
-    if out.len() == expected {
-        Some(out)
-    } else {
-        None
-    }
+    Some(out)
 }
 
 pub fn fnv1a64(data: &[u8]) -> u64 {

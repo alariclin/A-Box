@@ -119,10 +119,11 @@ pub fn uninstall_family(
         return Err(invalid(format!("unknown family {srv}")));
     }
     let mut report = UninstallReport::default();
-    if srv != "cn-block" {
-        stop_service(root, srv, init, exec, &mut report);
-    }
-
+    // N-17: ownership first. The old order stop+disabled the
+    // service before checking the ownership record, so a foreign
+    // same-name install was stopped (and disabled at boot) and
+    // only then refused. No service action until the family is
+    // proven ours (recorded rows, or --force-family adoption).
     let (rows, legacy) = schema::load_managed(root)?;
     if !legacy.is_empty() {
         report.notes.push(format!(
@@ -161,6 +162,12 @@ pub fn uninstall_family(
             collect_rows(root, srv, logical, &mut adopted)?;
         }
         mine = adopted;
+    }
+
+    // Ownership proven (or explicitly adopted): now stop+disable
+    // before deleting files.
+    if srv != "cn-block" {
+        stop_service(root, srv, init, exec, &mut report);
     }
 
     // Files first (deepest first), then dirs deepest-first if empty.
@@ -251,10 +258,14 @@ pub fn uninstall_family(
                     .preserve
                     .iter()
                     .any(|pre| pre.starts_with(&format!("{p}/")))
-                || report
-                    .kept_drifted
-                    .iter()
-                    .any(|d| d.starts_with(p.as_str()))
+                || report.kept_drifted.iter().any(|d| {
+                    // N-32: boundary match -- "/etc/ddr2" must not
+                    // count as drift under "/etc/ddr" (kept entries
+                    // may carry a " (reason)" suffix).
+                    d == p.as_str()
+                        || d.starts_with(&format!("{p} "))
+                        || d.starts_with(&format!("{p}/"))
+                })
                 || report.kept_nonempty_dirs.contains(p)
         })
         .collect();
@@ -508,6 +519,107 @@ fn collect_rows_depth(
 /// dir itself is A-Box-owned; keep_state=false removes it wholesale
 /// (it contains secrets; that is the point of full uninstall), but a
 /// backup note is emitted first. Callers should backup first.
+/// Default-backup entries under etc/ddr/backups (menu/wallos
+/// backups land there), sorted. None = no real backups dir.
+fn default_backup_entries(root: &Path) -> Option<Vec<String>> {
+    let dir = root.join("etc/ddr/backups");
+    if ancestor_unsafe(root, "etc/ddr/backups") {
+        return None;
+    }
+    let meta = fs::symlink_metadata(&dir).ok()?;
+    if !meta.is_dir() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let mut names: Vec<String> = fs::read_dir(&dir)
+        .ok()?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    Some(names)
+}
+
+/// N-40: etc/ddr/backups holds the default menu/wallos backups;
+/// deleting etc/ddr wholesale silently destroyed them and left
+/// orphan recovery keys. Migrate every entry to
+/// root/A-Box-backups (the page_uninstall backup home, outside
+/// etc/ddr) before the state tree goes. Returns true when
+/// nothing backup-shaped remains under etc/ddr (absent, empty,
+/// or fully migrated); false keeps etc/ddr/backups in place and
+/// the caller removes only the rest of etc/ddr.
+fn migrate_default_backups(root: &Path, total: &mut UninstallReport) -> bool {
+    let backups = root.join("etc/ddr/backups");
+    if fs::symlink_metadata(&backups).is_err() {
+        return true;
+    }
+    let Some(entries) = default_backup_entries(root) else {
+        total.notes.push(
+            "kept etc/ddr/backups: symlinked/non-directory or unsafe ancestor (not followed); backups NOT deleted"
+                .into(),
+        );
+        return false;
+    };
+    if entries.is_empty() {
+        return true;
+    }
+    let dest = root.join("root/A-Box-backups");
+    if ancestor_unsafe(root, "root/A-Box-backups")
+        || fs::symlink_metadata(&dest)
+            .map(|m| !m.is_dir() || m.file_type().is_symlink())
+            .unwrap_or(false)
+    {
+        total.notes.push(
+            "kept etc/ddr/backups: root/A-Box-backups is not a real directory; backups NOT deleted"
+                .into(),
+        );
+        return false;
+    }
+    let dest_existed = dest.is_dir();
+    if let Err(e) = fs::create_dir_all(&dest) {
+        total.notes.push(format!(
+            "kept etc/ddr/backups: cannot create root/A-Box-backups ({e}); backups NOT deleted"
+        ));
+        return false;
+    }
+    if !dest_existed {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o700));
+    }
+    let mut migrated: Vec<String> = Vec::new();
+    let mut all = true;
+    for name in &entries {
+        // Collision: never clobber an existing backup.
+        let mut target = dest.join(name);
+        let mut n = 1;
+        while fs::symlink_metadata(&target).is_ok() {
+            target = dest.join(format!("{name}.migrated-{n}"));
+            n += 1;
+        }
+        match fs::rename(backups.join(name), &target) {
+            Ok(()) => migrated.push(
+                target
+                    .file_name()
+                    .map(|f| f.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| name.clone()),
+            ),
+            Err(e) => {
+                all = false;
+                total.notes.push(format!(
+                    "kept etc/ddr/backups/{name}: migration to root/A-Box-backups failed ({e}); backup NOT deleted"
+                ));
+            }
+        }
+    }
+    if !migrated.is_empty() {
+        total.notes.push(format!(
+            "migrated {} backup(s) from /etc/ddr/backups to /root/A-Box-backups: {}",
+            migrated.len(),
+            migrated.join(", ")
+        ));
+    }
+    all
+}
+
 pub fn uninstall_full(
     root: &Path,
     init: Init,
@@ -534,6 +646,149 @@ pub fn uninstall_full(
             Err(e) => {
                 family_errors.push(format!("{srv}: {e}"));
                 total.notes.push(format!("{srv}: {e}"));
+            }
+        }
+    }
+    // N-30: auxiliary units + cloudflared + cron files. Units are
+    // removed only when they carry our marker (argo templates) or
+    // the exact legacy signature (acme-renew pre-marker units);
+    // cloudflared only when our ownership marker exists or an
+    // argo unit was ours. Stop/disable first via exec.
+    {
+        let mut argo_ours = false;
+        let aux: &[(&str, &str, &[&str])] = &[
+            (
+                "argo",
+                "etc/systemd/system/argo.service",
+                &["# Managed by A-Box"],
+            ),
+            (
+                "argo-vmess",
+                "etc/systemd/system/argo-vmess.service",
+                &["# Managed by A-Box"],
+            ),
+            (
+                "argo-vless",
+                "etc/systemd/system/argo-vless.service",
+                &["# Managed by A-Box"],
+            ),
+            ("argo", "etc/init.d/argo", &["# Managed by A-Box"]),
+            (
+                "argo-vmess",
+                "etc/init.d/argo-vmess",
+                &["# Managed by A-Box"],
+            ),
+            (
+                "argo-vless",
+                "etc/init.d/argo-vless",
+                &["# Managed by A-Box"],
+            ),
+            (
+                "abox-acme-renew.timer",
+                "etc/systemd/system/abox-acme-renew.timer",
+                &["# Managed by A-Box", "Daily A-Box ACME renewal check"],
+            ),
+            (
+                "abox-acme-renew",
+                "etc/systemd/system/abox-acme-renew.service",
+                &["# Managed by A-Box", "A-Box ACME certificate renewal check"],
+            ),
+        ];
+        for (unit, rel, sigs) in aux {
+            let abs = root.join(rel);
+            if ancestor_unsafe(root, rel) || !is_regular_nofollow(&abs) {
+                if fs::symlink_metadata(&abs).is_ok() {
+                    total
+                        .notes
+                        .push(format!("kept /{rel}: symlinked/non-regular (not followed)"));
+                }
+                continue;
+            }
+            let ours = crate::safe_open::read_capped_string_nofollow(
+                &abs,
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .map(|t| sigs.iter().any(|s| t.contains(s)))
+            .unwrap_or(false);
+            if !ours {
+                total
+                    .notes
+                    .push(format!("kept /{rel}: no A-Box marker (foreign unit)"));
+                continue;
+            }
+            if unit.starts_with("argo") {
+                argo_ours = true;
+            }
+            stop_service(root, unit, init, exec, &mut total);
+            match tx::unlink_rel(root, rel) {
+                Ok(()) => total.removed.push(format!("/{rel}")),
+                Err(e) => total.notes.push(format!("remove /{rel} failed: {e}")),
+            }
+        }
+        if init == Init::Systemd {
+            match live::systemctl(root, exec, "daemon-reload", None) {
+                Ok(rep) => total.notes.push(format!("daemon-reload={:?}", rep.outcome)),
+                Err(e) => total.notes.push(format!("daemon-reload failed: {e}")),
+            }
+        }
+        let cf_rel = "usr/local/bin/cloudflared";
+        let cf_abs = root.join(cf_rel);
+        if fs::symlink_metadata(&cf_abs).is_ok() {
+            let owned = root.join("etc/ddr/.abox-cloudflared-owned").is_file();
+            if (owned || argo_ours)
+                && !ancestor_unsafe(root, cf_rel)
+                && is_regular_nofollow(&cf_abs)
+            {
+                match tx::unlink_rel(root, cf_rel) {
+                    Ok(()) => total.removed.push(format!("/{cf_rel}")),
+                    Err(e) => total.notes.push(format!("remove /{cf_rel} failed: {e}")),
+                }
+            } else {
+                total
+                    .notes
+                    .push("kept /usr/local/bin/cloudflared: no A-Box ownership marker".into());
+            }
+        }
+        // Guard cron file + Alpine trial lines in crontabs/root.
+        let cron_rel = "etc/cron.d/abox";
+        let cron_abs = root.join(cron_rel);
+        if is_regular_nofollow(&cron_abs) && !ancestor_unsafe(root, cron_rel) {
+            let ours = crate::safe_open::read_capped_string_nofollow(
+                &cron_abs,
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .map(|t| t.contains("# A-Box ") || t.contains("# Managed by A-Box"))
+            .unwrap_or(false);
+            if ours && tx::unlink_rel(root, cron_rel).is_ok() {
+                total.removed.push(format!("/{cron_rel}"));
+            }
+        }
+        let crontabs_rel = "etc/crontabs/root";
+        let crontabs_abs = root.join(crontabs_rel);
+        if is_regular_nofollow(&crontabs_abs) && !ancestor_unsafe(root, crontabs_rel) {
+            if let Ok(text) = crate::safe_open::read_capped_string_nofollow(
+                &crontabs_abs,
+                crate::safe_open::CAP_CONFIG_BYTES,
+            ) {
+                if text.contains("# Managed by A-Box (trial rollback timer)") {
+                    let kept: Vec<&str> = text
+                        .lines()
+                        .filter(|l| {
+                            !l.contains("# Managed by A-Box (trial rollback timer)")
+                                && !(l.contains("guard trial-check") && l.contains("abox-rs"))
+                        })
+                        .collect();
+                    let body = if kept.is_empty() {
+                        String::new()
+                    } else {
+                        format!("{}\n", kept.join("\n"))
+                    };
+                    if tx::atomic_write(&crontabs_abs, body.as_bytes(), 0o600).is_ok() {
+                        total
+                            .notes
+                            .push("stripped A-Box trial lines from /etc/crontabs/root".into());
+                    }
+                }
             }
         }
     }
@@ -604,9 +859,33 @@ pub fn uninstall_full(
             && fs::symlink_metadata(&state)
                 .map(|m| m.is_dir() && !m.file_type().is_symlink())
                 .unwrap_or(false);
-        if real_state {
+        if real_state && migrate_default_backups(root, &mut total) {
             fs::remove_dir_all(&state)?;
             total.removed.push("/etc/ddr".into());
+        } else if real_state {
+            // Backups could not migrate: remove everything else
+            // under etc/ddr, keep etc/ddr/backups (N-40).
+            if let Ok(entries) = fs::read_dir(&state) {
+                for e in entries.filter_map(|e| e.ok()) {
+                    if e.file_name().to_string_lossy() == "backups" {
+                        continue;
+                    }
+                    let p = e.path();
+                    let is_dir = fs::symlink_metadata(&p)
+                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                        .unwrap_or(false);
+                    let _ = if is_dir {
+                        fs::remove_dir_all(&p)
+                    } else {
+                        fs::remove_file(&p)
+                    };
+                }
+            }
+            total.removed.push("/etc/ddr (except backups)".into());
+            total.notes.push(
+                "kept etc/ddr/backups (see migration notes above); delete manually to purge backups"
+                    .into(),
+            );
         } else if fs::symlink_metadata(&state).is_ok() {
             total
                 .notes
@@ -738,6 +1017,22 @@ pub fn uninstall_plan(
         } else {
             "full: would remove etc/ddr (unless drift kept)".into()
         });
+        // N-40: default backups are migrated, never silently
+        // deleted with etc/ddr.
+        if !opts.keep_state {
+            match default_backup_entries(root) {
+                Some(entries) if !entries.is_empty() => lines.push(format!(
+                    "full: would migrate {} backup(s) from etc/ddr/backups to root/A-Box-backups: {}",
+                    entries.len(),
+                    entries.join(", ")
+                )),
+                _ if root.join("etc/ddr/backups").exists() => lines.push(
+                    "full: etc/ddr/backups present but not a real directory; would keep it (backups NOT deleted)"
+                        .into(),
+                ),
+                _ => {}
+            }
+        }
     }
     Ok(lines)
 }
@@ -983,6 +1278,52 @@ mod sydney_cert_tests {
             !rows.iter().any(|r| r.path == "/etc/hysteria/config.yaml"),
             "{rows:?}"
         );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod neon_v198_fix2_tests {
+    use super::*;
+    use crate::apply::RecordExecutor;
+
+    // N-17: ownership is judged BEFORE any service action; a
+    // refused foreign family must see zero executor commands
+    // (old order stop+disabled the foreign service first).
+    #[test]
+    fn n17_foreign_family_refusal_runs_no_service_action() {
+        let dir = std::env::temp_dir().join(format!(
+            "abox-v198fix2-n17-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/systemd/system")).unwrap();
+        fs::create_dir_all(dir.join("usr/local/bin")).unwrap();
+        fs::write(
+            dir.join("etc/systemd/system/xray.service"),
+            "[Service]\nExecStart=/usr/local/bin/xray run\n",
+        )
+        .unwrap();
+        fs::write(dir.join("usr/local/bin/xray"), "foreign").unwrap();
+        let opts = UninstallOpts {
+            force: false,
+            force_family: false,
+            keep_state: true,
+            preserve: Vec::new(),
+        };
+        let mut exec = RecordExecutor::new();
+        let err = uninstall_family(&dir, "xray", Init::Systemd, &opts, &mut exec).unwrap_err();
+        assert!(err.to_string().contains("no ownership record"), "{err}");
+        assert!(
+            crate::apply::Executor::log(&exec).is_empty(),
+            "refusal must not stop/disable anything: {:?}",
+            crate::apply::Executor::log(&exec)
+        );
+        assert!(dir.join("usr/local/bin/xray").exists());
         let _ = fs::remove_dir_all(&dir);
     }
 }

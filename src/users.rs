@@ -210,14 +210,28 @@ pub fn add_user(
     if !valid_name(name) {
         return Err(invalid(format!("bad user name {name:?}")));
     }
+    if core_name == "shadowsocks" {
+        // N-19: shadowsocks-rust serves one shared password; a
+        // registry user would mint a link that never worked and
+        // a removal that revoked nothing. Refuse honestly.
+        return Err(invalid(
+            "shadowsocks-rust is single-password; per-user accounts need an \
+             xray/sing-box shadowsocks inbound (rotate the SS password to revoke)",
+        ));
+    }
     let mut reg = ensure_registry(root, core_name, tag, protocol)?;
-    if reg
+    let reg_protocol = reg
         .get("protocol")
         .and_then(|v| v.as_str())
         .unwrap_or("")
-        .is_empty()
-    {
+        .to_string();
+    if reg_protocol.is_empty() {
         reg["protocol"] = json!(protocol);
+    } else if !protocol.is_empty() && !reg_protocol.eq_ignore_ascii_case(protocol) {
+        return Err(invalid(format!(
+            "registry {core_name}/{tag} protocol is {reg_protocol}, not {protocol}; \
+             refusing to add a mismatched user"
+        )));
     }
     let users = reg["users"].as_array().cloned().unwrap_or_default();
     if users
@@ -239,6 +253,16 @@ pub fn add_user(
         Some(s) if !s.is_empty() => s.to_string(),
         _ => gen_password()?,
     };
+    // Duplicate secret/login aliases two identities in every
+    // owned-set match (sync revocation, Hy2 userpass): refuse.
+    if users.iter().any(|u| {
+        u.get("secret").and_then(|v| v.as_str()) == Some(secret.as_str())
+            || u.get("login").and_then(|v| v.as_str()) == Some(name)
+    }) {
+        return Err(invalid(format!(
+            "secret or login already used by another user in {core_name}/{tag}"
+        )));
+    }
     let flow = if protocol.contains("vless") {
         "xtls-rprx-vision"
     } else {
@@ -309,6 +333,12 @@ fn sync_after_change(root: &Path, core_name: &str, tag: &str) -> io::Result<()> 
 }
 
 pub fn remove_user(root: &Path, core_name: &str, tag: &str, name: &str) -> io::Result<bool> {
+    if core_name == "shadowsocks" {
+        return Err(invalid(
+            "shadowsocks-rust is single-password; removing a registry row \
+             revokes nothing -- rotate the SS password to revoke access",
+        ));
+    }
     let Some(mut reg) = load_registry(root, core_name, tag)? else {
         return Ok(false);
     };
@@ -355,6 +385,12 @@ pub fn set_user_disabled(
     name: &str,
     disabled: bool,
 ) -> io::Result<bool> {
+    if core_name == "shadowsocks" {
+        return Err(invalid(
+            "shadowsocks-rust is single-password; disabling a registry row \
+             revokes nothing -- rotate the SS password to revoke access",
+        ));
+    }
     let Some(mut reg) = load_registry(root, core_name, tag)? else {
         return Ok(false);
     };
@@ -467,6 +503,42 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                         .find(|i| i.get("tag").and_then(|v| v.as_str()) == Some(tag))
                 })
                 .ok_or_else(|| invalid(format!("xray inbound tag {tag} not found")))?;
+            // N-19: the live inbound protocol is truth; the
+            // registry string is only a cross-check. Guessing the
+            // client shape from a stale registry wrote trojan
+            // password clients into vless inbounds.
+            let live_protocol = inbound
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if live_protocol.is_empty() {
+                return Err(invalid(format!(
+                    "xray inbound {tag} has no protocol; refusing to guess user shape"
+                )));
+            }
+            let family = |p: &str| -> &'static str {
+                if p.contains("shadowsocks") || p == "ss" {
+                    "shadowsocks"
+                } else if p.contains("trojan") {
+                    "trojan"
+                } else if p.contains("vless") {
+                    "vless"
+                } else if p.contains("vmess") {
+                    "vmess"
+                } else {
+                    "other"
+                }
+            };
+            if !protocol.is_empty()
+                && family(&protocol.to_ascii_lowercase()) != family(&live_protocol)
+            {
+                return Err(invalid(format!(
+                    "registry protocol {protocol} conflicts with live xray inbound \
+                     {tag} protocol {live_protocol}; refusing sync"
+                )));
+            }
+            let protocol = live_protocol.as_str();
             // Clients not owned by this registry (the main
             // credential, foreign entries) survive the sync;
             // registry-owned rows are rebuilt from enabled users
@@ -556,6 +628,28 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            if itype.is_empty() {
+                return Err(invalid(format!(
+                    "sing-box inbound {tag} has no type; refusing to guess user shape"
+                )));
+            }
+            // Registry/live family cross-check (hy2 == hysteria2).
+            let norm = |p: &str| -> String {
+                let p = p.to_ascii_lowercase();
+                if p.contains("hysteria") || p == "hy2" {
+                    "hysteria2".into()
+                } else if p.contains("shadowsocks") || p == "ss" {
+                    "shadowsocks".into()
+                } else {
+                    p
+                }
+            };
+            if !protocol.is_empty() && norm(protocol) != norm(&itype) {
+                return Err(invalid(format!(
+                    "registry protocol {protocol} conflicts with live sing-box \
+                     inbound {tag} type {itype}; refusing sync"
+                )));
+            }
             let reg_all: Vec<Value> = owned_rows(&reg);
             let owned = |c: &Value| {
                 reg_all.iter().any(|u| {
@@ -614,15 +708,28 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                 crate::safe_open::CAP_CONFIG_BYTES,
             )?;
             let main_pw = core::load_secrets(root).hy2_password;
-            let out = sync_hy2_yaml(&text, &enabled, &main_pw)?;
+            // A registry main row (enabled or disabled) owns the
+            // main login: injecting the main credential beside a
+            // disabled main row would silently un-revoke it.
+            let main_owned = reg["users"]
+                .as_array()
+                .map(|a| {
+                    a.iter().any(|u| {
+                        u.get("name").and_then(|v| v.as_str()) == Some("main")
+                            || u.get("login").and_then(|v| v.as_str()) == Some("main")
+                    })
+                })
+                .unwrap_or(false);
+            let out = sync_hy2_yaml(&text, &enabled, &main_pw, !main_owned)?;
             tx::atomic_write(&root.join(rel), out.as_bytes(), 0o600)?;
             tx::chown_service_config(root, rel)?;
             notes.push(format!("{rel}: {} enabled user(s) synced", enabled.len()));
         }
         "shadowsocks" => {
-            notes.push(
-                "shadowsocks-rust is single-password; registry kept for links/quota only".into(),
-            );
+            return Err(invalid(
+                "shadowsocks-rust is single-password; there is no per-user \
+                 live config to sync (rotate the SS password to revoke)",
+            ));
         }
         _ => return Err(invalid(format!("bad users core {core_name}"))),
     }
@@ -688,13 +795,18 @@ fn strip_hy2_auth(text: &str) -> String {
 /// `x\ninjected: y`, ...) would inject whole extra YAML
 /// mappings into the hysteria config. Refuse the sync instead
 /// of writing a corrupt/injectable config.
-fn sync_hy2_yaml(text: &str, enabled: &[Value], main_password: &str) -> io::Result<String> {
+fn sync_hy2_yaml(
+    text: &str,
+    enabled: &[Value],
+    main_password: &str,
+    inject_main: bool,
+) -> io::Result<String> {
     let mut base = strip_hy2_auth(text);
     let mut block = String::from(HY2_USERS_BEGIN);
     if enabled.is_empty() {
         // No registry users: back to plain password auth for the
         // main credential (an empty userpass locked everyone out).
-        if main_password.is_empty() {
+        if main_password.is_empty() || !inject_main {
             block.push_str("auth:\n  type: userpass\n  userpass: {}\n");
         } else {
             block.push_str(&format!(
@@ -712,10 +824,11 @@ fn sync_hy2_yaml(text: &str, enabled: &[Value], main_password: &str) -> io::Resu
     block.push_str("auth:\n  type: userpass\n  userpass:\n");
     // The main credential rides along as login `main` so the main
     // link (main:<password>) keeps working in userpass mode.
-    let has_main = enabled
-        .iter()
-        .any(|u| u.get("name").and_then(|v| v.as_str()) == Some("main"));
-    if !has_main && !main_password.is_empty() {
+    let has_main = enabled.iter().any(|u| {
+        u.get("name").and_then(|v| v.as_str()) == Some("main")
+            || u.get("login").and_then(|v| v.as_str()) == Some("main")
+    });
+    if inject_main && !has_main && !main_password.is_empty() {
         block.push_str(&format!(
             "    main: '{}'\n",
             main_password.replace('\'', "''")
@@ -780,6 +893,27 @@ fn inbound_sni(ib: &Value) -> Option<String> {
         .map(String::from)
 }
 
+/// Protocol of the live inbound a registry would sync into, for
+/// `users add` without --protocol (N-19: the old default guessed
+/// vless for every core/tag). None when it cannot be read.
+pub fn live_inbound_protocol(root: &Path, core_name: &str, tag: &str) -> Option<String> {
+    match core_name {
+        "hy2" => Some("hysteria2".into()),
+        "shadowsocks" => Some("shadowsocks".into()),
+        "xray" => live_inbound(root, core_name, tag)?
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_ascii_lowercase()),
+        "sing-box" => live_inbound(root, core_name, tag)?
+            .get("type")
+            .and_then(|v| v.as_str())
+            .filter(|p| !p.is_empty())
+            .map(|p| p.to_ascii_lowercase()),
+        _ => None,
+    }
+}
+
 /// Subscription links for enabled users of a registry, for every
 /// protocol a registry can carry. Caller supplies server host +
 /// reality public key/short id/sni fallbacks; port, SNI and SS
@@ -796,6 +930,21 @@ pub fn user_links(
     pbk: &str,
     sid: &str,
 ) -> io::Result<Vec<String>> {
+    user_links_filtered(root, core_name, tag, server, port, sni, pbk, sid, "")
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn user_links_filtered(
+    root: &Path,
+    core_name: &str,
+    tag: &str,
+    server: &str,
+    port: u16,
+    sni: &str,
+    pbk: &str,
+    sid: &str,
+    name_filter: &str,
+) -> io::Result<Vec<String>> {
     let reg = load_registry(root, core_name, tag)?
         .ok_or_else(|| invalid(format!("no registry {core_name}/{tag}")))?;
     let protocol = reg
@@ -803,8 +952,14 @@ pub fn user_links(
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if server.is_empty() {
-        return Err(invalid("server host required for user links"));
+    if server.is_empty()
+        || !server
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':' | b'[' | b']'))
+    {
+        return Err(invalid(
+            "server host required for user links (host/IP literal only)",
+        ));
     }
     let host = if server.contains(':') && !server.starts_with('[') {
         format!("[{server}]")
@@ -822,15 +977,25 @@ pub fn user_links(
         )
         .unwrap_or_default(),
     );
+    // N-19: every interpolated link component is percent-encoded;
+    // a crafted pbk/sid/uuid/cc containing & or # must not splice
+    // extra query parameters into subscription links.
+    let pbk = &core::pct_encode(pbk);
+    let sid = &core::pct_encode(sid);
     let mut links = Vec::new();
     for u in reg["users"].as_array().cloned().unwrap_or_default() {
         if !user_enabled(&u) {
             continue;
         }
         let name = u.get("name").and_then(|v| v.as_str()).unwrap_or("");
+        // N-28: --name filter (empty = all).
+        if !name_filter.is_empty() && name != name_filter {
+            continue;
+        }
         let secret = u.get("secret").and_then(|v| v.as_str()).unwrap_or("");
         let uuid = u.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
         let frag = core::pct_encode(name);
+        let uuid = &core::pct_encode(uuid);
         let link = if protocol.contains("vless") && !protocol.contains("enc") {
             if tag.contains("xhttp") || protocol.contains("xhttp") {
                 let path = ib
@@ -857,7 +1022,18 @@ pub fn user_links(
             // ACME domain: trusted link to the domain. Self-signed:
             // insecure=1 + pinSHA256 of the live pair (a pin-less
             // link is rejected by clients / MITM-able).
-            let domain = env.get("HY2_DOMAIN").to_string();
+            let domain_raw = env.get("HY2_DOMAIN").to_string();
+            // A crafted HY2_DOMAIN (@, /, ?, #) must not splice
+            // authority/query parts into the link.
+            let domain = if !domain_raw.is_empty()
+                && domain_raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b':'))
+            {
+                domain_raw
+            } else {
+                String::new()
+            };
             let obfs_q = if env.get("HY2_OBFS").is_empty() {
                 String::new()
             } else {
@@ -945,10 +1121,11 @@ pub fn user_links(
                 core::pct_encode(sni)
             )
         } else if protocol.contains("tuic") {
-            let cc = ib
-                .as_ref()
-                .and_then(|i| i.get("congestion_control").and_then(|v| v.as_str()))
-                .unwrap_or("bbr");
+            let cc = core::pct_encode(
+                ib.as_ref()
+                    .and_then(|i| i.get("congestion_control").and_then(|v| v.as_str()))
+                    .unwrap_or("bbr"),
+            );
             format!(
                 "tuic://{uuid}:{}@{host}:{port}?congestion_control={cc}&alpn=h3&sni={}&allow_insecure=1#A-Box-{frag}",
                 core::pct_encode(secret),
@@ -997,12 +1174,16 @@ pub fn user_links(
                 .as_ref()
                 .and_then(|i| i.get("method").and_then(|v| v.as_str()))
                 .unwrap_or("2022-blake3-aes-128-gcm");
-            let ub = core::base64_encode(format!("{method}:{eff}@{host}:{oport}").as_bytes());
-            let plugin = core::base64_encode(
+            let ub = core::base64_encode(format!("{method}:{eff}@{host}:{oport}").as_bytes())
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string();
+            let plugin = core::pct_encode(&core::base64_encode(
                 json!({"version": "3", "host": osni, "password": opass})
                     .to_string()
                     .as_bytes(),
-            );
+            ));
             format!("ss://{ub}?shadow-tls={plugin}#A-Box-{frag}")
         } else {
             return Err(invalid(format!(
@@ -1021,12 +1202,12 @@ mod hy2_yaml_gate_tests {
     #[test]
     fn sync_hy2_yaml_refuses_injectable_username() {
         let ok = vec![json!({"name":"alice","login":"alice","secret":"s3cret"})];
-        let out = sync_hy2_yaml("listen: :443\n", &ok, "mainpw").unwrap();
+        let out = sync_hy2_yaml("listen: :443\n", &ok, "mainpw", true).unwrap();
         assert!(out.contains("    alice: 's3cret'\n"), "{out}");
         for bad in ["a: b", "x\ninjected: y", "- item", "a #comment", ""] {
             let users = vec![json!({"name":"x","login":bad,"secret":"s"})];
             assert!(
-                sync_hy2_yaml("listen: :443\n", &users, "mainpw").is_err(),
+                sync_hy2_yaml("listen: :443\n", &users, "mainpw", true).is_err(),
                 "login {bad:?} must be refused"
             );
         }

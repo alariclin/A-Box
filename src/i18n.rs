@@ -194,8 +194,21 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
     if let Some(v) = found {
         return v;
     }
-    // Unknown key: Bash prints the key. Leak is bounded by distinct
-    // unknown keys a caller asks for; keys are static in practice.
+    // Unknown key: Bash prints the key. Dedup cache so repeated
+    // lookups of the same unknown key leak once, not per call
+    // (H-12); distinct keys are static in practice.
+    use std::collections::HashSet;
+    use std::sync::{Mutex, OnceLock};
+    static UNKNOWN: OnceLock<Mutex<HashSet<&'static str>>> = OnceLock::new();
+    let cache = UNKNOWN.get_or_init(|| Mutex::new(HashSet::new()));
+    if let Ok(mut set) = cache.lock() {
+        if let Some(hit) = set.get(key) {
+            return hit;
+        }
+        let leaked: &'static str = Box::leak(key.to_string().into_boxed_str());
+        set.insert(leaked);
+        return leaked;
+    }
     Box::leak(key.to_string().into_boxed_str())
 }
 
@@ -243,6 +256,11 @@ pub fn normalize_lang(raw: &str) -> Option<&'static str> {
         .trim()
         .trim_matches(['"', '\''])
         .trim();
+    // N-63: LANGUAGE is a POSIX colon-separated preference list;
+    // take the first supported entry.
+    if v.contains(':') {
+        return v.split(':').find_map(|part| normalize_lang(part.trim()));
+    }
     let v = v.split(['.', '@']).next().unwrap_or(v);
     let lower = v.to_ascii_lowercase().replace('_', "-");
     match lower.as_str() {
@@ -408,5 +426,17 @@ mod tests {
             tr("en", "setup_swap_2g_title"),
             tr("zh", "setup_swap_2g_title")
         );
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    #[test]
+    fn n63_language_colon_list() {
+        assert_eq!(normalize_lang("LANGUAGE=zh_TW:en_US"), Some("zh-tw"));
+        assert_eq!(normalize_lang("LANGUAGE=fr:ja"), Some("ja"));
+        assert_eq!(normalize_lang("LANGUAGE=ja:fr"), Some("ja"));
+        assert_eq!(normalize_lang("LANGUAGE=en_US.UTF-8:zh_CN"), Some("en"));
     }
 }

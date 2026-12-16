@@ -28,8 +28,9 @@
 //! binary's own `guard` runner (ops::CronBlock), never at the old
 //! Bash helper scripts. Bodies: trial auto-rollback, Reality SNI
 //! patrol (hourly gate, 3 consecutive failures, verified candidate,
-//! 6h cooldown), automatic security updates (opt-in, never reboot:
-//! apt unattended-upgrades / dnf-automatic / Alpine periodic+crond),
+//! 6h cooldown), automatic updates (opt-in, never reboot: apt
+//! unattended-upgrades / dnf-automatic security-only; Alpine has
+//! no security channel, so daily apk upgrade of all packages),
 //! Hy2 quota reconciliation (cumulative monthly counters, 80/100%
 //! deduped warnings, read-only), plus the probe/geo/traffic/
 //! user-guard ticks the four cron blocks invoke.
@@ -1635,84 +1636,17 @@ pub fn notify_once(
     let (msgs, _skipped) = crate::ops::build_notify_messages(&cfg, &host, title, body);
     let mut sent = false;
     for m in &msgs {
+        // One shared shape with the ops path (N-01/N-05): config
+        // stdin = validated secret URL only, payload on argv.
         let ok = match m {
-            crate::ops::NotifyMessage::Telegram {
-                token,
-                chat_id,
-                text,
-            } => {
-                let url = crate::ops::telegram_api_url(token);
-                let cfg_line = crate::ops::curl_config_url_line(&url);
-                exec.run_stdin(
-                    &[
-                        "curl",
-                        "-fsS",
-                        "--max-time",
-                        "10",
-                        "--max-filesize",
-                        "1048576",
-                        "-X",
-                        "POST",
-                        "--config",
-                        "-",
-                        "--data-urlencode",
-                        &format!("chat_id={chat_id}"),
-                        "--data-urlencode",
-                        &format!("text={text}"),
-                    ],
-                    cfg_line.as_bytes(),
-                )
-                .is_ok()
-            }
-            crate::ops::NotifyMessage::Ntfy {
-                url,
-                title_header,
-                body,
-            } => {
-                let cfg_line = crate::ops::curl_config_url_line(url);
-                exec.run_stdin(
-                    &[
-                        "curl",
-                        "-fsS",
-                        "--max-time",
-                        "10",
-                        "--max-filesize",
-                        "1048576",
-                        "--config",
-                        "-",
-                        "-H",
-                        &format!("Title: {title_header}"),
-                        "-d",
-                        body,
-                    ],
-                    cfg_line.as_bytes(),
-                )
-                .is_ok()
-            }
-            crate::ops::NotifyMessage::Webhook { url, json_payload } => {
-                let cfg_line = crate::ops::curl_config_url_line(url);
-                exec.run_stdin(
-                    &[
-                        "curl",
-                        "-fsS",
-                        "--max-time",
-                        "10",
-                        "--max-filesize",
-                        "1048576",
-                        "-X",
-                        "POST",
-                        "--config",
-                        "-",
-                        "-H",
-                        "Content-Type: application/json",
-                        "-d",
-                        json_payload,
-                    ],
-                    cfg_line.as_bytes(),
-                )
-                .is_ok()
-            }
             crate::ops::NotifyMessage::Email { .. } => crate::ops::send_email_message(m).is_ok(),
+            _ => match crate::ops::notify_curl_plan(m, 10) {
+                Ok((argv, config)) => {
+                    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    exec.run_stdin(&refs, config.as_bytes()).is_ok()
+                }
+                Err(_) => false,
+            },
         };
         sent |= ok;
     }
@@ -1770,13 +1704,21 @@ pub fn trial_begin(
         return Err(invalid("trial minutes must be 1-120"));
     }
     let file = root_map(root, file_abs)?;
-    let meta = fs::symlink_metadata(&file)
-        .map_err(|_| invalid_data(format!("trial file {file_abs} missing")))?;
-    if !meta.file_type().is_file() {
-        return Err(invalid_data(format!(
-            "trial file {file_abs} is not a regular file"
-        )));
-    }
+    // N-22 snapshot semantics: a file that does not exist yet
+    // snapshots as ABSENT; rollback deletes it again instead of
+    // restoring a synthetic empty file.
+    let meta = match fs::symlink_metadata(&file) {
+        Ok(m) => {
+            if !m.file_type().is_file() {
+                return Err(invalid_data(format!(
+                    "trial file {file_abs} is not a regular file"
+                )));
+            }
+            Some(m)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     ensure_opt_dir(root)?;
     let mut notes = trial_check(root, exec, live, now)?;
     if trial_file(root).exists() || fs::symlink_metadata(trial_file(root)).is_ok() {
@@ -1784,24 +1726,36 @@ pub fn trial_begin(
             "a trial is already pending; confirm it or let it roll back first",
         ));
     }
-    let bytes = crate::safe_open::read_capped(&file, crate::safe_open::CAP_LARGE_BYTES)?;
-    write_state(&trial_snapshot(root), &bytes, 0o600)?;
-    let mode = format!("{:o}", meta.permissions().mode() & 0o7777);
+    let (mode, absent) = match &meta {
+        Some(m) => {
+            let bytes = crate::safe_open::read_capped(&file, crate::safe_open::CAP_LARGE_BYTES)?;
+            write_state(&trial_snapshot(root), &bytes, 0o600)?;
+            (format!("{:o}", m.permissions().mode() & 0o7777), false)
+        }
+        None => {
+            let _ = fs::remove_file(trial_snapshot(root));
+            ("600".to_string(), true)
+        }
+    };
     let state = json!({
         "label": label,
         "file": file_abs,
         "mode": mode,
+        "absent": absent,
         "deadline": now + minutes * 60,
     });
     write_state(&trial_file(root), format!("{}\n", state).as_bytes(), 0o600)?;
-    if let Err(e) = install_trial_timer(root) {
-        // No rollback timer = no trial: a lockout with no way back
-        // is exactly what the trial net exists to prevent.
-        let _ = fs::remove_file(trial_file(root));
-        let _ = fs::remove_file(trial_snapshot(root));
-        return Err(e);
-    }
-    notes.push("trial rollback timer installed (etc/cron.d/abox-ssh-trial)".into());
+    let timer_note = match install_trial_timer(root) {
+        Ok(note) => note,
+        Err(e) => {
+            // No rollback timer = no trial: a lockout with no way back
+            // is exactly what the trial net exists to prevent.
+            let _ = fs::remove_file(trial_file(root));
+            let _ = fs::remove_file(trial_snapshot(root));
+            return Err(e);
+        }
+    };
+    notes.push(timer_note);
     notes.push(format!(
         "trial '{label}' begun for {file_abs}; auto-rollback at {} unless confirmed",
         now + minutes * 60
@@ -1879,7 +1833,38 @@ pub fn trial_check(
     let snap = trial_snapshot(root);
     let file = root_map(root, file_abs)?;
     let mut notes = Vec::new();
-    if let Some(snap_bytes) = read_regular(&snap, 64 << 20)? {
+    if v.get("absent").and_then(|x| x.as_bool()) == Some(true) {
+        // Snapshot was absence: rollback removes the file.
+        if fs::symlink_metadata(&file)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err(invalid_data(format!(
+                "trial target {file_abs} became a symlink; refusing rollback delete"
+            )));
+        }
+        let _ = fs::remove_file(&file);
+        notes.push(format!(
+            "trial '{label}' expired unconfirmed; {file_abs} restored from snapshot (absent, removed)"
+        ));
+        if file_abs.starts_with("/etc/ssh/") && live {
+            if exec.run(&["sshd", "-t"]).is_ok() && sshd_reload(exec) {
+                notes.push("sshd reloaded after trial rollback".into());
+            } else {
+                notes.push("sshd reload failed after trial rollback".into());
+            }
+        }
+        notes.extend(notify_once(
+            root,
+            exec,
+            live,
+            now,
+            &format!("trial-rollback-{deadline}"),
+            0,
+            "trial rolled back",
+            &format!("trial '{label}' expired unconfirmed and was rolled back"),
+        ));
+    } else if let Some(snap_bytes) = read_regular(&snap, 64 << 20)? {
         if fs::symlink_metadata(&file)
             .map(|m| m.file_type().is_symlink())
             .unwrap_or(false)
@@ -1957,7 +1942,32 @@ const TRIAL_TIMER_MARKER: &str = "# Managed by A-Box (trial rollback timer)";
 /// all once the operator was locked out (Neon N5). Removed on
 /// confirm and on rollback; probe_tick also runs trial_check as
 /// a second net (PROBE cron is always installed).
-fn install_trial_timer(root: &Path) -> io::Result<()> {
+fn install_trial_timer(root: &Path) -> io::Result<String> {
+    // N-22: Alpine busybox crond never reads /etc/cron.d; its
+    // per-minute table is /etc/crontabs/root (no user column).
+    // Installing only cron.d there left the trial with no
+    // rollback timer at all.
+    if detect_distro(root) == Distro::Alpine {
+        let path = root.join("etc/crontabs/root");
+        ensure_state_dir(
+            path.parent()
+                .ok_or_else(|| io::Error::other("crontabs path has no parent"))?,
+        )?;
+        let existing =
+            crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
+                .unwrap_or_default();
+        if !existing.contains(TRIAL_TIMER_MARKER) {
+            let mut body = existing;
+            if !body.is_empty() && !body.ends_with('\n') {
+                body.push('\n');
+            }
+            body.push_str(&format!(
+                "{TRIAL_TIMER_MARKER}\n* * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1\n"
+            ));
+            write_state(&path, body.as_bytes(), 0o600)?;
+        }
+        return Ok("trial rollback timer installed (etc/crontabs/root)".into());
+    }
     let path = root.join(TRIAL_TIMER_REL);
     ensure_state_dir(
         path.parent()
@@ -1966,7 +1976,8 @@ fn install_trial_timer(root: &Path) -> io::Result<()> {
     let body = format!(
         "{TRIAL_TIMER_MARKER}\n* * * * * root ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1\n"
     );
-    write_state(&path, body.as_bytes(), 0o644)
+    write_state(&path, body.as_bytes(), 0o644)?;
+    Ok("trial rollback timer installed (etc/cron.d/abox-ssh-trial)".into())
 }
 
 fn remove_trial_timer(root: &Path) {
@@ -1976,6 +1987,28 @@ fn remove_trial_timer(root: &Path) {
     {
         if text.contains(TRIAL_TIMER_MARKER) {
             let _ = fs::remove_file(&path);
+        }
+    }
+    // Alpine form: strip our marker + command lines from the
+    // shared crontabs/root, preserving every foreign line.
+    let crontabs = root.join("etc/crontabs/root");
+    if let Ok(text) =
+        crate::safe_open::read_capped_string(&crontabs, crate::safe_open::CAP_CONFIG_BYTES)
+    {
+        if text.contains(TRIAL_TIMER_MARKER) {
+            let kept: Vec<&str> = text
+                .lines()
+                .filter(|l| {
+                    !l.contains(TRIAL_TIMER_MARKER)
+                        && !(l.contains("guard trial-check") && l.contains("abox-rs"))
+                })
+                .collect();
+            let body = if kept.is_empty() {
+                String::new()
+            } else {
+                format!("{}\n", kept.join("\n"))
+            };
+            let _ = write_state(&crontabs, body.as_bytes(), 0o600);
         }
     }
 }
@@ -2255,14 +2288,14 @@ pub fn ssh_key_only_trial(
         drop.parent()
             .ok_or_else(|| io::Error::other("sshd drop-in path has no parent"))?,
     )?;
-    if fs::symlink_metadata(&drop).is_err() {
-        write_state(&drop, b"", 0o600)?;
-    } else if fs::symlink_metadata(&drop)
+    if fs::symlink_metadata(&drop)
         .map(|m| m.file_type().is_symlink())
         .unwrap_or(false)
     {
         return Err(invalid_data("sshd drop-in is a symlink; refusing"));
     }
+    // No synthetic empty drop-in: trial_begin snapshots absence
+    // as absence, so rollback removes the file (N-22).
     let mut notes = trial_begin(
         root,
         exec,
@@ -2527,12 +2560,57 @@ pub fn sni_candidates(root: &Path, exclude: &[&str]) -> Vec<String> {
     out
 }
 
-/// Probe tier for a candidate. Live: TLS handshake via openssl
-/// s_client (argv, no shell) -- success with TLS1.3 = A, success
-/// otherwise = B, DNS-only = C is not distinguished here (openssl
-/// failure = N, fail-closed for switching). Offline/fixture:
-/// caller-supplied tier map wins; unknown offline = N (never
-/// switch on unverified data).
+/// Classify one strict s_client probe output (N-39):
+/// - "A": the only pass -- TLS1.3 negotiated, ALPN h2 selected,
+///   and certificate verification OK (the argv pins
+///   -verify_hostname + -verify_return_error, so a chain or
+///   hostname failure cannot reach "Verification: OK").
+/// - "D": deterministic incompatibility/failure -- handshake
+///   completed without TLS1.3+h2, verification failed, or an
+///   explicit connect/DNS refusal. Counts toward patrol fails.
+/// - "N": unknown/transient -- empty/garbage output, timeouts,
+///   anything without deterministic evidence. Never counts as
+///   a failure and never passes a candidate.
+pub fn classify_sni_probe_output(out: &str) -> &'static str {
+    let lower = out.to_ascii_lowercase();
+    let tls13 = lower.contains("tlsv1.3");
+    let alpn_h2 = lower
+        .lines()
+        .any(|l| l.contains("alpn") && (l.trim_end().ends_with("h2") || l.contains(": h2")));
+    let verify_ok = out.contains("Verification: OK");
+    if tls13 && alpn_h2 && verify_ok {
+        return "A";
+    }
+    let handshake_evidence = out.contains("CONNECTION ESTABLISHED")
+        || verify_ok
+        || lower.contains("protocol version:")
+        || lower.contains("new, tls")
+        || lower.contains("verification error")
+        || (lower.contains("verify return code:") && !lower.contains("verify return code: 0"))
+        || lower.contains("certificate verify failed")
+        || lower.contains("hostname mismatch")
+        || (lower.contains("alert")
+            && (lower.contains("handshake") || lower.contains("protocol version")));
+    let refused = lower.contains("connection refused")
+        || lower.contains("connect:errno=111")
+        || lower.contains("name or service not known")
+        || lower.contains("no such host")
+        || lower.contains("nodename nor servname");
+    if handshake_evidence || refused {
+        "D"
+    } else {
+        "N"
+    }
+}
+
+/// Probe tier for a candidate. Live: strict TLS handshake via
+/// openssl s_client (argv, no shell; shape pinned in
+/// live::validate_argv -- the old 6-arg shape was refused by
+/// the validator's 7-arg expectation, so every live probe
+/// silently read N). Only tier A passes; see
+/// classify_sni_probe_output. Offline/fixture: caller-supplied
+/// tier map wins; unknown offline = N (never switch on
+/// unverified data).
 pub fn sni_probe_tier(
     exec: &mut dyn Executor,
     live: bool,
@@ -2554,19 +2632,16 @@ pub fn sni_probe_tier(
             &connect,
             "-servername",
             domain,
+            "-alpn",
+            "h2",
+            "-verify_hostname",
+            domain,
+            "-verify_return_error",
             "-brief",
         ],
         b"",
     ) {
-        Ok(out) => {
-            if out.contains("TLSv1.3") || out.contains("Protocol version: TLSv1.3") {
-                "A".into()
-            } else if out.contains("Verification: OK") || out.contains("CONNECTION ESTABLISHED") {
-                "B".into()
-            } else {
-                "C".into()
-            }
-        }
+        Ok(out) => classify_sni_probe_output(&out).into(),
         Err(_) => "N".into(),
     }
 }
@@ -2900,15 +2975,37 @@ pub fn reality_patrol(
             continue;
         }
         let tier = sni_probe_tier(exec, live, &target.sni, fixture_tiers);
-        if matches!(tier.as_str(), "A" | "B" | "C") {
-            fails = 0;
-        } else {
-            fails += 1;
+        // N-39: only A (strict TLS1.3+h2+verified) is healthy;
+        // D (and legacy fixture B/C weak tiers) is a
+        // deterministic failure; N/unknown is transient and
+        // must not accumulate fails -- it gets its own counter
+        // for visibility, reset by any deterministic verdict.
+        let mut unknown = state
+            .get("unknown")
+            .and_then(|f| f.get(&key))
+            .and_then(|v| v.as_i64())
+            .unwrap_or(0);
+        match tier.as_str() {
+            "A" => {
+                fails = 0;
+                unknown = 0;
+            }
+            "D" | "B" | "C" => {
+                fails += 1;
+                unknown = 0;
+            }
+            _ => {
+                unknown += 1;
+            }
         }
         if !state.get("fails").is_some_and(|f| f.is_object()) {
             state["fails"] = json!({});
         }
         state["fails"][&key] = json!(fails);
+        if !state.get("unknown").is_some_and(|f| f.is_object()) {
+            state["unknown"] = json!({});
+        }
+        state["unknown"][&key] = json!(unknown);
         state["last_check"] = json!(now);
         write_state(
             &state_path,
@@ -2926,7 +3023,20 @@ pub fn reality_patrol(
         if fails < crate::ops::PATROL_FAIL_THRESHOLD as i64 {
             continue;
         }
-        let last_switch = state.get("last_switch").and_then(|v| v.as_i64());
+        // Per-inbound cooldown (N-39): last_switch_by_key is the
+        // current shape; a legacy global last_switch number is
+        // honoured for every key until it ages out (6h), so an
+        // upgrade cannot instantly re-switch.
+        let last_switch = [
+            state
+                .get("last_switch_by_key")
+                .and_then(|f| f.get(&key))
+                .and_then(|v| v.as_i64()),
+            state.get("last_switch").and_then(|v| v.as_i64()),
+        ]
+        .into_iter()
+        .flatten()
+        .max();
         // Replacement not yet verified here; patrol_should_switch
         // with verified=true isolates the cooldown leg.
         if !crate::ops::patrol_should_switch(fails as u32, last_switch, now, true) {
@@ -2935,9 +3045,10 @@ pub fn reality_patrol(
         }
         // Candidate sources: last-successful records, then the
         // auto-select library (disk cache + embedded). Probe in
-        // order, at most one Bash batch (16), first A/B/C wins.
-        // Offline candidates without a fixture tier are unknown,
-        // not bad: they are skipped, never switched to.
+        // order, at most one Bash batch (16), first strict-A
+        // wins (N-39: weak B/C tiers never switch in). Offline
+        // candidates without a fixture tier are unknown, not
+        // bad: they are skipped, never switched to.
         let mut candidate: Option<String> = None;
         let mut probed = 0usize;
         for cand in sni_candidates(root, &[&target.sni]) {
@@ -2949,7 +3060,7 @@ pub fn reality_patrol(
             }
             probed += 1;
             let ctier = sni_probe_tier(exec, live, &cand, fixture_tiers);
-            if matches!(ctier.as_str(), "A" | "B" | "C") {
+            if ctier == "A" {
                 candidate = Some(cand);
                 break;
             }
@@ -3001,7 +3112,13 @@ pub fn reality_patrol(
                     notes.push("patrol: restart skipped offline".into());
                 }
                 state["fails"][&key] = json!(0);
-                state["last_switch"] = json!(now);
+                if !state
+                    .get("last_switch_by_key")
+                    .is_some_and(|f| f.is_object())
+                {
+                    state["last_switch_by_key"] = json!({});
+                }
+                state["last_switch_by_key"][&key] = json!(now);
                 write_state(
                     &state_path,
                     format!(
@@ -3055,7 +3172,8 @@ pub fn reality_e2e_probe_live(
             "xray"
         }
     ));
-    if !bin.is_file() || public_key.is_empty() || short_id.is_empty() || uuid.is_empty() {
+    // N-59: empty shortId is legal Reality; do not refuse.
+    if !bin.is_file() || public_key.is_empty() || uuid.is_empty() {
         return RealityClass::ProbeUnavailable;
     }
     let round = |exec: &mut dyn Executor| -> RealityClass {
@@ -3362,6 +3480,9 @@ pub enum Distro {
 }
 
 pub fn detect_distro(root: &Path) -> Distro {
+    if root.join("etc/alpine-release").is_file() {
+        return Distro::Alpine;
+    }
     let text = crate::safe_open::read_capped_string(
         root.join("etc/os-release"),
         crate::safe_open::CAP_CONFIG_BYTES,
@@ -3415,8 +3536,81 @@ pub fn autoupdate_status(
     }
 }
 
-/// opt_autoupdate_enable/disable: security updates only, never
-/// auto-reboot. Package install / timer enable are live steps;
+/// Rewrite dnf-automatic.conf so [commands] actually carries
+/// upgrade_type=security, apply_updates=yes, reboot=never
+/// (N-50). Commented, indented, or missing keys do not count as
+/// set (upstream defaults are default/no: full upgrades or none,
+/// the opposite of the promise); missing keys are inserted into
+/// [commands], creating the section when absent. Other lines and
+/// sections are preserved verbatim.
+fn rhel_automatic_conf(text: &str) -> String {
+    const WANT: [(&str, &str); 3] = [
+        ("upgrade_type", "security"),
+        ("apply_updates", "yes"),
+        ("reboot", "never"),
+    ];
+    let mut written = [false; 3];
+    let mut section = String::new();
+    let mut commands_end: Option<usize> = None; // line index to insert at
+    let mut out: Vec<String> = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if t.starts_with('[') && t.ends_with(']') {
+            if section == "commands" && commands_end.is_none() {
+                commands_end = Some(out.len());
+            }
+            section = t[1..t.len() - 1].trim().to_ascii_lowercase();
+            out.push(line.to_string());
+            continue;
+        }
+        let mut replaced = false;
+        if section == "commands" && !t.starts_with('#') && !t.starts_with(';') {
+            if let Some((key, _)) = t.split_once('=') {
+                let key = key.trim();
+                for (i, (want_key, want_val)) in WANT.iter().enumerate() {
+                    if key == *want_key {
+                        out.push(format!("{want_key} = {want_val}"));
+                        written[i] = true;
+                        replaced = true;
+                    }
+                }
+            }
+        }
+        if !replaced {
+            out.push(line.to_string());
+        }
+    }
+    if section == "commands" && commands_end.is_none() {
+        commands_end = Some(out.len());
+    }
+    let missing: Vec<String> = WANT
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !written[*i])
+        .map(|(_, (k, v))| format!("{k} = {v}"))
+        .collect();
+    if !missing.is_empty() {
+        match commands_end {
+            Some(at) => {
+                for (j, line) in missing.into_iter().enumerate() {
+                    out.insert(at + j, line);
+                }
+            }
+            None => {
+                out.push("[commands]".into());
+                out.extend(missing);
+            }
+        }
+    }
+    let mut s = out.join("\n");
+    s.push('\n');
+    s
+}
+
+/// opt_autoupdate_enable/disable: security updates only on
+/// Debian/RHEL, plain daily upgrade on Alpine (no security
+/// channel, N-50), never auto-reboot. Package install / timer
+/// enable are live steps;
 /// config files land in the root either way (sandbox-verifiable),
 /// and Alpine rolls the periodic script back when no cron daemon
 /// can be verified live.
@@ -3433,8 +3627,16 @@ pub fn autoupdate_set(
     match (distro, on) {
         (Distro::Debian, true) => {
             if live {
-                exec.run(&["apt-get", "install", "-y", "unattended-upgrades"])?;
-                notes.push("unattended-upgrades installed".into());
+                // N-50: refresh lists first (fresh/stale-lists
+                // boxes cannot install otherwise), noninteractive
+                // so debconf can never block the guard.
+                let frontend = [("DEBIAN_FRONTEND", "noninteractive")];
+                exec.run_env(&["apt-get", "update"], &frontend)?;
+                exec.run_env(
+                    &["apt-get", "install", "-y", "unattended-upgrades"],
+                    &frontend,
+                )?;
+                notes.push("apt lists updated; unattended-upgrades installed".into());
             } else {
                 notes.push("package install skipped offline (unattended-upgrades)".into());
             }
@@ -3463,21 +3665,33 @@ pub fn autoupdate_set(
                 notes.push("package install skipped offline (dnf-automatic)".into());
             }
             let conf = root.join("etc/dnf/automatic.conf");
-            if let Ok(text) = crate::safe_open::read_capped_string(&conf, crate::safe_open::CAP_CONFIG_BYTES) {
-                let mut out = String::new();
-                for line in text.lines() {
-                    if line.starts_with("upgrade_type") {
-                        out.push_str("upgrade_type = security\n");
-                    } else if line.starts_with("apply_updates") {
-                        out.push_str("apply_updates = yes\n");
-                    } else if line.starts_with("reboot") {
-                        out.push_str("reboot = never\n");
-                    } else {
-                        out.push_str(line);
-                        out.push('\n');
-                    }
+            match crate::safe_open::read_capped_string(
+                &conf,
+                crate::safe_open::CAP_CONFIG_BYTES,
+            ) {
+                Ok(text) => {
+                    let out = rhel_automatic_conf(&text);
+                    write_state(&conf, out.as_bytes(), 0o644)?;
                 }
-                write_state(&conf, out.as_bytes(), 0o644)?;
+                Err(e) if e.kind() == io::ErrorKind::NotFound && live => {
+                    // dnf install normally ships the conf; if it
+                    // did not, write the minimal managed one so
+                    // ON is true, not just reported.
+                    let out = rhel_automatic_conf("");
+                    write_state(&conf, out.as_bytes(), 0o644)?;
+                    notes.push("etc/dnf/automatic.conf created".into());
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    // N-50: offline with no conf, nothing was
+                    // configured; never report ON.
+                    notes.push(
+                        "etc/dnf/automatic.conf missing offline; config not written, automatic security updates NOT enabled (install dnf-automatic live first)"
+                            .into(),
+                    );
+                    notes.push("timer enable skipped offline".into());
+                    return Ok(notes);
+                }
+                Err(e) => return Err(e),
             }
             if live {
                 exec.run(&["systemctl", "enable", "--now", "dnf-automatic.timer"])?;
@@ -3495,9 +3709,13 @@ pub fn autoupdate_set(
         }
         (Distro::Alpine, true) => {
             let periodic = root.join(AUTOUPDATE_PERIODIC_REL);
+            // N-50: Alpine has no security-only channel, so this
+            // is a plain daily `apk upgrade` (all packages, no
+            // --available downgrade/pin-breaking), labelled as
+            // such instead of "security upgrade".
             write_state(
                 &periodic,
-                b"#!/bin/sh\n# Managed by A-Box: daily security upgrade, never reboot.\napk update >/dev/null 2>&1 && apk upgrade --available >/dev/null 2>&1\n",
+                b"#!/bin/sh\n# Managed by A-Box: daily apk upgrade (Alpine has no security-only channel; all packages), never reboot.\napk update >/dev/null 2>&1 && apk upgrade >/dev/null 2>&1\n",
                 0o755,
             )?;
             if live {
@@ -3522,11 +3740,14 @@ pub fn autoupdate_set(
             } else {
                 notes.push("crond enable/verify skipped offline".into());
             }
-            notes.push("automatic security updates ON (never auto-reboot)".into());
+            notes.push(
+                "automatic updates ON (Alpine daily apk upgrade, all packages; no security-only channel, never auto-reboot)"
+                    .into(),
+            );
         }
         (Distro::Alpine, false) => {
             let _ = fs::remove_file(root.join(AUTOUPDATE_PERIODIC_REL));
-            notes.push("automatic security updates OFF".into());
+            notes.push("automatic updates OFF".into());
         }
         (Distro::Unknown, _) => {
             return Err(invalid_data(
@@ -3592,11 +3813,48 @@ pub fn hy2_stats_snapshot(
         .ok_or_else(|| invalid_data("hy2 stats not an object"))?;
     let mut out = BTreeMap::new();
     for (user, counters) in obj {
-        let rx = counters.get("rx").and_then(|x| x.as_i64()).unwrap_or(0);
-        let tx = counters.get("tx").and_then(|x| x.as_i64()).unwrap_or(0);
-        out.insert(user.clone(), (rx, tx));
+        // N-52: a present counter must be a non-negative integer;
+        // negative/float/oversize values are refused here instead
+        // of deducting from (or zeroing) the cumulative in fold.
+        let counter = |key: &str| -> io::Result<i64> {
+            match counters.get(key) {
+                None => Ok(0),
+                Some(v) => v.as_i64().filter(|n| *n >= 0).ok_or_else(|| {
+                    invalid_data(format!(
+                        "hy2 stats counter {user}.{key} is not a non-negative integer"
+                    ))
+                }),
+            }
+        };
+        out.insert(user.clone(), (counter("rx")?, counter("tx")?));
     }
     Ok(out)
+}
+
+/// Persisted hy2 cumulative state. Absent = empty; present but
+/// corrupt/non-object = Err naming the file (N-52): silently
+/// resetting it destroyed a month of cumulative counters, and
+/// the original bytes stay on disk for manual recovery.
+fn read_hy2_traffic_state(path: &Path) -> io::Result<Value> {
+    match read_regular(path, 4 << 20)? {
+        None => Ok(json!({})),
+        Some(bytes) => {
+            let v: Value = serde_json::from_slice(&bytes).map_err(|e| {
+                invalid_data(format!(
+                    "{} is corrupt ({e}); cumulative counters preserved on disk, fix or remove the file manually to resume hy2 quota accounting",
+                    path.display()
+                ))
+            })?;
+            if v.is_object() {
+                Ok(v)
+            } else {
+                Err(invalid_data(format!(
+                    "{} is not a JSON object; cumulative counters preserved on disk, fix or remove the file manually to resume hy2 quota accounting",
+                    path.display()
+                )))
+            }
+        }
+    }
 }
 
 /// hy2_stats_cumulative: fold a raw snapshot into the persisted
@@ -3617,14 +3875,15 @@ pub fn hy2_cumulative_fold(
             "another hy2 traffic fold is in progress; cumulative counters not updated",
         ));
     };
-    let mut state: Value = read_regular(&path, 4 << 20)?
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .filter(|v: &Value| v.is_object())
-        .unwrap_or_else(|| json!({}));
+    let mut state: Value = read_hy2_traffic_state(&path)?;
     let mut out = BTreeMap::new();
     for (user, (raw_up, raw_down)) in snapshot {
+        // N-52: clamp at the fold too (callers may bypass the
+        // snapshot entry point); a negative raw counter must
+        // never deduct from the cumulative.
+        let (raw_up, raw_down) = ((*raw_up).max(0), (*raw_down).max(0));
         let prev = state.get(user).cloned().unwrap_or_else(|| json!({}));
-        let g = |k: &str| prev.get(k).and_then(|v| v.as_i64()).unwrap_or(0);
+        let g = |k: &str| prev.get(k).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
         let month = prev.get("month").and_then(|v| v.as_str()).unwrap_or("");
         let (mut up, mut down) = (g("up"), g("down"));
         let (last_up, last_down) = (g("last_up"), g("last_down"));
@@ -3634,19 +3893,18 @@ pub fn hy2_cumulative_fold(
             down = 0;
         }
         if seen {
-            up += if *raw_up >= last_up {
-                raw_up - last_up
-            } else {
-                *raw_up
+            let delta = |raw: i64, last: i64| {
+                if raw >= last {
+                    raw - last
+                } else {
+                    raw // core restarted: counter reset
+                }
             };
-            down += if *raw_down >= last_down {
-                raw_down - last_down
-            } else {
-                *raw_down
-            };
+            up = up.saturating_add(delta(raw_up, last_up));
+            down = down.saturating_add(delta(raw_down, last_down));
         } else {
-            up = *raw_up;
-            down = *raw_down;
+            up = raw_up;
+            down = raw_down;
         }
         state[user] = json!({
             "up": up, "down": down,
@@ -3665,6 +3923,50 @@ pub fn hy2_cumulative_fold(
         0o600,
     )?;
     Ok(out)
+}
+
+/// N-57: clear one user's persisted hy2 cumulative (menu traffic
+/// reset). Holds the same flock as the fold; corrupt state fails
+/// closed (N-52) instead of being overwritten. `keys` are the
+/// candidate state keys (login and/or name). Returns true when an
+/// entry was cleared. last_up/last_down are kept as the baseline
+/// so the next fold does not re-bill the whole raw counter; only
+/// up/down zero. When no entry exists this is a no-op.
+pub fn hy2_traffic_reset_user(root: &Path, keys: &[&str]) -> io::Result<bool> {
+    let dir = ensure_opt_dir(root)?;
+    let path = dir.join("hy2-traffic.json");
+    let Some(_lock) = try_flock(&dir.join(".hy2-traffic.lock"))? else {
+        return Err(denied(
+            "another hy2 traffic fold is in progress; cumulative counters not reset",
+        ));
+    };
+    let mut state: Value = read_hy2_traffic_state(&path)?;
+    let mut cleared = false;
+    if let Some(obj) = state.as_object_mut() {
+        for k in keys {
+            if let Some(entry) = obj.get_mut(*k) {
+                if entry.get("up").and_then(|v| v.as_i64()).unwrap_or(0) != 0
+                    || entry.get("down").and_then(|v| v.as_i64()).unwrap_or(0) != 0
+                {
+                    cleared = true;
+                }
+                entry["up"] = json!(0);
+                entry["down"] = json!(0);
+            }
+        }
+    }
+    if cleared {
+        write_state(
+            &path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&state).map_err(io::Error::other)?
+            )
+            .as_bytes(),
+            0o600,
+        )?;
+    }
+    Ok(cleared)
 }
 
 /// hy2_quota_reconcile: read-only usage lines + 80/100% deduped
@@ -3710,17 +4012,17 @@ pub fn hy2_quota_reconcile(
             offline_note = Some(format!(
                 "hy2 stats offline ({e}); showing persisted cumulative"
             ));
-            let state: Value = read_regular(&opt_dir(root).join("hy2-traffic.json"), 4 << 20)?
-                .and_then(|b| serde_json::from_slice(&b).ok())
-                .unwrap_or_else(|| json!({}));
+            // Corrupt persisted state fails visible here too
+            // (N-52), never displayed as 0 usage.
+            let state: Value = read_hy2_traffic_state(&opt_dir(root).join("hy2-traffic.json"))?;
             let mut map = BTreeMap::new();
             if let Some(obj) = state.as_object() {
                 for (user, c) in obj {
                     map.insert(
                         user.clone(),
                         (
-                            c.get("up").and_then(|v| v.as_i64()).unwrap_or(0),
-                            c.get("down").and_then(|v| v.as_i64()).unwrap_or(0),
+                            c.get("up").and_then(|v| v.as_i64()).unwrap_or(0).max(0),
+                            c.get("down").and_then(|v| v.as_i64()).unwrap_or(0).max(0),
                         ),
                     );
                 }
@@ -3735,7 +4037,7 @@ pub fn hy2_quota_reconcile(
     }
     for (name, login, quota) in &hy2_users {
         let (up, down) = cumulative.get(login).copied().unwrap_or((0, 0));
-        let used_bytes = up + down;
+        let used_bytes = up.saturating_add(down);
         let used_gib = (used_bytes as f64) / 1073741824.0;
         let pct = if *quota > 0.0 {
             ((used_bytes as f64) * 100.0 / (quota * 1073741824.0)) as i64
@@ -4098,6 +4400,7 @@ fn user_guard_eval(
             }
         };
         let mut reg_changed = false;
+        let mut blocked_changed = false;
         for u in users_arr.iter_mut() {
             let email = u
                 .get("email")
@@ -4125,7 +4428,8 @@ fn user_guard_eval(
                 .get("baseline_stale")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            if u_period != period {
+            let period_changed = u_period != period;
+            if period_changed {
                 used_up = 0;
                 used_down = 0;
                 if have {
@@ -4134,6 +4438,12 @@ fn user_guard_eval(
                 } else {
                     baseline_stale = true;
                 }
+            } else if have && baseline_stale {
+                // First stats after a period roll with no stats at
+                // roll time: baseline only, never bill the delta
+                // against last period's counters (N-07).
+                new_last = (raw_up, raw_down);
+                baseline_stale = false;
             } else if have {
                 used_up += if raw_up >= last_up {
                     raw_up - last_up
@@ -4166,7 +4476,12 @@ fn user_guard_eval(
             } else if expire_at > 0 && now >= expire_at {
                 "expired".to_string()
             } else if (quota_gb > 0.0 && (used_up + used_down) as f64 >= quota_gb * 1073741824.0)
-                || (!have && old_blocked == "quota")
+                // Same-period no-stats keeps a quota block (the user
+                // was hot-removed, stats legitimately absent); a
+                // PERIOD ROLL always clears it (N-07: used reset to
+                // 0 above, and have=false is permanent for a
+                // hot-removed user, so the old shape deadlocked).
+                || (!have && !period_changed && old_blocked == "quota")
             {
                 "quota".to_string()
             } else if !window.is_empty() && !window_contains(&window, &hhmm) {
@@ -4186,6 +4501,7 @@ fn user_guard_eval(
                 reg_changed = true;
             }
             if new_blocked != old_blocked {
+                blocked_changed = true;
                 notes.push(format!(
                     "user guard: {email} blocked {old_blocked:?} -> {new_blocked:?}"
                 ));
@@ -4199,17 +4515,24 @@ fn user_guard_eval(
             }
         }
         if reg_changed {
-            // Plant sync-pending before commit so a crash between
-            // commit and sync is visible to the next tick. A marker
-            // failure does not block the commit+sync in this tick
+            // Plant sync-pending before commit ONLY when a
+            // blocked state changed (N-35): that is the change
+            // sync must propagate to the live config, and the
+            // marker is what the next tick scans to retry after
+            // a crash between commit and sync. Counter-only
+            // changes plant nothing (the old shape left dead
+            // markers no reader ever consumed). A marker failure
+            // does not block the commit+sync in this tick
             // (enforcement must not stall on it), but it removes
             // the crash window protection, so it is reported in
             // the tick notes instead of swallowed.
-            let pending = dir.join(format!("{name}.sync-pending"));
-            if let Err(e) = write_state(&pending, b"", 0o600) {
-                notes.push(format!(
-                    "user guard: sync-pending marker for {name} FAILED ({e}); registry committed without crash marker"
-                ));
+            if blocked_changed {
+                let pending = dir.join(format!("{name}.sync-pending"));
+                if let Err(e) = write_state(&pending, b"", 0o600) {
+                    notes.push(format!(
+                        "user guard: sync-pending marker for {name} FAILED ({e}); registry committed without crash marker"
+                    ));
+                }
             }
             write_state(
                 &path,
@@ -4234,22 +4557,42 @@ fn user_guard_eval(
 // ---------- periodic checks + ticks ----------
 
 fn cert_expiry_notes(root: &Path, exec: &mut dyn Executor, live: bool, now: i64) -> Vec<String> {
-    // Inventory: *.crt under etc/ddr + live openssl enddate check.
+    // Inventory: the real cert locations (N-26: etc/ddr holds no
+    // .crt, so the old scan never fired). Reuse the ops inventory
+    // patterns, expanding the one-level `*` forms.
     let mut notes = Vec::new();
-    let dir = root.join("etc/ddr");
-    let Ok(entries) = fs::read_dir(&dir) else {
-        return notes;
-    };
-    for e in entries.filter_map(|e| e.ok()) {
-        let name = e.file_name().to_string_lossy().into_owned();
-        if !name.ends_with(".crt") {
-            continue;
+    let mut paths: Vec<PathBuf> = Vec::new();
+    for pat in crate::ops::CERT_INVENTORY_ROOTS {
+        let rel = pat.trim_start_matches('/');
+        if let Some((dir, file)) = rel.rsplit_once('/') {
+            if let Some((pre, suf)) = file.split_once('*') {
+                if let Ok(rd) = fs::read_dir(root.join(dir)) {
+                    for e in rd.flatten() {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if name.starts_with(pre) && name.ends_with(suf) {
+                            paths.push(e.path());
+                        }
+                    }
+                }
+                continue;
+            }
         }
+        let p = root.join(rel);
+        if p.is_file() {
+            paths.push(p);
+        }
+    }
+    paths.sort();
+    paths.dedup();
+    for path in paths {
+        let name = path
+            .strip_prefix(root)
+            .map(|r| r.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.to_string_lossy().into_owned());
         if !live {
             notes.push(format!("cert {name}: expiry check skipped offline"));
             continue;
         }
-        let path = e.path();
         let path_s = path.to_string_lossy().into_owned();
         match exec.run_stdin(
             &["openssl", "x509", "-noout", "-enddate", "-in", &path_s],
@@ -4334,6 +4677,53 @@ pub fn periodic_checks(
     notes
 }
 
+/// Leftover `.sync-pending` markers (N-35): a crash between the
+/// registry commit and sync/restart leaves one per registry;
+/// the next tick must retry those (core, tag) pairs or a blocked
+/// user stays in the live config forever. Returns
+/// ((core, tag), marker path) per readable marker plus one
+/// problem string per orphan/malformed marker (kept, surfaced).
+type PendingSyncMarkers = (Vec<((String, String), PathBuf)>, Vec<String>);
+
+fn pending_sync_markers(root: &Path) -> PendingSyncMarkers {
+    let udir = root.join("etc/ddr/users.d");
+    let mut out = Vec::new();
+    let mut problems = Vec::new();
+    let Ok(entries) = fs::read_dir(&udir) else {
+        return (out, problems);
+    };
+    let mut names: Vec<String> = entries
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.ends_with(".sync-pending"))
+        .collect();
+    names.sort();
+    for name in names {
+        let marker = udir.join(&name);
+        let reg_name = name.trim_end_matches(".sync-pending");
+        let pair = read_regular(&udir.join(reg_name), 4 << 20)
+            .ok()
+            .flatten()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|reg| {
+                let core = reg.get("core").and_then(|v| v.as_str())?.to_string();
+                let tag = reg.get("tag").and_then(|v| v.as_str())?.to_string();
+                if core.is_empty() || tag.is_empty() {
+                    None
+                } else {
+                    Some((core, tag))
+                }
+            });
+        match pair {
+            Some(pair) => out.push((pair, marker)),
+            None => problems.push(format!(
+                "user guard: sync-pending marker {name} has no readable registry; kept for manual check"
+            )),
+        }
+    }
+    (out, problems)
+}
+
 /// USERGUARD tick: guard lock (contention = silent skip), eval,
 /// sync changed cores, restart live, periodic best-effort.
 /// Registry eval failure fails the tick after periodic checks.
@@ -4367,8 +4757,28 @@ pub fn guard_tick(
     let mut notes = Vec::new();
     let mut eval_err: Option<io::Error> = None;
     match eval {
-        Ok((n, changed, newly_blocked)) => {
+        Ok((n, mut changed, newly_blocked)) => {
             notes.extend(n);
+            // N-35: retry leftover sync-pending markers from a
+            // crashed tick even when this eval changed nothing.
+            let (markers, marker_problems) = pending_sync_markers(root);
+            for problem in marker_problems {
+                notes.push(problem);
+                if eval_err.is_none() {
+                    eval_err = Some(invalid_data(
+                        "user guard: orphan sync-pending marker (see notes)",
+                    ));
+                }
+            }
+            for (pair, _marker) in &markers {
+                if !changed.contains(pair) {
+                    notes.push(format!(
+                        "user guard: retrying pending sync {}/{}",
+                        pair.0, pair.1
+                    ));
+                    changed.push(pair.clone());
+                }
+            }
             // Hot-remove newly blocked xray users before sync:
             // rmu drops them from the live daemon now; sync+restart
             // still runs to end established connections.
@@ -4377,53 +4787,78 @@ pub fn guard_tick(
             }
             if !changed.is_empty() {
                 let mut sync_err: Option<io::Error> = None;
+                let mut synced: Vec<(String, String)> = Vec::new();
                 for (core, tag) in &changed {
                     match crate::users::sync_users(root, core, tag) {
-                        Ok(_) => notes.push(format!("user guard: synced {core}/{tag}")),
+                        Ok(_) => {
+                            notes.push(format!("user guard: synced {core}/{tag}"));
+                            synced.push((core.clone(), tag.clone()));
+                        }
                         Err(e) => {
                             notes.push(format!("user guard: sync {core}/{tag} failed: {e}"));
                             sync_err = Some(e);
                         }
                     }
                 }
-                if sync_err.is_none() {
-                    let udir = root.join("etc/ddr/users.d");
-                    if let Ok(entries) = fs::read_dir(&udir) {
-                        for e in entries.filter_map(|e| e.ok()) {
-                            let name = e.file_name().to_string_lossy().into_owned();
-                            if name.ends_with(".sync-pending") {
-                                let _ = fs::remove_file(e.path());
-                            }
+                // Restart only units whose sync landed; a restart
+                // failure keeps that unit's markers and fails the
+                // tick (N-35: the old shape deleted every marker
+                // before restarting and swallowed the failure, so
+                // established connections survived with no retry).
+                let mut restart_failed_units: Vec<&str> = Vec::new();
+                if live {
+                    let mut units: Vec<&str> = Vec::new();
+                    for (core, _tag) in &synced {
+                        let Some(unit) = crate::service::unit_name(core) else {
+                            continue;
+                        };
+                        if !units.contains(&unit) {
+                            units.push(unit);
                         }
                     }
-                    if live {
-                        let mut units: Vec<&str> = Vec::new();
-                        for (core, _tag) in &changed {
-                            let Some(unit) = crate::service::unit_name(core) else {
-                                continue;
-                            };
-                            if !units.contains(&unit) {
-                                units.push(unit);
-                            }
+                    for unit in units {
+                        let ok = if systemd {
+                            exec.run(&["systemctl", "restart", unit]).is_ok()
+                        } else {
+                            exec.run(&["rc-service", unit, "restart"]).is_ok()
+                        };
+                        notes.push(if ok {
+                            format!("user guard: {unit} restarted")
+                        } else {
+                            format!(
+                                "user guard: {unit} restart FAILED; sync-pending kept for retry"
+                            )
+                        });
+                        if !ok {
+                            restart_failed_units.push(unit);
                         }
-                        for unit in units {
-                            let ok = if systemd {
-                                exec.run(&["systemctl", "restart", unit]).is_ok()
-                            } else {
-                                exec.run(&["rc-service", unit, "restart"]).is_ok()
-                            };
-                            notes.push(if ok {
-                                format!("user guard: {unit} restarted")
-                            } else {
-                                format!("user guard: {unit} restart FAILED")
-                            });
-                        }
-                    } else {
-                        notes.push("user guard: restart skipped offline".into());
                     }
+                } else if !synced.is_empty() {
+                    notes.push("user guard: restart skipped offline".into());
+                }
+                // Clear markers per pair: synced AND (offline, no
+                // unit, or its unit restarted). Everything else
+                // stays for the next tick.
+                for (pair, marker) in &markers {
+                    if !synced.contains(pair) {
+                        continue;
+                    }
+                    let unit = crate::service::unit_name(&pair.0);
+                    if live && unit.is_some_and(|u| restart_failed_units.contains(&u)) {
+                        continue;
+                    }
+                    let _ = fs::remove_file(marker);
+                }
+                if !restart_failed_units.is_empty() && sync_err.is_none() {
+                    sync_err = Some(invalid_data(format!(
+                        "user guard: restart failed for {}; established connections may survive, sync-pending kept",
+                        restart_failed_units.join(",")
+                    )));
                 }
                 if let Some(e) = sync_err {
-                    eval_err = Some(e);
+                    if eval_err.is_none() {
+                        eval_err = Some(e);
+                    }
                 }
             }
         }
@@ -4535,47 +4970,45 @@ pub fn expected_sockets(root: &Path) -> Vec<(String, String, u16)> {
         root.join("etc/hysteria/config.yaml"),
         crate::safe_open::CAP_CONFIG_BYTES,
     ) {
-        for line in text.lines() {
-            if let Some(rest) = line.trim().strip_prefix("listen:") {
-                if let Some((_, p)) = rest.trim().trim_matches('"').rsplit_once(':') {
-                    if let Ok(p) = p.parse::<u16>() {
-                        push("hysteria", "udp", p);
-                    }
-                }
-            }
+        // Shared parser (N-07/N-34): top-level listen only --
+        // the indented trafficStats listen (127.0.0.1:29173,
+        // TCP) must never become a UDP expectation, or every
+        // probe tick finds 29173/udp "missing" and restarts
+        // hysteria. Quotes/comment/port-hopping handled there.
+        for p in crate::health::hy2_listen_ports(&text) {
+            push("hysteria", "udp", p);
         }
     }
     out
 }
 
-/// Ports listening in `ss -tlnp`/`-ulnp` output (local addr field).
+/// Ports listening in `ss -tlnp`/`-ulnp` output (Local column
+/// only, header-pinned; N-33 shared parser).
 pub fn ss_listening_ports(text: &str) -> Vec<u16> {
-    let mut ports = Vec::new();
-    for line in text.lines() {
-        let Some(local) = line.split_whitespace().nth(3) else {
-            continue;
-        };
-        if let Some((_, p)) = local.rsplit_once(':') {
-            if let Ok(p) = p.parse::<u16>() {
-                if p > 0 && !ports.contains(&p) {
-                    ports.push(p);
-                }
-            }
-        }
-    }
-    ports
+    crate::health::ss_local_ports(text)
 }
 
 /// Argo temp-domain drift repair (Bash B6 + argo_refresh_temp_domains):
-/// last allocation banner in each unit log vs .argo-state; on drift,
+/// last FRESH allocation banner in each unit log vs .argo-state
+/// (N-51: fresh = banner timestamp at/after the state file's
+/// mtime, i.e. allocated after the recorded domains were written;
+/// a dead tunnel's older banner never reports drift); on drift,
 /// live-verify the new domain answers at the edge (http code not
 /// 000/530) before rewriting state + standalone link + subscription.
-/// Offline/unverified drift is reported, never published.
+/// Offline/unverified drift is reported, never published. Logs are
+/// tail-read (bounded) and truncated in place live past
+/// ARGO_LOG_MAX_BYTES, with a note either way -- never silent.
 pub fn refresh_argo_temp_domains(root: &Path, exec: &mut dyn Executor, live: bool) -> Vec<String> {
     let state_path = root.join("etc/ddr/.argo-state");
     let Ok(Some(bytes)) = read_regular(&state_path, 1 << 20) else {
         return Vec::new();
     };
+    let fresh_since = fs::symlink_metadata(&state_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or_else(|| crate::argo_cdn::argo_capture_fresh_since(now_epoch()));
     let text = String::from_utf8_lossy(&bytes).into_owned();
     if !text.lines().any(|l| l.trim() == "mode=temp") {
         return Vec::new();
@@ -4597,21 +5030,38 @@ pub fn refresh_argo_temp_domains(root: &Path, exec: &mut dyn Executor, live: boo
         ("argo-vless", "vless_domain", cfg.vless_domain.clone()),
     ] {
         let log_path = root.join(format!("etc/ddr/{unit}.log"));
-        let Ok(Some(log)) = read_regular(&log_path, 8 << 20) else {
-            continue;
-        };
+        let (log, total) =
+            match crate::argo_cdn::read_log_tail(&log_path, crate::argo_cdn::ARGO_LOG_TAIL_BYTES) {
+                Ok(Some(v)) => v,
+                Ok(None) => continue, // no log yet: nothing allocated
+                Err(e) => {
+                    notes.push(format!(
+                        "probe: argo {unit}.log unreadable ({e}); drift check skipped"
+                    ));
+                    continue;
+                }
+            };
         let log = String::from_utf8_lossy(&log);
-        // Last allocation banner https://<sub>.trycloudflare.com.
-        let mut last: Option<String> = None;
-        for part in log.split("https://").skip(1) {
-            let dom: String = part
-                .chars()
-                .take_while(|c| {
-                    c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '.'
-                })
-                .collect();
-            if crate::argo_cdn::valid_trycloudflare_domain(&dom) {
-                last = Some(dom);
+        let last = crate::argo_cdn::capture_trycloudflare_domain(&log, fresh_since);
+        if total > crate::argo_cdn::ARGO_LOG_MAX_BYTES {
+            if live {
+                match crate::argo_cdn::truncate_log_to_tail(
+                    &log_path,
+                    crate::argo_cdn::ARGO_LOG_TAIL_BYTES,
+                ) {
+                    Ok(Some(new_len)) => notes.push(format!(
+                        "probe: argo {unit}.log truncated {total} -> {new_len} bytes (tail kept)"
+                    )),
+                    Ok(None) => {}
+                    Err(e) => notes.push(format!(
+                        "probe: argo {unit}.log is {total} bytes and truncation failed ({e})"
+                    )),
+                }
+            } else {
+                notes.push(format!(
+                    "probe: argo {unit}.log is {total} bytes (over {} MiB cap); tail read, truncation deferred to live probe",
+                    crate::argo_cdn::ARGO_LOG_MAX_BYTES >> 20
+                ));
             }
         }
         if let (Some(live_dom), Some(cur_dom)) = (last, cur) {
@@ -4700,6 +5150,39 @@ pub(crate) fn now_epoch() -> i64 {
         .unwrap_or(0)
 }
 
+/// Is `unit` an A-Box-owned service under the ACTIVE init
+/// family (N-36)? The unit file for that family must carry the
+/// exact `# Managed by A-Box` marker line (templates in
+/// service.rs/argo_cdn.rs all do). A same-named foreign unit --
+/// or a unit file for the other init family -- is never driven:
+/// probe/traffic stopping or restarting it would break a service
+/// A-Box does not own. Legacy unmarked units read as foreign
+/// (fail-safe; redeploy/apply rewrites them with the marker).
+fn owns_service(root: &Path, unit: &str, systemd: bool) -> bool {
+    let rel = if systemd {
+        format!("etc/systemd/system/{unit}.service")
+    } else {
+        format!("etc/init.d/{unit}")
+    };
+    crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
+        .map(|t| {
+            t.lines()
+                .any(|l| l.trim_end_matches('\r') == "# Managed by A-Box")
+        })
+        .unwrap_or(false)
+}
+
+/// Unit file present for the active init family (owned or not):
+/// distinguishes "not deployed" from "foreign, skipped".
+fn unit_file_present(root: &Path, unit: &str, systemd: bool) -> bool {
+    if systemd {
+        root.join(format!("etc/systemd/system/{unit}.service"))
+            .is_file()
+    } else {
+        root.join(format!("etc/init.d/{unit}")).is_file()
+    }
+}
+
 /// PROBE tick (Bash socket_probe.sh): desired-state gate
 /// (MANUAL_STOPPED stops ghost cores, TRAFFIC_BLOCKED/MAINTENANCE
 /// owned elsewhere), deep health = unit active AND every expected
@@ -4727,6 +5210,21 @@ pub fn probe_tick(
         ),
         Err(e) => trial_notes.push(format!("probe: trial check failed: {e}")),
     }
+    // N-42: retry a leftover desired-config publish before any
+    // desired-state gate (file-only, safe in every state). The
+    // deploy note promises "guard will retry"; probe is the
+    // per-minute guard on every host. Without this, autorecover
+    // defers forever on the pending marker.
+    if root.join("etc/ddr/.xray-desired-publish-pending").exists() {
+        if crate::tx::publish_xray_desired(root) {
+            trial_notes.push(
+                "probe: desired-config publish-pending retried, desired config published".into(),
+            );
+        } else {
+            trial_notes
+                .push("probe: desired-config publish-pending retry FAILED; marker kept".into());
+        }
+    }
     let units = [
         "xray",
         "sing-box",
@@ -4736,11 +5234,9 @@ pub fn probe_tick(
         "argo-vmess",
         "argo-vless",
     ];
-    let present = |unit: &str| {
-        root.join(format!("etc/systemd/system/{unit}.service"))
-            .is_file()
-            || root.join(format!("etc/init.d/{unit}")).is_file()
-    };
+    // N-36: only A-Box-owned units of the active init family are
+    // driven; a foreign same-named unit is named and skipped.
+    let present = |unit: &str| owns_service(root, unit, systemd);
     let desired = crate::safe_open::read_capped_string(
         root.join("etc/ddr/.desired_state"),
         crate::safe_open::CAP_CONFIG_BYTES,
@@ -4750,6 +5246,12 @@ pub fn probe_tick(
     let mut notes = Vec::new();
     if desired == "MANUAL_STOPPED" {
         for unit in units {
+            if !present(unit) && unit_file_present(root, unit, systemd) {
+                notes.push(format!(
+                    "probe: {unit} unit present but not A-Box managed; skipped"
+                ));
+                continue;
+            }
             if present(unit) {
                 if live {
                     let _ = if systemd {
@@ -4778,22 +5280,39 @@ pub fn probe_tick(
         return Ok(trial_notes);
     }
     let sockets = expected_sockets(root);
+    // ss failure = UNKNOWN, never "no sockets" (N-07): the old
+    // unwrap_or_default made every unit look socket-missing and
+    // restarted the whole fleet on an ss hiccup.
+    let ss_ports = |exec: &mut dyn Executor, flag: &str| -> Option<Vec<u16>> {
+        match exec.run_status(&["ss", flag], b"") {
+            Ok((true, out)) => Some(ss_listening_ports(&out)),
+            _ => None,
+        }
+    };
     let (tcp_ports, udp_ports) = if live {
-        let tcp = exec
-            .run_status(&["ss", "-tlnp"], b"")
-            .map(|(_, o)| ss_listening_ports(&o))
-            .unwrap_or_default();
-        let udp = exec
-            .run_status(&["ss", "-ulnp"], b"")
-            .map(|(_, o)| ss_listening_ports(&o))
-            .unwrap_or_default();
-        (Some(tcp), Some(udp))
+        (ss_ports(exec, "-tlnp"), ss_ports(exec, "-ulnp"))
     } else {
         (None, None)
     };
+    // Restart cooldown/budget state (N-07): at most one probe
+    // restart per unit per 5 minutes, at most 3 per hour. systemd
+    // Restart=always already retries; probe must not hammer.
+    let restart_state_path = dir.join(".probe-restarts.json");
+    let mut restart_state: Value = read_regular(&restart_state_path, 1 << 20)
+        .ok()
+        .flatten()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .filter(|v: &Value| v.is_object())
+        .unwrap_or_else(|| json!({}));
+    let mut restart_state_dirty = false;
     let mut failed: Vec<String> = Vec::new();
     for unit in units {
         if !present(unit) {
+            if unit_file_present(root, unit, systemd) {
+                notes.push(format!(
+                    "probe: {unit} unit present but not A-Box managed; skipped"
+                ));
+            }
             continue;
         }
         if !live {
@@ -4821,19 +5340,35 @@ pub fn probe_tick(
                 .map(|(ok, _)| ok)
                 .unwrap_or(false)
         };
+        // Only judge sockets ss actually reported on; a failed ss
+        // leg makes that protocol unknown, not missing.
         let missing: Vec<String> = sockets
             .iter()
             .filter(|(u, proto, port)| {
                 u == unit
-                    && !match proto.as_str() {
-                        "udp" => udp_ports.as_ref().is_some_and(|v| v.contains(port)),
-                        _ => tcp_ports.as_ref().is_some_and(|v| v.contains(port)),
+                    && match proto.as_str() {
+                        "udp" => udp_ports.as_ref().is_some_and(|v| !v.contains(port)),
+                        _ => tcp_ports.as_ref().is_some_and(|v| !v.contains(port)),
                     }
             })
             .map(|(_, p, port)| format!("{port}/{p}"))
             .collect();
+        let ss_unknown = sockets.iter().any(|(u, proto, _)| {
+            u == unit
+                && match proto.as_str() {
+                    "udp" => udp_ports.is_none(),
+                    _ => tcp_ports.is_none(),
+                }
+        });
         if active && missing.is_empty() {
-            notes.push(format!("probe {unit}: active, sockets ok"));
+            notes.push(format!(
+                "probe {unit}: active, sockets {}",
+                if ss_unknown {
+                    "unknown (ss failed)"
+                } else {
+                    "ok"
+                }
+            ));
         } else {
             failed.push(unit.to_string());
             notes.push(format!(
@@ -4849,17 +5384,52 @@ pub fn probe_tick(
                     format!("missing sockets {}", missing.join(","))
                 }
             ));
-            let ok = if systemd {
-                exec.run(&["systemctl", "restart", unit]).is_ok()
+            let now = now_epoch();
+            let history: Vec<i64> = restart_state
+                .get(unit)
+                .and_then(|v| v.as_array())
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_i64())
+                        .filter(|t| now - *t < 3600)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let last_restart = history.iter().max().copied();
+            if last_restart.is_some_and(|t| now - t < 300) || history.len() >= 3 {
+                notes.push(format!(
+                    "probe {unit}: restart suppressed (cooldown/budget: {} in last hour)",
+                    history.len()
+                ));
             } else {
-                exec.run(&["rc-service", unit, "restart"]).is_ok()
-            };
-            notes.push(if ok {
-                format!("probe {unit}: restarted")
-            } else {
-                format!("probe {unit}: restart FAILED")
-            });
+                let ok = if systemd {
+                    exec.run(&["systemctl", "restart", unit]).is_ok()
+                } else {
+                    exec.run(&["rc-service", unit, "restart"]).is_ok()
+                };
+                let mut history = history;
+                history.push(now);
+                restart_state[unit] = json!(history);
+                restart_state_dirty = true;
+                notes.push(if ok {
+                    format!("probe {unit}: restarted")
+                } else {
+                    format!("probe {unit}: restart FAILED")
+                });
+            }
         }
+    }
+    if restart_state_dirty {
+        let _ = write_state(
+            &restart_state_path,
+            format!(
+                "{}\n",
+                serde_json::to_string_pretty(&restart_state)
+                    .expect("serializing a serde_json::Value cannot fail")
+            )
+            .as_bytes(),
+            0o600,
+        );
     }
     if notes.is_empty() {
         notes.push("probe: no managed units".into());
@@ -4885,7 +5455,54 @@ pub fn geo_tick(root: &Path, exec: &mut dyn Executor, live: bool) -> io::Result<
             "geo update downloads dat files; needs --live + ABOX_RS_ALLOW_LIVE=1",
         ));
     }
-    crate::toolbox::geo_update(root, exec)
+    // N-15/N-38: refreshed geo data reaches the running cores
+    // only after a restart -- xray + hysteria read the dat pair,
+    // sing-box reads the derived abox-cn.json rule-set,
+    // shadowsocks reads ss-cn.acl. Restart only when the bytes
+    // actually changed and the core is deployed; a restart
+    // failure is reported, never silently claimed as applied.
+    let geo_bytes = |root: &Path| -> Vec<Option<Vec<u8>>> {
+        ["geosite.dat", "geoip.dat"]
+            .iter()
+            .map(|f| {
+                crate::safe_open::read_capped(
+                    root.join("usr/local/share/xray").join(f),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                )
+                .ok()
+            })
+            .collect()
+    };
+    let before = geo_bytes(root);
+    let mut notes = crate::toolbox::geo_update(root, exec)?;
+    if geo_bytes(root) == before {
+        notes.push("geo: data unchanged; restart not needed".into());
+        return Ok(notes);
+    }
+    let init = crate::schema::Init::detect(root);
+    for (unit, rel) in [
+        ("xray", "usr/local/etc/xray/config.json"),
+        ("hysteria", "etc/hysteria/config.yaml"),
+        ("sing-box", "etc/sing-box/config.json"),
+        ("shadowsocks", "etc/shadowsocks/config.json"),
+    ] {
+        if !root.join(rel).is_file() {
+            continue;
+        }
+        let argv: Vec<&str> = match init {
+            crate::schema::Init::Systemd => vec!["systemctl", "restart", unit],
+            crate::schema::Init::OpenRc => vec!["rc-service", unit, "restart"],
+        };
+        match exec.run(&argv) {
+            Ok(()) => notes.push(format!("geo: {unit} restarted for new geo data")),
+            Err(e) => {
+                return Err(invalid_data(format!(
+                    "geo data updated but restarting {unit} failed (running core still uses old geo data): {e}"
+                )))
+            }
+        }
+    }
+    Ok(notes)
 }
 
 /// TRAFFIC tick: monthly cap enforcement. Bash truth: limit in
@@ -4983,25 +5600,26 @@ pub fn traffic_tick(
     // Desired-state interlock with probe_tick: without
     // TRAFFIC_BLOCKED in etc/ddr/.desired_state the per-minute
     // probe restarts everything traffic just stopped (Neon N3).
-    // Unit presence follows the actual init family (OpenRC units
-    // live in etc/init.d, never etc/systemd/system), and
-    // shadowsocks is a core like the others.
+    // N-37: legacy desired=RUNNING is a running state, not a
+    // hands-off state -- stop/stay must overwrite it with
+    // TRAFFIC_BLOCKED and resume must start under it; only
+    // MANUAL_STOPPED/MAINTENANCE are preserved. Units driven
+    // are A-Box-owned units of the active init family only
+    // (N-36 marker gate), shadowsocks included.
     let desired_path = root.join("etc/ddr/.desired_state");
     let desired_now =
         crate::safe_open::read_capped_string(&desired_path, crate::safe_open::CAP_CONFIG_BYTES)
             .map(|t| t.trim().to_string())
             .unwrap_or_default();
-    let unit_present = |unit: &str| {
-        if systemd {
-            root.join(format!("etc/systemd/system/{unit}.service"))
-                .is_file()
-        } else {
-            root.join(format!("etc/init.d/{unit}")).is_file()
-        }
-    };
+    let traffic_owned_desired = matches!(desired_now.as_str(), "" | "RUNNING" | "TRAFFIC_BLOCKED");
     let drive_units = |exec: &mut dyn Executor, action: &str, notes: &mut Vec<String>| {
         for unit in ["xray", "sing-box", "hysteria", "shadowsocks"] {
-            if !unit_present(unit) {
+            if !owns_service(root, unit, systemd) {
+                if unit_file_present(root, unit, systemd) {
+                    notes.push(format!(
+                        "traffic: {unit} unit present but not A-Box managed; skipped"
+                    ));
+                }
                 continue;
             }
             let ok = if systemd {
@@ -5022,7 +5640,7 @@ pub fn traffic_tick(
             if desired_now == "TRAFFIC_BLOCKED" {
                 let _ = fs::remove_file(&desired_path);
             }
-            if desired_now.is_empty() || desired_now == "TRAFFIC_BLOCKED" {
+            if traffic_owned_desired {
                 if live {
                     drive_units(exec, "start", &mut notes);
                 } else {
@@ -5038,7 +5656,7 @@ pub fn traffic_tick(
         }
         Act::Stop => {
             write_state(&state_path, format!("{period}\n").as_bytes(), 0o600)?;
-            if desired_now.is_empty() || desired_now == "TRAFFIC_BLOCKED" {
+            if traffic_owned_desired {
                 write_state(&desired_path, b"TRAFFIC_BLOCKED\n", 0o600)?;
             } else {
                 notes.push(format!(
@@ -5071,11 +5689,13 @@ pub fn traffic_tick(
             ));
             // Re-assert the interlock + stop every tick: a core
             // restarted by hand (or by an old probe) during the
-            // blocked period goes back down.
-            if desired_now.is_empty() {
+            // blocked period goes back down. RUNNING is
+            // overwritten too (N-37); MANUAL_STOPPED/MAINTENANCE
+            // keep ownership.
+            if traffic_owned_desired && desired_now != "TRAFFIC_BLOCKED" {
                 let _ = write_state(&desired_path, b"TRAFFIC_BLOCKED\n", 0o600);
             }
-            if live && (desired_now.is_empty() || desired_now == "TRAFFIC_BLOCKED") {
+            if live && traffic_owned_desired {
                 drive_units(exec, "stop", &mut notes);
             }
         }
@@ -5457,6 +6077,375 @@ mod leg_g_tests {
         .unwrap();
         assert!(reg.contains("\"blocked\": \"expired\""), "{reg}");
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn n39_sni_probe_strict_classification_and_argv_accepted() {
+        // Strict pass needs TLS1.3 + ALPN h2 + Verification OK.
+        let good = "CONNECTION ESTABLISHED\nProtocol version: TLSv1.3\nALPN protocol: h2\nVerification: OK\n";
+        assert_eq!(classify_sni_probe_output(good), "A");
+        // TLS1.2 / no-h2 / garbage never pass (old B/C hole).
+        let tls12 = "CONNECTION ESTABLISHED\nProtocol version: TLSv1.2\nALPN protocol: h2\nVerification: OK\n";
+        assert_eq!(classify_sni_probe_output(tls12), "D");
+        let no_h2 = "CONNECTION ESTABLISHED\nProtocol version: TLSv1.3\nVerification: OK\n";
+        assert_eq!(classify_sni_probe_output(no_h2), "D");
+        assert_eq!(classify_sni_probe_output("total garbage\n"), "N");
+        assert_eq!(classify_sni_probe_output(""), "N");
+        assert_eq!(classify_sni_probe_output("connect:errno=111\n"), "D");
+        // The live argv must pass validate_argv (RecordExecutor
+        // validates): the old shape was refused and read N with
+        // an empty log.
+        let mut exec = crate::apply::RecordExecutor::new().respond("openssl s_client", good);
+        let tier = sni_probe_tier(&mut exec, true, "good.example.com", &BTreeMap::new());
+        assert_eq!(tier, "A");
+        let log = crate::apply::Executor::log(&exec);
+        assert_eq!(log.len(), 1, "{log:?}");
+        assert!(log[0].contains("-alpn h2"), "{log:?}");
+        assert!(
+            log[0].contains("-verify_hostname good.example.com"),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn n36_foreign_units_never_driven_live() {
+        // Foreign xray.service + MANUAL_STOPPED, live: no stop.
+        let root = tempdir("n36-foreign");
+        write(&root, "etc/ddr/.desired_state", "MANUAL_STOPPED\n");
+        write(
+            &root,
+            "etc/systemd/system/xray.service",
+            "[Unit]\nDescription=foreign\n",
+        );
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("not A-Box managed")),
+            "{notes:?}"
+        );
+        assert!(
+            crate::apply::Executor::log(&exec).is_empty(),
+            "{:?}",
+            crate::apply::Executor::log(&exec)
+        );
+        // init.d-only unit under systemd=true: family mismatch,
+        // never systemctl-driven even when marked.
+        let root2 = tempdir("n36-family");
+        write(&root2, "etc/ddr/.desired_state", "MANUAL_STOPPED\n");
+        write(
+            &root2,
+            "etc/init.d/xray",
+            "#!/sbin/openrc-run\n# Managed by A-Box\n",
+        );
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes = probe_tick(&root2, &mut exec, true, true).unwrap();
+        assert!(
+            crate::apply::Executor::log(&exec).is_empty(),
+            "{notes:?} {:?}",
+            crate::apply::Executor::log(&exec)
+        );
+        // Traffic over-limit with foreign unit: no stop either.
+        let root3 = tempdir("n36-traffic");
+        write(&root3, "etc/ddr/.env", "TRAFFIC_LIMIT_GB=1\n");
+        write(
+            &root3,
+            "etc/systemd/system/xray.service",
+            "[Unit]\nDescription=foreign\n",
+        );
+        let fixture = root3.join("traffic.json");
+        fs::write(&fixture, r#"{"used_gb": 5.0}"#).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes =
+            traffic_tick(&root3, &mut exec, true, 1_797_292_800, true, Some(&fixture)).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("not A-Box managed")),
+            "{notes:?}"
+        );
+        assert!(
+            !crate::apply::Executor::log(&exec)
+                .iter()
+                .any(|l| l.contains("stop xray")),
+            "{:?}",
+            crate::apply::Executor::log(&exec)
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+        let _ = fs::remove_dir_all(&root3);
+    }
+
+    #[test]
+    fn n35_restart_failure_keeps_marker_and_fails_tick() {
+        let root = tempdir("n35-restart");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"main"}]}}],"outbounds":[]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json",
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"","expire_at":1,"period":"2026-12"}]}"#,
+        );
+        let mut exec =
+            crate::apply::RecordExecutor::new().fail_on("systemctl restart xray", "boom");
+        let err = guard_tick(
+            &root,
+            &mut exec,
+            true,
+            1_700_000_000,
+            true,
+            Some("2026-12"),
+            Some("1200"),
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("restart FAILED"), "{err}");
+        assert!(
+            root.join("etc/ddr/users.d/xray__vless-in.json.sync-pending")
+                .exists(),
+            "marker deleted despite restart failure"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // ---- Neon round-2 fix batch B (N-50..N-52) regressions ----
+
+    #[test]
+    fn n50_autoupdate_apt_update_first_and_frontend_env() {
+        let root = tempdir("n50-apt");
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes = autoupdate_set(&root, &mut exec, true, Distro::Debian, true).unwrap();
+        let log = exec.log();
+        let upd = log.iter().position(|l| l.contains("apt-get update"));
+        let inst = log
+            .iter()
+            .position(|l| l.contains("apt-get install -y unattended-upgrades"));
+        assert!(upd.is_some() && inst.is_some() && upd < inst, "{log:?}");
+        assert!(
+            log.iter()
+                .any(|l| l.contains("DEBIAN_FRONTEND=noninteractive")),
+            "{log:?}"
+        );
+        assert!(notes.join(" ").contains("ON"), "{notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn n50_autoupdate_rhel_commented_missing_keys_completed() {
+        let root = tempdir("n50-rhel");
+        write(
+            &root,
+            "etc/dnf/automatic.conf",
+            "[commands]\n# upgrade_type = default\n# reboot = never\napply_updates = no\n",
+        );
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes = autoupdate_set(&root, &mut exec, false, Distro::Rhel, true).unwrap();
+        let conf = fs::read_to_string(root.join("etc/dnf/automatic.conf")).unwrap();
+        for want in [
+            "upgrade_type = security",
+            "apply_updates = yes",
+            "reboot = never",
+        ] {
+            assert!(
+                conf.lines().any(|l| l.trim() == want),
+                "missing {want} in:\n{conf}"
+            );
+        }
+        assert!(notes.join(" ").contains("ON"), "{notes:?}");
+        // Indented keys are completed too; a conf with only one
+        // key gains the other two inside [commands].
+        write(
+            &root,
+            "etc/dnf/automatic.conf",
+            "[commands]\n  reboot = when-needed\n",
+        );
+        autoupdate_set(&root, &mut exec, false, Distro::Rhel, true).unwrap();
+        let conf = fs::read_to_string(root.join("etc/dnf/automatic.conf")).unwrap();
+        for want in [
+            "upgrade_type = security",
+            "apply_updates = yes",
+            "reboot = never",
+        ] {
+            assert!(conf.lines().any(|l| l.trim() == want), "{want}:\n{conf}");
+        }
+        // Missing conf offline: never claim ON for a config that
+        // was not written.
+        let root2 = tempdir("n50-rhel-missing");
+        let notes = autoupdate_set(&root2, &mut exec, false, Distro::Rhel, true).unwrap();
+        assert!(
+            !notes.join(" ").contains("security updates ON"),
+            "{notes:?}"
+        );
+        assert!(
+            notes.join(" ").contains("automatic.conf"),
+            "note must name the missing conf: {notes:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+    }
+
+    #[test]
+    fn n50_autoupdate_alpine_no_available_and_honest_notes() {
+        let root = tempdir("n50-alpine");
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes = autoupdate_set(&root, &mut exec, false, Distro::Alpine, true).unwrap();
+        let script = fs::read_to_string(root.join(AUTOUPDATE_PERIODIC_REL)).unwrap();
+        assert!(script.contains("apk upgrade"), "{script}");
+        assert!(!script.contains("--available"), "{script}");
+        assert!(!script.contains("security upgrade"), "{script}");
+        let joined = notes.join(" ");
+        assert!(
+            joined.contains("Alpine") && !joined.contains("security updates ON"),
+            "{notes:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn n51_argo_stale_banner_ignored_fresh_banner_drifts() {
+        let root = tempdir("n51-stale");
+        write(
+            &root,
+            "etc/ddr/.argo-state",
+            "mode=temp\nuuid=11111111-1111-4111-8111-111111111111\nvmess_port=10001\nvless_port=10002\nvmess_domain=old-lake-1111.trycloudflare.com\nvless_domain=old-lake-2222.trycloudflare.com\n",
+        );
+        // State written "now"; the only banner predates it (dead
+        // tunnel from before the state was recorded).
+        write(
+            &root,
+            "etc/ddr/argo-vmess.log",
+            "2026-12-14T00:00:00Z INF https://stale-dead-9999.trycloudflare.com\n",
+        );
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes = refresh_argo_temp_domains(&root, &mut exec, false);
+        assert!(
+            !notes.join(" ").contains("drift"),
+            "stale banner reported as drift: {notes:?}"
+        );
+        // A banner after the state write is a real drift.
+        let state = root.join("etc/ddr/.argo-state");
+        let f = fs::File::options().write(true).open(&state).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        drop(f);
+        write(
+            &root,
+            "etc/ddr/argo-vmess.log",
+            "2026-12-14T00:00:00Z INF https://new-lake-3333.trycloudflare.com\n",
+        );
+        let notes = refresh_argo_temp_domains(&root, &mut exec, false);
+        assert!(notes.join(" ").contains("drift old-lake-1111"), "{notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn n51_argo_oversize_log_tail_read_note_and_truncate_live() {
+        let root = tempdir("n51-biglog");
+        write(
+            &root,
+            "etc/ddr/.argo-state",
+            "mode=temp\nuuid=11111111-1111-4111-8111-111111111111\nvmess_port=10001\nvless_port=10002\nvmess_domain=old-lake-1111.trycloudflare.com\nvless_domain=old-lake-2222.trycloudflare.com\n",
+        );
+        let state = root.join("etc/ddr/.argo-state");
+        let f = fs::File::options().write(true).open(&state).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        drop(f);
+        // >8 MiB of filler, fresh banner at the very end.
+        let mut log = vec![b'x'; (8 << 20) + 1024];
+        log.extend_from_slice(
+            b"\n2026-12-14T00:00:00Z INF https://new-lake-3333.trycloudflare.com\n",
+        );
+        let log_path = root.join("etc/ddr/argo-vmess.log");
+        fs::write(&log_path, &log).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        // Offline: tail is read (drift seen) and oversize is
+        // reported, never silent; file untouched offline.
+        let notes = refresh_argo_temp_domains(&root, &mut exec, false);
+        let joined = notes.join(" ");
+        assert!(joined.contains("drift old-lake-1111"), "{notes:?}");
+        assert!(joined.contains("argo-vmess.log"), "{notes:?}");
+        assert!(fs::metadata(&log_path).unwrap().len() > (8 << 20));
+        // Live: log is truncated to a bounded tail in place
+        // (same inode semantics for the append fd), banner kept.
+        let notes = refresh_argo_temp_domains(&root, &mut exec, true);
+        let joined = notes.join(" ");
+        assert!(joined.contains("truncat"), "{notes:?}");
+        let after = fs::read(&log_path).unwrap();
+        assert!(after.len() <= (256 << 10), "tail {} bytes", after.len());
+        assert!(
+            String::from_utf8_lossy(&after).contains("new-lake-3333.trycloudflare.com"),
+            "banner lost in truncation"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn n52_hy2_traffic_corrupt_state_fails_closed_preserved() {
+        let root = tempdir("n52-corrupt");
+        let dir = root.join(OPT_STATE_REL);
+        fs::create_dir_all(&dir).unwrap();
+        let corrupt = "{\"alice\":{\"up\":999999999,\"down\":1},";
+        fs::write(dir.join("hy2-traffic.json"), corrupt).unwrap();
+        let snap: BTreeMap<String, (i64, i64)> =
+            [("alice".to_string(), (100, 200))].into_iter().collect();
+        let err = hy2_cumulative_fold(&root, &snap, "2026-12").unwrap_err();
+        assert!(err.to_string().contains("hy2-traffic.json"), "{err}");
+        // Original bytes preserved for manual recovery.
+        assert_eq!(
+            fs::read_to_string(dir.join("hy2-traffic.json")).unwrap(),
+            corrupt
+        );
+        // Non-object state is equally fail-closed.
+        fs::write(dir.join("hy2-traffic.json"), "[1,2,3]").unwrap();
+        assert!(hy2_cumulative_fold(&root, &snap, "2026-12").is_err());
+        assert_eq!(
+            fs::read_to_string(dir.join("hy2-traffic.json")).unwrap(),
+            "[1,2,3]"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn n52_hy2_negative_raw_clamped_and_overflow_saturates() {
+        let root = tempdir("n52-neg");
+        let dir = root.join(OPT_STATE_REL);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("hy2-traffic.json"),
+            r#"{"alice":{"up":1000,"down":1000,"last_up":500,"last_down":500,"month":"2026-12"}}"#,
+        )
+        .unwrap();
+        let snap: BTreeMap<String, (i64, i64)> =
+            [("alice".to_string(), (-100, -50))].into_iter().collect();
+        let out = hy2_cumulative_fold(&root, &snap, "2026-12").unwrap();
+        assert_eq!(out["alice"], (1000, 1000), "negative raw must not deduct");
+        // First sight of a negative counter clamps to 0.
+        let root2 = tempdir("n52-neg-first");
+        let out = hy2_cumulative_fold(&root2, &snap, "2026-12").unwrap();
+        assert_eq!(out["alice"], (0, 0));
+        // Overflow saturates, never panics/wraps.
+        fs::write(
+            dir.join("hy2-traffic.json"),
+            format!(
+                r#"{{"alice":{{"up":{},"down":0,"last_up":0,"last_down":0,"month":"2026-12"}}}}"#,
+                i64::MAX - 7
+            ),
+        )
+        .unwrap();
+        let snap: BTreeMap<String, (i64, i64)> =
+            [("alice".to_string(), (1000, 0))].into_iter().collect();
+        let out = hy2_cumulative_fold(&root, &snap, "2026-12").unwrap();
+        assert_eq!(out["alice"].0, i64::MAX);
+        // Snapshot entry point rejects negative counters outright.
+        let fixture = root.join("stats.json");
+        fs::write(&fixture, r#"{"alice":{"rx":-1,"tx":0}}"#).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        assert!(hy2_stats_snapshot(&root, &mut exec, false, Some(&fixture)).is_err());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
     }
 
     #[test]

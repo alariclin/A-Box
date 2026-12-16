@@ -7,7 +7,7 @@
 //!   emit_mihomo_vless_proxy_block / _clash_default_nameservers.
 //! - QR: src/13-clients.sh generate_qr (qrencode -s 1 -m 2 -t UTF8);
 //!   here a dependency-free byte-mode QR encoder (EC level M,
-//!   versions 1..=20) replaces the external qrencode binary.
+//!   versions 1..=40) replaces the external qrencode binary.
 //! - Swap/zram: src/11-dns-backup.sh setup_swap_2g / setup_zram_swap.
 //! - Notify/audit/periodic: src/16-optbatch.sh opt_notify_* /
 //!   opt_security_audit / opt_cert_inventory / opt_periodic_checks.
@@ -44,10 +44,15 @@ pub fn yaml_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            // DEL and C1 controls (except NEL) are not YAML
-            // printable; emitting them raw makes the whole
-            // subscription unparseable.
-            c if (c as u32) < 0x20 || (0x7f..0xa0).contains(&(c as u32)) && c != '\u{85}' => {
+            // DEL, C1 controls (NEL included), and the Unicode
+            // line/paragraph separators are YAML line breaks:
+            // emitting them raw lets a crafted name/password
+            // break out of the scalar and inject mappings into
+            // the subscription (N-20).
+            c if (c as u32) < 0x20
+                || (0x7f..0xa0).contains(&(c as u32))
+                || matches!(c, '\u{2028}' | '\u{2029}') =>
+            {
                 out.push_str(&format!("\\u{:04x}", c as u32))
             }
             c => out.push(c),
@@ -63,9 +68,21 @@ pub fn yaml_plain_or_quote(s: &str) -> String {
     // Numeric/bool-like scalars must stay strings: plain `123`
     // or `yes` would re-parse as int/bool in YAML and break
     // proxy-group name matching (best-v196 leg1).
-    let numeric_like = (s.bytes().next().is_some_and(|b| b.is_ascii_digit())
-        && s.bytes()
-            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'x' | b'o')))
+    // N-31: hex (0x1a), underscored (1_000), octal (0o17) forms
+    // are numeric to YAML parsers too -- but digit-led names
+    // like 2022-blake3-aes-128-gcm are plain strings.
+    let hex_like = (s.starts_with("0x") || s.starts_with("0X"))
+        && s.len() > 2
+        && s[2..].bytes().all(|b| b.is_ascii_hexdigit() || b == b'_');
+    let oct_like = (s.starts_with("0o") || s.starts_with("0O"))
+        && s.len() > 2
+        && s[2..].bytes().all(|b| matches!(b, b'0'..=b'7' | b'_'));
+    let numeric_like = hex_like
+        || oct_like
+        || (s.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && s.bytes().all(|b| {
+                b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_' | b'+' | b'e' | b'E')
+            }))
         || s.parse::<i64>().is_ok()
         || s.parse::<f64>().is_ok_and(|n| n.is_finite())
         || matches!(
@@ -83,6 +100,7 @@ pub fn yaml_plain_or_quote(s: &str) -> String {
                 | ".nan"
         );
     let plain = !s.is_empty()
+        && s != "-"
         && !numeric_like
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'));
@@ -373,24 +391,28 @@ pub fn render_clash_yaml(nodes: &[ClashNode], country: Option<&str>) -> Result<S
 }
 
 // =====================================================================
-// 2. QR code matrix generation (byte mode, EC level M, versions 1..=20)
+// 2. QR code matrix generation (byte mode, EC level M, versions 1..=40)
 // =====================================================================
 //
 // Dependency-free replacement for `qrencode -t UTF8` (Bash
 // generate_qr). Reed-Solomon over GF(256) with primitive polynomial
 // x^8+x^4+x^3+x^2+1 (0x11D), standard function patterns, all 8 masks
 // evaluated with the four ISO penalty rules, lowest penalty wins.
-// Capacity at v20-M is 666 bytes, far above any share URI.
+// Capacity at v40-M is 2331 bytes (ENC share URIs exceed v20-M).
 
-/// EC codewords per block, level M, versions 1..=20.
-const QR_ECC_PER_BLOCK_M: [usize; 20] = [
-    10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26,
+/// EC codewords per block, level M, versions 1..=40.
+const QR_ECC_PER_BLOCK_M: [usize; 40] = [
+    10, 16, 26, 18, 24, 16, 18, 22, 22, 26, 30, 22, 22, 24, 24, 28, 28, 26, 26, 26, 26, 28, 28, 28,
+    28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28, 28,
 ];
-/// Number of EC blocks, level M, versions 1..=20.
-const QR_NUM_BLOCKS_M: [usize; 20] = [
-    1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16,
+/// Number of EC blocks, level M, versions 1..=40.
+const QR_NUM_BLOCKS_M: [usize; 40] = [
+    1, 1, 1, 2, 2, 4, 4, 4, 5, 5, 5, 8, 9, 9, 10, 10, 11, 13, 14, 16, 17, 17, 18, 20, 21, 23, 25,
+    26, 28, 29, 31, 33, 35, 37, 38, 40, 43, 45, 47, 49,
 ];
-/// Alignment pattern center coordinates, versions 2..=20.
+/// Alignment pattern center coordinates, versions 2..=20
+/// (test vectors for qr_alignment_positions).
+#[cfg(test)]
 const QR_ALIGN_M: [&[i32]; 19] = [
     &[6, 18],
     &[6, 22],
@@ -413,7 +435,29 @@ const QR_ALIGN_M: [&[i32]; 19] = [
     &[6, 34, 62, 90],
 ];
 
-pub const QR_MAX_VERSION: u8 = 20;
+pub const QR_MAX_VERSION: u8 = 40;
+
+/// Alignment pattern centers for a version (standard formula;
+/// v32 step is the known special case 26). Verified against the
+/// v2..=20 table in tests.
+fn qr_alignment_positions(ver: usize) -> Vec<i32> {
+    if ver == 1 {
+        return Vec::new();
+    }
+    let num = ver / 7 + 2;
+    let step = if ver == 32 {
+        26
+    } else {
+        (ver * 4 + num * 2 + 1) / (num * 2 - 2) * 2
+    } as i32;
+    let mut pos = vec![6];
+    let mut cur = (ver * 4 + 10) as i32;
+    for _ in 0..num - 1 {
+        pos.insert(1, cur);
+        cur -= step;
+    }
+    pos
+}
 
 /// A finished QR symbol: `size` x `size` modules, row-major,
 /// true = dark. No quiet zone; renderers add the margin
@@ -484,7 +528,7 @@ pub fn qr_byte_capacity(ver: u8) -> Option<usize> {
     Some((cap_bits - 4 - len_bits) / 8)
 }
 
-/// Smallest version (1..=20) that fits `len` payload bytes, if any.
+/// Smallest version (1..=40) that fits `len` payload bytes, if any.
 pub fn qr_min_version(len: usize) -> Option<u8> {
     (1..=QR_MAX_VERSION).find(|&v| qr_byte_capacity(v).is_some_and(|c| len <= c))
 }
@@ -632,7 +676,7 @@ impl QrCanvas {
         self.draw_finder(3, size - 4);
         // Alignment patterns.
         if ver >= 2 {
-            let pos = QR_ALIGN_M[ver - 2];
+            let pos = qr_alignment_positions(ver);
             let n = pos.len();
             for (i, &cy) in pos.iter().enumerate() {
                 for (j, &cx) in pos.iter().enumerate() {
@@ -838,14 +882,14 @@ impl QrCanvas {
 
 /// Encode text (UTF-8 bytes, byte mode) into a QR matrix at the
 /// smallest fitting version. Errors when the payload exceeds
-/// v20-M capacity (666 bytes) instead of truncating.
+/// v40-M capacity (2331 bytes) instead of truncating.
 pub fn qr_encode(text: &str) -> Result<QrMatrix, String> {
     qr_encode_bytes(text.as_bytes())
 }
 
 pub fn qr_encode_bytes(data: &[u8]) -> Result<QrMatrix, String> {
     let ver = qr_min_version(data.len())
-        .ok_or_else(|| format!("payload {} bytes exceeds QR v20-M capacity", data.len()))?
+        .ok_or_else(|| format!("payload {} bytes exceeds QR v40-M capacity", data.len()))?
         as usize;
     let codewords = qr_codewords(data, ver);
     let mut best: Option<(i32, u8, Vec<bool>)> = None;
@@ -1053,6 +1097,16 @@ pub fn render_zram_conf(size_mb: u64, algo: &str) -> String {
     format!("SIZE_MB={size_mb}\nALGO={algo}\n")
 }
 
+/// Render /etc/systemd/zram-generator.conf in zram-generator's
+/// own INI format (N-24: the menu wrote the ddr SIZE_MB/ALGO
+/// format there, which zram-generator silently ignores).
+pub fn render_zram_generator_conf(size_mb: u64, algo: &str) -> String {
+    format!(
+        "# Managed by A-Box\n[zram0]\nzram-size = {size_mb}\ncompression-algorithm = {algo}\nswap-priority = {}\n",
+        ZRAM_PRIORITY
+    )
+}
+
 /// Strict zram.conf parse mirroring the Bash helper: every non-empty
 /// line must be SIZE_MB=<digits> or ALGO=<known>; last value wins;
 /// defaults 512/zstd when a key is absent. Any other line is an
@@ -1156,14 +1210,37 @@ pub fn valid_telegram_token(t: &str) -> bool {
 pub fn valid_secret_url(u: &str) -> bool {
     u.starts_with("https://")
         && u.len() > "https://".len()
-        && !u.chars().any(|c| c == '"' || c == '\\' || c.is_control())
+        && !u
+            .chars()
+            .any(|c| c == '"' || c == '\\' || c.is_control() || c.is_whitespace())
 }
 
 /// curl --config stdin line carrying a secret URL off argv
-/// (ps shows argv to every local user). Caller must have validated
-/// with valid_secret_url / valid_telegram_token first.
-pub fn curl_config_url_line(url: &str) -> String {
-    format!("url = \"{url}\"\n")
+/// (ps shows argv to every local user). Self-validating (N-01):
+/// anything that is not a clean https URL is refused here, so no
+/// caller can splice a newline-bearing value into the config and
+/// inject extra curl directives (output=/url=...).
+pub fn curl_config_url_line(url: &str) -> Result<String, String> {
+    if !valid_secret_url(url) {
+        return Err("refusing to put an unvalidated URL into curl --config".into());
+    }
+    Ok(format!("url = \"{url}\"\n"))
+}
+
+/// Telegram chat_id shape: numeric id (groups are negative) or an
+/// @channel username. Anything else -- above all CR/LF, which used
+/// to inject curl config directives via the ops notify path
+/// (N-01) -- is refused.
+pub fn valid_telegram_chat_id(id: &str) -> bool {
+    if let Some(name) = id.strip_prefix('@') {
+        return (5..=64).contains(&name.len())
+            && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_');
+    }
+    let digits = id.strip_prefix('-').unwrap_or(id);
+    !digits.is_empty()
+        && digits.len() <= 20
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && digits != "0"
 }
 
 pub fn telegram_api_url(token: &str) -> String {
@@ -1276,7 +1353,9 @@ pub fn build_notify_messages(
     let mut msgs = Vec::new();
     let mut skipped = Vec::new();
     if !cfg.telegram_token.is_empty() || !cfg.telegram_chat_id.is_empty() {
-        if valid_telegram_token(&cfg.telegram_token) && !cfg.telegram_chat_id.is_empty() {
+        if valid_telegram_token(&cfg.telegram_token)
+            && valid_telegram_chat_id(&cfg.telegram_chat_id)
+        {
             msgs.push(NotifyMessage::Telegram {
                 token: cfg.telegram_token.clone(),
                 chat_id: cfg.telegram_chat_id.clone(),
@@ -1324,6 +1403,93 @@ pub fn build_notify_messages(
         }
     }
     (msgs, skipped)
+}
+
+/// The one curl invocation shape for a built notification
+/// (N-01/N-05): the --config stdin carries ONLY the validated
+/// secret URL line; every payload byte (chat_id, text, body, JSON)
+/// rides argv, where newlines are inert data, never config
+/// directives. Returns (argv, config_stdin). Email has no curl
+/// form and is an Err here.
+pub fn notify_curl_plan(
+    msg: &NotifyMessage,
+    timeout_secs: u32,
+) -> Result<(Vec<String>, String), String> {
+    if !(1..=120).contains(&timeout_secs) {
+        return Err(format!("notify timeout {timeout_secs} out of range"));
+    }
+    let mut argv: Vec<String> = vec![
+        "curl".into(),
+        "-fsS".into(),
+        "--max-time".into(),
+        timeout_secs.to_string(),
+        "--max-filesize".into(),
+        "1048576".into(),
+    ];
+    let stdin = match msg {
+        NotifyMessage::Telegram {
+            token,
+            chat_id,
+            text,
+        } => {
+            if !valid_telegram_token(token) {
+                return Err("invalid telegram token".into());
+            }
+            if !valid_telegram_chat_id(chat_id) {
+                return Err("invalid telegram chat_id".into());
+            }
+            let line = curl_config_url_line(&telegram_api_url(token))?;
+            argv.extend([
+                "-X".into(),
+                "POST".into(),
+                "--config".into(),
+                "-".into(),
+                "--data-urlencode".into(),
+                format!("chat_id={chat_id}"),
+                "--data-urlencode".into(),
+                format!("text={text}"),
+            ]);
+            line
+        }
+        NotifyMessage::Ntfy {
+            url,
+            title_header,
+            body,
+        } => {
+            let line = curl_config_url_line(url)?;
+            let title = sanitize_header_value(title_header);
+            argv.extend([
+                "--config".into(),
+                "-".into(),
+                "-H".into(),
+                format!("Title: {title}"),
+                // --data-raw, never --data-binary: a body
+                // starting with @ would otherwise make curl
+                // upload that local file (N-22).
+                "--data-raw".into(),
+                body.clone(),
+            ]);
+            line
+        }
+        NotifyMessage::Webhook { url, json_payload } => {
+            let line = curl_config_url_line(url)?;
+            argv.extend([
+                "-X".into(),
+                "POST".into(),
+                "--config".into(),
+                "-".into(),
+                "-H".into(),
+                "Content-Type: application/json".into(),
+                "--data-raw".into(),
+                json_payload.clone(),
+            ]);
+            line
+        }
+        NotifyMessage::Email { .. } => {
+            return Err("email notify has no curl form (local MTA)".into());
+        }
+    };
+    Ok((argv, stdin))
 }
 
 /// Dedupe key for opt_notify_once: readable "kind-subject" with
@@ -1451,10 +1617,35 @@ pub fn detect_mtas() -> Vec<Mta> {
 /// injection into mailx), no whitespace or controls (header
 /// injection into sendmail -t).
 pub fn valid_email_recipient(to: &str) -> bool {
-    to.contains('@')
-        && !to.starts_with('-')
-        && !to.chars().any(|c| {
-            c.is_control() || c.is_whitespace() || matches!(c, ',' | ';' | '<' | '>' | '"' | '\'')
+    // N-31: whitelist, not blacklist -- a leading | or / (pipe /
+    // file delivery in sendmail aliases) and any shell/header
+    // metacharacter must never reach an MTA argv/header.
+    let Some((local, domain)) = to.split_once('@') else {
+        return false;
+    };
+    if local.is_empty()
+        || local.len() > 64
+        || domain.is_empty()
+        || domain.len() > 253
+        || to.matches('@').count() != 1
+        || local.starts_with(['-', '.', '|', '/'])
+        || local.ends_with('.')
+        || local.contains("..")
+        || !local
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-'))
+    {
+        return false;
+    }
+    domain.contains('.')
+        && domain.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
         })
 }
 
@@ -1667,7 +1858,11 @@ pub fn core_version_floor(core: &str) -> Option<&'static str> {
 /// strings arrive.
 pub fn compare_versions(a: &str, b: &str) -> Option<i32> {
     fn parse(s: &str) -> Option<Vec<u64>> {
-        let s = s.trim().strip_prefix('v').unwrap_or(s.trim());
+        let s = s.trim();
+        let s = s
+            .strip_prefix('v')
+            .or_else(|| s.strip_prefix('V'))
+            .unwrap_or(s);
         let mut parts = Vec::new();
         for seg in s.split('.') {
             let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1831,6 +2026,24 @@ pub fn audit_evaluate(f: &AuditFacts) -> Vec<AuditFinding> {
                         format!("MaxAuthTries {v} > 4"),
                     );
                 }
+            }
+            // H-21: keyboard-interactive / challenge-response and
+            // empty-password logins are password-equivalent.
+            if m.get("kbdinteractiveauthentication").map(|s| s.as_str()) == Some("yes")
+                || m.get("challengeresponseauthentication").map(|s| s.as_str()) == Some("yes")
+            {
+                push(
+                    Severity::Warn,
+                    "sshd-kbd-interactive",
+                    "KbdInteractiveAuthentication yes".into(),
+                );
+            }
+            if m.get("permitemptypasswords").map(|s| s.as_str()) == Some("yes") {
+                push(
+                    Severity::Warn,
+                    "sshd-empty-passwords",
+                    "PermitEmptyPasswords yes".into(),
+                );
             }
             if m.get("pubkeyauthentication").map(|s| s.as_str()) == Some("no") {
                 push(
@@ -2424,6 +2637,38 @@ mod tests {
     }
 
     #[test]
+    fn n22_ntfy_body_at_file_not_uploaded() {
+        let msg = NotifyMessage::Ntfy {
+            url: "https://ntfy.example.com/topic".into(),
+            title_header: "A-Box t".into(),
+            body: "@/etc/passwd".into(),
+        };
+        let (argv, _) = notify_curl_plan(&msg, 10).unwrap();
+        assert!(argv.iter().any(|a| a == "--data-raw"), "{argv:?}");
+        assert!(!argv.iter().any(|a| a == "--data-binary"), "{argv:?}");
+    }
+
+    #[test]
+    fn n24_zram_generator_conf_ini_format() {
+        let conf = render_zram_generator_conf(1024, "zstd");
+        assert!(conf.contains("[zram0]"), "{conf}");
+        assert!(conf.contains("zram-size = 1024"), "{conf}");
+        assert!(conf.contains("compression-algorithm = zstd"), "{conf}");
+        assert!(!conf.contains("SIZE_MB"), "{conf}");
+    }
+
+    #[test]
+    fn n20_clash_yaml_line_separators_escaped() {
+        let mut node = vision();
+        if let ClashNode::Vision { name, .. } = &mut node {
+            *name = "evil\u{2028}injected: true".into();
+        }
+        let y = render_clash_yaml(&[node], Some("US")).unwrap();
+        assert!(!y.contains('\u{2028}'), "{y}");
+        assert!(y.contains("\\u2028"), "{y}");
+    }
+
+    #[test]
     fn clash_yaml_shape_and_group() {
         let nodes = vec![
             vision(),
@@ -2486,11 +2731,28 @@ mod tests {
         assert_eq!(qr_byte_capacity(10), Some(213));
         assert_eq!(qr_byte_capacity(20), Some(666));
         assert_eq!(qr_byte_capacity(0), None);
-        assert_eq!(qr_byte_capacity(21), None);
+        // N-31: v21..=40 (ENC URIs); v40-M known capacity 2331.
+        assert_eq!(qr_byte_capacity(21), Some(711));
+        assert_eq!(qr_byte_capacity(40), Some(2331));
+        assert_eq!(qr_byte_capacity(41), None);
         assert_eq!(qr_min_version(14), Some(1));
         assert_eq!(qr_min_version(15), Some(2));
-        assert_eq!(qr_min_version(667), None);
-        assert!(qr_encode(&"x".repeat(667)).is_err());
+        assert_eq!(qr_min_version(667), Some(21));
+        assert_eq!(qr_min_version(2331), Some(40));
+        assert_eq!(qr_min_version(2332), None);
+        assert!(qr_encode(&"x".repeat(2332)).is_err());
+        let big = qr_encode(&"x".repeat(1750)).unwrap();
+        assert!(big.version > 20 && big.version <= 40);
+        assert_eq!(big.size, big.version as usize * 4 + 17);
+        // Alignment formula reproduces the v2..=20 table.
+        for (i, want) in QR_ALIGN_M.iter().enumerate() {
+            assert_eq!(&qr_alignment_positions(i + 2), want, "v{}", i + 2);
+        }
+        assert_eq!(qr_alignment_positions(32), vec![6, 34, 60, 86, 112, 138]);
+        assert_eq!(
+            qr_alignment_positions(40),
+            vec![6, 30, 58, 86, 114, 142, 170]
+        );
     }
 
     #[test]
@@ -3146,5 +3408,34 @@ mod tests {
         );
         assert!(crontab_read_result(false, "", "permission denied").is_err());
         assert_eq!(crontab_read_result(true, "x\n", "").unwrap(), "x\n");
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    #[test]
+    fn n67_h21_h22_version_sshd_secret_url() {
+        assert_eq!(compare_versions("V1.2.3", "1.2.3"), Some(0));
+        assert!(!valid_secret_url("https://exa mple.com"));
+        assert!(!valid_secret_url("https://example.com/a b"));
+        assert!(valid_secret_url("https://example.com/hook"));
+        let mut m = std::collections::BTreeMap::new();
+        m.insert(
+            "kbdinteractiveauthentication".to_string(),
+            "yes".to_string(),
+        );
+        m.insert(
+            "challengeresponseauthentication".to_string(),
+            "yes".to_string(),
+        );
+        m.insert("permitemptypasswords".to_string(), "yes".to_string());
+        let f = AuditFacts {
+            sshd: Some(m),
+            ..Default::default()
+        };
+        let codes: Vec<&str> = audit_evaluate(&f).iter().map(|x| x.code).collect();
+        assert!(codes.contains(&"sshd-kbd-interactive"), "{codes:?}");
+        assert!(codes.contains(&"sshd-empty-passwords"), "{codes:?}");
     }
 }

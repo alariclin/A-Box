@@ -6,14 +6,16 @@
 #
 # Usage:
 #   scripts/ota-release.sh [--out DIR] [--expires-days N] [--skip-build]
+#                          [--allow-unsigned]
 #   scripts/ota-release.sh --drill        # ephemeral-key drill only
 #
 # Signing key: env ABOX_SIGNING_PRIVKEY_B64 (base64 raw 32-byte
 # seed; CI injects the ABOX_SIGNING_PRIVKEY_B64_ENV environment
-# secret under this name). Without it the script still builds and
-# mints UNSIGNED metas, then stops before signing with a clear
-# message -- it never fabricates a signature. Set
-# ABOX_OTA_REQUIRE_SIGN=1 (CI does) to make a missing key fatal.
+# secret under this name). Without it the script FAILS (N-68:
+# an unsigned run must never look like a successful release);
+# pass --allow-unsigned explicitly for a local unsigned mint.
+# ABOX_OTA_REQUIRE_SIGN=1 (CI) also makes a missing key fatal
+# even with --allow-unsigned.
 # The signer pubkey is pinned to release-2026; a different key
 # refuses to sign (ota-meta.py --expect-pubkey-b64).
 #
@@ -26,11 +28,14 @@ OUT="dist/ota"
 EXPIRES_DAYS=90
 SKIP_BUILD=0
 DRILL=0
+ALLOW_UNSIGNED=0
+usage() { echo "usage: scripts/ota-release.sh [--out DIR] [--expires-days N] [--skip-build] [--allow-unsigned] [--drill]" >&2; exit 2; }
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --out) OUT="$2"; shift 2 ;;
-    --expires-days) EXPIRES_DAYS="$2"; shift 2 ;;
+    --out) [[ $# -ge 2 ]] || usage; OUT="$2"; shift 2 ;;
+    --expires-days) [[ $# -ge 2 ]] || usage; EXPIRES_DAYS="$2"; shift 2 ;;
     --skip-build) SKIP_BUILD=1; shift ;;
+    --allow-unsigned) ALLOW_UNSIGNED=1; shift ;;
     --drill) DRILL=1; shift ;;
     *) echo "ota-release: unknown arg $1" >&2; exit 2 ;;
   esac
@@ -52,7 +57,7 @@ for line in open("Cargo.toml", encoding="utf-8"):
     if t.startswith("["):
         section = t
         continue
-    m = re.match(rf'{re.escape(key)}\s*=\s*"?([^"\s]+)"?\s*$', t)
+    m = re.match(rf'{re.escape(key)}\s*=\s*"?([^"\s#]+)"?\s*(?:#.*)?$', t)
     if m and ((key == "version" and section == "[package]")
               or (key != "version" and section == "[package.metadata.abox]")):
         print(m.group(1))
@@ -84,10 +89,17 @@ for t in "${TARGETS[@]}"; do
   bin="target/$t/release/abox-rs"
   [[ -f "$bin" ]] || { echo "ota-release: missing $bin" >&2; exit 1; }
   # ELF arch sanity: refuse to package a mislabelled binary.
-  case "$(file -b "$bin")" in
+  file_desc="$(file -b "$bin")"
+  case "$file_desc" in
     *x86-64*)  [[ "$arch" == x86_64 ]]  || { echo "ota-release: $bin is x86-64 but labelled $arch" >&2; exit 1; } ;;
     *aarch64*) [[ "$arch" == aarch64 ]] || { echo "ota-release: $bin is aarch64 but labelled $arch" >&2; exit 1; } ;;
-    *) echo "ota-release: cannot confirm ELF arch of $bin: $(file -b "$bin")" >&2; exit 1 ;;
+    *) echo "ota-release: cannot confirm ELF arch of $bin: $file_desc" >&2; exit 1 ;;
+  esac
+  # N-68: OTA packages must be statically linked (musl); a
+  # dynamically linked binary breaks on hosts without its loader.
+  case "$file_desc" in
+    *"statically linked"*|*"static-pie linked"*) ;;
+    *) echo "ota-release: $bin is not statically linked: $file_desc" >&2; exit 1 ;;
   esac
   pkg="$OUT/abox-rs-$VERSION-$arch"
   cp "$bin" "$pkg"
@@ -99,8 +111,9 @@ done
 
 # --- sign + verify -------------------------------------------------
 if [[ -z "${ABOX_SIGNING_PRIVKEY_B64:-}" ]]; then
-  if [[ "${ABOX_OTA_REQUIRE_SIGN:-0}" == 1 ]]; then
-    echo "ota-release: ABOX_SIGNING_PRIVKEY_B64 unset and ABOX_OTA_REQUIRE_SIGN=1; refusing unsigned release" >&2
+  if [[ "${ABOX_OTA_REQUIRE_SIGN:-0}" == 1 || "$ALLOW_UNSIGNED" != 1 ]]; then
+    echo "ota-release: ABOX_SIGNING_PRIVKEY_B64 unset; refusing unsigned release (pass --allow-unsigned for a local unsigned mint)" >&2
+    ls -lh "$OUT" >&2 || true
     exit 1
   fi
   echo "ota-release: WARNING no signing key; left UNSIGNED metas in $OUT (clients will refuse them)" >&2
@@ -119,6 +132,6 @@ for t in "${TARGETS[@]}"; do
     --pkg "$OUT/abox-rs-$VERSION-$arch" \
     --pubkey-b64 "$PROD_PUBKEY_B64"
 done
-( cd "$OUT" && sha256sum abox-rs-* ota-meta-*.json > SHA256SUMS )
+( cd "$OUT" && sha256sum "abox-rs-$VERSION-x86_64" "abox-rs-$VERSION-aarch64" ota-meta-x86_64.json ota-meta-aarch64.json > SHA256SUMS )
 echo "ota-release: OK -> $OUT"
 ls -lh "$OUT"

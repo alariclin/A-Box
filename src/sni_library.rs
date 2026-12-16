@@ -288,7 +288,7 @@ fn table() -> Option<StrTable> {
             ));
         }
         let suffixes = &plain[pos..];
-        if meta.iter().map(|m| m.1).sum::<usize>() != suffixes.len() {
+        if meta.iter().try_fold(0usize, |a, m| a.checked_add(m.1)) != Some(suffixes.len()) {
             return None;
         }
         let mut blob: Vec<u8> = Vec::new();

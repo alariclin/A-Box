@@ -148,7 +148,36 @@ fn routing_rule_norm(r: &Value, id: String, owner: &str, order: usize) -> Value 
 /// outbounds preserved), force version:1, normalize rules,
 /// replace manifest-owned rules wholesale (idempotent).
 fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> Value {
+    // N-55: convergent + collision-free ids. Existing manifest
+    // rule ids are reused in order (re-applying the same manifest
+    // is byte-identical); fresh ids are allocated above rule_seq
+    // skipping every id already in use, so a custom r1 with
+    // rule_seq=0 never collides with a manifest rule. Ids stay
+    // r<digits> (schema.rs routing_state_with_rules seq floor).
     let mut seq = cur.get("rule_seq").and_then(|v| v.as_u64()).unwrap_or(0);
+    let mut used: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut reusable_manifest_ids: Vec<String> = Vec::new();
+    if let Some(existing) = cur.get("rules").and_then(|v| v.as_array()) {
+        for r in existing {
+            if let Some(id) = r.get("id").and_then(|v| v.as_str()) {
+                if !id.is_empty() {
+                    used.insert(id.to_string());
+                    if r.get("owner").and_then(|v| v.as_str()) == Some("manifest") {
+                        reusable_manifest_ids.push(id.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let alloc = |seq: &mut u64, used: &mut std::collections::HashSet<String>| -> String {
+        loop {
+            *seq = seq.saturating_add(1);
+            let id = format!("r{seq}");
+            if used.insert(id.clone()) {
+                return id;
+            }
+        }
+    };
     let mut rules: Vec<Value> = Vec::new();
     if let Some(existing) = cur.get("rules").and_then(|v| v.as_array()) {
         for r in existing {
@@ -157,27 +186,59 @@ fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> Value {
                 continue;
             }
             let order = rules.len();
-            rules.push(routing_rule_norm(
-                r,
-                format!("r{}", order + 1),
-                owner,
-                order,
-            ));
+            // Keep a unique existing id; allocate for missing/dup.
+            let keep = r
+                .get("id")
+                .and_then(|v| v.as_str())
+                .filter(|id| !id.is_empty())
+                .map(|id| id.to_string());
+            let dup = keep.as_ref().is_some_and(|id| {
+                rules
+                    .iter()
+                    .any(|x: &Value| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
+            });
+            let fallback = if keep.is_none() || dup {
+                alloc(&mut seq, &mut used)
+            } else {
+                keep.clone().unwrap()
+            };
+            let mut r2 = r.clone();
+            if dup {
+                if let Some(o) = r2.as_object_mut() {
+                    o.remove("id");
+                }
+            }
+            rules.push(routing_rule_norm(&r2, fallback, owner, order));
         }
     }
-    for r in manifest_rules {
-        seq = seq.saturating_add(1);
+    for (i, r) in manifest_rules.iter().enumerate() {
         let order = rules.len();
-        // Fresh id from the counter; routing_rule_norm would keep a
-        // manifest-supplied id, so strip it first.
+        let id = match reusable_manifest_ids.get(i) {
+            Some(id)
+                if !rules
+                    .iter()
+                    .any(|x: &Value| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str())) =>
+            {
+                id.clone()
+            }
+            _ => alloc(&mut seq, &mut used),
+        };
         let mut r2 = r.clone();
         if let Some(o) = r2.as_object_mut() {
             o.remove("id");
         }
-        rules.push(routing_rule_norm(&r2, format!("r{seq}"), "manifest", order));
+        rules.push(routing_rule_norm(&r2, id, "manifest", order));
     }
-    if seq < rules.len() as u64 {
-        seq = rules.len() as u64;
+    // rule_seq floor: max r<digits> in use, never decreases.
+    for r in &rules {
+        if let Some(n) = r
+            .get("id")
+            .and_then(|v| v.as_str())
+            .and_then(|id| id.strip_prefix('r'))
+            .and_then(|n| n.parse::<u64>().ok())
+        {
+            seq = seq.max(n);
+        }
     }
     let mut presets = cur
         .get("presets")
@@ -924,6 +985,26 @@ fn backup_authenticate(
         adjacent.push(".key");
         std::path::PathBuf::from(adjacent)
     };
+    // H-15: adjacent recovery key ancestor symlink refusal
+    // (leaf O_NOFOLLOW alone did not cover a symlinked parent).
+    if let Some(parent) = recovery.parent() {
+        if parent != root {
+            // Check the parent component itself plus the leaf.
+            if fs::symlink_metadata(parent)
+                .map(|m| m.file_type().is_symlink())
+                .unwrap_or(false)
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing symlink component in backup path: {}",
+                        parent.display()
+                    ),
+                ));
+            }
+            refuse_symlink_under(parent, &recovery)?;
+        }
+    }
     let (key, key_hex) = read_backup_key(&recovery).map_err(|e| {
         io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1016,11 +1097,13 @@ pub fn backup_verified_file(root: &Path, src: &Path, rel: &str) -> io::Result<Op
     let (key, _hex) = read_backup_key(&key_path)?;
     verify_hmac_with_key(&bytes, &hmac_sidecar, &key)?;
     let member = format!("root/{rel}");
-    let src_s = src.to_string_lossy().into_owned();
+    // Feed the verified bytes on stdin (N-25): a path argument
+    // with a colon is GNU tar's remote-shell syntax, and re-reading
+    // the file after the sha/HMAC check is a TOCTOU swap window.
     let (code, out, err) = crate::safe_open::run_bounded(
         "tar",
-        &["-xzOf", &src_s, &member],
-        None,
+        &["--force-local", "-xzOf", "-", "--", &member],
+        Some(&bytes),
         std::time::Duration::from_secs(60),
         1024 * 1024 + 1,
         64 * 1024,
@@ -1260,6 +1343,11 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
             let dir = root.join(RECOVERY_KEYS_REL);
             refuse_symlink_under(root, &dir)?;
             fs::create_dir_all(&dir)?;
+            // H-15: recovery-keys dir is 0700, not umask-default.
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+            }
             let key_path = dir.join(format!("{name}.key"));
             refuse_symlink_under(root, &key_path)?;
             tx::atomic_write(
@@ -1330,12 +1418,26 @@ pub fn backup_restore(root: &Path, src: &Path) -> io::Result<Vec<String>> {
 
 /// Service account a restored file must be readable by. Core
 /// configs go through tx::service_user_for_rel; the hy2 cert pair
-/// additionally maps to abox-hysteria (tx only knows configs).
-pub fn restore_owner_user(rel: &str) -> Option<&'static str> {
+/// maps to whoever serves Hy2 (N-25): sing-box's hy2 inbound reads
+/// /etc/hysteria/server.{crt,key} as abox-singbox, the native
+/// hysteria core as abox-hysteria. Hardcoding hysteria locked
+/// sing-box out of its own 0600 key after a restore.
+pub fn restore_owner_user_for_core(rel: &str, core: &str) -> Option<&'static str> {
     match rel {
-        "etc/hysteria/server.crt" | "etc/hysteria/server.key" => Some("abox-hysteria"),
+        "etc/hysteria/server.crt" | "etc/hysteria/server.key" => {
+            if core == "singbox" {
+                Some("abox-singbox")
+            } else {
+                Some("abox-hysteria")
+            }
+        }
         _ => tx::service_user_for_rel(rel),
     }
+}
+
+#[allow(dead_code)] // core-agnostic form kept for tests/callers
+pub fn restore_owner_user(rel: &str) -> Option<&'static str> {
+    restore_owner_user_for_core(rel, "")
 }
 
 /// Production-only (root == "/") chown of one restored file to
@@ -1347,7 +1449,21 @@ pub fn chown_restored_file(root: &Path, rel: &str) -> io::Result<bool> {
     if root != Path::new("/") {
         return Ok(false);
     }
-    let Some(user) = restore_owner_user(rel) else {
+    // The restored .env names the active core (restore commits it
+    // before this chown pass).
+    let core = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.env"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .ok()
+    .and_then(|t| {
+        t.lines()
+            .filter_map(|l| l.trim().strip_prefix("CORE="))
+            .next_back()
+            .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
+    })
+    .unwrap_or_default();
+    let Some(user) = restore_owner_user_for_core(rel, &core) else {
         return Ok(false);
     };
     let Some((uid, gid)) = tx::service_account(user) else {
@@ -1682,17 +1798,38 @@ fn ota_history_slot(
     let hist = root.join("etc/ddr/core-history/abox");
     let mut slot = cur_seq;
     loop {
-        let existing = crate::safe_open::read_capped(
+        // N-55: only NotFound is an empty slot; any other read
+        // error must not be mistaken for one and overwrite history.
+        let existing = match crate::safe_open::read_capped(
             hist.join(slot.to_string()).join("binary"),
             crate::safe_open::CAP_LARGE_BYTES,
-        )
-        .ok();
-        let existing_v = crate::safe_open::read_capped_string(
+        ) {
+            Ok(b) => Some(b),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "ota history slot {slot} binary unreadable ({e}); refusing to overwrite retained history"
+                    ),
+                ))
+            }
+        };
+        let existing_v = match crate::safe_open::read_capped_string(
             hist.join(slot.to_string()).join("version"),
             crate::safe_open::CAP_LARGE_BYTES,
-        )
-        .map(|t| t.trim().to_string())
-        .unwrap_or_default();
+        ) {
+            Ok(t) => t.trim().to_string(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "ota history slot {slot} version unreadable ({e}); refusing to overwrite retained history"
+                    ),
+                ))
+            }
+        };
         let version_ok =
             existing_v.is_empty() || cur_version.is_empty() || existing_v == cur_version;
         match existing {
@@ -1726,22 +1863,56 @@ pub struct OtaMetaInfo {
 }
 
 /// Recorded OTA high-water state: (.ota-seq, .ota-version).
-pub fn ota_current(root: &Path) -> (i64, String) {
-    let cur_seq: i64 = crate::safe_open::read_capped_string(
+/// N-41 fail-closed: only a MISSING file reads as 0/empty (a
+/// never-updated install). A present-but-corrupt/unreadable
+/// .ota-seq or .ota-version is an error, never a silent reset
+/// to 0 -- resetting the seq high-water mark re-admits signed
+/// packages below the historical seq. The operator fixes or
+/// removes the file deliberately; OTA refuses until then.
+pub fn ota_current(root: &Path) -> io::Result<(i64, String)> {
+    let cur_seq: i64 = match crate::safe_open::read_capped_string(
         root.join("etc/ddr/.ota-seq"),
         crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .ok()
-    .and_then(|t| t.trim().parse().ok())
-    .unwrap_or(0);
-    let cur_version = crate::safe_open::read_capped_string(
+    ) {
+        Ok(t) => t
+            .trim()
+            .parse::<i64>()
+            .ok()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| {
+                ota_invalid(format!(
+                ".ota-seq is corrupt ({:?}); refusing OTA until it is fixed or removed manually",
+                t.trim()
+            ))
+            })?,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => 0,
+        Err(e) => {
+            return Err(ota_invalid(format!(
+                ".ota-seq unreadable ({e}); refusing OTA until it is fixed or removed manually"
+            )))
+        }
+    };
+    let cur_version = match crate::safe_open::read_capped_string(
         root.join("etc/ddr/.ota-version"),
         crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .unwrap_or_default()
-    .trim()
-    .to_string();
-    (cur_seq, cur_version)
+    ) {
+        Ok(t) => {
+            let v = t.trim().to_string();
+            if v.is_empty() {
+                return Err(ota_invalid(
+                    ".ota-version is empty/corrupt; refusing OTA until it is fixed or removed manually",
+                ));
+            }
+            v
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(ota_invalid(format!(
+                ".ota-version unreadable ({e}); refusing OTA until it is fixed or removed manually"
+            )))
+        }
+    };
+    Ok((cur_seq, cur_version))
 }
 
 /// Full meta verification shared by `ota check` / `ota update`
@@ -1832,7 +2003,7 @@ pub fn verify_ota_meta(root: &Path, meta: &Value, now_epoch: i64) -> io::Result<
             "ota package was rolled back from before (blocked sha256)",
         ));
     }
-    let (cur_seq, cur_version) = ota_current(root);
+    let (cur_seq, cur_version) = ota_current(root)?;
     ota_downgrade_gate(&version, &cur_version)?;
     ota_downgrade_gate(&version, env!("CARGO_PKG_VERSION"))?;
     Ok(OtaMetaInfo {
@@ -1950,19 +2121,26 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
         })
         .unwrap_or_default();
     gens.sort();
-    let cur_seq: i64 = crate::safe_open::read_capped_string(
-        root.join("etc/ddr/.ota-seq"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .ok()
-    .and_then(|t| t.trim().parse().ok())
-    .unwrap_or(0);
-    let cursor: Option<i64> = crate::safe_open::read_capped_string(
+    // N-41: corrupt high-water state refuses rollback too --
+    // guessing cur_seq=0 could restore the live/bad generation.
+    let (cur_seq, _cur_version) = ota_current(root)?;
+    let cursor: Option<i64> = match crate::safe_open::read_capped_string(
         root.join("etc/ddr/.ota-rollback-gen"),
         crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .ok()
-    .and_then(|t| t.trim().parse().ok());
+    ) {
+        Ok(t) => Some(t.trim().parse::<i64>().map_err(|_| {
+            ota_invalid(format!(
+                ".ota-rollback-gen is corrupt ({:?}); refusing rollback until it is fixed or removed manually",
+                t.trim()
+            ))
+        })?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(ota_invalid(format!(
+                ".ota-rollback-gen unreadable ({e}); refusing rollback"
+            )))
+        }
+    };
     // Candidates: strictly older than the cursor (continuous
     // rollback), and older than the live seq when one is recorded
     // (a generation == cur_seq is the live/bad binary itself).
@@ -2063,6 +2241,29 @@ mod leg_b_tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, data).unwrap();
+    }
+
+    #[test]
+    fn n41_ota_current_corrupt_seq_fails_closed() {
+        let r = root("ota-seq");
+        // Missing files: never-updated install reads 0/empty.
+        assert_eq!(ota_current(&r).unwrap(), (0, String::new()));
+        write(&r, "etc/ddr/.ota-seq", b"6\n");
+        write(&r, "etc/ddr/.ota-version", b"0.1.197\n");
+        assert_eq!(ota_current(&r).unwrap(), (6, "0.1.197".to_string()));
+        // Corrupt seq must not silently reset the high-water mark.
+        write(&r, "etc/ddr/.ota-seq", b"corrupt\n");
+        let err = ota_current(&r).unwrap_err().to_string();
+        assert!(err.contains(".ota-seq is corrupt"), "{err}");
+        write(&r, "etc/ddr/.ota-seq", b"-3\n");
+        assert!(ota_current(&r).is_err());
+        write(&r, "etc/ddr/.ota-seq", b"\n");
+        assert!(ota_current(&r).is_err());
+        // Corrupt/empty version likewise.
+        write(&r, "etc/ddr/.ota-seq", b"6\n");
+        write(&r, "etc/ddr/.ota-version", b"\n");
+        assert!(ota_current(&r).is_err());
+        let _ = fs::remove_dir_all(&r);
     }
 
     #[test]
@@ -2371,5 +2572,40 @@ mod leg_b_tests {
             .collect();
         assert!(domains.contains(&"exact.example.org"), "{norm}");
         assert!(domains.contains(&"example.com"), "{norm}");
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    #[test]
+    fn n55_routing_seq_converges_no_dup_r1() {
+        let manifest = vec![serde_json::json!({"match":["domain:example.com"],"action":"direct"})];
+        let cur = serde_json::json!({"version":1,"rule_seq":0,"rules":[{"id":"r1","owner":"custom","match":["domain:example.org"],"action":"direct"}]});
+        let once = routing_state_unified(&cur, &manifest);
+        let ids: Vec<&str> = once["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids.len(), 2);
+        assert_ne!(ids[0], ids[1], "duplicate ids {ids:?}");
+        let twice = routing_state_unified(&once, &manifest);
+        assert_eq!(once, twice, "routing_state_unified must converge");
+        let thrice = routing_state_unified(&twice, &manifest);
+        assert_eq!(twice, thrice);
+    }
+    #[test]
+    fn n55_ota_history_slot_read_error_fails_closed() {
+        let d = std::env::temp_dir().join(format!("abox-apply-fixc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("etc/ddr/core-history/abox/3/binary")).unwrap();
+        let r = ota_history_slot(&d, 3, 10, b"cur", "0.1.197");
+        assert!(
+            r.is_err(),
+            "directory binary must not read as empty slot: {r:?}"
+        );
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

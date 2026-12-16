@@ -777,7 +777,9 @@ pub fn acme_order(
     if !valid_domain(domain) {
         return invalid(format!("invalid ACME domain {domain:?}"));
     }
-    let challenge = match acme_type {
+    // N-65: type is case-insensitive (DNS == dns).
+    let acme_type_lc = acme_type.trim().to_ascii_lowercase();
+    let challenge = match acme_type_lc.as_str() {
         "" | "http" => {
             if !dns_provider.is_empty() || !cf_token.is_empty() {
                 return invalid(
@@ -827,7 +829,7 @@ pub fn acme_hy2_yaml(order: &AcmeOrder, cf_token: &str) -> PResult<String> {
     }
     let head = format!(
         "acme:\n  dir: {}\n  domains:\n    - {}\n  email: {}\n",
-        order.dir,
+        json_quote(&order.dir),
         json_quote(&order.domain),
         json_quote(&order.email)
     );
@@ -858,13 +860,21 @@ pub fn hy2_config_altport80(config_text: &str) -> bool {
             return false;
         };
         let rest = rest.trim_start();
-        let rest = rest.strip_prefix('"').unwrap_or(rest);
+        // N-32: YAML single-quoted scalars count too.
+        let rest = rest
+            .strip_prefix('"')
+            .or_else(|| rest.strip_prefix('\''))
+            .unwrap_or(rest);
         let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
         if digits.is_empty() || digits.trim_start_matches('0') != "80" {
             return false;
         }
         let tail = rest[digits.len()..].trim_start();
-        let tail = tail.strip_prefix('"').unwrap_or(tail).trim_start();
+        let tail = tail
+            .strip_prefix('"')
+            .or_else(|| tail.strip_prefix('\''))
+            .unwrap_or(tail)
+            .trim_start();
         tail.is_empty() || tail.starts_with('#')
     })
 }
@@ -884,10 +894,11 @@ pub enum CertStatus {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CertAssessment {
     pub status: CertStatus,
-    /// Truncating `(not_after - now) / 86400`, as Bash/cert.rs.
+    /// Floor `(not_after - now) / 86400` (N-25, as cert.rs).
     pub days_remaining: Option<i64>,
     pub secs_remaining: Option<i64>,
-    /// Inside the 14-day alert window (or already expired).
+    /// Inside the 14-day alert window, already expired, not yet
+    /// valid, or unknown: anything not usable-and-comfortable.
     pub alert: bool,
 }
 
@@ -906,7 +917,7 @@ pub fn assess_cert(
             alert: true,
         };
     };
-    let secs = na - now_epoch;
+    let secs = na.saturating_sub(now_epoch);
     let status = if not_before.map(|nb| now_epoch < nb).unwrap_or(false) {
         CertStatus::NotYetValid
     } else if secs <= 0 {
@@ -918,9 +929,14 @@ pub fn assess_cert(
     };
     CertAssessment {
         status,
-        days_remaining: Some(secs / 86_400),
+        days_remaining: Some(secs.div_euclid(86_400)),
         secs_remaining: Some(secs),
-        alert: secs <= CERT_ALERT_WINDOW_SECS,
+        // N-49: NotYetValid is unusable now, like Unknown/Expired;
+        // it must alert even though expiry is far away.
+        alert: matches!(
+            status,
+            CertStatus::Unknown | CertStatus::NotYetValid | CertStatus::Expired
+        ) || secs <= CERT_ALERT_WINDOW_SECS,
     }
 }
 
@@ -961,13 +977,42 @@ pub fn parse_hy2_acme_config(text: &str) -> AcmeConfigFacts {
         has_tls_block: text.lines().any(|l| l.starts_with("tls:")),
         ..Default::default()
     };
+    // YAML trailing comment: a `#` outside quotes, preceded by
+    // whitespace (or at line start). A glued `#` is value text.
+    fn strip_comment(line: &str) -> &str {
+        let (mut single, mut double) = (false, false);
+        let mut prev_ws = true;
+        for (i, c) in line.char_indices() {
+            match c {
+                '\'' if !double => single = !single,
+                '"' if !single => double = !double,
+                '#' if !single && !double && prev_ws => return line[..i].trim_end(),
+                _ => {}
+            }
+            prev_ws = c.is_whitespace();
+        }
+        line
+    }
+    let unquote = |v: &str| -> String {
+        let v = v.trim();
+        for q in ['"', '\''] {
+            if v.len() >= 2 && v.starts_with(q) && v.ends_with(q) {
+                return v[1..v.len() - 1].to_string();
+            }
+        }
+        v.to_string()
+    };
     let mut in_acme = false;
     let mut in_domains = false;
-    for line in text.lines() {
+    for raw_line in text.lines() {
+        let line = strip_comment(raw_line);
         if line.starts_with("acme:") {
             in_acme = true;
             continue;
         }
+        // N-48: a top-level comment/blank line inside the block
+        // does not end it (comments carry no indentation rule);
+        // only a real top-level key does.
         if in_acme && !line.starts_with([' ', '\t']) && !line.trim().is_empty() {
             in_acme = false;
             in_domains = false;
@@ -976,21 +1021,27 @@ pub fn parse_hy2_acme_config(text: &str) -> AcmeConfigFacts {
             continue;
         }
         let t = line.trim();
-        let unquote = |v: &str| v.trim().trim_matches('"').trim_matches('\'').to_string();
         if let Some(v) = t.strip_prefix("dir:") {
             f.dir = unquote(v);
             in_domains = false;
-        } else if t.starts_with("domains:") {
-            in_domains = true;
-            if let Some(v) = t.strip_prefix("domains:") {
-                let v = unquote(v.trim_start_matches('[').trim_end_matches(']'));
-                if !v.is_empty() {
-                    f.domain = v;
-                }
+        } else if let Some(v) = t.strip_prefix("domains:") {
+            // Inline flow array `[a, b]` (hysteria example shape)
+            // or block list on following `- item` lines; first
+            // domain wins either way.
+            let v = v.trim();
+            let first = if let Some(inner) = v.strip_prefix('[') {
+                let inner = inner.strip_suffix(']').unwrap_or(inner);
+                inner.split(',').next().map(unquote).unwrap_or_default()
+            } else {
+                unquote(v)
+            };
+            if !first.is_empty() && f.domain.is_empty() {
+                f.domain = first;
             }
+            in_domains = f.domain.is_empty();
         } else if in_domains && t.starts_with("- ") {
             if f.domain.is_empty() {
-                f.domain = unquote(t.trim_start_matches("- "));
+                f.domain = unquote(t.strip_prefix("- ").unwrap_or(t));
             }
         } else if let Some(v) = t.strip_prefix("email:") {
             f.email = unquote(v);
@@ -1038,17 +1089,28 @@ pub fn renew_action(configured: bool, cert: CertStatus) -> RenewAction {
 /// `--live` alone never opens live in main.rs: the unit must also
 /// carry both env gates or every timer run is a recorded no-op.
 pub fn acme_renew_timer_units(binary: &str) -> Vec<(String, String, u32)> {
+    // N-65: quote the binary path for systemd when it contains
+    // whitespace/quotes (ExecStart word-splitting).
+    let binary = if binary
+        .chars()
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+    {
+        format!("\"{}\"", binary.replace('\\', "\\\\").replace('"', "\\\""))
+    } else {
+        binary.to_string()
+    };
     vec![
         (
             "etc/systemd/system/abox-acme-renew.service".into(),
             format!(
-                "[Unit]\nDescription=A-Box ACME certificate renewal check\nAfter=network-online.target\n\n[Service]\nType=oneshot\nEnvironment=ABOX_RS_ALLOW_LIVE=1\nEnvironment=ABOX_RS_ALLOW_PROD_APPLY=1\nExecStart={binary} acme renew --root / --live\n"
+                "# Managed by A-Box\n[Unit]\nDescription=A-Box ACME certificate renewal check\nAfter=network-online.target\n\n[Service]\nType=oneshot\nEnvironment=ABOX_RS_ALLOW_LIVE=1\nEnvironment=ABOX_RS_ALLOW_PROD_APPLY=1\nExecStart={} acme renew --root / --live\n",
+                binary
             ),
             0o644,
         ),
         (
             "etc/systemd/system/abox-acme-renew.timer".into(),
-            "[Unit]\nDescription=Daily A-Box ACME renewal check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
+            "# Managed by A-Box\n[Unit]\nDescription=Daily A-Box ACME renewal check\n\n[Timer]\nOnCalendar=daily\nRandomizedDelaySec=1h\nPersistent=true\n\n[Install]\nWantedBy=timers.target\n"
                 .into(),
             0o644,
         ),
@@ -1331,7 +1393,7 @@ mod tests {
         assert!(o.challenge.needs_port_80());
         assert_eq!(
             acme_hy2_yaml(&o, "").unwrap(),
-            "acme:\n  dir: /etc/hysteria/acme\n  domains:\n    - \"hy2.example.com\"\n  \
+            "acme:\n  dir: \"/etc/hysteria/acme\"\n  domains:\n    - \"hy2.example.com\"\n  \
              email: \"admin@hy2.example.com\"\n  type: http\n  http:\n    altPort: 80\n"
         );
         // HTTP-01 carrying DNS credentials is refused, not ignored.
@@ -1428,6 +1490,57 @@ mod tests {
             Some(false),
             CertStatus::Expired
         ));
+    }
+
+    #[test]
+    fn n48_hy2_acme_inline_array_comments_and_top_comment() {
+        // Inline flow array (hysteria's own example shape), multi
+        // and single: first domain wins, no bracket/comma junk.
+        let f = parse_hy2_acme_config(
+            "acme:\n  domains: [a.example.com, b.example.com]\n  email: x@example.com\n  type: http\n",
+        );
+        assert_eq!(f.domain, "a.example.com");
+        let f = parse_hy2_acme_config("acme:\n  domains: [a.example.com]\n");
+        assert_eq!(f.domain, "a.example.com");
+        let f = parse_hy2_acme_config("acme:\n  domains: [\"a.example.com\", 'b.example.com']\n");
+        assert_eq!(f.domain, "a.example.com");
+        // Top-level comment inside the block must not end it.
+        let f = parse_hy2_acme_config(
+            "acme:\n# note\n  domains:\n    - a.example.com\n  type: http\nlisten: :443\n",
+        );
+        assert_eq!(f.domain, "a.example.com");
+        assert_eq!(f.challenge, "http");
+        // Trailing comments never pollute values.
+        let f = parse_hy2_acme_config(
+            "acme:\n  domains:\n    - a.example.com # main\n  email: x@example.com # mail\n  type: http # default\n  dir: /etc/hysteria/acme # store\n",
+        );
+        assert_eq!(f.domain, "a.example.com");
+        assert_eq!(f.email, "x@example.com");
+        assert_eq!(f.challenge, "http");
+        assert_eq!(f.dir, "/etc/hysteria/acme");
+        // Combined Neon case.
+        let f = parse_hy2_acme_config(
+            "acme:\n# c\n  domains: [a.example.com] # main\n  type: dns # cf\n",
+        );
+        assert_eq!(f.domain, "a.example.com");
+        assert_eq!(f.challenge, "dns");
+        // A `#` glued to the value is part of it (YAML rule).
+        let f = parse_hy2_acme_config(
+            "acme:\n  dir: /etc/hysteria/ac#me\n  domains: [a.example.com]\n",
+        );
+        assert_eq!(f.dir, "/etc/hysteria/ac#me");
+    }
+
+    #[test]
+    fn n49_assess_cert_not_yet_valid_alerts() {
+        let now = 1_800_000_000;
+        let a = assess_cert(Some(now + 3_600), Some(now + 90 * 86_400), now);
+        assert_eq!(a.status, CertStatus::NotYetValid);
+        assert!(a.alert, "not-yet-valid cert must alert");
+        // Extremes saturate (hardening).
+        let a = assess_cert(None, Some(i64::MIN), 1);
+        assert_eq!(a.status, CertStatus::Expired);
+        assert!(a.alert);
     }
 
     #[test]

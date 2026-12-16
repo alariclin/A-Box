@@ -379,13 +379,33 @@ pub fn render_argo_systemd_unit(unit: &str, cfg: &ArgoConfig) -> Result<String> 
 /// under which a fixed tunnel can authenticate on OpenRC.
 pub fn render_argo_openrc_unit(unit: &str, cfg: &ArgoConfig) -> Result<String> {
     let args = argo_unit_args(unit, cfg)?;
-    let env = if unit == "argo" {
-        "export TUNNEL_TOKEN=\"$(sed -n 's/^TUNNEL_TOKEN=//p' /etc/ddr/.argo-token)\"\n"
+    // N-53: the token is read inside start_pre (never at runscript
+    // top level, which OpenRC sources for status/stop too), an
+    // unreadable/empty token fails the start visibly instead of
+    // launching cloudflared with an empty token, and umask=077
+    // matches the systemd unit's UMask=0077 for log/pid files.
+    let start_pre = if unit == "argo" {
+        "start_pre() {
+	export TUNNEL_TOKEN=\"$(sed -n 's/^TUNNEL_TOKEN=//p' /etc/ddr/.argo-token 2>/dev/null)\"
+	[ -n \"$TUNNEL_TOKEN\" ] || { eerror \"argo: tunnel token unreadable or empty (/etc/ddr/.argo-token)\"; return 1; }
+}
+"
     } else {
         ""
     };
     Ok(format!(
-        "#!/sbin/openrc-run\n# Managed by A-Box\ndescription=\"A-Box Argo Tunnel ({unit})\"\ncommand=\"/usr/local/bin/cloudflared\"\ncommand_args=\"{args}\"\n{env}command_background=\"yes\"\npidfile=\"/run/{unit}.pid\"\noutput_log=\"/etc/ddr/{unit}.log\"\nerror_log=\"/etc/ddr/{unit}.log\"\ndepend() {{ need net; }}\n"
+        "#!/sbin/openrc-run
+# Managed by A-Box
+description=\"A-Box Argo Tunnel ({unit})\"
+command=\"/usr/local/bin/cloudflared\"
+command_args=\"{args}\"
+umask=077
+command_background=\"yes\"
+pidfile=\"/run/{unit}.pid\"
+output_log=\"/etc/ddr/{unit}.log\"
+error_log=\"/etc/ddr/{unit}.log\"
+{start_pre}depend() {{ need net; }}
+"
     ))
 }
 
@@ -567,7 +587,14 @@ pub fn capture_trycloudflare_domain(log: &str, fresh_since: i64) -> Option<Strin
                 .bytes()
                 .take_while(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'-')
                 .count();
-            if sub_len > 0 && tail[sub_len..].starts_with(".trycloudflare.com") {
+            // N-53: tail boundary -- foo.trycloudflare.com.evil.com
+            // is not an allocation banner for foo.trycloudflare.com.
+            let after = tail
+                .get(sub_len + ".trycloudflare.com".len()..)
+                .and_then(|t| t.chars().next());
+            let tail_ok =
+                after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'));
+            if sub_len > 0 && tail[sub_len..].starts_with(".trycloudflare.com") && tail_ok {
                 let domain = &tail[..sub_len + ".trycloudflare.com".len()];
                 if valid_trycloudflare_domain(domain) && line_fresh(line, fresh_since) {
                     found = Some(domain.to_string());
@@ -591,7 +618,7 @@ pub fn capture_trycloudflare_domain(log: &str, fresh_since: i64) -> Option<Strin
 /// the banner, but a dead tunnel's banner must not capture). The
 /// refresh path passes the live process start minus grace instead.
 pub fn argo_capture_fresh_since(now_epoch: i64) -> i64 {
-    now_epoch - 300
+    now_epoch.saturating_sub(300)
 }
 
 /// Bash poll bound: 45 tries x 2s (`ABOX_ARGO_CAPTURE_TRIES`).
@@ -607,11 +634,78 @@ pub fn capture_trycloudflare_domain_from_log_file(
     path: &std::path::Path,
     fresh_since: i64,
 ) -> std::io::Result<Option<String>> {
-    let bytes = crate::safe_open::read_capped(path, crate::safe_open::CAP_LARGE_BYTES)?;
+    // Tail read (N-51): the allocation banner is at the end; a
+    // multi-MiB log must not fail capture by size.
+    let (bytes, _total) = read_log_tail(path, ARGO_LOG_TAIL_BYTES)?.ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            format!("{} not found", path.display()),
+        )
+    })?;
     Ok(capture_trycloudflare_domain(
         &String::from_utf8_lossy(&bytes),
         fresh_since,
     ))
+}
+
+/// Cloudflared log bounds (N-51): units append forever with no
+/// rotation, so readers take a bounded tail and the probe tick
+/// truncates past the max. The tail keeps the latest banner.
+pub const ARGO_LOG_MAX_BYTES: u64 = 8 << 20;
+pub const ARGO_LOG_TAIL_BYTES: u64 = 256 << 10;
+
+/// Last `tail_bytes` of a regular non-symlink log file plus its
+/// total length. None = absent; Err = present but unsafe or
+/// unreadable (fail visible, never a silent skip).
+pub fn read_log_tail(
+    path: &std::path::Path,
+    tail_bytes: u64,
+) -> std::io::Result<Option<(Vec<u8>, u64)>> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    let mut f = match crate::cert::open_regular_nofollow(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let total = f.metadata()?.len();
+    f.seek(SeekFrom::Start(total.saturating_sub(tail_bytes)))?;
+    let mut buf = Vec::new();
+    f.take(tail_bytes).read_to_end(&mut buf)?;
+    Ok(Some((buf, total)))
+}
+
+/// Copytruncate a log in place to its last `tail_bytes`: same
+/// inode, so cloudflared's append fd (StandardOutput=append /
+/// OpenRC output_log) keeps writing at the new EOF instead of
+/// into an unlinked file. Lines written concurrently during the
+/// truncate may be lost; the caller captures the banner first.
+/// Returns the new length, None when absent.
+pub fn truncate_log_to_tail(
+    path: &std::path::Path,
+    tail_bytes: u64,
+) -> std::io::Result<Option<u64>> {
+    use std::io::{Seek as _, SeekFrom, Write as _};
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let Some((tail, total)) = read_log_tail(path, tail_bytes)? else {
+        return Ok(None);
+    };
+    if total <= tail_bytes {
+        return Ok(Some(total));
+    }
+    let mut f = std::fs::OpenOptions::new()
+        .write(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(path)?;
+    if !f.metadata()?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{} is not a regular file", path.display()),
+        ));
+    }
+    f.seek(SeekFrom::Start(0))?;
+    f.write_all(&tail)?;
+    f.set_len(tail.len() as u64)?;
+    Ok(Some(tail.len() as u64))
 }
 
 /// Poll `read` up to `tries` times (at least once), sleeping
@@ -865,7 +959,14 @@ pub fn render_xhttp_cdn_inbound_json(
     {
         return err("xhttp-cdn: certificate PEM is missing or malformed");
     }
-    if !key_pem.contains("PRIVATE KEY-----") {
+    // H-18: paired BEGIN/END, not a lone substring.
+    let key_ok = ["PRIVATE KEY", "RSA PRIVATE KEY", "EC PRIVATE KEY"]
+        .iter()
+        .any(|k| {
+            key_pem.contains(&format!("-----BEGIN {k}-----"))
+                && key_pem.contains(&format!("-----END {k}-----"))
+        });
+    if !key_ok {
         return err("xhttp-cdn: key PEM is missing or malformed");
     }
     Ok(format!(
@@ -885,10 +986,14 @@ pub fn render_xhttp_cdn_inbound_json(
 /// wildcard SAN; CN rescues only when the SAN extension is
 /// established absent (a present-but-DNS-empty SAN blocks the CN).
 pub fn cert_host_covered(domain: &str, san_dns: &[String], cn: &str, san_present: bool) -> bool {
+    // N-53: DNS names are case-insensitive, and a wildcard must
+    // cover a registrable suffix (*.com never covers example.com).
+    let domain = domain.trim().to_ascii_lowercase();
     if domain.is_empty() {
         return false;
     }
     for entry in san_dns {
+        let entry = entry.trim().to_ascii_lowercase();
         if entry.is_empty() {
             continue;
         }
@@ -896,15 +1001,17 @@ pub fn cert_host_covered(domain: &str, san_dns: &[String], cn: &str, san_present
             return true;
         }
         if let Some(rest) = entry.strip_prefix("*.") {
-            if let Some(prefix) = domain.strip_suffix(rest).and_then(|p| p.strip_suffix('.')) {
-                if !prefix.is_empty() && !prefix.contains('.') {
-                    return true;
+            if rest.contains('.') {
+                if let Some(prefix) = domain.strip_suffix(rest).and_then(|p| p.strip_suffix('.')) {
+                    if !prefix.is_empty() && !prefix.contains('.') {
+                        return true;
+                    }
                 }
             }
         }
     }
-    if !san_present && san_dns.iter().all(|e| e.trim().is_empty()) && !cn.is_empty() {
-        return cn == domain;
+    if !san_present && san_dns.iter().all(|e| e.trim().is_empty()) && !cn.trim().is_empty() {
+        return cn.trim().eq_ignore_ascii_case(&domain);
     }
     false
 }
@@ -2218,5 +2325,71 @@ mod leg_d_fuzz_tests {
             log.push_str(&String::from_utf8_lossy(&bytes));
             let _ = capture_trycloudflare_domain(&log, 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    #[test]
+    fn n53_openrc_token_in_start_pre_and_cert_case() {
+        let cfg = ArgoConfig {
+            mode: ArgoMode::Fixed,
+            uuid: "123e4567-e89b-42d3-a456-426614174000".into(),
+            vmess_port: 28080,
+            vless_port: 28081,
+            vmess_domain: None,
+            vless_domain: None,
+            fixed_domain: Some("argo.example.invalid".into()),
+            protocol: CfProtocol::Quic,
+        };
+        let unit = render_argo_openrc_unit("argo", &cfg).unwrap();
+        assert!(unit.contains("start_pre()"), "{unit}");
+        assert!(unit.contains("umask=077"), "{unit}");
+        // No top-level export: the token line lives in start_pre.
+        let pre = unit.find("start_pre()").unwrap();
+        let exp = unit.find("export TUNNEL_TOKEN").unwrap();
+        assert!(exp > pre, "{unit}");
+        assert!(unit.contains("[ -n \"$TUNNEL_TOKEN\" ]"), "{unit}");
+        assert!(cert_host_covered(
+            "example.com",
+            &["Example.COM".into()],
+            "",
+            true
+        ));
+        assert!(cert_host_covered("example.com", &[], "EXAMPLE.com", false));
+        assert!(!cert_host_covered(
+            "example.com",
+            &["*.com".into()],
+            "",
+            true
+        ));
+        assert!(cert_host_covered(
+            "www.example.com",
+            &["*.Example.COM".into()],
+            "",
+            true
+        ));
+        // trycloudflare tail boundary
+        let log = "2026-12-16T00:00:00Z https://foo.trycloudflare.com.evil.com\n";
+        assert_eq!(capture_trycloudflare_domain(log, 0), None);
+        let log2 = "2026-12-16T00:00:00Z https://foo.trycloudflare.com/path\n";
+        assert_eq!(
+            capture_trycloudflare_domain(log2, 0).as_deref(),
+            Some("foo.trycloudflare.com")
+        );
+    }
+    #[test]
+    fn h18_key_pem_paired_and_fresh_saturating() {
+        assert_eq!(argo_capture_fresh_since(i64::MIN + 100), i64::MIN);
+        let cfg = XhttpCdnConfig::new("example.com", "123e4567-e89b-42d3-a456-426614174000");
+        let cert = "-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n";
+        assert!(render_xhttp_cdn_inbound_json(&cfg, cert, "junk PRIVATE KEY----- junk").is_err());
+        assert!(render_xhttp_cdn_inbound_json(
+            &cfg,
+            cert,
+            "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n"
+        )
+        .is_ok());
     }
 }

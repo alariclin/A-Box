@@ -12,6 +12,7 @@ mod argo_cdn;
 #[allow(dead_code)]
 #[path = "../src/bootstrap_guard.rs"]
 mod bootstrap_guard;
+#[allow(dead_code)]
 #[path = "../src/cert.rs"]
 mod cert;
 #[allow(dead_code)]
@@ -375,6 +376,7 @@ fn socks5_inbound_link_and_validation() {
     mixed.proto = "mixed".into();
     mixed.user = String::new();
     mixed.password = String::new();
+    mixed.listen = "127.0.0.1".into(); // noauth is loopback-only (N-20)
     let sb = mixed.inbound().unwrap();
     assert_eq!(sb["type"], json!("mixed"));
     assert!(sb.get("users").is_none());
@@ -509,6 +511,8 @@ fn trojan_socks_apply_merge_idempotent_remove_cli() {
             "1081",
             "--proto",
             "mixed",
+            "--listen",
+            "127.0.0.1",
             "--server",
             "203.0.113.7",
             "--json",
@@ -751,12 +755,9 @@ fn dns_provider_manual_dot_snapshot_rollback() {
     );
     assert!(dropin.contains("DNSOverTLS=yes"), "{dropin}");
     assert!(dropin.contains("Domains=~."), "{dropin}");
+    // N-18: DoT never writes plaintext nameservers to resolv.conf.
     let resolv = fs::read_to_string(r.join("etc/resolv.conf")).unwrap();
-    assert!(resolv.contains("nameserver 1.1.1.1"), "{resolv}");
-    assert!(
-        resolv.contains("nameserver 2606:4700:4700::1111"),
-        "{resolv}"
-    );
+    assert_eq!(resolv, "nameserver 192.168.1.1\n");
     let status = dns::dns_status(&r).join("\n");
     assert!(status.contains("provider=cloudflare"), "{status}");
     // Second set must NOT overwrite the original snapshot.
@@ -817,7 +818,7 @@ fn dns_cli_symlink_resolv_untouched_and_off() {
         &["dns", "set", "--provider", "quad9", "--dot", "--json"],
     );
     assert!(ok, "{out}");
-    assert!(out.contains("symlink; left untouched"), "{out}");
+    assert!(out.contains("left untouched"), "{out}");
     assert!(fs::symlink_metadata(r.join("etc/resolv.conf"))
         .unwrap()
         .file_type()

@@ -363,9 +363,7 @@ fn record_created_user(root: &Path, user: &str, uid: u32) -> io::Result<String> 
     if !lines.iter().any(|l| l == &entry || l == user) {
         lines.push(entry);
     }
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    crate::safe_open::ensure_state_dir(root)?;
     tx::atomic_write(&path, format!("{}\n", lines.join("\n")).as_bytes(), 0o600)?;
     Ok(rel.to_string())
 }
@@ -506,16 +504,24 @@ pub fn ensure_service_identity(
 /// an existing regular log keeps its contents (append-open).
 pub fn ensure_service_log(root: &Path, svc: &CoreService, gid: Option<u32>) -> io::Result<String> {
     let rel = svc.log.trim_start_matches('/');
-    let dir = root.join("var/log");
-    if let Ok(m) = fs::symlink_metadata(&dir) {
-        if m.file_type().is_symlink() || !m.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "var/log is a symlink/non-directory; refusing to pre-create service logs",
-            ));
-        }
-    }
-    fs::create_dir_all(&dir)?;
+    // H-15: var/log created 0755 exact, symlink ancestors/leaf
+    // refused; an existing dir keeps its platform mode (the
+    // traverse check below still applies in production).
+    let dir = crate::safe_open::ensure_dir_mode(
+        root,
+        "var/log",
+        &crate::safe_open::EnsureDir {
+            mode: 0o755,
+            chmod_existing: false,
+            chown_root: false,
+        },
+    )
+    .map_err(|e| {
+        io::Error::new(
+            e.kind(),
+            format!("var/log is a symlink/non-directory; refusing to pre-create service logs: {e}"),
+        )
+    })?;
     if root == Path::new("/") {
         // The service user must be able to traverse /var/log to
         // reach its log; a 0700 root-owned dir would restart-loop

@@ -476,18 +476,47 @@ impl QrMatrix {
     }
     /// Terminal rendering with a 2-module quiet zone, two vertical
     /// modules per character cell (like qrencode -t UTF8).
+    ///
+    /// N-61 polarity: the default targets a dark terminal, the
+    /// same direction as `qrencode -t UTF8` -- light modules and
+    /// the quiet zone are filled blocks (foreground), dark modules
+    /// are spaces (terminal background), so the symbol reads as
+    /// dark-on-light on a dark background. `to_utf8_light` keeps
+    /// the pre-v199 light-terminal polarity (dark modules filled,
+    /// quiet zone blank) for light backgrounds / `--qr-light`.
     pub fn to_utf8(&self) -> String {
+        self.render_utf8(false)
+    }
+
+    /// Light-terminal polarity: dark modules are filled blocks,
+    /// light modules and the quiet zone are spaces.
+    pub fn to_utf8_light(&self) -> String {
+        self.render_utf8(true)
+    }
+
+    fn render_utf8(&self, light_terminal: bool) -> String {
         let m = 2usize;
         let n = self.size + 2 * m;
         let dark = |x: usize, y: usize| -> bool {
             x >= m && y >= m && x < m + self.size && y < m + self.size && self.get(x - m, y - m)
         };
+        // A cell half is "filled" when it carries the foreground
+        // colour: dark modules on a light terminal, light modules
+        // (quiet zone included) on a dark terminal. The padding
+        // row past the bottom edge (odd n) counts as quiet zone.
+        let filled = |x: usize, y: usize| -> bool {
+            if light_terminal {
+                y < n && dark(x, y)
+            } else {
+                y >= n || !dark(x, y)
+            }
+        };
         let mut out = String::new();
         let mut y = 0;
         while y < n {
             for x in 0..n {
-                let top = dark(x, y);
-                let bot = y + 1 < n && dark(x, y + 1);
+                let top = filled(x, y);
+                let bot = filled(x, y + 1);
                 out.push(match (top, bot) {
                     (true, true) => '\u{2588}',
                     (true, false) => '\u{2580}',
@@ -1227,6 +1256,46 @@ pub fn curl_config_url_line(url: &str) -> Result<String, String> {
     Ok(format!("url = \"{url}\"\n"))
 }
 
+/// Quote one value for a curl --config directive (H-20): the
+/// payload (chat_id/text/title/body/JSON) rides the config stdin
+/// so ps never shows it, which reopens the N-01 injection surface
+/// unless every byte that could end the quoted string or start a
+/// new directive is escaped. curl's config parser honours
+/// `\\`, `\"`, `\n`, `\r`, `\t` inside double quotes
+/// (verified against curl 8.5 with a local receiver: a body
+/// containing a newline + `output = "..."` arrived as inert
+/// payload bytes, no file written). Any other control character
+/// is refused outright -- no notify payload legitimately needs
+/// one, and refusing beats guessing an escape curl may not have.
+pub fn curl_config_quote(value: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for c in value.chars() {
+        match c {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                return Err(format!(
+                    "refusing control character U+{:04X} in curl --config payload",
+                    c as u32
+                ));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    Ok(out)
+}
+
+/// One `key = "value"` curl --config line, value escaped by
+/// [`curl_config_quote`].
+pub fn curl_config_line(key: &str, value: &str) -> Result<String, String> {
+    Ok(format!("{key} = {}\n", curl_config_quote(value)?))
+}
+
 /// Telegram chat_id shape: numeric id (groups are negative) or an
 /// @channel username. Anything else -- above all CR/LF, which used
 /// to inject curl config directives via the ops notify path
@@ -1406,11 +1475,15 @@ pub fn build_notify_messages(
 }
 
 /// The one curl invocation shape for a built notification
-/// (N-01/N-05): the --config stdin carries ONLY the validated
-/// secret URL line; every payload byte (chat_id, text, body, JSON)
-/// rides argv, where newlines are inert data, never config
-/// directives. Returns (argv, config_stdin). Email has no curl
-/// form and is an Err here.
+/// (N-01/H-20): argv carries ONLY fixed flags
+/// (`curl -fsS --max-time N --max-filesize 1048576 --config -`);
+/// the secret URL/token, chat_id, title, text, body and JSON all
+/// ride the --config stdin, escaped by [`curl_config_quote`] so
+/// newlines/quotes/backslashes in a payload can never break out
+/// into extra curl directives (url=/output=/...). ps therefore
+/// shows no payload and no secret. `live::validate_argv` refuses
+/// the old argv-payload shape next to `--config`. Returns
+/// (argv, config_stdin). Email has no curl form and is an Err.
 pub fn notify_curl_plan(
     msg: &NotifyMessage,
     timeout_secs: u32,
@@ -1418,13 +1491,15 @@ pub fn notify_curl_plan(
     if !(1..=120).contains(&timeout_secs) {
         return Err(format!("notify timeout {timeout_secs} out of range"));
     }
-    let mut argv: Vec<String> = vec![
+    let argv: Vec<String> = vec![
         "curl".into(),
         "-fsS".into(),
         "--max-time".into(),
         timeout_secs.to_string(),
         "--max-filesize".into(),
         "1048576".into(),
+        "--config".into(),
+        "-".into(),
     ];
     let stdin = match msg {
         NotifyMessage::Telegram {
@@ -1438,52 +1513,41 @@ pub fn notify_curl_plan(
             if !valid_telegram_chat_id(chat_id) {
                 return Err("invalid telegram chat_id".into());
             }
-            let line = curl_config_url_line(&telegram_api_url(token))?;
-            argv.extend([
-                "-X".into(),
-                "POST".into(),
-                "--config".into(),
-                "-".into(),
-                "--data-urlencode".into(),
-                format!("chat_id={chat_id}"),
-                "--data-urlencode".into(),
-                format!("text={text}"),
-            ]);
-            line
+            let mut cfg = curl_config_url_line(&telegram_api_url(token))?;
+            cfg.push_str(&curl_config_line("request", "POST")?);
+            cfg.push_str(&curl_config_line(
+                "data-urlencode",
+                &format!("chat_id={chat_id}"),
+            )?);
+            cfg.push_str(&curl_config_line(
+                "data-urlencode",
+                &format!("text={text}"),
+            )?);
+            cfg
         }
         NotifyMessage::Ntfy {
             url,
             title_header,
             body,
         } => {
-            let line = curl_config_url_line(url)?;
+            let mut cfg = curl_config_url_line(url)?;
             let title = sanitize_header_value(title_header);
-            argv.extend([
-                "--config".into(),
-                "-".into(),
-                "-H".into(),
-                format!("Title: {title}"),
-                // --data-raw, never --data-binary: a body
-                // starting with @ would otherwise make curl
-                // upload that local file (N-22).
-                "--data-raw".into(),
-                body.clone(),
-            ]);
-            line
+            cfg.push_str(&curl_config_line("header", &format!("Title: {title}"))?);
+            // data-raw, never data-binary: a body starting with
+            // @ would otherwise make curl upload that local file
+            // (N-22). In config form the @ stays literal too.
+            cfg.push_str(&curl_config_line("data-raw", body)?);
+            cfg
         }
         NotifyMessage::Webhook { url, json_payload } => {
-            let line = curl_config_url_line(url)?;
-            argv.extend([
-                "-X".into(),
-                "POST".into(),
-                "--config".into(),
-                "-".into(),
-                "-H".into(),
-                "Content-Type: application/json".into(),
-                "--data-raw".into(),
-                json_payload.clone(),
-            ]);
-            line
+            let mut cfg = curl_config_url_line(url)?;
+            cfg.push_str(&curl_config_line("request", "POST")?);
+            cfg.push_str(&curl_config_line(
+                "header",
+                "Content-Type: application/json",
+            )?);
+            cfg.push_str(&curl_config_line("data-raw", json_payload)?);
+            cfg
         }
         NotifyMessage::Email { .. } => {
             return Err("email notify has no curl form (local MTA)".into());
@@ -1852,17 +1916,37 @@ pub fn core_version_floor(core: &str) -> Option<&'static str> {
     }
 }
 
-/// Dotted-numeric version compare: -1/0/1, None when unparseable.
-/// A leading 'v' and any suffix after the numeric dotted prefix
-/// (e.g. "1.12.0-beta") are ignored, matching how core --version
-/// strings arrive.
-pub fn compare_versions(a: &str, b: &str) -> Option<i32> {
+fn strip_version_prefix(s: &str) -> &str {
+    let s = s.trim();
+    s.strip_prefix('v')
+        .or_else(|| s.strip_prefix('V'))
+        .unwrap_or(s)
+}
+
+fn compare_core_parts(pa: &[u64], pb: &[u64]) -> i32 {
+    for i in 0..pa.len().max(pb.len()) {
+        let (x, y) = (
+            pa.get(i).copied().unwrap_or(0),
+            pb.get(i).copied().unwrap_or(0),
+        );
+        if x != y {
+            return if x < y { -1 } else { 1 };
+        }
+    }
+    0
+}
+
+/// Floor compare for core version floors ONLY
+/// (`core_version_floor_rc`): -1/0/1, None when unparseable.
+/// A leading 'v'/'V' and any suffix after the numeric dotted
+/// prefix are ignored, so "1.12.0-beta" meets the 1.12.0 floor:
+/// a prerelease of the floor version already carries the floor's
+/// fixes for gate purposes, matching how core --version strings
+/// arrive. Do NOT use for general ordering -- that is
+/// `compare_versions`, where a prerelease sorts below its release.
+pub fn compare_versions_floor(a: &str, b: &str) -> Option<i32> {
     fn parse(s: &str) -> Option<Vec<u64>> {
-        let s = s.trim();
-        let s = s
-            .strip_prefix('v')
-            .or_else(|| s.strip_prefix('V'))
-            .unwrap_or(s);
+        let s = strip_version_prefix(s);
         let mut parts = Vec::new();
         for seg in s.split('.') {
             let digits: String = seg.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1880,17 +1964,102 @@ pub fn compare_versions(a: &str, b: &str) -> Option<i32> {
             Some(parts)
         }
     }
-    let (pa, pb) = (parse(a)?, parse(b)?);
-    for i in 0..pa.len().max(pb.len()) {
-        let (x, y) = (
-            pa.get(i).copied().unwrap_or(0),
-            pb.get(i).copied().unwrap_or(0),
-        );
-        if x != y {
-            return Some(if x < y { -1 } else { 1 });
+    Some(compare_core_parts(&parse(a)?, &parse(b)?))
+}
+
+/// General version compare with semver prerelease ordering
+/// (N-67): -1/0/1, None when unparseable. A leading 'v'/'V' is
+/// accepted; build metadata after '+' is ignored for precedence,
+/// per semver. A prerelease sorts below the same release
+/// (1.2.3-beta1 < 1.2.3), prerelease identifiers compare
+/// dot-wise (numeric numerically and below alphanumeric, shorter
+/// below longer on a shared prefix). The numeric core may have
+/// any number of dotted parts (missing parts are 0). This is the
+/// ordering for "which version is newer"; the floor gate uses
+/// `compare_versions_floor` instead, whose suffix-ignoring
+/// semantics are deliberately different.
+#[allow(dead_code)] // general-ordering API; floor gate uses the floor form
+pub fn compare_versions(a: &str, b: &str) -> Option<i32> {
+    fn parse(s: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
+        let s = strip_version_prefix(s);
+        let s = s.split('+').next().unwrap_or(s);
+        let (core, pre) = match s.split_once('-') {
+            Some((core, pre)) => (core, Some(pre)),
+            None => (s, None),
+        };
+        if core.is_empty() {
+            return None;
+        }
+        let mut parts = Vec::new();
+        for seg in core.split('.') {
+            if seg.is_empty() || !seg.bytes().all(|c| c.is_ascii_digit()) {
+                return None;
+            }
+            parts.push(seg.parse().ok()?);
+        }
+        let pre = match pre {
+            None => None,
+            Some(pre) => {
+                let ids: Vec<String> = pre.split('.').map(str::to_string).collect();
+                if ids.iter().any(|id| {
+                    id.is_empty() || !id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+                }) {
+                    return None;
+                }
+                Some(ids)
+            }
+        };
+        Some((parts, pre))
+    }
+    fn cmp_id(a: &str, b: &str) -> i32 {
+        let num = |s: &str| s.bytes().all(|c| c.is_ascii_digit());
+        match (num(a), num(b)) {
+            (true, true) => {
+                // Numeric compare without overflow: strip leading
+                // zeros, then longer wins, then lexicographic.
+                let (a, b) = (a.trim_start_matches('0'), b.trim_start_matches('0'));
+                match a.len().cmp(&b.len()).then_with(|| a.cmp(b)) {
+                    std::cmp::Ordering::Less => -1,
+                    std::cmp::Ordering::Greater => 1,
+                    std::cmp::Ordering::Equal => 0,
+                }
+            }
+            (true, false) => -1, // numeric < alphanumeric (semver)
+            (false, true) => 1,
+            (false, false) => match a.cmp(b) {
+                std::cmp::Ordering::Less => -1,
+                std::cmp::Ordering::Greater => 1,
+                std::cmp::Ordering::Equal => 0,
+            },
         }
     }
-    Some(0)
+    let (pa, prea) = parse(a)?;
+    let (pb, preb) = parse(b)?;
+    let core = compare_core_parts(&pa, &pb);
+    if core != 0 {
+        return Some(core);
+    }
+    Some(match (&prea, &preb) {
+        (None, None) => 0,
+        (None, Some(_)) => 1,  // release > prerelease
+        (Some(_), None) => -1, // prerelease < release
+        (Some(x), Some(y)) => {
+            for i in 0..x.len().max(y.len()) {
+                match (x.get(i), y.get(i)) {
+                    (None, Some(_)) => return Some(-1),
+                    (Some(_), None) => return Some(1),
+                    (Some(u), Some(v)) => {
+                        let c = cmp_id(u, v);
+                        if c != 0 {
+                            return Some(c);
+                        }
+                    }
+                    (None, None) => unreachable!(),
+                }
+            }
+            0
+        }
+    })
 }
 
 /// rc semantics of Bash core_version_floor_ok: 0 at/above floor,
@@ -1900,7 +2069,7 @@ pub fn core_version_floor_rc(core: &str, version: &str) -> i32 {
         Some(f) => f,
         None => return 2,
     };
-    match compare_versions(version, floor) {
+    match compare_versions_floor(version, floor) {
         Some(c) if c >= 0 => 0,
         Some(_) => 1,
         None => 2,
@@ -2643,9 +2812,11 @@ mod tests {
             title_header: "A-Box t".into(),
             body: "@/etc/passwd".into(),
         };
-        let (argv, _) = notify_curl_plan(&msg, 10).unwrap();
-        assert!(argv.iter().any(|a| a == "--data-raw"), "{argv:?}");
-        assert!(!argv.iter().any(|a| a == "--data-binary"), "{argv:?}");
+        let (argv, config) = notify_curl_plan(&msg, 10).unwrap();
+        // H-20: payload in config stdin, argv clean.
+        assert!(!argv.iter().any(|a| a.contains("passwd")), "{argv:?}");
+        assert!(config.contains("data-raw"), "{config}");
+        assert!(!config.contains("data-binary"), "{config}");
     }
 
     #[test]
@@ -3437,5 +3608,74 @@ mod fixc_tests {
         let codes: Vec<&str> = audit_evaluate(&f).iter().map(|x| x.code).collect();
         assert!(codes.contains(&"sshd-kbd-interactive"), "{codes:?}");
         assert!(codes.contains(&"sshd-empty-passwords"), "{codes:?}");
+    }
+}
+
+#[cfg(test)]
+mod v199_batch1_tests {
+    use super::*;
+
+    // N-61: default polarity is dark-terminal (quiet zone and
+    // light modules filled, dark modules blank); to_utf8_light
+    // keeps the old polarity; the two are exact inverses.
+    #[test]
+    fn n61_qr_polarity_dark_default_light_inverse() {
+        let qr = qr_encode("https://example.com").unwrap();
+        let dark = qr.to_utf8();
+        let light = qr.to_utf8_light();
+        let dl: Vec<&str> = dark.lines().collect();
+        let ll: Vec<&str> = light.lines().collect();
+        assert_eq!(dl.len(), ll.len());
+        // Quiet zone rows (2 modules = first line) are uniform.
+        assert!(dl[0].chars().all(|c| c == '\u{2588}'), "{:?}", dl[0]);
+        assert!(ll[0].chars().all(|c| c == ' '), "{:?}", ll[0]);
+        // Finder pattern corner: module (0,0) is dark, so in the
+        // dark-terminal render its cell half is blank while the
+        // light render fills it. Cell x=2 (after quiet zone),
+        // line 1 covers module rows 0..1 (y=2..3 with margin).
+        assert_eq!(ll[1].chars().nth(2), Some('\u{2588}'));
+        assert_eq!(dl[1].chars().nth(2), Some(' '));
+        for (d, l) in dl.iter().zip(&ll) {
+            assert_eq!(d.chars().count(), l.chars().count());
+            for (dc, lc) in d.chars().zip(l.chars()) {
+                let want = match lc {
+                    ' ' => '\u{2588}',
+                    '\u{2588}' => ' ',
+                    '\u{2580}' => '\u{2584}',
+                    '\u{2584}' => '\u{2580}',
+                    other => panic!("unexpected QR cell {other:?}"),
+                };
+                assert_eq!(dc, want);
+            }
+        }
+    }
+
+    // N-67: floor semantics keep the prerelease-of-floor pass,
+    // general compare follows semver prerelease ordering.
+    #[test]
+    fn n67_version_floor_vs_semver_prerelease() {
+        // Floor: suffix ignored (existing sing-box gate).
+        assert_eq!(compare_versions_floor("1.12.0-beta", "1.12.0"), Some(0));
+        assert_eq!(core_version_floor_rc("sing-box", "1.12.0-beta"), 0);
+        assert_eq!(compare_versions_floor("V1.2.3", "1.2.3"), Some(0));
+        assert_eq!(compare_versions_floor("1.11.9", "1.12.0"), Some(-1));
+        // Semver: prerelease below release, ordered identifiers.
+        assert_eq!(compare_versions("1.2.3-beta1", "1.2.3"), Some(-1));
+        assert_eq!(compare_versions("1.2.3", "1.2.3-beta1"), Some(1));
+        assert_eq!(compare_versions("1.2.3-beta1", "1.2.3-beta2"), Some(-1));
+        assert_eq!(compare_versions("1.2.3-beta.2", "1.2.3-beta.11"), Some(-1));
+        assert_eq!(compare_versions("1.2.3-alpha", "1.2.3-alpha.1"), Some(-1));
+        assert_eq!(
+            compare_versions("1.2.3-alpha.1", "1.2.3-alpha.beta"),
+            Some(-1)
+        );
+        assert_eq!(compare_versions("1.2.3-rc.1", "1.2.3"), Some(-1));
+        assert_eq!(compare_versions("V1.2.3", "1.2.3"), Some(0));
+        assert_eq!(compare_versions("v1.2.3+build5", "1.2.3"), Some(0));
+        assert_eq!(compare_versions("1.2", "1.2.0"), Some(0));
+        assert_eq!(compare_versions("2.0.0-alpha", "1.9.9"), Some(1));
+        assert_eq!(compare_versions("1.2.x", "1.2.3"), None);
+        assert_eq!(compare_versions("1.2.3-", "1.2.3"), None);
+        assert_eq!(compare_versions("", "1.2.3"), None);
     }
 }

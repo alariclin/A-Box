@@ -110,8 +110,9 @@ fn n01_notify_config_cannot_be_injected_by_payload() {
     );
     assert_eq!(skipped, vec!["telegram"]);
 
-    // Body/title newlines ride argv, never the curl --config stdin:
-    // the config must contain exactly the one validated url line.
+    // H-20 (v199 batch3): body/title ride the escaped curl
+    // --config stdin, never argv (ps). The payload newline is
+    // escaped, so no injected directive line can appear.
     let cfg = ops::NotifyConfig {
         ntfy_url: "https://ntfy.example/topic".into(),
         ..Default::default()
@@ -124,10 +125,24 @@ fn n01_notify_config_cannot_be_injected_by_payload() {
     );
     assert_eq!(msgs.len(), 1);
     let (argv, stdin) = ops::notify_curl_plan(&msgs[0], 15).unwrap();
-    assert_eq!(stdin, "url = \"https://ntfy.example/topic\"\n");
     assert!(
-        argv.iter().any(|a| a.contains("output = /tmp/pwned")),
-        "payload must ride argv: {argv:?}"
+        stdin.starts_with("url = \"https://ntfy.example/topic\"\n"),
+        "{stdin}"
+    );
+    assert!(
+        !stdin.lines().any(|l| l.starts_with("output")),
+        "injected directive in config: {stdin}"
+    );
+    assert_eq!(
+        stdin.lines().filter(|l| l.starts_with("url = ")).count(),
+        1,
+        "{stdin}"
+    );
+    assert!(
+        !argv
+            .iter()
+            .any(|a| a.contains("pwned") || a.contains("ntfy.example")),
+        "payload/secret must not ride argv: {argv:?}"
     );
     // And that argv must pass the live validator (N-05 leg).
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
@@ -428,15 +443,18 @@ fn n05_validator_accepts_own_call_shapes() {
             "-c",
             "/etc/sing-box/config.json",
         ],
+        // H-20 (v199 batch3): notify argv is fixed flags only;
+        // payload rides the --config stdin.
         vec![
             "curl",
             "-fsS",
+            "--max-time",
+            "10",
+            "--max-filesize",
+            "1048576",
             "--config",
             "-",
-            "--data-urlencode",
-            "text=[A-Box h] title\nbody line",
         ],
-        vec!["curl", "-fsS", "--config", "-", "-d", "line1\nline2"],
     ] {
         assert!(live::validate_argv(&ok).is_ok(), "{ok:?}");
     }
@@ -461,6 +479,17 @@ fn n05_validator_accepts_own_call_shapes() {
             "X: a\nInjected: b",
             "https://x.example/",
         ],
+        // H-20: the old argv-payload notify shape next to
+        // --config is refused.
+        vec![
+            "curl",
+            "-fsS",
+            "--config",
+            "-",
+            "--data-urlencode",
+            "text=[A-Box h] title\nbody line",
+        ],
+        vec!["curl", "-fsS", "--config", "-", "-d", "line1\nline2"],
     ] {
         assert!(live::validate_argv(&bad).is_err(), "{bad:?}");
     }

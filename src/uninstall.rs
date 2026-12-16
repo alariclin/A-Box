@@ -574,16 +574,15 @@ fn migrate_default_backups(root: &Path, total: &mut UninstallReport) -> bool {
         );
         return false;
     }
-    let dest_existed = dest.is_dir();
-    if let Err(e) = fs::create_dir_all(&dest) {
+    // H-15: backup home 0700 exact (existing tightened too),
+    // ancestor symlinks refused.
+    if let Err(e) =
+        crate::safe_open::ensure_managed_ancestors(root, "root/A-Box-backups/.migrate-probe")
+    {
         total.notes.push(format!(
             "kept etc/ddr/backups: cannot create root/A-Box-backups ({e}); backups NOT deleted"
         ));
         return false;
-    }
-    if !dest_existed {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dest, fs::Permissions::from_mode(0o700));
     }
     let mut migrated: Vec<String> = Vec::new();
     let mut all = true;
@@ -723,6 +722,37 @@ pub fn uninstall_full(
             match tx::unlink_rel(root, rel) {
                 Ok(()) => total.removed.push(format!("/{rel}")),
                 Err(e) => total.notes.push(format!("remove /{rel} failed: {e}")),
+            }
+        }
+        // N-65: OpenRC ACME periodic script. Marker-gated like
+        // the aux units: a foreign same-name file is kept. No
+        // service to stop -- it is a cron script.
+        {
+            let rel = "etc/periodic/daily/abox-acme-renew";
+            let abs = root.join(rel);
+            if ancestor_unsafe(root, rel) || !is_regular_nofollow(&abs) {
+                if fs::symlink_metadata(&abs).is_ok() {
+                    total
+                        .notes
+                        .push(format!("kept /{rel}: symlinked/non-regular (not followed)"));
+                }
+            } else {
+                let ours = crate::safe_open::read_capped_string_nofollow(
+                    &abs,
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map(|t| t.contains("# Managed by A-Box"))
+                .unwrap_or(false);
+                if !ours {
+                    total
+                        .notes
+                        .push(format!("kept /{rel}: no A-Box marker (foreign file)"));
+                } else {
+                    match tx::unlink_rel(root, rel) {
+                        Ok(()) => total.removed.push(format!("/{rel}")),
+                        Err(e) => total.notes.push(format!("remove /{rel} failed: {e}")),
+                    }
+                }
             }
         }
         if init == Init::Systemd {
@@ -914,6 +944,27 @@ pub fn uninstall_full(
             ));
         }
     }
+    // N-40: default backups live in /root/A-Box-backups, outside
+    // etc/ddr -- full uninstall never deletes them; say where
+    // they remain so the operator can restore or purge manually.
+    {
+        let home = root.join(crate::apply::BACKUP_HOME_REL);
+        if !ancestor_unsafe(root, crate::apply::BACKUP_HOME_REL)
+            && fs::symlink_metadata(&home)
+                .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                .unwrap_or(false)
+        {
+            let n = fs::read_dir(&home)
+                .map(|rd| rd.flatten().count())
+                .unwrap_or(0);
+            if n > 0 {
+                total.notes.push(format!(
+                    "kept {n} backup(s) in /{} (backups are never deleted by uninstall; delete manually to purge)",
+                    crate::apply::BACKUP_HOME_REL
+                ));
+            }
+        }
+    }
     if root.join("run/A-Box.lock").exists() {
         total.notes.push(
             "kept run/A-Box.lock (runtime lock held by this process; harmless empty file)".into(),
@@ -1017,8 +1068,28 @@ pub fn uninstall_plan(
         } else {
             "full: would remove etc/ddr (unless drift kept)".into()
         });
-        // N-40: default backups are migrated, never silently
-        // deleted with etc/ddr.
+        // N-40: default backups live in root/A-Box-backups and
+        // are kept; legacy etc/ddr/backups entries are migrated,
+        // never silently deleted with etc/ddr.
+        {
+            let home = root.join(crate::apply::BACKUP_HOME_REL);
+            if let Ok(rd) = fs::read_dir(&home) {
+                let n = rd.flatten().count();
+                if n > 0 {
+                    lines.push(format!(
+                        "full: would keep {n} backup(s) in /{} (never deleted by uninstall)",
+                        crate::apply::BACKUP_HOME_REL
+                    ));
+                }
+            }
+            let periodic = root.join("etc/periodic/daily/abox-acme-renew");
+            if periodic.is_file() {
+                lines.push(
+                    "full: would remove etc/periodic/daily/abox-acme-renew if it carries the A-Box marker (foreign file kept)"
+                        .into(),
+                );
+            }
+        }
         if !opts.keep_state {
             match default_backup_entries(root) {
                 Some(entries) if !entries.is_empty() => lines.push(format!(

@@ -84,84 +84,259 @@ fn parse_sha256sum(body: &str, name: &str) -> io::Result<String> {
     }
 }
 
+/// Signed geo mirror (N-38 root fix): CI
+/// (`.github/workflows/update-geo-mirror.yml`, daily + dispatch,
+/// `signing` environment) pulls the Loyalsoldier release, checks
+/// each asset against the upstream API digest, and Ed25519-signs
+/// the raw `SHA256SUMS` bytes (geoip.dat + geosite.dat +
+/// geo-manifest.txt) with the same release-2026 key as
+/// [`ed25519::ABOX_SIGNING_PUBKEYS`] -- no domain-separation
+/// prefix in the workflow signature, so verification is over the
+/// raw file bytes exactly like the test-tools mirror
+/// ([`fetch_verified_sums`]); purpose binding comes from
+/// requiring the exact three-entry name set below, which no
+/// other signed mirror manifest satisfies.
+pub const GEO_MIRROR_BASE: &str = "https://github.com/alariclin/A-Box/releases/download/geo-mirror";
+
+/// Anti-replay floor for the signed manifest retrieval instant
+/// (Bash `GEO_SIGNING_MIN_TIMESTAMP_UTC=20261015225900`): a
+/// mirror generation retrieved before the signing setup existed
+/// is never trusted, however fresh it claims to be.
+const GEO_MIRROR_MIN_RETRIEVED: &str = "2026-10-15T22:59:00Z";
+/// Freshness window for the signed retrieval instant (Bash
+/// parity): at most 30 days old, at most 1 day in the future
+/// (clock skew). A dead mirror CI must not silently serve
+/// ancient routing data as current.
+const GEO_MIRROR_MAX_AGE_SECS: i64 = 30 * 86_400;
+const GEO_MIRROR_MAX_FUTURE_SECS: i64 = 86_400;
+
+/// Epoch seconds for a `YYYY-MM-DDTHH:MM:SSZ` UTC stamp (the
+/// geo-manifest format). `None` on any shape/range violation.
+pub fn geo_manifest_epoch(stamp: &str) -> Option<i64> {
+    let b = stamp.as_bytes();
+    if b.len() != 20
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b'T'
+        || b[13] != b':'
+        || b[16] != b':'
+        || b[19] != b'Z'
+    {
+        return None;
+    }
+    let num = |a: usize, n: usize| -> Option<i64> {
+        stamp[a..a + n]
+            .parse()
+            .ok()
+            .filter(|_| stamp[a..a + n].bytes().all(|c| c.is_ascii_digit()))
+    };
+    let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
+    let (h, mi, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    // Days from civil (Howard Hinnant's algorithm), proleptic
+    // Gregorian; no calendar dependency for one timestamp.
+    let yy = if mo <= 2 { y - 1 } else { y };
+    let era = yy.div_euclid(400);
+    let yoe = yy.rem_euclid(400);
+    let mp = (mo + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + mi * 60 + sec)
+}
+
+/// Parse the signed geo `SHA256SUMS`: exactly the three mirror
+/// entries, each `<64-hex>  <name>`, no duplicates, no extras --
+/// the exact-set check is what binds this signature to the geo
+/// purpose. Returns (geoip, geosite, manifest) hashes.
+fn parse_geo_sums(body: &str) -> Result<(String, String, String), String> {
+    let mut geoip = None;
+    let mut geosite = None;
+    let mut manifest = None;
+    for line in body.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(hash), Some(name), None) = (fields.next(), fields.next(), fields.next()) else {
+            return Err(format!("geo SHA256SUMS line malformed: {line:?}"));
+        };
+        if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("geo SHA256SUMS hash malformed for {name}"));
+        }
+        let slot = match name.trim_start_matches('*') {
+            "geoip.dat" => &mut geoip,
+            "geosite.dat" => &mut geosite,
+            "geo-manifest.txt" => &mut manifest,
+            other => return Err(format!("geo SHA256SUMS has unexpected entry {other}")),
+        };
+        if slot.is_some() {
+            return Err(format!("geo SHA256SUMS duplicates {name}"));
+        }
+        *slot = Some(hash.to_ascii_lowercase());
+    }
+    match (geoip, geosite, manifest) {
+        (Some(a), Some(b), Some(c)) => Ok((a, b, c)),
+        _ => Err("geo SHA256SUMS missing geoip/geosite/manifest entry".into()),
+    }
+}
+
+/// One signed-mirror attempt: download SHA256SUMS + .sig, verify
+/// the Ed25519 signature over the raw sums bytes BEFORE trusting
+/// any hash inside, then the manifest (hash, upstream repo,
+/// freshness/floor), then both .dat files (hash, fail-closed).
+/// Any failure is a reason string for the loud fallback note;
+/// mismatched mirror bytes are never installed.
+fn geo_mirror_pair(
+    exec: &mut dyn Executor,
+    stage: &Path,
+    keys: &[&str],
+    now_epoch: i64,
+) -> Result<(Vec<u8>, Vec<u8>, String), String> {
+    let dl = |exec: &mut dyn Executor, asset: &str, max: u64| -> Result<Vec<u8>, String> {
+        let dest = stage.join(asset);
+        curl_download(exec, &format!("{GEO_MIRROR_BASE}/{asset}"), &dest, 120, max)
+            .map_err(|e| format!("geo-mirror {asset} download failed: {e}"))?;
+        crate::safe_open::read_capped(&dest, crate::safe_open::CAP_LARGE_BYTES)
+            .map_err(|e| format!("geo-mirror {asset} unreadable: {e}"))
+    };
+    let sums = dl(exec, "SHA256SUMS", 1 << 20)?;
+    let sig = dl(exec, "SHA256SUMS.sig", 1 << 20)?;
+    // CI writes the signature with plain `base64`, which wraps
+    // at 76 columns; strip all whitespace, not just the ends
+    // (the strict decoder rejects interior newlines -- found by
+    // verifying the real geo-mirror assets, 2026-12-16).
+    let sig_text: String = String::from_utf8_lossy(&sig)
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if !ed25519::verify_any_entries(keys, &sums, &sig_text) {
+        return Err(
+            "geo-mirror SHA256SUMS Ed25519 signature verification failed; refusing mirror".into(),
+        );
+    }
+    let sums_text =
+        String::from_utf8(sums).map_err(|_| "geo-mirror SHA256SUMS is not UTF-8".to_string())?;
+    let (want_geoip, want_geosite, want_manifest) = parse_geo_sums(&sums_text)?;
+    let manifest = dl(exec, "geo-manifest.txt", 1 << 20)?;
+    if tx::sha256_hex(&manifest) != want_manifest {
+        return Err("geo-mirror geo-manifest.txt sha256 mismatch vs signed SHA256SUMS".into());
+    }
+    let manifest_text = String::from_utf8_lossy(&manifest);
+    let field = |key: &str| -> Option<&str> {
+        manifest_text
+            .lines()
+            .find_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix('=')))
+    };
+    if field("upstream_repo") != Some("Loyalsoldier/v2ray-rules-dat") {
+        return Err("geo-mirror manifest upstream_repo is not Loyalsoldier/v2ray-rules-dat".into());
+    }
+    let retrieved = field("retrieved_at_utc")
+        .and_then(geo_manifest_epoch)
+        .ok_or("geo-mirror manifest retrieved_at_utc missing/malformed")?;
+    let floor = geo_manifest_epoch(GEO_MIRROR_MIN_RETRIEVED).unwrap_or(i64::MAX);
+    let age = now_epoch - retrieved;
+    if retrieved < floor || !(-GEO_MIRROR_MAX_FUTURE_SECS..=GEO_MIRROR_MAX_AGE_SECS).contains(&age)
+    {
+        return Err(format!(
+            "geo-mirror manifest stale/out-of-window (retrieved_at_utc age {age}s,              fresh window -1d..30d past the signing floor); refusing mirror"
+        ));
+    }
+    let tag = field("upstream_tag").unwrap_or("unknown").to_string();
+    let geosite = dl(exec, "geosite.dat", 67_108_864)?;
+    if tx::sha256_hex(&geosite) != want_geosite {
+        return Err("geo-mirror geosite.dat sha256 mismatch vs signed SHA256SUMS".into());
+    }
+    let geoip = dl(exec, "geoip.dat", 67_108_864)?;
+    if tx::sha256_hex(&geoip) != want_geoip {
+        return Err("geo-mirror geoip.dat sha256 mismatch vs signed SHA256SUMS".into());
+    }
+    Ok((geosite, geoip, tag))
+}
+
+/// Upstream leg (fallback): each .dat verified against the
+/// same-release `.sha256sum` asset, fail-closed before install.
+/// Same-origin integrity only -- catches truncation/corruption/
+/// wrong-file, NOT upstream compromise; callers must say so.
+fn geo_upstream_pair(exec: &mut dyn Executor, stage: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
+    let mut downloaded = Vec::new();
+    for (name, url) in [("geosite.dat", GEOSITE_URL), ("geoip.dat", GEOIP_URL)] {
+        let dest = stage.join(format!("upstream-{name}"));
+        curl_download(exec, url, &dest, 120, 67_108_864)?;
+        let bytes = crate::safe_open::read_capped(&dest, crate::safe_open::CAP_LARGE_BYTES)?;
+        let sum_dest = stage.join(format!("{name}.sha256sum"));
+        curl_download(exec, &format!("{url}.sha256sum"), &sum_dest, 60, 4096)?;
+        let sum_body = crate::safe_open::read_capped_string(&sum_dest, 4096)?;
+        let want = parse_sha256sum(&sum_body, name)?;
+        let got = tx::sha256_hex(&bytes);
+        if got != want {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "geo {name} sha256 mismatch (got {got}, upstream .sha256sum {want}); refusing install, retry next tick"
+                ),
+            ));
+        }
+        downloaded.push(bytes);
+    }
+    Ok((downloaded.remove(0), downloaded.remove(0)))
+}
+
 /// Download via executor curl (argv, https proto pinned). Caller
 /// enforces the live gate; RecordExecutor just records in tests.
 ///
-/// Integrity (N-38): each .dat is verified against the upstream
-/// `.sha256sum` asset from the same release before install --
-/// that catches truncation/corruption/wrong-file, but it is
-/// same-origin, NOT a signature: a compromised upstream release
-/// can ship matching sums. The root fix is a signed geo mirror
-/// (CI pulls upstream, Ed25519-signs SHA256SUMS, clients verify
-/// via fetch_verified_sums); until that exists the residual is
-/// named in the notes, never dressed up as verified origin.
+/// Integrity (N-38 root fix): the signed geo-mirror is tried
+/// FIRST -- Ed25519-verified SHA256SUMS, manifest freshness,
+/// per-file hash, all fail-closed before install. Only when the
+/// mirror is unreachable, stale, or fails verification does the
+/// upstream same-origin `.sha256sum` leg run, and the notes then
+/// say loudly that the result is NOT signature-verified (a
+/// downgrade the operator can see, never dressed up as signed).
+/// Byte-change restart discipline lives in the caller
+/// (`geo_tick`): unchanged bytes, no restart.
 pub fn geo_update(root: &Path, exec: &mut dyn Executor) -> io::Result<Vec<String>> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    geo_update_with_keys(root, exec, ed25519::ABOX_SIGNING_PUBKEYS, now)
+}
+
+/// [`geo_update`] with explicit trust-root entries + clock
+/// (tests inject their own key/instant; production must use the
+/// hardcoded table and the real clock).
+pub fn geo_update_with_keys(
+    root: &Path,
+    exec: &mut dyn Executor,
+    keys: &[&str],
+    now_epoch: i64,
+) -> io::Result<Vec<String>> {
     // Private exclusive stage (0700, urandom name): a fixed
     // .geo-stage path lets a pre-planted symlink redirect the
     // curl -o writes and the read-back.
     let stage = stage_dir(root, "geo")?;
     let result = (|| -> io::Result<Vec<String>> {
-        let mut downloaded = Vec::new();
-        for (name, url) in [("geosite.dat", GEOSITE_URL), ("geoip.dat", GEOIP_URL)] {
-            let dest = stage.join(name);
-            let dest_s = dest.to_string_lossy().into_owned();
-            exec.run(&[
-                "curl",
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-time",
-                "120",
-                "--max-filesize",
-                "67108864",
-                "-o",
-                &dest_s,
-                url,
-            ])?;
-            let bytes = crate::safe_open::read_capped(&dest, crate::safe_open::CAP_LARGE_BYTES)?;
-            // Same-release checksum asset, verified fail-closed
-            // before the pair can install. A latest-roll between
-            // the two downloads mismatches and refuses; the next
-            // tick retries against a consistent release.
-            let sum_dest = stage.join(format!("{name}.sha256sum"));
-            let sum_dest_s = sum_dest.to_string_lossy().into_owned();
-            let sum_url = format!("{url}.sha256sum");
-            exec.run(&[
-                "curl",
-                "-fsSL",
-                "--proto",
-                "=https",
-                "--proto-redir",
-                "=https",
-                "--max-time",
-                "60",
-                "--max-filesize",
-                "4096",
-                "-o",
-                &sum_dest_s,
-                &sum_url,
-            ])?;
-            let sum_body = crate::safe_open::read_capped_string(&sum_dest, 4096)?;
-            let want = parse_sha256sum(&sum_body, name)?;
-            let got = tx::sha256_hex(&bytes);
-            if got != want {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "geo {name} sha256 mismatch (got {got}, upstream .sha256sum {want}); refusing install, retry next tick"
-                    ),
+        match geo_mirror_pair(exec, &stage, keys, now_epoch) {
+            Ok((geosite, geoip, tag)) => {
+                let mut notes = install_geo_pair(root, &geosite, &geoip)?;
+                notes.push(format!(
+                    "geo pair Ed25519 signature-verified via signed geo-mirror                      (upstream {tag}, SHA256SUMS + manifest freshness + file hashes checked)"
                 ));
+                Ok(notes)
             }
-            downloaded.push(bytes);
+            Err(reason) => {
+                let (geosite, geoip) = geo_upstream_pair(exec, &stage).map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("{reason}; upstream fallback also failed: {e}"),
+                    )
+                })?;
+                let mut notes = install_geo_pair(root, &geosite, &geoip)?;
+                notes.push(format!(
+                    "geo WARNING: {reason}; fell back to upstream .sha256sum                      (same-origin integrity only, NOT signature-verified)"
+                ));
+                Ok(notes)
+            }
         }
-        let mut notes = install_geo_pair(root, &downloaded[0], &downloaded[1])?;
-        notes.push(
-            "geo sha256 verified against upstream .sha256sum (same-origin integrity only, not a signature; signed geo mirror still pending)"
-                .into(),
-        );
-        Ok(notes)
     })();
     let _ = fs::remove_dir_all(&stage);
     result
@@ -741,8 +916,7 @@ fn stage_dir(root: &Path, tag: &str) -> io::Result<PathBuf> {
     // pid+sequence name was predictable and create_dir_all
     // followed a pre-planted symlink, letting downloads and the
     // executed script land in an attacker-chosen directory.
-    let base = root.join("etc/ddr");
-    fs::create_dir_all(&base)?;
+    let base = crate::safe_open::ensure_state_dir(root)?;
     for _ in 0..64 {
         let mut rand = [0u8; 8];
         {
@@ -837,7 +1011,11 @@ fn fetch_verified_sums(exec: &mut dyn Executor, stage: &Path, keys: &[&str]) -> 
     )?;
     let sums = crate::safe_open::read_capped(&sums_path, crate::safe_open::CAP_LARGE_BYTES)?;
     let sig = crate::safe_open::read_capped_string(&sig_path, crate::safe_open::CAP_CONFIG_BYTES)?;
-    if !ed25519::verify_any_entries(keys, &sums, sig.trim()) {
+    // Same 76-column base64 wrap as the geo mirror (CI `base64`
+    // default); strip interior whitespace before the strict
+    // decoder sees it.
+    let sig: String = sig.chars().filter(|c| !c.is_whitespace()).collect();
+    if !ed25519::verify_any_entries(keys, &sums, &sig) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "SHA256SUMS Ed25519 signature verification failed; refusing download",
@@ -1222,8 +1400,7 @@ pub fn run_builtin_benchmark(
     // Disk: 32 MiB write+fsync, then read back and verify.
     let (disk_write_mbps, disk_read_mbps) = {
         use std::io::{Read, Write};
-        let dir = root.join("etc/ddr");
-        fs::create_dir_all(&dir)?;
+        let dir = crate::safe_open::ensure_state_dir(root)?;
         // O_EXCL + urandom name at 0600: File::create on a
         // predictable pid path truncates a pre-planted symlink
         // target with 32 MiB of bench data.
@@ -1697,9 +1874,7 @@ fn snapshot_timezone(root: &Path) -> io::Result<()> {
         }
         Err(_) => {}
     }
-    if let Some(parent) = dir.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    crate::safe_open::ensure_state_dir(root)?;
     fs::DirBuilder::new().mode(0o700).create(&dir)?;
     fs::write(
         dir.join("timezone"),

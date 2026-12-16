@@ -164,7 +164,11 @@ fn sha256_of(path: &Path) -> io::Result<Option<String>> {
     Ok(Some(digest))
 }
 
-/// State dir must be a real non-symlink directory (created if absent).
+/// Real non-symlink directory, created if absent. Mode is the
+/// caller's classification (H-15): etc/ddr goes through
+/// safe_open::ensure_state_dir (0711), private subdirs through
+/// ensure_private_dir (0700); this generic form remains for
+/// lock-file parents already ensured by their caller.
 fn ensure_state_dir(dir: &Path) -> io::Result<()> {
     if let Ok(m) = fs::symlink_metadata(dir) {
         if !m.file_type().is_dir() {
@@ -385,6 +389,9 @@ fn download_verified(
     }
     let want = want_sha.to_ascii_lowercase();
     if let Some(parent) = dest.parent() {
+        // Dest lives in a private stage dir ensured by the caller
+        // (stage_dir 0700, symlink ancestors refused); this only
+        // materializes the leaf parent inside it.
         fs::create_dir_all(parent)?;
     }
     let mirror_ok = fetch_mirror(exec, mirror_leaf, dest, 512 << 20).is_ok()
@@ -434,9 +441,8 @@ fn stage_dir(root: &Path, name: &str) -> io::Result<PathBuf> {
         }
         let _ = fs::remove_dir_all(&dir);
     }
-    fs::create_dir_all(&dir)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
+    crate::safe_open::ensure_state_dir(root)?;
+    crate::safe_open::ensure_private_dir(root, &format!("etc/ddr/.{name}-stage"))
 }
 
 fn install_binary_atomic(staged: &Path, dest: &Path) -> io::Result<()> {
@@ -816,7 +822,7 @@ pub fn install_cloudflared(
     systemd: bool,
 ) -> io::Result<Vec<String>> {
     let arch = arch_name(opts.arch.as_deref())?;
-    ensure_state_dir(&root.join("etc/ddr"))?;
+    crate::safe_open::ensure_state_dir(root)?;
     let _lock = try_flock(&root.join("etc/ddr/.abox-cloudflared.lock"))?
         .ok_or_else(|| denied("another cloudflared state operation is in progress"))?;
     let (fallback, fallback_src, mut notes) = cf_effective_target(root)?;
@@ -1022,7 +1028,7 @@ pub fn install_cloudflared(
 /// Bytes must hash to a trusted digest; never executed.
 pub fn register_cloudflared(root: &Path, arch_in: Option<&str>) -> io::Result<Vec<String>> {
     let arch = arch_name(arch_in)?;
-    ensure_state_dir(&root.join("etc/ddr"))?;
+    crate::safe_open::ensure_state_dir(root)?;
     let _lock = try_flock(&root.join("etc/ddr/.abox-cloudflared.lock"))?
         .ok_or_else(|| denied("another cloudflared state operation is in progress"))?;
     let bin = root.join(CF_BIN_REL);
@@ -1196,7 +1202,7 @@ fn wgcf_write_records(root: &Path, version: &str) -> io::Result<()> {
 /// path another local user could pre-plant as a symlink and have
 /// curl write through / the digest read back from.
 fn wgcf_checksums_stage(root: &Path) -> io::Result<PathBuf> {
-    ensure_state_dir(&root.join("etc/ddr"))?;
+    crate::safe_open::ensure_state_dir(root)?;
     stage_dir(root, "wgcf-sums")
 }
 
@@ -1283,7 +1289,7 @@ pub fn fetch_wgcf(
     opts: &BootstrapOpts,
 ) -> io::Result<Vec<String>> {
     let arch = arch_name(opts.arch.as_deref())?;
-    ensure_state_dir(&root.join("etc/ddr"))?;
+    crate::safe_open::ensure_state_dir(root)?;
     let mut notes = Vec::new();
     let bin = root.join(WGCF_BIN_REL);
 
@@ -1450,8 +1456,8 @@ pub fn warp_register_profile(
 ) -> io::Result<(Vec<String>, PathBuf)> {
     let mut notes = fetch_wgcf(root, exec, opts)?;
     let state_dir = root.join(WARP_STATE_REL);
-    ensure_state_dir(&state_dir)?;
-    fs::set_permissions(&state_dir, fs::Permissions::from_mode(0o700))?;
+    crate::safe_open::ensure_state_dir(root)?;
+    crate::safe_open::ensure_private_dir(root, WARP_STATE_REL)?;
     let account = state_dir.join("wgcf-account.toml");
     let profile = state_dir.join("wgcf-profile.conf");
     let account_ok = read_regular(&account, 1 << 20)?.is_some();
@@ -1506,10 +1512,8 @@ fn opt_dir(root: &Path) -> PathBuf {
 }
 
 fn ensure_opt_dir(root: &Path) -> io::Result<PathBuf> {
-    let dir = opt_dir(root);
-    ensure_state_dir(&dir)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-    Ok(dir)
+    crate::safe_open::ensure_state_dir(root)?;
+    crate::safe_open::ensure_private_dir(root, OPT_STATE_REL)
 }
 
 /// Civil (year, month, day, hh, mm) from epoch, UTC.
@@ -1636,8 +1640,9 @@ pub fn notify_once(
     let (msgs, _skipped) = crate::ops::build_notify_messages(&cfg, &host, title, body);
     let mut sent = false;
     for m in &msgs {
-        // One shared shape with the ops path (N-01/N-05): config
-        // stdin = validated secret URL only, payload on argv.
+        // One shared shape with the ops path (N-01/H-20): argv
+        // is fixed flags only; URL/token/payload ride the
+        // escaped --config stdin, invisible to ps.
         let ok = match m {
             crate::ops::NotifyMessage::Email { .. } => crate::ops::send_email_message(m).is_ok(),
             _ => match crate::ops::notify_curl_plan(m, 10) {
@@ -1949,9 +1954,14 @@ fn install_trial_timer(root: &Path) -> io::Result<String> {
     // rollback timer at all.
     if detect_distro(root) == Distro::Alpine {
         let path = root.join("etc/crontabs/root");
-        ensure_state_dir(
-            path.parent()
-                .ok_or_else(|| io::Error::other("crontabs path has no parent"))?,
+        crate::safe_open::ensure_dir_mode(
+            root,
+            "etc/crontabs",
+            &crate::safe_open::EnsureDir {
+                mode: 0o755,
+                chmod_existing: false,
+                chown_root: false,
+            },
         )?;
         let existing =
             crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
@@ -1969,9 +1979,14 @@ fn install_trial_timer(root: &Path) -> io::Result<String> {
         return Ok("trial rollback timer installed (etc/crontabs/root)".into());
     }
     let path = root.join(TRIAL_TIMER_REL);
-    ensure_state_dir(
-        path.parent()
-            .ok_or_else(|| io::Error::other("trial timer path has no parent"))?,
+    crate::safe_open::ensure_dir_mode(
+        root,
+        "etc/cron.d",
+        &crate::safe_open::EnsureDir {
+            mode: 0o755,
+            chmod_existing: false,
+            chown_root: false,
+        },
     )?;
     let body = format!(
         "{TRIAL_TIMER_MARKER}\n* * * * * root ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1\n"
@@ -2284,9 +2299,14 @@ pub fn ssh_key_only_trial(
     }
     let drop_rel = "etc/ssh/sshd_config.d/00-a-box-key-only.conf";
     let drop = root.join(drop_rel);
-    ensure_state_dir(
-        drop.parent()
-            .ok_or_else(|| io::Error::other("sshd drop-in path has no parent"))?,
+    crate::safe_open::ensure_dir_mode(
+        root,
+        "etc/ssh/sshd_config.d",
+        &crate::safe_open::EnsureDir {
+            mode: 0o755,
+            chmod_existing: false,
+            chown_root: false,
+        },
     )?;
     if fs::symlink_metadata(&drop)
         .map(|m| m.file_type().is_symlink())
@@ -3189,10 +3209,9 @@ pub fn reality_e2e_probe_live(
                 let _ = fs::remove_dir_all(&self.0);
             }
         }
-        let base = root.join("etc/ddr");
-        if fs::create_dir_all(&base).is_err() {
+        let Ok(base) = crate::safe_open::ensure_state_dir(root) else {
             return RealityClass::ProbeUnavailable;
-        }
+        };
         let mut probe_dir: Option<ProbeDir> = None;
         for _ in 0..64 {
             use std::io::Read as _;
@@ -5120,9 +5139,9 @@ pub fn refresh_argo_temp_domains(root: &Path, exec: &mut dyn Executor, live: boo
             if let (Some(vm), Some(vl)) = (&cfg.vmess_domain, &cfg.vless_domain) {
                 if let Ok((a, b)) = crate::argo_cdn::build_argo_links(vm, vl, &cfg.uuid) {
                     let link = root.join("etc/ddr/standalone-links.d/argo.link");
-                    if let Some(parent) = link.parent() {
-                        let _ = fs::create_dir_all(parent);
-                    }
+                    let _ = crate::safe_open::ensure_state_dir(root);
+                    let _ =
+                        crate::safe_open::ensure_private_dir(root, "etc/ddr/standalone-links.d");
                     if write_state(&link, format!("{a}\n{b}\n").as_bytes(), 0o600).is_ok() {
                         notes.push("probe: argo link rebuilt".into());
                     }
@@ -5550,16 +5569,35 @@ pub fn traffic_tick(
         .map_err(|e| invalid_data(format!("traffic fixture: {e}")))?;
         v.get("used_gb").and_then(|x| x.as_f64())
     } else if live {
-        // Live query, never a cache dump: `vnstat --json` parsed by
-        // the same health parser as the CLI, for the LOCAL billing
-        // period, counted per TRAFFIC_LIMIT_MODE (total|rx|tx).
-        match exec.run_stdin(&["vnstat", "--json"], b"") {
+        // Live query, never a cache dump: `vnstat -i <iface>
+        // --json` parsed by the same health parser as the CLI,
+        // for the LOCAL billing period, counted per
+        // TRAFFIC_LIMIT_MODE (total|rx|tx). N-46: the interface
+        // is the default-route interface -- on a multi-NIC box
+        // interfaces[0] is often lo and quota judged on it both
+        // misses real overage and can false-trip. No default
+        // route (or vnstat refusing the interface) reads as
+        // usage UNKNOWN: the existing quota semantics hold --
+        // unknown never stops services (no false overage) and
+        // never resumes a blocked period early; the note below
+        // says unknown instead of dressing a guess as a number.
+        let iface = crate::health::default_route_iface(root);
+        let out = match &iface {
+            Some(name) => exec.run_stdin(&["vnstat", "-i", name, "--json"], b""),
+            None => exec.run_stdin(&["vnstat", "--json"], b""),
+        };
+        match out {
             Ok(out) => {
                 let (y, m) = (
                     period[..4].parse::<i64>().unwrap_or(0),
                     period[5..].parse::<u32>().unwrap_or(0),
                 );
-                crate::health::parse_vnstat_month(&out, None, y, m)
+                // With a default-route name, select it in the
+                // document too (vnstat -i already filtered, the
+                // name check proves the document agrees). Without
+                // one, None only parses a single-interface
+                // document; multi-interface refuses -> unknown.
+                crate::health::parse_vnstat_month(&out, iface.as_deref(), y, m)
                     .ok()
                     .map(|t| {
                         let bytes = match mode.as_str() {

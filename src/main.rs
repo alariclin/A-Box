@@ -217,13 +217,14 @@ fn help_text() -> String {
          abox-rs dns status|providers|auto [plain|dot|doh] [--apply]|set --provider cloudflare|google|quad9|adguard|opendns [--dot|--doh] | dns set --v4 A,B [--v6 C] [--dot --dot-name D] | dns off|rollback\n\
          abox-rs trojan --core xray|sing-box --port N --sni D --server HOST [--password P] [--private-key K --public-key K] [--short-id HEX] | trojan remove --core xray\n\
          abox-rs socks5 --core xray|sing-box --port N [--user U --pass P] [--proto socks|mixed] --server HOST | socks5 remove --core xray\n\
-         abox-rs backup [create] --dest DIR | backup list|verify --dest DIR | uninstall --family F --dry-run\n\
+         abox-rs backup [create] [--dest DIR] (default /root/A-Box-backups) | backup list [--dest DIR] | backup verify --dest DIR | uninstall --family F --dry-run\n\
          abox-rs tuic|anytls|shadowtls|snell|vless-enc [--port N --sni D --server HOST] | <proto> remove\n\
          abox-rs --vless-enc enable|disable|status | --export-backup-key PATH | --convert-legacy-backup OLD [OUTDIR]\n\
          abox-rs argo status|temp|fixed|remove|install|upa|register [--from-file F --version V --sha256 H] | xhttp-cdn status|on|off --domain D --cert F --key F\n\
          abox-rs warp status|deploy|register [--yes] [--preset global|streaming] | warp preset NAME|split NAME|rule --match CSV --outbound TAG [--profile wgcf.conf]\n\
          abox-rs guard tick|probe|geo|traffic|periodic|patrol [--force]|hy2-quota|autoupdate status|on|off|trial-begin|trial-confirm|trial-check|trial-rollback-now|ssh-key-only-trial\n\
-         abox-rs health diag|gate|sni-rank|traffic|speed | ops clash|qr|swap|audit|cron|notify\n\
+         abox-rs health diag|gate|sni-rank|traffic|speed | ops clash|qr [--qr-light]|swap|audit|cron|notify\n\
+         ops qr renders for a dark terminal by default; --qr-light keeps the light-terminal polarity\n\
          abox-rs health probe-sni --domain D [--ip IP] [--timeout S] [--no-asn] | health sni-run [--mini] [--write] [--candidates FILE] [--limit N] [--concurrency N] [--timeout S] [--verify N] [--top N] [--no-asn]\n\
          abox-rs inbound list | inbound remove --core xray|sing-box|hysteria --tag vless-in|xhttp|ss-in|hy2-in\n\
          abox-rs wallos status|install|rollback|remove|backup-verify | acme plan|apply --domain D [--type dns --provider cloudflare --token T]\n\
@@ -519,6 +520,7 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
         "--no-cn-block",
         "--now",
         "--plan",
+        "--qr-light",
         "--remove",
         "--restart",
         "--security-opt",
@@ -708,7 +710,14 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
                 eprintln!("manifest: {p}");
             }
         }
-        return emit(json_out, 2, &mode, "manifest invalid");
+        // Surface the precise problems (N-62: e.g. the SOCKS
+        // legacy-shape explanation) instead of a bare refusal.
+        return emit(
+            json_out,
+            2,
+            &mode,
+            &format!("manifest invalid: {}", problems.join("; ")),
+        );
     }
     // secrets_file: regular non-symlink 0600 JSON object (validate only;
     // the shadow never reads the secret values into output).
@@ -883,9 +892,25 @@ fn vnstat_live_month(
     }
     // Short timeout: vnstat is a local DB read; a hung daemon must
     // not block the menu on the 240s download executor budget.
+    // N-46: no explicit --iface means the default-route
+    // interface, pinned with -i and selected by name in the
+    // document; without a default route the parser only accepts
+    // a single-interface document and otherwise errors visibly
+    // instead of reporting interfaces[0].
+    let resolved;
+    let iface = match iface {
+        Some(name) => Some(name),
+        None => {
+            resolved = health::default_route_iface(&g.root);
+            resolved.as_deref()
+        }
+    };
     let mut exec = apply::RealExecutor::with_timeout(std::time::Duration::from_secs(15));
-    let out = apply::Executor::run_stdin(&mut exec, &["vnstat", "--json"], b"")
-        .map_err(|e| format!("vnstat live query failed: {e}"))?;
+    let out = match iface {
+        Some(name) => apply::Executor::run_stdin(&mut exec, &["vnstat", "-i", name, "--json"], b""),
+        None => apply::Executor::run_stdin(&mut exec, &["vnstat", "--json"], b""),
+    }
+    .map_err(|e| format!("vnstat live query failed: {e}"))?;
     health::parse_vnstat_month(&out, iface, year, month).map_err(|e| e.to_string())
 }
 
@@ -1122,7 +1147,16 @@ fn deploy_converge(
     // survive the redeploy (same rules as core::apply_configs).
     changed.extend(core::preserve_existing(root, &mut cfg_files)?);
     if spec.acme_active() {
-        cfg_files.extend(core::acme_timer_files());
+        // N-65: renewal check follows the host init -- OpenRC
+        // gets the daily periodic script (0755), systemd the
+        // unit+timer (0600 via cfg_files, as before). Never both.
+        if init == schema::Init::OpenRc {
+            let (rel, data, mode) = core::acme_periodic_file();
+            files.retain(|(r, _, _)| r != &rel);
+            files.push((rel, data, mode));
+        } else {
+            cfg_files.extend(core::acme_timer_files());
+        }
     }
     if let Some(rel) = core::ensure_acme_dir(root, &spec)? {
         // 0700 + chown to the reading core's abox-* account in
@@ -1534,7 +1568,7 @@ fn backup_create_nonempty(
             let _ = std::fs::remove_dir_all(dest);
         }
         return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
+            std::io::ErrorKind::InvalidInput,
             "backup refused: no backup source files found (empty bundle not created)",
         ));
     }
@@ -1696,15 +1730,33 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
     let mut exec = make_executor(g);
     let result: std::io::Result<Vec<String>> = match cmd {
         "recover" => tx::recover(&g.root).map(|n| vec![format!("recovered {n} journal(s)")]),
+        // N-40: no --dest = default home root/A-Box-backups
+        // (sandbox-mapped under --root); explicit --dest is the
+        // operator's path, unchanged. list with no --dest covers
+        // the default + legacy homes; verify needs an explicit
+        // bundle.
         "backup" => match arg("--dest") {
             Some(d) if matches!(args.first().map(|s| s.as_str()), Some("list" | "verify")) => {
                 apply::backup_verify_with_root(&g.root, &PathBuf::from(d))
             }
             Some(d) => backup_create_nonempty(&g.root, &PathBuf::from(d)),
-            None => Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "--dest required",
-            )),
+            None if matches!(args.first().map(|s| s.as_str()), Some("list")) => {
+                apply::backup_list(&g.root)
+            }
+            None if matches!(args.first().map(|s| s.as_str()), Some("verify")) => {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "backup verify needs --dest DIR (the bundle to verify); backup list shows both homes",
+                ))
+            }
+            None => {
+                let dest = apply::unique_backup_dest(&g.root, "backup", now_epoch());
+                backup_create_nonempty(&g.root, &dest).map(|files| {
+                    let mut lines = vec![format!("backup created: {}", dest.display())];
+                    lines.extend(files);
+                    lines
+                })
+            }
         },
         "restore" => match arg("--src") {
             Some(d) => {
@@ -1952,9 +2004,8 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             notes.push("archive sha256 taken from upstream release digest".into());
                         }
                         let dest = g.root.join("etc/ddr/.core-download").join(&spec.asset_name);
-                        if let Some(parent) = dest.parent() {
-                            std::fs::create_dir_all(parent)?;
-                        }
+                        crate::safe_open::ensure_state_dir(&g.root)?;
+                        crate::safe_open::ensure_private_dir(&g.root, "etc/ddr/.core-download")?;
                         core::download(&mut *exec, &spec, &dest)?;
                         dest
                     }
@@ -2243,7 +2294,7 @@ fn wsvc(
         // file set (core::acme_timer_files is systemd-only): say so,
         // never rc-update a .timer name and claim renewal is armed.
         notes.push(format!(
-            "{unit} is a systemd timer; OpenRC renewal NOT installed (add a periodic job manually)"
+            "{unit} is a systemd timer; OpenRC renewal runs via etc/periodic/daily/abox-acme-renew (installed by acme apply/deploy)"
         ));
         if live_allowed(g) {
             return Err(werr(format!(
@@ -2702,9 +2753,8 @@ fn core_upgrade_guarded(
         Some(a) => a.to_path_buf(),
         None => {
             let dest = root.join("etc/ddr/.core-download").join(&spec.asset_name);
-            if let Some(parent) = dest.parent() {
-                std::fs::create_dir_all(parent)?;
-            }
+            crate::safe_open::ensure_state_dir(root)?;
+            crate::safe_open::ensure_private_dir(root, "etc/ddr/.core-download")?;
             core::download(exec, &spec, &dest)?;
             dest
         }
@@ -3249,6 +3299,8 @@ fn wallos_copy_tree(
         return Err(werr("wallos data snapshot exceeds member cap"));
     }
     if meta.is_dir() {
+        // dst is inside a fresh backup/staging dir we just
+        // created 0700; src symlinks are refused above.
         std::fs::create_dir_all(dst)?;
         std::fs::set_permissions(
             dst,
@@ -3314,6 +3366,16 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
     )
     .ok();
     // Data snapshot first: if it fails, nothing has changed yet.
+    // H-15: a symlinked opt/wallos must not redirect the snapshot.
+    crate::safe_open::ensure_dir_mode(
+        root,
+        "opt/wallos",
+        &crate::safe_open::EnsureDir {
+            mode: 0o755,
+            chmod_existing: false,
+            chown_root: false,
+        },
+    )?;
     let staging = root.join(format!("opt/wallos/.prev-data.tmp-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&staging);
     let mut members = 0usize;
@@ -3352,15 +3414,35 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
 /// copy. Missing dirs are created empty first so both sides
 /// always exist; the swap is three renames on one filesystem.
 fn wallos_swap_data_leaf(root: &std::path::Path, leaf: &str) -> std::io::Result<()> {
-    let cur = root.join("opt/wallos").join(leaf);
-    let prev = root.join(WALLOS_PREV_DATA).join(leaf);
-    std::fs::create_dir_all(&cur)?;
-    std::fs::create_dir_all(&prev)?;
-    if cur.is_symlink() || prev.is_symlink() {
-        return Err(werr(format!(
-            "wallos rollback refuses symlinked data dir {leaf}"
-        )));
-    }
+    // H-15: symlink leaf/ancestor refused before any rename.
+    let cur = crate::safe_open::ensure_dir_mode(
+        root,
+        &format!("opt/wallos/{leaf}"),
+        &crate::safe_open::EnsureDir {
+            mode: 0o755,
+            chmod_existing: false,
+            chown_root: false,
+        },
+    )
+    .map_err(|e| {
+        werr(format!(
+            "wallos rollback refuses symlinked data dir {leaf}: {e}"
+        ))
+    })?;
+    let prev = crate::safe_open::ensure_dir_mode(
+        root,
+        &format!("{WALLOS_PREV_DATA}/{leaf}"),
+        &crate::safe_open::EnsureDir {
+            mode: 0o755,
+            chmod_existing: false,
+            chown_root: false,
+        },
+    )
+    .map_err(|e| {
+        werr(format!(
+            "wallos rollback refuses symlinked data dir {leaf}: {e}"
+        ))
+    })?;
     let swap = root.join(format!("opt/wallos/.rollback-swap-{leaf}"));
     let _ = std::fs::remove_dir_all(&swap);
     std::fs::rename(&cur, &swap)?;
@@ -6822,7 +6904,14 @@ fn wired_cmd(
                         }
                     };
                     let m = ops::qr_encode(&text).map_err(werr)?;
-                    Ok(m.to_utf8().lines().map(String::from).collect())
+                    // N-61: dark-terminal polarity by default,
+                    // --qr-light keeps the old light polarity.
+                    let art = if has_flag(args, "--qr-light") {
+                        m.to_utf8_light()
+                    } else {
+                        m.to_utf8()
+                    };
+                    Ok(art.lines().map(String::from).collect())
                 }
                 "swap" => {
                     let action = args.get(1).map(|s| s.as_str()).unwrap_or("plan");
@@ -7177,12 +7266,11 @@ fn wired_cmd(
                             msgs.iter().map(|m| m.channel()).collect::<Vec<_>>()
                         )));
                     }
-                    // Live send: curl --config stdin carries ONLY
-                    // the validated secret URL; payload rides argv
-                    // (ops::notify_curl_plan, N-01). The old shape
-                    // spliced chat_id/text/body into the config,
-                    // where a newline injected arbitrary curl
-                    // directives.
+                    // Live send: argv is fixed flags only; the
+                    // secret URL/token and the payload ride the
+                    // escaped --config stdin (ops::notify_curl_plan,
+                    // N-01/H-20), so ps shows neither and a payload
+                    // newline cannot inject curl directives.
                     let mut notes = Vec::new();
                     let mut failures: Vec<String> = Vec::new();
                     for m in &msgs {
@@ -7328,8 +7416,20 @@ fn wired_cmd(
                         }
                     }
                 }
-                std::fs::create_dir_all(root.join("opt/wallos/db"))?;
-                std::fs::create_dir_all(root.join("opt/wallos/logos"))?;
+                // H-15: data dirs created 0755 exact with ancestor
+                // symlink refusal; an existing dir (container-owned
+                // modes) is left untouched.
+                for leaf in ["db", "logos"] {
+                    crate::safe_open::ensure_dir_mode(
+                        root,
+                        &format!("opt/wallos/{leaf}"),
+                        &crate::safe_open::EnsureDir {
+                            mode: 0o755,
+                            chmod_existing: false,
+                            chown_root: false,
+                        },
+                    )?;
+                }
                 let state_text =
                     wallos_acme::wallos_state_text(&spec).map_err(|e| werr(e.to_string()))?;
                 // N-14: remove the same-name container BEFORE
@@ -7544,9 +7644,10 @@ fn wired_cmd(
                             root.join(d)
                         }
                     }
-                    None => root
-                        .join("etc/ddr/backups")
-                        .join(format!("wallos-{}", now_epoch())),
+                    // N-40: default wallos backups share the
+                    // root/A-Box-backups home (0700, outside the
+                    // uninstall-removed state tree).
+                    None => apply::unique_backup_dest(root, "wallos", now_epoch()),
                 };
                 if dest.exists() {
                     return Err(werr(format!(
@@ -7554,7 +7655,29 @@ fn wired_cmd(
                         dest.display()
                     )));
                 }
-                std::fs::create_dir_all(&dest)?;
+                // H-15: managed ancestors ensured (backup home
+                // 0700, symlink home refused); the bundle dir is
+                // 0700 -- it holds the wallos database.
+                if let Ok(rel) = dest.strip_prefix(root) {
+                    if let Some(rel) = rel.to_str() {
+                        if !rel.is_empty() {
+                            crate::safe_open::ensure_managed_ancestors(
+                                root,
+                                &format!("{rel}/backup-manifest.txt"),
+                            )?;
+                        }
+                    }
+                }
+                match (dest.parent(), dest.file_name()) {
+                    (Some(parent), Some(name)) => {
+                        crate::safe_open::ensure_dir_mode(
+                            parent,
+                            &name.to_string_lossy(),
+                            &crate::safe_open::EnsureDir::private(),
+                        )?;
+                    }
+                    _ => std::fs::create_dir_all(&dest)?,
+                }
                 let mut members = 0usize;
                 let mut total = 0u64;
                 let copy = (|| -> std::io::Result<Vec<String>> {
@@ -7607,7 +7730,10 @@ fn wired_cmd(
                 // just-created one. An explicit --dest is the
                 // caller's own retention problem.
                 if arg("--dest").is_none() {
-                    let dir = root.join("etc/ddr/backups");
+                    // Rotation scopes to the new home only; legacy
+                    // etc/ddr/backups wallos bundles are read-only
+                    // compat and never pruned here.
+                    let dir = root.join(apply::BACKUP_HOME_REL);
                     let mut entries = Vec::new();
                     if let Ok(rd) = std::fs::read_dir(&dir) {
                         for e in rd.flatten() {
@@ -7678,7 +7804,15 @@ fn wired_cmd(
                 for leaf in ["db", "logos"] {
                     let dir = root.join("opt/wallos").join(leaf);
                     if !dir.is_dir() {
-                        std::fs::create_dir_all(&dir)?;
+                        crate::safe_open::ensure_dir_mode(
+                            root,
+                            &format!("opt/wallos/{leaf}"),
+                            &crate::safe_open::EnsureDir {
+                                mode: 0o755,
+                                chmod_existing: false,
+                                chown_root: false,
+                            },
+                        )?;
                         repaired.push(format!("recreated opt/wallos/{leaf}"));
                     }
                 }
@@ -7833,6 +7967,7 @@ fn wired_cmd(
                         ),
                         root.join("etc/systemd/system/abox-acme-renew.timer")
                             .is_file()
+                            || root.join(wallos_acme::ACME_PERIODIC_REL).is_file()
                     ),
                 ]);
             }
@@ -7974,10 +8109,17 @@ fn wired_cmd(
                 for (r, d) in core::subscription::files(&sub_text) {
                     files.push((r, d, 0o600));
                 }
+                // N-65: renewal check follows the host init --
+                // OpenRC periodic script only, systemd unit+timer
+                // only, never both.
+                let init = schema::Init::detect(root);
                 files.extend(
-                    wallos_acme::acme_renew_timer_units("/usr/local/bin/abox-rs")
-                        .into_iter()
-                        .map(|(r, t, m)| (r, t.into_bytes(), m)),
+                    wallos_acme::acme_renew_files(
+                        "/usr/local/bin/abox-rs",
+                        init == schema::Init::OpenRc,
+                    )
+                    .into_iter()
+                    .map(|(r, t, m)| (r, t.into_bytes(), m)),
                 );
                 notes.extend(wwrite(root, &files)?);
                 // ACME storage dir 0700 owned by abox-hysteria in
@@ -7985,7 +8127,7 @@ fn wired_cmd(
                 // would lock hysteria out of its own storage).
                 notes.push(apply::ensure_acme_dir_owned(root, "etc/hysteria/acme")?);
                 notes.push(
-                    "acme block written (tls: removed, .env+subscription+renew timer updated; token never echoed)"
+                    "acme block written (tls: removed, .env+subscription+renew check updated; token never echoed)"
                         .into(),
                 );
                 if order.challenge.needs_port_80() {
@@ -9172,6 +9314,17 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
     match result {
         Ok(lines) => {
             let rc = diag_rc(&lines);
+            // N-61: a QR symbol is only scannable as a block of
+            // lines; the generic text emit joins lines with
+            // "; ", which destroys the symbol. Text mode prints
+            // ops qr lines verbatim, one per line; --json keeps
+            // the envelope with data.lines unchanged.
+            if !g.json && cmd == "ops" && args.first().map(|s| s.as_str()) == Some("qr") {
+                for line in &lines {
+                    println!("{line}");
+                }
+                return rc;
+            }
             emit_lines(g.json, rc, cmd, &lines)
         }
         Err(e) => emit(g.json, 4, cmd, &format!("{cmd} failed: {e}")),
@@ -10799,10 +10952,7 @@ impl MenuCtx<'_> {
                 match self.confirm(menu_pages::trx(&self.lang, "bk_create_prompt")) {
                     Some(true) => {
                         if !self.gate_refused() {
-                            let dest = self
-                                .root()
-                                .join("root/A-Box-backups")
-                                .join(format!("menu-{}", now_epoch()));
+                            let dest = apply::unique_backup_dest(self.root(), "menu", now_epoch());
                             match backup_create_nonempty(self.root(), &dest) {
                                 Ok(files) => println!(
                                     "{}",
@@ -11761,10 +11911,9 @@ impl MenuCtx<'_> {
                     let Some(_lock) = self.menu_write_lock() else {
                         continue;
                     };
-                    let dest = self
-                        .root()
-                        .join("etc/ddr/backups")
-                        .join(format!("menu-{}", now_epoch()));
+                    // N-40: default menu backups land in
+                    // root/A-Box-backups (0700), not etc/ddr/backups.
+                    let dest = apply::unique_backup_dest(self.root(), "menu", now_epoch());
                     match backup_create_nonempty(self.root(), &dest) {
                         Ok(files) => println!(
                             "{}",
@@ -11881,11 +12030,26 @@ impl MenuCtx<'_> {
                     // always removed afterwards, and the separated
                     // recovery key is moved to the real root or
                     // the converted bundle could never verify.
-                    let staging = self.root().join(format!(
-                        "etc/ddr/backups/.legacy-staging-{}",
+                    // Staging holds restored secrets: private dir
+                    // in the 0700 backup home, never etc/ddr/backups.
+                    let staging_rel = format!(
+                        "{}/.legacy-staging-{}",
+                        apply::BACKUP_HOME_REL,
                         std::process::id()
-                    ));
+                    );
+                    let staging = self.root().join(&staging_rel);
                     let _ = std::fs::remove_dir_all(&staging);
+                    if crate::safe_open::ensure_managed_ancestors(
+                        self.root(),
+                        &format!("{staging_rel}/etc/ddr/.env"),
+                    )
+                    .is_err()
+                        || crate::safe_open::ensure_private_dir(self.root(), &staging_rel).is_err()
+                    {
+                        println!("{}", self.theme.red("转换失败：无法创建私有暂存目录"));
+                        self.pause();
+                        continue;
+                    }
                     // A v4 source bundle verifies against the trust
                     // key; seed staging with the real root's key
                     // (staging is removed afterwards either way).
@@ -13844,6 +14008,9 @@ fn copy_key_atomic(src: &std::path::Path, dst: &std::path::Path) -> bool {
         return false;
     };
     if let Some(parent) = dst.parent() {
+        // Creation only; atomic_write's parent walk refuses any
+        // symlink component, and callers ensure managed parents
+        // (recovery-keys 0700) before copying a key in.
         if std::fs::create_dir_all(parent).is_err() {
             return false;
         }
@@ -13885,11 +14052,26 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
             ),
         );
     }
-    let staging = g.root.join(format!(
-        "etc/ddr/backups/.legacy-staging-{}",
+    // Staging holds restored secrets: private dir in the 0700
+    // backup home, never etc/ddr/backups.
+    let staging_rel = format!(
+        "{}/.legacy-staging-{}",
+        apply::BACKUP_HOME_REL,
         std::process::id()
-    ));
+    );
+    let staging = g.root.join(&staging_rel);
     let _ = std::fs::remove_dir_all(&staging);
+    if let Err(e) =
+        crate::safe_open::ensure_managed_ancestors(&g.root, &format!("{staging_rel}/etc/ddr/.env"))
+            .and_then(|()| crate::safe_open::ensure_private_dir(&g.root, &staging_rel))
+    {
+        return emit(
+            g.json,
+            4,
+            "--convert-legacy-backup",
+            &format!("cannot create private staging dir: {e}"),
+        );
+    }
     let trust_src = g.root.join(apply::BACKUP_KEY_REL);
     if trust_src.is_file() {
         copy_key_atomic(&trust_src, &staging.join(apply::BACKUP_KEY_REL));

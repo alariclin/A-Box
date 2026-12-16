@@ -918,6 +918,19 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
 /// ownership, so uninstall/verify can prove the artifacts are ours.
 pub fn derive_artifacts(root: &Path, geo_dir_rel: &str) -> io::Result<Vec<String>> {
     let (files, summary) = derived_files(root, geo_dir_rel)?;
+    // H-15: etc/ddr 0711 traverse-only + cn-block 0755 exact, so
+    // abox-* cores can always read the rule files (a 077 umask
+    // must not lock them out) and nobody lists etc/ddr.
+    crate::safe_open::ensure_state_dir(root)?;
+    crate::safe_open::ensure_dir_mode(
+        root,
+        "etc/ddr/cn-block",
+        &crate::safe_open::EnsureDir {
+            mode: 0o755,
+            chmod_existing: true,
+            chown_root: true,
+        },
+    )?;
     let mut changed = Vec::new();
     for (rel, data) in &files {
         tx::atomic_write(&root.join(rel), data, 0o644)?;

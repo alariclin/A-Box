@@ -1007,6 +1007,17 @@ pub fn backup() -> Page {
             ),
         ],
     )
+    // N-40: default backups live in /root/A-Box-backups (0700,
+    // kept across uninstall); legacy /etc/ddr/backups bundles
+    // still restore. Inline six-language note (no i18n_data key).
+    .notes(vec![table([
+        "默认备份目录：/root/A-Box-backups（卸载保留）；旧目录 /etc/ddr/backups 的备份仍可恢复",
+        "預設備份目錄：/root/A-Box-backups（解除安裝保留）；舊目錄 /etc/ddr/backups 的備份仍可還原",
+        "Default backup directory: /root/A-Box-backups (kept across uninstall); legacy /etc/ddr/backups bundles still restore",
+        "既定のバックアップ先：/root/A-Box-backups（アンインストール後も保持）；旧 /etc/ddr/backups のバックアップも復元可能",
+        "Каталог резервных копий по умолчанию: /root/A-Box-backups (сохраняется при удалении); старые копии из /etc/ddr/backups восстанавливаются",
+        "پوشه پیش‌فرض پشتیبان: /root/A-Box-backups (هنگام حذف حفظ می‌شود)؛ پشتیبان‌های قدیمی /etc/ddr/backups قابل بازیابی‌اند",
+    ])])
     .back(table(["返回", "返回", "Back", "戻る", "Назад", "بازگشت"]))
 }
 

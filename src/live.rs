@@ -322,6 +322,45 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
             "--use-ascii",
             "--variable",
         ];
+        // H-20: a `--config -` invocation carries its payload
+        // (data/header/request/url) inside the config stdin, off
+        // argv where ps would show chat_id/text/JSON to every
+        // local user. Data/request options on argv next to a
+        // config are the old notify shape and are refused, so no
+        // caller can regress to argv payloads. Header/URL argv
+        // stays legal (GitHub-token shape: config carries only
+        // the Authorization header, public URL + Accept ride
+        // argv; DoH probe has no config at all).
+        let has_config = argv[1..]
+            .iter()
+            .any(|a| *a == "--config=-" || *a == "--config" || *a == "-K");
+        if has_config {
+            for a in &argv[1..] {
+                let long = a.split('=').next().unwrap_or(a);
+                if matches!(
+                    long,
+                    "--data"
+                        | "--data-ascii"
+                        | "--data-binary"
+                        | "--data-raw"
+                        | "--data-urlencode"
+                        | "--request"
+                        | "-d"
+                        | "-X"
+                ) || (a.starts_with('-')
+                    && !a.starts_with("--")
+                    && a.len() > 1
+                    && a[1..].chars().any(|c| matches!(c, 'd' | 'X')))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!(
+                            "curl {a} refused next to --config: payload belongs in the config stdin (H-20)"
+                        ),
+                    ));
+                }
+            }
+        }
         let mut it = argv[1..].iter().peekable();
         while let Some(a) = it.next() {
             let long = a.split('=').next().unwrap_or(a);
@@ -375,7 +414,23 @@ fn validate_guard_argv(base: &str, argv: &[&str]) -> io::Result<()> {
         // stale-lists box can actually install unattended-upgrades.
         "apt-get" => args == ["update"] || args == ["install", "-y", "unattended-upgrades"],
         "dnf" => args == ["install", "-y", "dnf-automatic"],
-        "vnstat" => args == ["--json"],
+        // N-46: live quota queries pin the default-route
+        // interface (`-i <iface> --json`); bare `--json` stays
+        // for the single-interface / explicit-name paths. The
+        // interface slot is shape-checked here too (defense in
+        // depth with health::valid_iface_name).
+        "vnstat" => {
+            args == ["--json"]
+                || (args.len() == 3
+                    && args[0] == "-i"
+                    && args[2] == "--json"
+                    && !args[1].is_empty()
+                    && args[1].len() <= 64
+                    && !args[1].starts_with(['-', '.'])
+                    && args[1]
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-')))
+        }
         "date" => args == ["+%Y-%m %H:%M"],
         "ss" => matches!(
             args,

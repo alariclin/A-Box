@@ -44,7 +44,12 @@ pub fn yaml_quote(s: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            // DEL and C1 controls (except NEL) are not YAML
+            // printable; emitting them raw makes the whole
+            // subscription unparseable.
+            c if (c as u32) < 0x20 || (0x7f..0xa0).contains(&(c as u32)) && c != '\u{85}' => {
+                out.push_str(&format!("\\u{:04x}", c as u32))
+            }
             c => out.push(c),
         }
     }
@@ -55,10 +60,32 @@ pub fn yaml_quote(s: &str) -> String {
 /// Plain YAML scalar when byte-identical to the Bash heredoc output
 /// is safe (simple token), quoted otherwise.
 pub fn yaml_plain_or_quote(s: &str) -> String {
-    let plain = !s.is_empty()
+    // Numeric/bool-like scalars must stay strings: plain `123`
+    // or `yes` would re-parse as int/bool in YAML and break
+    // proxy-group name matching (best-v196 leg1).
+    let numeric_like = (s.bytes().next().is_some_and(|b| b.is_ascii_digit())
         && s.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'))
-        && !matches!(s, "true" | "false" | "null" | "~");
+            .all(|b| b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'x' | b'o')))
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok_and(|n| n.is_finite())
+        || matches!(
+            s.to_ascii_lowercase().as_str(),
+            "true"
+                | "false"
+                | "null"
+                | "~"
+                | "yes"
+                | "no"
+                | "on"
+                | "off"
+                | ".inf"
+                | "-.inf"
+                | ".nan"
+        );
+    let plain = !s.is_empty()
+        && !numeric_like
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'/'));
     if plain {
         s.to_string()
     } else {

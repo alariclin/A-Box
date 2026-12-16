@@ -695,6 +695,35 @@ pub fn policy_enabled(policy: &Value) -> bool {
     policy.get("version") == Some(&json!(1)) && policy.get("cn_block") == Some(&json!(true))
 }
 
+/// Tri-state cn-block policy reading for status surfaces: a policy
+/// file that exists but cannot be read/parsed, or lacks the
+/// version/cn_block contract fields, is "unknown" -- never silently
+/// "false" (a corrupt policy previously read as disabled, and
+/// --cn-block-refresh no-oped with rc 0). Absent file = "false".
+pub fn cn_block_state(root: &Path) -> &'static str {
+    let path = root.join(POLICY_REL);
+    let text = match crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
+    {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return "false",
+        Err(_) => return "unknown",
+    };
+    match crate::jsonc::parse_jsonc(&text) {
+        Ok(v)
+            if v.is_object()
+                && v.get("version") == Some(&json!(1))
+                && v.get("cn_block").is_some_and(|b| b.is_boolean()) =>
+        {
+            if v.get("cn_block") == Some(&json!(true)) {
+                "true"
+            } else {
+                "false"
+            }
+        }
+        _ => "unknown",
+    }
+}
+
 pub fn whitelist_tier(policy: &Value) -> &'static str {
     match policy.get("whitelist_tier").and_then(|v| v.as_str()) {
         Some("essential") => "essential",

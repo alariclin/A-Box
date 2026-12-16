@@ -337,6 +337,22 @@ impl State {
             && self.policy.get("version") == Some(&Value::from(1))
             && self.policy.get("cn_block") == Some(&Value::Bool(true))
     }
+    /// Tri-state for status surfaces (see schema::cn_block_state):
+    /// present-but-corrupt/unreadable policy is "unknown", not false.
+    pub fn cn_block_state(&self) -> &'static str {
+        if !self.policy_present {
+            "false"
+        } else if !self.policy_problems.is_empty()
+            || self.policy.get("version") != Some(&Value::from(1))
+            || !self.policy.get("cn_block").is_some_and(|b| b.is_boolean())
+        {
+            "unknown"
+        } else if self.cn_block_enabled() {
+            "true"
+        } else {
+            "false"
+        }
+    }
     pub fn whitelist_tier(&self) -> &'static str {
         match self.policy.get("whitelist_tier").and_then(|v| v.as_str()) {
             Some("essential") => "essential",
@@ -833,6 +849,7 @@ impl State {
             "cn_block": {
                 "policy_present": self.policy_present,
                 "enabled": self.cn_block_enabled(),
+                "state": self.cn_block_state(),
                 "whitelist_tier": self.whitelist_tier(),
                 "whitelist_enabled": self.whitelist_tier() != "off",
                 "suggested_enabled": self.whitelist_tier() == "full",

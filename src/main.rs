@@ -237,6 +237,164 @@ fn help() {
     println!("{}", help_text());
 }
 
+/// Flags that consume the next argv token as their value. A
+/// global-looking token in that position is the value, never a
+/// global: `--pass --live` used to extract --live, silently
+/// rewriting the password to the following token (best-v196
+/// leg1). Keep in sync with every value-taking flag, including
+/// indirect ones (pick/num/flag closures: --telegram-token,
+/// --top, --tls, ...; leg4 sweep found eight missing).
+/// (`--version` is excluded: it is also a standalone command,
+/// and swallowing a following `--json` would break it.)
+const VALUE_FLAGS: &[&str] = &[
+    "--acme-provider",
+    "--acme-token",
+    "--acme-type",
+    "--action",
+    "--allow",
+    "--alpn",
+    "--api-port",
+    "--arch",
+    "--archive",
+    "--backend",
+    "--bind",
+    "--bind6",
+    "--body",
+    "--bytes",
+    "--candidates",
+    "--cert",
+    "--cfhost",
+    "--concurrency",
+    "--config-ok",
+    "--congestion",
+    "--core",
+    "--cores",
+    "--country",
+    "--decryption",
+    "--dest",
+    "--domain",
+    "--dot-name",
+    "--email",
+    "--encryption",
+    "--exact-release-json",
+    "--family",
+    "--file",
+    "--from-dir",
+    "--from-file",
+    "--fs",
+    "--geo-dir",
+    "--hhmm",
+    "--hktwmo",
+    "--host",
+    "--hy2-domain",
+    "--hy2-fixture",
+    "--hy2-port",
+    "--iface",
+    "--image",
+    "--init",
+    "--inner-password",
+    "--ip",
+    "--key",
+    "--label",
+    "--limit",
+    "--limit-gb",
+    "--link-index",
+    "--listen",
+    "--manifest",
+    "--match",
+    "--meta",
+    "--minutes",
+    "--mode",
+    "--month",
+    "--name",
+    "--ntfy-url",
+    "--oneline",
+    "--outbound",
+    "--owner",
+    "--packs",
+    "--pass",
+    "--password",
+    "--path",
+    "--period",
+    "--pkg",
+    "--port",
+    "--ports",
+    "--preset",
+    "--private-key",
+    "--profile",
+    "--proto",
+    "--protocol",
+    "--provider",
+    "--psk",
+    "--public-key",
+    "--pubport",
+    "--quota-gb",
+    "--release-json",
+    "--samples",
+    "--seconds",
+    "--secret",
+    "--server",
+    "--service",
+    "--sha256",
+    "--short-id",
+    "--since",
+    "--sni",
+    "--src",
+    "--ss-port",
+    "--ssl-mode",
+    "--stats-fixture",
+    "--tag",
+    "--target",
+    "--telegram-chat-id",
+    "--telegram-token",
+    "--text",
+    "--tier",
+    "--timeout",
+    "--title",
+    "--tls",
+    "--to",
+    "--token",
+    "--top",
+    "--traffic",
+    "--traffic-fixture",
+    "--transfers",
+    "--tz",
+    "--unit",
+    "--type",
+    "--user",
+    "--uuid",
+    "--v4",
+    "--v6",
+    "--verify",
+    "--vision-port",
+    "--vless-domain",
+    "--vless-port",
+    "--vmess-domain",
+    "--vmess-port",
+    "--vnstat",
+    "--wait-secs",
+    "--webhook-url",
+    "--xhttp-path",
+    "--xhttp-port",
+    "--year",
+];
+
+/// `--json` present as a flag, not as some other flag's value.
+fn has_json_flag(args: &[String]) -> bool {
+    let mut prev_was_value_flag = false;
+    for a in args {
+        if prev_was_value_flag {
+            prev_was_value_flag = false;
+            continue;
+        }
+        if a == "--json" {
+            return true;
+        }
+        prev_was_value_flag = VALUE_FLAGS.contains(&a.as_str());
+    }
+    false
+}
+
 /// Parse shadow-global flags out of argv; returns remaining positionals.
 /// Unknown flags are kept in `rest` so the fusion parser can reject them
 /// with rc 2 exactly like Bash.
@@ -263,6 +421,14 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
     let mut rest = Vec::new();
     let mut i = 0;
     while i < args.len() {
+        // A value-flag's next token is its value verbatim, even
+        // when it spells a global flag (--pass --live).
+        if VALUE_FLAGS.contains(&args[i].as_str()) && i + 1 < args.len() {
+            rest.push(args[i].clone());
+            rest.push(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
         match args[i].as_str() {
             "--root" if i + 1 < args.len() => {
                 g.root = PathBuf::from(&args[i + 1]);
@@ -308,7 +474,7 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
     // caller always gets the standard envelope (JSON consistency).
     let mut manifest_path: Option<String> = None;
     let mut mode: Option<String> = None;
-    let mut json_out = args.iter().any(|a| a == "--json");
+    let mut json_out = has_json_flag(args);
     let argv_err = |json_out: bool| {
         if json_out {
             emit(
@@ -4893,15 +5059,68 @@ fn wired_cmd(
                 // transport: Hy2/TUIC are UDP, SS is TCP+UDP,
                 // the rest TCP. Listening is only probed live,
                 // and UDP is never "probed" with a TCP connect.
-                let mut ports: Vec<(u16, health::Proto)> = Vec::new();
+                // Port values are range-checked, never truncated
+                // (70000 used to report as 4464), string/range/
+                // comma forms count, the xray api inbound is not
+                // a client port, and an unparseable port is a
+                // config failure, not a silent skip (leg1).
+                let mut ports: Vec<(u16, health::Proto, Option<std::net::IpAddr>)> = Vec::new();
+                let parse_port_value = |v: &Value| -> Result<Vec<u16>, String> {
+                    let one = |n: u64| -> Result<u16, String> {
+                        u16::try_from(n)
+                            .ok()
+                            .filter(|p| *p >= 1)
+                            .ok_or_else(|| format!("port {n} out of range 1-65535"))
+                    };
+                    match v {
+                        Value::Number(n) => n
+                            .as_u64()
+                            .map(|n| one(n).map(|p| vec![p]))
+                            .unwrap_or_else(|| Err(format!("port {n} is not an integer"))),
+                        Value::String(s) => {
+                            let mut out = Vec::new();
+                            for part in s.split(',') {
+                                let part = part.trim();
+                                if let Some((lo, hi)) = part.split_once('-') {
+                                    let lo: u64 = lo
+                                        .trim()
+                                        .parse()
+                                        .map_err(|_| format!("bad port range {s:?}"))?;
+                                    let hi: u64 = hi
+                                        .trim()
+                                        .parse()
+                                        .map_err(|_| format!("bad port range {s:?}"))?;
+                                    if lo > hi || hi - lo > 63 {
+                                        return Err(format!(
+                                            "port range {s:?} invalid or too wide to probe"
+                                        ));
+                                    }
+                                    for n in lo..=hi {
+                                        out.push(one(n)?);
+                                    }
+                                } else {
+                                    let n: u64 =
+                                        part.parse().map_err(|_| format!("bad port {s:?}"))?;
+                                    out.push(one(n)?);
+                                }
+                            }
+                            if out.is_empty() {
+                                Err("empty port".into())
+                            } else {
+                                Ok(out)
+                            }
+                        }
+                        _ => Err("port is not a number or string".into()),
+                    }
+                };
                 for rel in [xr, sb] {
                     if let Ok(cfg) = wcfg(root, rel, rel == sb) {
                         if let Some(arr) = cfg.get("inbounds").and_then(|v| v.as_array()) {
                             for ib in arr {
-                                let Some(p) = ib
-                                    .get("port")
-                                    .or_else(|| ib.get("listen_port"))
-                                    .and_then(|v| v.as_u64())
+                                if ib.get("tag").and_then(|v| v.as_str()) == Some("api") {
+                                    continue;
+                                }
+                                let Some(raw) = ib.get("port").or_else(|| ib.get("listen_port"))
                                 else {
                                     continue;
                                 };
@@ -4911,15 +5130,37 @@ fn wired_cmd(
                                     .and_then(|v| v.as_str())
                                     .unwrap_or("")
                                     .to_ascii_lowercase();
-                                match proto.as_str() {
-                                    "hysteria2" | "hysteria" | "tuic" => {
-                                        ports.push((p as u16, health::Proto::Udp))
+                                let listen = ib
+                                    .get("listen")
+                                    .and_then(|v| v.as_str())
+                                    .and_then(|s| s.parse::<std::net::IpAddr>().ok())
+                                    .filter(|ip| !ip.is_unspecified());
+                                match parse_port_value(raw) {
+                                    Ok(list) => {
+                                        for p in list {
+                                            match proto.as_str() {
+                                                "hysteria2" | "hysteria" | "tuic" => {
+                                                    ports.push((p, health::Proto::Udp, listen))
+                                                }
+                                                "shadowsocks" => {
+                                                    ports.push((p, health::Proto::Tcp, listen));
+                                                    ports.push((p, health::Proto::Udp, listen));
+                                                }
+                                                _ => ports.push((p, health::Proto::Tcp, listen)),
+                                            }
+                                        }
                                     }
-                                    "shadowsocks" => {
-                                        ports.push((p as u16, health::Proto::Tcp));
-                                        ports.push((p as u16, health::Proto::Udp));
-                                    }
-                                    _ => ports.push((p as u16, health::Proto::Tcp)),
+                                    Err(e) => rep.items.push(health::DiagItem {
+                                        section: "config".into(),
+                                        name: format!(
+                                            "port_{}",
+                                            ib.get("tag")
+                                                .and_then(|v| v.as_str())
+                                                .unwrap_or("inbound")
+                                        ),
+                                        status: health::CheckStatus::Fail,
+                                        detail: format!("{rel}: {e}"),
+                                    }),
                                 }
                             }
                         }
@@ -4929,8 +5170,8 @@ fn wired_cmd(
                 if let Ok(cfg) = wcfg(root, "etc/shadowsocks/config.json", false) {
                     if let Some(p) = cfg.get("server_port").and_then(|v| v.as_u64()) {
                         if (1..=65535).contains(&p) {
-                            ports.push((p as u16, health::Proto::Tcp));
-                            ports.push((p as u16, health::Proto::Udp));
+                            ports.push((p as u16, health::Proto::Tcp, None));
+                            ports.push((p as u16, health::Proto::Udp, None));
                         }
                     }
                 }
@@ -4948,16 +5189,19 @@ fn wired_cmd(
                                 .rsplit(':')
                                 .next()
                                 .and_then(|v| v.trim().parse::<u16>().ok())
+                                .filter(|p| *p >= 1)
                             {
-                                ports.push((p, health::Proto::Udp));
+                                ports.push((p, health::Proto::Udp, None));
                             }
                         }
                     }
                 }
-                ports.sort_by_key(|(p, proto)| (*p, format!("{proto:?}")));
+                ports.sort_by_key(|(p, proto, _)| (*p, format!("{proto:?}")));
                 ports.dedup();
                 // Live UDP evidence from `ss -uln` (whitelisted
                 // shape); absence of the tool = unknown, not down.
+                // Only the Local column (field 5) counts: a peer
+                // port token must not fake a listener (leg1).
                 let udp_listening: Option<std::collections::HashSet<u16>> = if live_allowed(g) {
                     exec.run_status(&["ss", "-uln"], b"")
                         .ok()
@@ -4966,11 +5210,13 @@ fn wired_cmd(
                                 return None;
                             }
                             let mut set = std::collections::HashSet::new();
-                            for tok in out.split_whitespace() {
-                                if let Some(p) =
-                                    tok.rsplit(':').next().and_then(|v| v.parse::<u16>().ok())
-                                {
-                                    set.insert(p);
+                            for line in out.lines().skip(1) {
+                                if let Some(local) = line.split_whitespace().nth(4) {
+                                    if let Some(p) =
+                                        local.rsplit(':').next().and_then(|v| v.parse::<u16>().ok())
+                                    {
+                                        set.insert(p);
+                                    }
                                 }
                             }
                             Some(set)
@@ -4978,18 +5224,33 @@ fn wired_cmd(
                 } else {
                     None
                 };
-                for (p, proto) in ports {
+                for (p, proto, listen) in ports {
                     let listening = if !live_allowed(g) {
                         None
                     } else {
                         match proto {
-                            health::Proto::Tcp => Some(
-                                std::net::TcpStream::connect_timeout(
-                                    &std::net::SocketAddr::from(([127, 0, 0, 1], p)),
-                                    std::time::Duration::from_millis(300),
-                                )
-                                .is_ok(),
-                            ),
+                            health::Proto::Tcp => {
+                                // Probe the configured listen IP
+                                // when specific; loopback v4+v6
+                                // otherwise (a ::1-only or
+                                // LAN-IP-only listener is not
+                                // "down" just because 127.0.0.1
+                                // refuses).
+                                let addrs: Vec<std::net::IpAddr> = match listen {
+                                    Some(ip) => vec![ip],
+                                    None => vec![
+                                        std::net::IpAddr::from([127, 0, 0, 1]),
+                                        std::net::IpAddr::from([0, 0, 0, 0, 0, 0, 0, 1]),
+                                    ],
+                                };
+                                Some(addrs.iter().any(|ip| {
+                                    std::net::TcpStream::connect_timeout(
+                                        &std::net::SocketAddr::new(*ip, p),
+                                        std::time::Duration::from_millis(300),
+                                    )
+                                    .is_ok()
+                                }))
+                            }
                             health::Proto::Udp => {
                                 udp_listening.as_ref().map(|set| set.contains(&p))
                             }
@@ -7289,10 +7550,17 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
                 match sub {
                     "status" => {
+                        let state = schema::cn_block_state(&g.root);
+                        if state == "unknown" {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::InvalidData,
+                                "cn_block=unknown (policy file present but unreadable/corrupt;                                  fix or remove etc/ddr/.cn-block-policy.json, then re-run cn-block on|off)",
+                            ));
+                        }
                         let policy = schema::load_policy(&g.root);
                         Ok(vec![format!(
                             "cn_block={} tier={} hktwmo={} ip_merge_apnic={} whitelist={}",
-                            schema::policy_enabled(&policy),
+                            state,
                             schema::whitelist_tier(&policy),
                             schema::policy_bool(&policy, "block_hktwmo", false),
                             schema::policy_bool(&policy, "ip_merge_apnic", true),
@@ -7311,13 +7579,34 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             updates["whitelist_tier"] = json!(tier);
                         }
                         if let Some(v) = arg("--hktwmo") {
-                            updates["block_hktwmo"] = json!(v == "on" || v == "true");
+                            // A typo must not silently mean "off"
+                            // (HK/TW/MO left unblocked, rc 0).
+                            match v.as_str() {
+                                "on" | "true" => updates["block_hktwmo"] = json!(true),
+                                "off" | "false" => updates["block_hktwmo"] = json!(false),
+                                _ => {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        "bad --hktwmo (want on|off)",
+                                    ))
+                                }
+                            }
                         }
                         if let Some(packs) = arg("--packs") {
-                            updates["optional_packs"] = json!(packs
-                                .split(',')
-                                .filter(|s| !s.is_empty())
-                                .collect::<Vec<_>>());
+                            let list: Vec<&str> =
+                                packs.split(',').filter(|s| !s.is_empty()).collect();
+                            if let Some(bad) = list.iter().find(|s| {
+                                !matches!(
+                                    **s,
+                                    "kaspersky" | "lenovo" | "hoyoverse" | "geetest" | "cnai"
+                                )
+                            }) {
+                                return Err(std::io::Error::new(
+                                    std::io::ErrorKind::InvalidInput,
+                                    format!("bad --packs entry {bad:?}"),
+                                ));
+                            }
+                            updates["optional_packs"] = json!(list);
                         }
                         // Bash cn_block_enable order: derive first,
                         // policy write only after derive succeeds.
@@ -7985,7 +8274,7 @@ fn status(g: &Global) -> i32 {
                         "mode": st.env.get("MODE"),
                         "env_present": st.env_present,
                         "env_valid": st.env_problems.is_empty(),
-                        "cn_block": st.cn_block_enabled(),
+                        "cn_block": if st.cn_block_state() == "unknown" { json!("unknown") } else { json!(st.cn_block_enabled()) },
                         "state_dir": st.root_display,
                     }),
                 );
@@ -8003,7 +8292,7 @@ fn status(g: &Global) -> i32 {
                     st.env.get("CORE"),
                     st.env.get("MODE")
                 );
-                println!("CN block: {}", st.cn_block_enabled());
+                println!("CN block: {}", st.cn_block_state());
                 println!("Config file: {}/.env", st.root_display);
             }
             0
@@ -11299,7 +11588,7 @@ impl MenuCtx<'_> {
                         &path,
                         crate::safe_open::CAP_CONFIG_BYTES,
                     )
-                    .map(|t| t.contains("# Managed by A-Box"))
+                    .map(|t| has_managed_marker(&t))
                     .unwrap_or(false);
                     if managed {
                         let r = std::fs::remove_file(&path);
@@ -12209,19 +12498,39 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
             Some("enable") => phase5_cmd("vless-enc", &argv(&[]), g),
             Some("disable") => phase5_cmd("vless-enc", &argv(&["remove"]), g),
             Some("status") => {
-                let cfg = std::fs::read_to_string(g.root.join("usr/local/etc/xray/config.json"))
-                    .unwrap_or_default();
-                let on = cfg.contains("\"vision-enc\"") || cfg.contains("\"xhttp-enc\"");
-                emit(
-                    g.json,
-                    0,
-                    cmd,
-                    if on {
-                        "vless native encryption: enabled (vision-enc/xhttp-enc inbound present)"
-                    } else {
-                        "vless native encryption: disabled"
-                    },
+                // Parse, never substring-match: a plain inbound
+                // merely tagged vision-enc (decryption none) is
+                // not native encryption, and an enc inbound with
+                // a custom tag is (best-v196 leg1).
+                let parsed = crate::safe_open::read_capped_string(
+                    g.root.join("usr/local/etc/xray/config.json"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
                 )
+                .ok()
+                .and_then(|t| crate::jsonc::parse_jsonc(&t).ok());
+                let detail = match &parsed {
+                    None => "vless native encryption: unknown (xray config missing or unparseable)",
+                    Some(cfg) => {
+                        let on =
+                            cfg.get("inbounds")
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|arr| {
+                                    arr.iter().any(|ib| {
+                                        ib.get("protocol").and_then(|v| v.as_str()) == Some("vless")
+                                            && ib
+                                                .pointer("/settings/decryption")
+                                                .and_then(|v| v.as_str())
+                                                .is_some_and(|d| !d.is_empty() && d != "none")
+                                    })
+                                });
+                        if on {
+                            "vless native encryption: enabled (vless inbound with decryption set)"
+                        } else {
+                            "vless native encryption: disabled"
+                        }
+                    }
+                };
+                emit(g.json, 0, cmd, detail)
             }
             _ => {
                 if g.json {
@@ -12237,6 +12546,16 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
     }
 }
 
+/// Exact managed-marker line (Bash service_file_is_abox_managed
+/// and menu_info::owns_service): a substring mention inside a
+/// foreign file's comment/string must not claim ownership --
+/// --stop would stop that unit, shortcut delete would remove
+/// that script (best-v196 leg1).
+fn has_managed_marker(text: &str) -> bool {
+    text.lines()
+        .any(|l| l.trim_end_matches('\r') == "# Managed by A-Box")
+}
+
 /// A-Box managed systemd units under root (exact marker, same gate
 /// as Bash service_file_is_abox_managed).
 fn managed_units(root: &std::path::Path) -> Vec<String> {
@@ -12245,9 +12564,12 @@ fn managed_units(root: &std::path::Path) -> Vec<String> {
         for e in rd.flatten() {
             let name = e.file_name().to_string_lossy().into_owned();
             if let Some(unit) = name.strip_suffix(".service") {
-                let managed = std::fs::read_to_string(e.path())
-                    .map(|t| t.contains("# Managed by A-Box"))
-                    .unwrap_or(false);
+                let managed = crate::safe_open::read_capped_string_nofollow(
+                    e.path(),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map(|t| has_managed_marker(&t))
+                .unwrap_or(false);
                 if managed {
                     units.push(unit.to_string());
                 }
@@ -12472,7 +12794,12 @@ fn run() -> i32 {
     // non-UTF8 argv (a hostile or accidental byte sequence must
     // be a clean rc=2, never a panic backtrace).
     let raw_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
-    let json_requested = raw_args.iter().any(|a| a == "--json");
+    let json_requested = has_json_flag(
+        &raw_args
+            .iter()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect::<Vec<_>>(),
+    );
     let mut args: Vec<String> = Vec::new();
     for a in raw_args {
         match a.into_string() {
@@ -12488,7 +12815,7 @@ fn run() -> i32 {
     }
     let (mut g, rest) = extract_globals(&args);
     // --json anywhere (shadow commands); fusion re-parses it strictly.
-    if rest.iter().any(|a| a == "--json") {
+    if has_json_flag(&rest) {
         g.json = true;
     }
     let Some(cmd) = rest.first().map(|s| s.as_str()) else {

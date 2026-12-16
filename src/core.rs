@@ -1690,10 +1690,89 @@ impl Secrets {
     }
 }
 
+/// One Reality key candidate from a live core config: the main
+/// inbound's (private key, first short id). Add-on inbounds
+/// (trojan-reality, vless-enc, foreign) may carry their own key;
+/// taking the first `privateKey` anywhere in the tree stole that
+/// key for the main inbound while .env kept the main public key,
+/// silently breaking the pair on redeploy (best-v196 leg1).
+/// Preference: a main-tagged inbound (vless-in/vision/xhttp);
+/// otherwise a lone candidate (legacy untagged config); several
+/// non-main candidates are ambiguous and yield None rather than
+/// a guess.
+fn reality_candidate_xray(cfg: &Value) -> Option<(String, String)> {
+    let inbounds = cfg.get("inbounds")?.as_array()?;
+    let mut candidates: Vec<(bool, String, String)> = Vec::new();
+    for ib in inbounds {
+        let Some(rs) = ib.pointer("/streamSettings/realitySettings") else {
+            continue;
+        };
+        let Some(pk) = rs.get("privateKey").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if pk.is_empty() {
+            continue;
+        }
+        let tag = ib.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        let sid = rs
+            .get("shortIds")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        candidates.push((
+            matches!(tag, "vless-in" | "vision" | "xhttp"),
+            pk.to_string(),
+            sid,
+        ));
+    }
+    pick_reality_candidate(candidates)
+}
+
+fn reality_candidate_singbox(cfg: &Value) -> Option<(String, String)> {
+    let inbounds = cfg.get("inbounds")?.as_array()?;
+    let mut candidates: Vec<(bool, String, String)> = Vec::new();
+    for ib in inbounds {
+        let Some(reality) = ib.pointer("/tls/reality") else {
+            continue;
+        };
+        let Some(pk) = reality.get("private_key").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        if pk.is_empty() {
+            continue;
+        }
+        let tag = ib.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+        let sid = reality
+            .get("short_id")
+            .and_then(|v| v.as_array())
+            .and_then(|a| a.first())
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        candidates.push((tag == "vless-in", pk.to_string(), sid));
+    }
+    pick_reality_candidate(candidates)
+}
+
+fn pick_reality_candidate(candidates: Vec<(bool, String, String)>) -> Option<(String, String)> {
+    if let Some((_, pk, sid)) = candidates.iter().find(|(main, _, _)| *main) {
+        return Some((pk.clone(), sid.clone()));
+    }
+    match candidates.len() {
+        1 => candidates.into_iter().next().map(|(_, pk, sid)| (pk, sid)),
+        _ => None,
+    }
+}
+
 /// Load persisted secrets from the Bash truth: etc/ddr/.env
 /// (UUID / SS_PASS / HY2_PASS / PUBLIC_KEY / SHORT_ID, written by
 /// Bash write_env) plus the Reality private key from the live
-/// xray config (Bash keeps it only there, never in .env). The
+/// core config (xray `privateKey` / sing-box `private_key`; Bash
+/// keeps it only there, never in .env). Reading only the xray
+/// config made every sing-box redeploy mint a fresh Reality
+/// keypair and break existing clients (best-v196 leg1). The
 /// Rust-invented etc/ddr/.secrets.json is read only as a legacy
 /// migration fallback for fields the Bash files do not carry;
 /// nothing writes it any more.
@@ -1716,33 +1795,34 @@ pub fn load_secrets(root: &Path) -> Secrets {
         reality_public_key: env.get("PUBLIC_KEY").to_string(),
         reality_short_id: env.get("SHORT_ID").to_string(),
     };
-    // Reality private key + short id from live xray config.
-    if let Ok(t) = crate::safe_open::read_capped_string(
-        root.join("usr/local/etc/xray/config.json"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    ) {
-        if let Ok(cfg) = crate::jsonc::parse_jsonc(&t) {
-            fn find<'a>(v: &'a Value, key: &str) -> Option<&'a Value> {
-                match v {
-                    Value::Object(o) => {
-                        o.get(key).or_else(|| o.values().find_map(|x| find(x, key)))
-                    }
-                    Value::Array(a) => a.iter().find_map(|x| find(x, key)),
-                    _ => None,
-                }
-            }
-            if let Some(pk) = find(&cfg, "privateKey").and_then(|v| v.as_str()) {
-                out.reality_private_key = pk.to_string();
-            }
-            if out.reality_short_id.is_empty() {
-                if let Some(sid) = find(&cfg, "shortIds")
-                    .and_then(|v| v.as_array())
-                    .and_then(|a| a.first())
-                    .and_then(|v| v.as_str())
-                {
-                    out.reality_short_id = sid.to_string();
-                }
-            }
+    // Reality private key + short id from the live core config.
+    // The deployed core (.env CORE) wins when both configs exist
+    // (a stale other-core config must not resurrect its old key);
+    // unknown CORE keeps the historical xray-first order.
+    let read_cfg = |rel: &str| -> Option<Value> {
+        crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
+            .ok()
+            .and_then(|t| crate::jsonc::parse_jsonc(&t).ok())
+    };
+    let xray_candidate = || {
+        read_cfg("usr/local/etc/xray/config.json")
+            .as_ref()
+            .and_then(reality_candidate_xray)
+    };
+    let singbox_candidate = || {
+        read_cfg("etc/sing-box/config.json")
+            .as_ref()
+            .and_then(reality_candidate_singbox)
+    };
+    let candidate = if env.get("CORE") == "singbox" {
+        singbox_candidate().or_else(xray_candidate)
+    } else {
+        xray_candidate().or_else(singbox_candidate)
+    };
+    if let Some((pk, sid)) = candidate {
+        out.reality_private_key = pk;
+        if out.reality_short_id.is_empty() {
+            out.reality_short_id = sid;
         }
     }
     // Legacy Rust-only file: fill still-empty fields only.
@@ -1774,6 +1854,22 @@ pub fn load_secrets(root: &Path) -> Secrets {
         }
         if out.reality_short_id.is_empty() {
             out.reality_short_id = legacy.reality_short_id;
+        }
+    }
+    // Pair consistency: when the private key is a real 32-byte
+    // X25519 scalar, the public key is derivable; a stale .env
+    // PUBLIC_KEY that does not match it would publish links no
+    // client can handshake with. The live private key is truth.
+    if let Some(raw) = base64_decode(&out.reality_private_key) {
+        if let Ok(seed) = <[u8; 32]>::try_from(raw.as_slice()) {
+            let derived = base64_encode(&crate::ed25519::x25519_public(&seed))
+                .replace('+', "-")
+                .replace('/', "_")
+                .trim_end_matches('=')
+                .to_string();
+            if out.reality_public_key != derived {
+                out.reality_public_key = derived;
+            }
         }
     }
     out

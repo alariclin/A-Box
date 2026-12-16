@@ -808,7 +808,10 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
         .iter()
         .any(|rel| {
             crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
-                .map(|t| t.contains("# Managed by A-Box"))
+                .map(|t| {
+                    t.lines()
+                        .any(|l| l.trim_end_matches('\r') == "# Managed by A-Box")
+                })
                 .unwrap_or(false)
         });
     let cfg_path = root.join(CFG_REL);

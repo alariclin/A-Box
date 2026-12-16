@@ -5,9 +5,17 @@
 //! Lookup mirrors Bash tr_msg: exact lang, then zh fallback, then the
 //! key itself. `%s` placeholders are substituted in order (tprintf).
 //!
-//! Storage (leg3 optimization, measured): the plain blob+offsets
-//! table is 1,267,079 bytes of .rodata; DEFLATE-compressed per
-//! block (keys + one block per language) it is 338,687 bytes.
+//! Storage (leg3 + best-v196 leg2, measured): the plain
+//! blob+offsets table is 1,267,079 bytes of .rodata; stored
+//! DEFLATE-compressed per block (keys + one block per language)
+//! it is 312,174 bytes. Before compression each block is
+//! transformed so DEFLATE sees less entropy: the sorted key
+//! block is front-coded (per entry: varint shared-prefix length
+//! and varint suffix length, then all suffixes), and each value
+//! block is `u32-LE blob_len || blob || entry lengths` with
+//! lengths as u8 (255 escapes to a u16-LE) instead of u32
+//! offsets. That transform alone took the stored table from
+//! 338,687 to 312,174 bytes (-7.8%) with the same decoder.
 //! Only the keys and the one language actually used are
 //! decompressed, once, on first lookup (OnceLock + leak, bounded
 //! by one language block); --version/--help paths that never call
@@ -41,41 +49,118 @@ impl Table {
     }
 }
 
-fn decode_block(block: &Block, entries: usize) -> Option<Table> {
+fn inflate_verified(block: &Block) -> Option<Vec<u8>> {
     let plain = crate::inflate::inflate(block.data, block.plain_len as usize)?;
-    if crate::inflate::fnv1a64(&plain) != block.fnv1a64 {
-        return None;
+    (crate::inflate::fnv1a64(&plain) == block.fnv1a64).then_some(plain)
+}
+
+fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut value: u64 = 0;
+    for shift in (0..35).step_by(7) {
+        let byte = *bytes.get(*pos)?;
+        *pos += 1;
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return usize::try_from(value).ok();
+        }
     }
-    let off_bytes = (entries + 1) * 4;
-    let (blob, off_raw) = plain.split_at(plain.len().checked_sub(off_bytes)?);
-    let offsets: Vec<u32> = off_raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|c| u32::from_le_bytes(*c))
-        .collect();
-    if offsets.len() != entries + 1
-        || offsets[0] != 0
-        || *offsets.last()? as usize != blob.len()
+    None
+}
+
+fn leak_table(blob: Vec<u8>, offsets: Vec<u32>) -> Option<Table> {
+    if offsets.first() != Some(&0)
+        || offsets.last().map(|o| *o as usize) != Some(blob.len())
         || !offsets.windows(2).all(|w| w[0] < w[1])
     {
         return None;
     }
-    let blob: &'static str = Box::leak(String::from_utf8(blob.to_vec()).ok()?.into_boxed_str());
-    let offsets: &'static [u32] = Box::leak(offsets.into_boxed_slice());
-    Some(Table { blob, offsets })
+    Some(Table {
+        blob: Box::leak(String::from_utf8(blob).ok()?.into_boxed_str()),
+        offsets: Box::leak(offsets.into_boxed_slice()),
+    })
+}
+
+/// Front-coded block (sorted keys): per entry a varint
+/// shared-prefix length (bytes shared with the previous entry)
+/// and a varint suffix length, then every suffix concatenated.
+/// Reconstructs the plain blob+offsets table; any inconsistency
+/// (prefix longer than the previous entry, suffix overrun,
+/// trailing bytes, empty entry) fails closed to None.
+fn decode_front_block(block: &Block, entries: usize) -> Option<Table> {
+    let plain = inflate_verified(block)?;
+    let mut pos = 0usize;
+    let mut meta: Vec<(usize, usize)> = Vec::with_capacity(entries);
+    for _ in 0..entries {
+        meta.push((
+            read_varint(&plain, &mut pos)?,
+            read_varint(&plain, &mut pos)?,
+        ));
+    }
+    let suffixes = &plain[pos..];
+    if meta.iter().map(|m| m.1).sum::<usize>() != suffixes.len() {
+        return None;
+    }
+    let mut blob: Vec<u8> = Vec::new();
+    let mut offsets: Vec<u32> = Vec::with_capacity(entries + 1);
+    offsets.push(0);
+    let mut suffix_pos = 0usize;
+    let mut prev_len = 0usize;
+    for &(shared, suffix_len) in &meta {
+        if shared > prev_len || shared + suffix_len == 0 {
+            return None;
+        }
+        let start = blob.len() - prev_len;
+        blob.extend_from_within(start..start + shared);
+        blob.extend_from_slice(&suffixes[suffix_pos..suffix_pos + suffix_len]);
+        suffix_pos += suffix_len;
+        prev_len = shared + suffix_len;
+        offsets.push(u32::try_from(blob.len()).ok()?);
+    }
+    leak_table(blob, offsets)
+}
+
+/// Value block: `u32-LE blob_len || blob || entry lengths`,
+/// each length one u8, or 255 followed by a u16-LE for the
+/// rare long entry. Lengths must be non-zero and consume the
+/// block exactly; anything else fails closed to None.
+fn decode_value_block(block: &Block, entries: usize) -> Option<Table> {
+    let plain = inflate_verified(block)?;
+    let blob_len = u32::from_le_bytes(plain.get(..4)?.try_into().ok()?) as usize;
+    let blob = plain.get(4..4 + blob_len)?.to_vec();
+    let mut pos = 4 + blob_len;
+    let mut offsets: Vec<u32> = Vec::with_capacity(entries + 1);
+    offsets.push(0);
+    for _ in 0..entries {
+        let first = *plain.get(pos)?;
+        pos += 1;
+        let len = if first == 255 {
+            let raw: [u8; 2] = plain.get(pos..pos + 2)?.try_into().ok()?;
+            pos += 2;
+            usize::from(u16::from_le_bytes(raw))
+        } else {
+            usize::from(first)
+        };
+        if len == 0 {
+            return None;
+        }
+        offsets.push(offsets.last()?.checked_add(u32::try_from(len).ok()?)?);
+    }
+    if pos != plain.len() || offsets.last().map(|o| *o as usize) != Some(blob.len()) {
+        return None;
+    }
+    leak_table(blob, offsets)
 }
 
 fn keys_table() -> Option<Table> {
     static KEYS: OnceLock<Option<Table>> = OnceLock::new();
-    *KEYS.get_or_init(|| decode_block(&TR_KEY_BLOCK, KEYS_PER_LANG))
+    *KEYS.get_or_init(|| decode_front_block(&TR_KEY_BLOCK, KEYS_PER_LANG))
 }
 
 fn values_table(lang_idx: usize) -> Option<Table> {
     static VALUES: [OnceLock<Option<Table>>; 6] = [const { OnceLock::new() }; 6];
     *VALUES
         .get(lang_idx)?
-        .get_or_init(|| decode_block(TR_VALUE_BLOCKS[lang_idx], KEYS_PER_LANG))
+        .get_or_init(|| decode_value_block(TR_VALUE_BLOCKS[lang_idx], KEYS_PER_LANG))
 }
 
 #[cfg(test)]
@@ -264,10 +349,10 @@ mod tests {
     fn blob_table_invariants_hold() {
         // Layout contract a regeneration must keep (see
         // i18n_data.rs header + scripts/gen-i18n-data.py): every
-        // block decompresses and FNV-verifies (decode_block
-        // returns Some), offsets bounded/monotonic, keys strictly
+        // block decompresses and FNV-verifies (the decode_*
+        // functions return Some), offsets bounded/monotonic, keys strictly
         // sorted, every lang/key resolves non-empty. The FNV check
-        // inside decode_block is what makes this a byte-exact
+        // inside the decoders is what makes this a byte-exact
         // round-trip proof of the compressed table, not a sample.
         let keys = keys_table().expect("keys block must decode+verify");
         assert_eq!(keys.offsets.len(), KEYS_PER_LANG + 1);
@@ -277,8 +362,8 @@ mod tests {
         for i in 1..KEYS_PER_LANG {
             assert!(key_at(i - 1) < key_at(i), "keys unsorted at {i}");
         }
-        // Compression must stay a clear win (leg3: 338,687 stored
-        // vs 1,267,079 plain); a regeneration that bloats past
+        // Compression must stay a clear win (312,174 stored vs
+        // ~1.22 MB transformed plain); a regeneration that bloats past
         // half the plain size has broken the format.
         let stored: usize =
             TR_KEY_BLOCK.data.len() + TR_VALUE_BLOCKS.iter().map(|b| b.data.len()).sum::<usize>();

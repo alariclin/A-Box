@@ -1,6 +1,6 @@
 # Ed25519 Signing for Mirror Metadata and A-Box OTA
 
-A-Box 0.1.200 is a Rust binary. The same Ed25519 trust root signs two
+A-Box 0.1.201 is a Rust binary. The same Ed25519 trust root signs two
 things: the mirror metadata below, and the A-Box OTA release
 (`abox-ota`) that carries the signed Rust binaries. The pinned
 `install.sh` is only a thin bootstrap that downloads and verifies

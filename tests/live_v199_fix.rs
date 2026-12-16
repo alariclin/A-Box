@@ -107,3 +107,33 @@ fn d3_swap_remove_offline_plan_and_foreign_refusal() {
     assert!(r.join("swapfile").exists());
     let _ = fs::remove_dir_all(&r);
 }
+
+// v200 retest residue: fresh xray ALL deploy FATALed hysteria
+// "permission denied" -- identities were ensured after the hy2
+// cert pair, so cert dir/key ownership normalization no-oped on
+// the missing abox-hysteria account (dir 0700 root). Lock the
+// ordering: identity ensure precedes cert ensure in
+// deploy_converge, and the post-apply_units belt re-normalizes.
+#[test]
+fn fresh_deploy_identity_before_hy2_cert() {
+    let src =
+        fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
+    let deploy = src
+        .split("fn deploy_converge")
+        .nth(1)
+        .expect("deploy_converge present");
+    let identity = deploy
+        .find("ensure_service_identity")
+        .expect("identity ensure in deploy_converge");
+    let cert = deploy
+        .find("ensure_hy2_self_signed_cert")
+        .expect("cert ensure in deploy_converge");
+    assert!(
+        identity < cert,
+        "service identities must be ensured before the hy2 cert pair"
+    );
+    assert!(
+        deploy.matches("ensure_hy2_self_signed_cert").count() >= 2,
+        "post-apply_units cert ownership belt missing"
+    );
+}

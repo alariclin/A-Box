@@ -1,6 +1,6 @@
 # Contributing to A-Box
 
-A-Box 0.1.199 is a Rust program. It is distributed as static musl
+A-Box 0.1.200 is a Rust program. It is distributed as static musl
 binaries for x86_64 and aarch64 from the `abox-ota` release; the
 pinned `install.sh` in the repository root is only a thin bootstrap
 that downloads the signed binary for the detected architecture,

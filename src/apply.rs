@@ -1135,9 +1135,11 @@ pub fn backup_verified_file(root: &Path, src: &Path, rel: &str) -> io::Result<Op
     // Feed the verified bytes on stdin (N-25): a path argument
     // with a colon is GNU tar's remote-shell syntax, and re-reading
     // the file after the sha/HMAC check is a TOCTOU swap window.
+    // "-" needs no --force-local (BusyBox tar rejects that GNU
+    // option; live OpenRC verification 2026-12-16).
     let (code, out, err) = crate::safe_open::run_bounded(
         "tar",
-        &["--force-local", "-xzOf", "-", "--", &member],
+        &["-xzOf", "-", "--", &member],
         Some(&bytes),
         std::time::Duration::from_secs(60),
         1024 * 1024 + 1,

@@ -538,9 +538,21 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
         "--yes",
     ];
     let mut positionals = 0usize;
+    let mut positional_words: Vec<String> = Vec::new();
     let mut seen_unknown_flag = false;
-    let sensitive_ok =
-        |positionals: usize, seen_unknown_flag: bool| !seen_unknown_flag && positionals <= 2;
+    // Three-level commands (`ops cron apply`, `guard autoupdate
+    // on`) take their action as the third positional; a trailing
+    // --live there is the established form, not data -- dropping
+    // it silently made `ops cron apply --live` report "needs
+    // --live" (live OpenRC verification 2026-12-16).
+    let sensitive_ok = |positionals: usize, seen_unknown_flag: bool, words: &[String]| {
+        !seen_unknown_flag
+            && (positionals <= 2
+                || (positionals == 3
+                    && (words.first().map(|s| s.as_str()) == Some("ops")
+                        || (words.first().map(|s| s.as_str()) == Some("guard")
+                            && words.get(1).map(|s| s.as_str()) == Some("autoupdate")))))
+    };
     while i < args.len() {
         if positional_only {
             rest.push(args[i].clone());
@@ -567,12 +579,18 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
             continue;
         }
         match args[i].as_str() {
-            "--root" if i + 1 < args.len() && sensitive_ok(positionals, seen_unknown_flag) => {
+            "--root"
+                if i + 1 < args.len()
+                    && sensitive_ok(positionals, seen_unknown_flag, &positional_words) =>
+            {
                 g.root = PathBuf::from(&args[i + 1]);
                 g.root_explicit = true;
                 i += 2;
             }
-            "--state-dir" if i + 1 < args.len() && sensitive_ok(positionals, seen_unknown_flag) => {
+            "--state-dir"
+                if i + 1 < args.len()
+                    && sensitive_ok(positionals, seen_unknown_flag, &positional_words) =>
+            {
                 g.state_dir = PathBuf::from(&args[i + 1]);
                 g.state_explicit = true;
                 i += 2;
@@ -587,7 +605,7 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
                 g.lang_explicit = true;
                 i += 1;
             }
-            "--live" if sensitive_ok(positionals, seen_unknown_flag) => {
+            "--live" if sensitive_ok(positionals, seen_unknown_flag, &positional_words) => {
                 g.live = true;
                 i += 1;
             }
@@ -610,6 +628,7 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
                     }
                 } else {
                     positionals += 1;
+                    positional_words.push(args[i].clone());
                 }
                 rest.push(args[i].clone());
                 i += 1;
@@ -1116,6 +1135,81 @@ fn deploy_converge(
         let _ = gen_reality_keys(&mut secrets);
     }
     let filled = secrets.fill_missing_for(want_vless, spec.wants_ss(), spec.wants_hy2())?;
+    // Bare-machine preflight (live v199 verification): deploy
+    // never installs core binaries, and the generated xray
+    // config always references geosite:/geoip: routing rules --
+    // committing configs + Restart=always units without them
+    // crash-loops on first start. Live: a missing core binary
+    // refuses BEFORE any write with the exact install step;
+    // missing geo data is fetched through the signed-mirror
+    // geo update first (failure also refuses before any write).
+    // Offline/sandbox generation stays allowed but names both
+    // gaps instead of claiming a runnable stack.
+    {
+        let mut deploy_cores = vec![spec.core];
+        if spec.core == core::CoreKind::Xray && matches!(spec.mode.as_str(), "ALL" | "HY2") {
+            deploy_cores.push(core::CoreKind::Hysteria);
+        }
+        let missing: Vec<core::CoreKind> = deploy_cores
+            .iter()
+            .copied()
+            .filter(|k| {
+                let rel = match k {
+                    core::CoreKind::Xray => "usr/local/bin/xray",
+                    core::CoreKind::SingBox => "usr/local/bin/sing-box",
+                    core::CoreKind::Hysteria => "usr/local/bin/hysteria",
+                    core::CoreKind::Shadowsocks => "usr/local/bin/ssserver",
+                };
+                !root.join(rel).is_file()
+            })
+            .collect();
+        if !missing.is_empty() {
+            let names = missing
+                .iter()
+                .map(|k| k.name())
+                .collect::<Vec<_>>()
+                .join(",");
+            if live_allowed(g) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    format!(
+                        "deploy refused before any write: core binary missing for {names}; install first (abox-rs core --name <core> --version X.Y.Z --live), then re-run deploy"
+                    ),
+                ));
+            }
+            changed.push(format!(
+                "note: core binary missing for {names}; configs generated only -- install before starting (abox-rs core --name <core> --version X.Y.Z --live)"
+            ));
+        }
+        if spec.core == core::CoreKind::Xray
+            && (!root.join("usr/local/share/xray/geosite.dat").is_file()
+                || !root.join("usr/local/share/xray/geoip.dat").is_file())
+        {
+            if live_allowed(g) {
+                let mut exec = make_executor(g);
+                match toolbox::geo_update(root, &mut *exec) {
+                    Ok(notes) => changed.extend(
+                        notes
+                            .into_iter()
+                            .map(|n| format!("geo auto-installed before deploy: {n}")),
+                    ),
+                    Err(e) => {
+                        return Err(std::io::Error::new(
+                            e.kind(),
+                            format!(
+                                "deploy refused before any write: geo data missing and auto geo update failed ({e}); run `abox-rs guard geo --live` (signed mirror) and re-run deploy -- starting xray without geosite.dat/geoip.dat crash-loops"
+                            ),
+                        ));
+                    }
+                }
+            } else {
+                changed.push(
+                    "note: geo data missing (usr/local/share/xray/geosite.dat+geoip.dat); xray routing references geosite:/geoip: and will not start without it -- run `abox-rs guard geo --live` before starting"
+                        .into(),
+                );
+            }
+        }
+    }
     // --- compute the whole file set before any write ---
     let (mut files, policy_out) = apply::config_state_files(root, "deploy", m)?;
     let policy = policy_out.unwrap_or_else(|| schema::load_policy(root));
@@ -1146,7 +1240,13 @@ fn deploy_converge(
     // hy2 acme/auth blocks and every non-main subscription link
     // survive the redeploy (same rules as core::apply_configs).
     changed.extend(core::preserve_existing(root, &mut cfg_files)?);
-    if spec.acme_active() {
+    // Renewal check only for native hysteria ACME: `acme renew`
+    // reads the hysteria config, while sing-box builtin ACME
+    // (CertMagic) renews in-process -- installing the periodic/
+    // timer for sing-box made it error every day ("no acme block
+    // in hysteria config", live OpenRC verification 2026-12-16).
+    let renew_wanted = spec.acme_active() && spec.core != core::CoreKind::SingBox;
+    if renew_wanted {
         // N-65: renewal check follows the host init -- OpenRC
         // gets the daily periodic script (0755), systemd the
         // unit+timer (0600 via cfg_files, as before). Never both.
@@ -1275,6 +1375,24 @@ fn deploy_converge(
         files.retain(|(r, _, _)| r != &rel);
         files.push((rel, data, 0o600));
     }
+    // Service identities BEFORE the config Tx (live OpenRC
+    // verification 2026-12-16): config writes chown to the abox-*
+    // account only when it already exists, so a fresh deploy that
+    // created the user later in apply_units left a root-owned
+    // 0600 config the service user could not read -- the core
+    // FATALed on first start under both OpenRC and systemd, and
+    // only a redeploy (user now existing) self-healed it.
+    {
+        let mut cores = vec![spec.core.name()];
+        if spec.core == core::CoreKind::Xray && matches!(spec.mode.as_str(), "ALL" | "HY2") {
+            cores.push("hysteria");
+        }
+        for core_name in cores {
+            let svc = service::core_service(core_name)?;
+            let (_, notes) = service::ensure_service_identity(root, &svc)?;
+            changed.extend(notes);
+        }
+    }
     // --- one Tx for everything ---
     let mut tx = tx::Tx::begin(root)?;
     let r = (|| -> std::io::Result<()> {
@@ -1293,6 +1411,27 @@ fn deploy_converge(
     }
     for (rel, _, _) in &files {
         let _ = tx::chown_service_config(root, rel);
+    }
+    if !renew_wanted {
+        // A previous native-ACME deploy's renew periodic/timer is
+        // stale once ACME is off (or sing-box serves it): remove
+        // only marker-carrying files, foreign same-name kept.
+        for rel in [
+            core::ACME_PERIODIC_REL,
+            "etc/systemd/system/abox-acme-renew.service",
+            "etc/systemd/system/abox-acme-renew.timer",
+        ] {
+            let abs = root.join(rel);
+            let ours = crate::safe_open::read_capped_string_nofollow(
+                &abs,
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .map(|t| t.contains("# Managed by A-Box"))
+            .unwrap_or(false);
+            if ours && std::fs::remove_file(&abs).is_ok() {
+                changed.push(format!("removed stale {rel} (no native ACME renewal)"));
+            }
+        }
     }
     // Post-commit: SS unit --acl wiring (idempotent sync) and
     // ownership records. With cn-block ON a sync failure is a
@@ -1324,14 +1463,6 @@ fn deploy_converge(
             Err(e) => changed.push(format!("subscription rebuild after deploy: {e}")),
         }
     }
-    if spec.core == core::CoreKind::Xray && !root.join("usr/local/share/xray/geosite.dat").is_file()
-    {
-        changed.push(
-            "note: usr/local/share/xray/geosite.dat missing; geosite: routing rules \
-             (ads/cn-block) need geo data -- run geo-update"
-                .into(),
-        );
-    }
     let mut cores = vec![spec.core.name()];
     if spec.core == core::CoreKind::Xray && matches!(spec.mode.as_str(), "ALL" | "HY2") {
         cores.push("hysteria");
@@ -1340,6 +1471,17 @@ fn deploy_converge(
     // unit write + service_manager start on the merged config, not
     // config files alone. apply_units also records ownership.
     changed.extend(service::apply_units(root, &cores, init)?);
+    // Belt-and-braces chown pass now that identities certainly
+    // exist; a failure here means the service user cannot read
+    // its config, so surface it instead of restarting into FATAL.
+    for (rel, _, _) in &files {
+        tx::chown_service_config(root, rel).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!("deploy configs committed but chown {rel} to service user failed: {e}"),
+            )
+        })?;
+    }
     if root.join("etc/ddr/cn-block").is_dir() {
         match schema::record_family(root, "cn-block", init) {
             Ok(notes) => changed.extend(notes),
@@ -2031,6 +2173,65 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                     rep.history_rel.as_deref().unwrap_or("-"),
                     rep.registry_rel
                 ));
+                // D2: a swapped binary is not a running upgrade.
+                // Restart + health gate live (rollback to the
+                // retained generation on red, like the menu
+                // guarded path); offline says restart-required.
+                if rep.unchanged {
+                    notes.push(format!(
+                        "note: {} binary unchanged; running process already executes it",
+                        rep.core.name()
+                    ));
+                } else {
+                    let init = match arg("--init") {
+                        Some(v) => schema::Init::parse(&v)?,
+                        None => schema::Init::detect(&g.root),
+                    };
+                    match restart_core_after_swap(g, &mut *exec, init, kind) {
+                        Ok(n) => notes.extend(n),
+                        Err(e) => {
+                            let selector = rep
+                                .history_rel
+                                .as_deref()
+                                .and_then(|h| h.split('/').nth(4))
+                                .map(String::from);
+                            if live_allowed(g) && selector.is_some() {
+                                match service::rollback_core(
+                                    &g.root,
+                                    kind.name(),
+                                    selector.as_deref(),
+                                    init,
+                                ) {
+                                    Ok(rb) => {
+                                        let unit =
+                                            service::unit_name(kind.name()).unwrap_or(kind.name());
+                                        let argv = core_restart_argv(init, unit);
+                                        let refs: Vec<&str> =
+                                            argv.iter().map(String::as_str).collect();
+                                        let re = exec
+                                            .run(&refs)
+                                            .map(|_| "restarted".to_string())
+                                            .unwrap_or_else(|e2| {
+                                                format!("restart of rolled-back core FAILED: {e2}")
+                                            });
+                                        return Err(werr(format!(
+                                            "{e}; rolled back {} ({}) and {re}",
+                                            kind.name(),
+                                            rb.join("; ")
+                                        )));
+                                    }
+                                    Err(e2) => {
+                                        return Err(werr(format!(
+                                            "{e}; ROLLBACK FAILED ({e2}) -- new {} binary is still installed, manual recovery required",
+                                            kind.name()
+                                        )));
+                                    }
+                                }
+                            }
+                            return Err(e);
+                        }
+                    }
+                }
                 Ok(notes)
             })()
         }
@@ -2710,6 +2911,51 @@ fn core_health_input(
         ports_listening,
         tls_smoke_ok: None,
         skip_tls_probe: true,
+    }
+}
+
+/// After a CLI core binary swap (core install / core-rollback):
+/// the running process still executes the OLD binary until a
+/// restart (live v199 verification: rollback left the pid
+/// unchanged and said nothing). Live + deployed config:
+/// restart the unit and require the health gate green; a red
+/// gate is an error naming the legs (the caller rolls back a
+/// fresh install). Live without a deployed config: nothing to
+/// restart, said plainly. Offline: explicit restart-required
+/// note, never silent success.
+fn restart_core_after_swap(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    kind: core::CoreKind,
+) -> std::io::Result<Vec<String>> {
+    let unit = service::unit_name(kind.name()).unwrap_or(kind.name());
+    if !live_allowed(g) {
+        return Ok(vec![format!(
+            "note: {unit} binary swapped on disk only; a running {unit} process still executes the old binary -- restart required (re-run with --live + ABOX_RS_ALLOW_LIVE=1, or systemctl restart {unit})"
+        )]);
+    }
+    if !g.root.join(kind.config_rel()).is_file() {
+        return Ok(vec![format!(
+            "note: no deployed {} config; {unit} service not restarted",
+            kind.name()
+        )]);
+    }
+    let argv = core_restart_argv(init, unit);
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    exec.run(&refs).map_err(|e| {
+        werr(format!(
+            "restart {unit} after binary swap failed: {e}; running process may still be the old binary"
+        ))
+    })?;
+    let input = core_health_input(&g.root, exec, init, kind);
+    match health::health_gate(&input) {
+        health::HealthVerdict::Green => Ok(vec![format!(
+            "restarted {unit}; health gate green (config/service/ports)"
+        )]),
+        health::HealthVerdict::Red { failed, unknown } => Err(werr(format!(
+            "health gate {unit} red after restart failed={failed:?} unknown={unknown:?}"
+        ))),
     }
 }
 
@@ -6107,7 +6353,15 @@ fn wired_cmd(
                     // N-47: shadowsocks has no TLS inbound; its TLS
                     // leg is skipped explicitly, never fake-passed
                     // by an empty tls_smoke_all target list.
-                    let no_tls = kind == health::CoreKind::Shadowsocks;
+                    // Hysteria is QUIC/UDP with a YAML config: the
+                    // JSON tls_smoke path could never observe it,
+                    // so its leg read unknown forever (live v199).
+                    // Skip explicitly; config/service/ports legs
+                    // are live-probed below.
+                    let no_tls = matches!(
+                        kind,
+                        health::CoreKind::Shadowsocks | health::CoreKind::Hysteria
+                    );
                     let input = health::HealthGateInput {
                         config_ok: flag("--config-ok").or_else(|| {
                             if !root.join(rel).is_file() {
@@ -6146,7 +6400,18 @@ fn wired_cmd(
                                 None
                             }
                         }),
-                        ports_listening: flag("--ports"),
+                        // Live ports leg: probe the config's own
+                        // inbound sockets (TCP connect / ss UDP,
+                        // same observation as the upgrade gate).
+                        // Flag-only left ports unknown forever live.
+                        ports_listening: flag("--ports").or_else(|| {
+                            if live_allowed(g) {
+                                let ck = core::CoreKind::parse(kind.unit_name()).ok()?;
+                                core_health_input(root, &mut *exec, init, ck).ports_listening
+                            } else {
+                                None
+                            }
+                        }),
                         tls_smoke_ok: if no_tls {
                             None
                         } else {
@@ -6182,10 +6447,14 @@ fn wired_cmd(
                         } else {
                             format!("{verdict:?}")
                         },
-                        if no_tls {
-                            " (tls_smoke skipped: shadowsocks has no TLS inbound)"
-                        } else {
-                            ""
+                        match kind {
+                            health::CoreKind::Shadowsocks => {
+                                " (tls_smoke skipped: shadowsocks has no TLS inbound)"
+                            }
+                            health::CoreKind::Hysteria => {
+                                " (tls_smoke skipped: hysteria QUIC is not TCP-probed; config/service/ports legs live)"
+                            }
+                            _ => "",
                         }
                     ));
                     verdicts.push(verdict);
@@ -7054,6 +7323,92 @@ fn wired_cmd(
                             }
                             other => notes.push(format!("swap apply: nothing to do ({other:?})")),
                         }
+                    } else if action == "remove" {
+                        // D3: managed swap had no removal path --
+                        // operators hand-deleted the file and left
+                        // the fstab block behind (live v199 leg).
+                        // Only the marked A-Box swapfile is ever
+                        // touched; a foreign /swapfile refuses.
+                        let marker = root.join("etc/ddr/.swapfile.managed");
+                        if !marker.is_file() {
+                            return Err(werr(
+                                "swap remove refused: /swapfile is not A-Box managed (no etc/ddr/.swapfile.managed marker); foreign swap is never deleted",
+                            ));
+                        }
+                        match swapfile {
+                            ops::SwapfileState::Symlink => {
+                                return Err(werr("swap remove refused: /swapfile is a symlink"));
+                            }
+                            ops::SwapfileState::NotRegular => {
+                                return Err(werr(
+                                    "swap remove refused: /swapfile is not a regular file",
+                                ));
+                            }
+                            _ => {}
+                        }
+                        if facts.fstab_has_abox_block && !fstab.contains("# A-Box swap END") {
+                            return Err(werr(
+                                "swap remove refused: fstab A-Box swap block has no END marker; fix /etc/fstab manually",
+                            ));
+                        }
+                        if !live_allowed(g) {
+                            notes.push(
+                                "swap remove offline: would swapoff /swapfile (if active), delete it, strip the fstab A-Box swap block and the managed marker; nothing changed (needs --live + ABOX_RS_ALLOW_LIVE=1)"
+                                    .into(),
+                            );
+                        } else {
+                            let swaps = crate::safe_open::read_capped_string(
+                                root.join("proc/swaps"),
+                                crate::safe_open::CAP_CONFIG_BYTES,
+                            )
+                            .unwrap_or_default();
+                            if swaps.lines().any(|l| l.starts_with("/swapfile")) {
+                                wlive(
+                                    g,
+                                    exec,
+                                    &["swapoff", ops::SWAPFILE_PATH],
+                                    "swapoff",
+                                    &mut notes,
+                                )?;
+                            } else {
+                                notes.push("swapoff skipped: /swapfile not active".into());
+                            }
+                            let sf = root.join(ops::SWAPFILE_PATH.trim_start_matches('/'));
+                            if sf.exists() {
+                                std::fs::remove_file(&sf)?;
+                                notes.push("removed /swapfile".into());
+                            }
+                            if facts.fstab_has_abox_block {
+                                let mut kept: Vec<&str> = Vec::new();
+                                let mut in_block = false;
+                                for line in fstab.lines() {
+                                    if line.trim() == "# A-Box swap BEGIN" {
+                                        in_block = true;
+                                        continue;
+                                    }
+                                    if line.trim() == "# A-Box swap END" {
+                                        in_block = false;
+                                        continue;
+                                    }
+                                    if !in_block {
+                                        kept.push(line);
+                                    }
+                                }
+                                let mut new_fstab = kept.join("\n");
+                                if !new_fstab.is_empty() {
+                                    new_fstab.push('\n');
+                                }
+                                notes.extend(wwrite(
+                                    root,
+                                    &[("etc/fstab".into(), new_fstab.into_bytes(), 0o644)],
+                                )?);
+                                notes.push("stripped fstab A-Box swap block".into());
+                            }
+                            std::fs::remove_file(&marker)?;
+                            notes.push("removed etc/ddr/.swapfile.managed marker".into());
+                        }
+                    } else if !matches!(action, "plan" | "status") {
+                        return Err(werr("ops swap plan|apply|remove"));
                     }
                     Ok(notes)
                 }
@@ -8403,6 +8758,40 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 if has("--dry-run") {
                     return uninstall::uninstall_plan(&g.root, &family, init, &opts);
                 }
+                // Full-uninstall live cleanup inputs must be read
+                // before uninstall_full deletes etc/ddr: the
+                // created-service-users record and the firewall
+                // registry (live OpenRC verification 2026-12-16:
+                // both the abox-* user and the INPUT ACCEPT rules
+                // survived a full uninstall).
+                let created_users: Vec<(String, Option<u32>)> =
+                    if family == "full" && !opts.keep_state {
+                        crate::safe_open::read_capped_string(
+                            g.root.join("etc/ddr/.created-service-users"),
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        )
+                        .unwrap_or_default()
+                        .lines()
+                        .filter_map(|l| {
+                            let (name, uid) = match l.trim().split_once(':') {
+                                Some((n, u)) => (n, u.parse::<u32>().ok()),
+                                None => (l.trim(), None),
+                            };
+                            service::SERVICE_USERS
+                                .contains(&name)
+                                .then(|| (name.to_string(), uid))
+                        })
+                        .collect()
+                    } else {
+                        Vec::new()
+                    };
+                let mut fw_notes: Vec<String> = Vec::new();
+                if family == "full" && live_allowed(g) {
+                    match apply::live::remove_all_firewall_live(&g.root, &mut *exec) {
+                        Ok(notes) => fw_notes.extend(notes),
+                        Err(e) => fw_notes.push(format!("firewall cleanup failed: {e}")),
+                    }
+                }
                 let mut report = match family.as_str() {
                     "full" => uninstall::uninstall_full(&g.root, init, &opts, &mut *exec)?,
                     "all" => {
@@ -8427,6 +8816,74 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                     srv => uninstall::uninstall_family(&g.root, srv, init, &opts, &mut *exec)?,
                 };
                 if family == "full" {
+                    report.notes.extend(fw_notes);
+                    // Delete service identities A-Box created
+                    // (recorded name:uid; uid must still match so
+                    // a foreign recreated account is never removed).
+                    if live_allowed(g) && !opts.keep_state {
+                        let passwd = crate::safe_open::read_capped_string(
+                            g.root.join("etc/passwd"),
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        )
+                        .unwrap_or_default();
+                        let tool = |names: &[&'static str]| -> Option<&'static str> {
+                            names.iter().copied().find(|n| {
+                                ["/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/"]
+                                    .iter()
+                                    .any(|d| std::path::Path::new(&format!("{d}{n}")).exists())
+                            })
+                        };
+                        for (user, uid) in &created_users {
+                            let cur_uid = passwd.lines().find_map(|l| {
+                                let f: Vec<&str> = l.split(':').collect();
+                                (f.len() >= 3 && f[0] == user)
+                                    .then(|| f[2].parse::<u32>().ok())
+                                    .flatten()
+                            });
+                            match (uid, cur_uid) {
+                                (Some(want), Some(got)) if want != &got => {
+                                    report.notes.push(format!(
+                                        "kept service user {user}: uid {got} != recorded {want} (foreign account)"
+                                    ));
+                                    continue;
+                                }
+                                (_, None) => continue,
+                                _ => {}
+                            }
+                            if let Some(t) = tool(&["userdel", "deluser"]) {
+                                match exec.run(&[t, user]) {
+                                    Ok(()) => {
+                                        report.notes.push(format!("removed service user {user}"))
+                                    }
+                                    Err(e) => report
+                                        .notes
+                                        .push(format!("service user {user} removal failed: {e}")),
+                                }
+                            }
+                            if let Some(t) = tool(&["groupdel", "delgroup"]) {
+                                // Group may already be gone with the
+                                // user; failure here is a note only
+                                // when the group still exists.
+                                let group_left = crate::safe_open::read_capped_string(
+                                    g.root.join("etc/group"),
+                                    crate::safe_open::CAP_CONFIG_BYTES,
+                                )
+                                .unwrap_or_default()
+                                .lines()
+                                .any(|l| l.split(':').next() == Some(user.as_str()));
+                                if group_left {
+                                    match exec.run(&[t, user]) {
+                                        Ok(()) => report
+                                            .notes
+                                            .push(format!("removed service group {user}")),
+                                        Err(e) => report.notes.push(format!(
+                                            "service group {user} removal failed: {e}"
+                                        )),
+                                    }
+                                }
+                            }
+                        }
+                    }
                     // N-30: strip A-Box guard blocks from the user
                     // crontab too (live only; record mode notes).
                     if live_allowed(g) {
@@ -8474,7 +8931,13 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
             }
             "core-rollback" => {
                 let name = arg("--name").unwrap_or_else(|| "xray".into());
-                service::rollback_core(&g.root, &name, arg("--to").as_deref(), init)
+                let kind = core::CoreKind::parse(&name)?;
+                let mut notes =
+                    service::rollback_core(&g.root, &name, arg("--to").as_deref(), init)?;
+                // D2: rollback swaps the disk binary only; the
+                // running pid keeps the old binary until restart.
+                notes.extend(restart_core_after_swap(g, &mut *exec, init, kind)?);
+                Ok(notes)
             }
             "cn-block" => {
                 let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
@@ -15020,6 +15483,28 @@ mod neon_v198_fix2_tests {
             "--live".to_string(),
         ]);
         assert!(g.live);
+    }
+
+    #[test]
+    fn three_level_command_trailing_live_honoured() {
+        for argv in [
+            vec!["ops", "cron", "apply", "--live"],
+            vec!["ops", "swap", "apply", "--live"],
+            vec!["ops", "swap", "remove", "--live"],
+            vec!["guard", "autoupdate", "on", "--live"],
+        ] {
+            let args: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let (g, rest) = extract_globals(&args);
+            assert!(g.live, "{argv:?} rest={rest:?}");
+            assert!(!rest.iter().any(|a| a == "--live"), "{rest:?}");
+        }
+        // A fourth positional is data again.
+        let args: Vec<String> = ["ops", "cron", "apply", "extra", "--live"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (g, _rest) = extract_globals(&args);
+        assert!(!g.live);
     }
 
     #[test]

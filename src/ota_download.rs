@@ -79,6 +79,29 @@ pub fn ota_asset_name(version: &str, arch: &str) -> io::Result<String> {
     Ok(format!("abox-rs-{version}-{arch}"))
 }
 
+/// N-65: remove orphaned stage dirs from a SIGKILL/power loss.
+/// Only our own `.ota-stage-*` real directories under etc/ddr;
+/// symlinks and other entries are never touched. Best-effort:
+/// a cleanup failure never blocks the OTA operation itself.
+fn cleanup_stale_stages(root: &Path) {
+    let base = root.join("etc/ddr");
+    let Ok(rd) = fs::read_dir(&base) else { return };
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        let name = name.to_string_lossy();
+        if !name.starts_with(".ota-stage-") {
+            continue;
+        }
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+                let _ = fs::remove_dir_all(&path);
+            }
+            _ => {}
+        }
+    }
+}
+
 fn stage_dir(root: &Path) -> io::Result<PathBuf> {
     use std::os::unix::fs::DirBuilderExt;
     // Same private-stage pattern as toolbox/bootstrap_guard:
@@ -126,6 +149,9 @@ fn curl_download(
         return Err(invalid(format!(
             "ota download URL must use https://; refusing {url}"
         )));
+    }
+    if let Some(parent) = dest.parent() {
+        crate::safe_open::check_free_space(parent, max_bytes.min(64 << 20))?;
     }
     let tmp = crate::safe_open::create_download_tmp(dest)?;
     let tmp_s = tmp.to_string_lossy().into_owned();
@@ -214,6 +240,7 @@ fn check_with_base(
     base: &str,
     now_epoch: i64,
 ) -> io::Result<Vec<String>> {
+    cleanup_stale_stages(root);
     let stage = stage_dir(root)?;
     let r = (|| -> io::Result<Vec<String>> {
         let (_meta, info) = fetch_verified_meta(root, exec, base, &stage, now_epoch)?;
@@ -222,7 +249,14 @@ fn check_with_base(
         } else {
             info.cur_version.clone()
         };
-        if update_available(&info)? && info.seq > info.cur_seq {
+        if update_available(&info)? && info.seq <= info.cur_seq {
+            // N-65: newer version but seq at/below the high-water
+            // mark is a rollback/stale meta, not "up to date".
+            Ok(vec![format!(
+                "warning: signed release {} has seq {} <= current seq {} (rollback/stale meta refused); installed {current} unchanged",
+                info.version, info.seq, info.cur_seq
+            )])
+        } else if update_available(&info)? && info.seq > info.cur_seq {
             Ok(vec![format!(
                 "update available: {current} -> {} (build {}, seq {}, arch {}, {} bytes, meta expires {})",
                 info.version,
@@ -255,6 +289,7 @@ fn update_with_base(
     base: &str,
     now_epoch: i64,
 ) -> io::Result<Vec<String>> {
+    cleanup_stale_stages(root);
     let stage = stage_dir(root)?;
     let r = (|| -> io::Result<Vec<String>> {
         let (meta, info) = fetch_verified_meta(root, exec, base, &stage, now_epoch)?;
@@ -293,7 +328,7 @@ fn update_with_base(
         curl_download(exec, &url, &pkg, cap, 180)
             .map_err(|e| invalid(format!("ota package download failed ({url}): {e}")))?;
         if let Some(want) = info.size {
-            let got = fs::metadata(&pkg).map(|m| m.len()).unwrap_or(0);
+            let got = fs::symlink_metadata(&pkg).map(|m| m.len()).unwrap_or(0);
             if got != want {
                 return Err(invalid(format!(
                     "ota package size mismatch: got {got} bytes, signed meta says {want}; installed binary untouched"

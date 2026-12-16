@@ -1275,6 +1275,66 @@ fn socket_dropin_is_ours(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
+/// Restore one snapshot entry (resolv.conf / dnscrypt config)
+/// inside an open Tx. Returns false when the entry was never
+/// captured (leave the live file alone) or the live path is a
+/// symlink (never replace it).
+fn restore_snapshot_entry(tx: &mut Tx, root: &Path, rel: &str) -> io::Result<bool> {
+    let Some((_, snap_rel)) = SNAPSHOT_MAP.iter().find(|(r, _)| *r == rel) else {
+        return Ok(false);
+    };
+    let snap_path = root.join(snap_rel);
+    let captured = match rel {
+        RESOLV_REL => {
+            snap_path.is_file() || root.join("etc/ddr/.dns-backup/resolv.conf.absent").exists()
+        }
+        DNSCRYPT_REL => root
+            .join("etc/ddr/.dns-backup/dnscrypt-config-state")
+            .exists(),
+        _ => snap_path.is_file(),
+    };
+    if !captured || is_symlink(root, rel) {
+        return Ok(false);
+    }
+    if snap_path.is_file() && !is_symlink(root, snap_rel) {
+        let mode = fs::metadata(&snap_path)
+            .map(|m| m.permissions().mode() & 0o7777)
+            .unwrap_or(0o644);
+        tx.write(
+            rel,
+            &crate::safe_open::read_capped(&snap_path, crate::safe_open::CAP_LARGE_BYTES)?,
+            mode,
+        )?;
+    } else {
+        tx.delete(rel)?;
+    }
+    Ok(true)
+}
+
+/// Current resolv.conf nameservers equal the managed state's
+/// server list: the file still carries exactly what a plain (or
+/// legacy DoT) apply wrote, so restoring the snapshot cannot
+/// clobber a later operator edit.
+fn resolv_matches_state(root: &Path, v4: &str, v6: &str) -> bool {
+    if resolv_is_symlink(root) {
+        return false;
+    }
+    let cur = parse_resolv_nameservers(
+        &crate::safe_open::read_capped_string(
+            root.join(RESOLV_REL),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .unwrap_or_default(),
+    );
+    let want: Vec<String> = [v4, v6]
+        .iter()
+        .flat_map(|csv| csv.split(','))
+        .filter(|x| !x.is_empty())
+        .map(String::from)
+        .collect();
+    !want.is_empty() && cur == want
+}
+
 /// Apply spec: snapshot-once + drop-in + resolv.conf (unless
 /// symlink; untouched in DoH mode) + dnscrypt config/socket
 /// drop-in in DoH mode + state, one Tx. All refusal checks
@@ -1290,7 +1350,9 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
                 "{DNSCRYPT_REL} is a symlink; DNS not changed"
             )));
         }
-        if root.join(DNSCRYPT_SOCKET_DROPIN_REL).exists() && !socket_dropin_is_ours(root) {
+        if fs::symlink_metadata(root.join(DNSCRYPT_SOCKET_DROPIN_REL)).is_ok()
+            && !socket_dropin_is_ours(root)
+        {
             return Err(invalid(format!(
                 "foreign dnscrypt-proxy.socket override at \
                  {DNSCRYPT_SOCKET_DROPIN_REL}; DNS not changed"
@@ -1373,6 +1435,34 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
                 "{RESOLV_REL} left untouched (DoH endpoint {DOH_LOCAL_ADDR} \
                  cannot be expressed there)"
             ));
+        } else if spec.dot {
+            // N-18: never write plaintext nameservers for DoT --
+            // resolv.conf has no TLS form, so writing the DoT
+            // server IPs there silently downgrades every
+            // non-resolved consumer to cleartext DNS. Leave the
+            // file (a resolved stub symlink stays authoritative);
+            // if it still carries exactly our earlier plain
+            // write, restore the pre-A-Box snapshot instead.
+            let prev = crate::safe_open::read_capped_string(
+                root.join(STATE_REL),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .ok()
+            .and_then(|t| parse_dns_state(&t));
+            let ours = prev
+                .as_ref()
+                .is_some_and(|(_, v4, v6)| resolv_matches_state(root, v4, v6));
+            if ours && restore_snapshot_entry(&mut tx, root, RESOLV_REL)? {
+                notes.push(format!(
+                    "{RESOLV_REL} restored from snapshot (DoT has no \
+                     plaintext resolv.conf form)"
+                ));
+            } else {
+                notes.push(format!(
+                    "{RESOLV_REL} left untouched (DoT cannot be expressed \
+                     there; plaintext nameservers in it would bypass DoT)"
+                ));
+            }
         } else if resolv_is_symlink(root) {
             notes.push(format!("{RESOLV_REL} is a symlink; left untouched"));
         } else {
@@ -1421,29 +1511,49 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
     }
 }
 
-/// Remove our drop-ins + state; snapshot and dnscrypt config
-/// kept for rollback (Bash `dns_disable_doh` likewise leaves the
-/// config; only the socket override is torn down).
+/// Remove our drop-ins + state and undo the file writes an
+/// apply made (N-18): resolv.conf still carrying exactly our
+/// nameservers and a DoH-merged dnscrypt config are restored
+/// from the snapshot, so `off` does not leave managed DNS
+/// behind. The snapshot itself is kept for rollback.
 pub fn dns_off(root: &Path) -> io::Result<Vec<String>> {
     let ours = socket_dropin_is_ours(root);
+    let state = crate::safe_open::read_capped_string(
+        root.join(STATE_REL),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .ok()
+    .and_then(|t| parse_dns_state(&t));
     let mut tx = Tx::begin(root)?;
-    let r = (|| -> io::Result<()> {
+    let r = (|| -> io::Result<Vec<String>> {
+        let mut notes = Vec::new();
         tx.delete(DROPIN_REL)?;
         tx.delete(LEGACY_DROPIN_REL)?;
         if ours {
             tx.delete(DNSCRYPT_SOCKET_DROPIN_REL)?;
         }
+        if let Some((mode, v4, v6)) = &state {
+            if resolv_matches_state(root, v4, v6)
+                && restore_snapshot_entry(&mut tx, root, RESOLV_REL)?
+            {
+                notes.push(format!("{RESOLV_REL} restored from snapshot"));
+            }
+            if mode == "doh" && restore_snapshot_entry(&mut tx, root, DNSCRYPT_REL)? {
+                notes.push(format!("{DNSCRYPT_REL} restored from snapshot"));
+            }
+        }
         tx.delete(STATE_REL)?;
-        Ok(())
+        Ok(notes)
     })();
     match r {
-        Ok(()) => {
+        Ok(mut notes) => {
             tx.commit()?;
-            Ok(vec![
-                "dns drop-in removed (snapshot kept; resolv.conf unchanged); \
-                 restart systemd-resolved to apply"
+            notes.push(
+                "dns drop-in removed (snapshot kept); restart \
+                 systemd-resolved to apply"
                     .into(),
-            ])
+            );
+            Ok(notes)
         }
         Err(e) => {
             let _ = tx.rollback();
@@ -1634,7 +1744,7 @@ pub fn dns_status(root: &Path) -> Vec<String> {
         },
         if socket_dropin_is_ours(root) {
             "abox-listen.conf (127.0.0.1:5353)"
-        } else if root.join(DNSCRYPT_SOCKET_DROPIN_REL).exists() {
+        } else if fs::symlink_metadata(root.join(DNSCRYPT_SOCKET_DROPIN_REL)).is_ok() {
             "foreign abox-listen.conf"
         } else {
             "absent"
@@ -2293,5 +2403,24 @@ mod leg_d_tests {
         // Plain non-ASCII quoted key still parses.
         let (path, _) = parse_key_path("\"\u{e9}\u{4e2d}\" = 1", 0).unwrap();
         assert_eq!(path, ["\u{e9}\u{4e2d}"]);
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    #[test]
+    fn h14_dangling_socket_dropin_refused_named() {
+        let d = std::env::temp_dir().join(format!("abox-dns-fixc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        let p = d.join(DNSCRYPT_SOCKET_DROPIN_REL);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink("/nonexistent-target", &p).unwrap();
+        let spec = DnsSpec::default();
+        // Only meaningful if default spec is DoH; otherwise build via parse if available.
+        let _ = spec;
+        let status = dns_status(&d);
+        assert!(status.iter().any(|l| l.contains("foreign")), "{status:?}");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }

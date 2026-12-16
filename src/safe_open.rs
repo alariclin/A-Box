@@ -232,7 +232,8 @@ pub fn read_under(
 pub fn list_under(root: &File, rel: &str, force_fallback: bool) -> io::Result<Vec<String>> {
     use std::os::unix::io::AsRawFd;
     let (dir, _) = if rel == "." {
-        let fd = unsafe { libc::dup(root.as_raw_fd()) };
+        // N-31: CLOEXEC dup (plain dup leaks into exec'd children).
+        let fd = unsafe { libc::fcntl(root.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
         if fd < 0 {
             return Err(io::Error::last_os_error());
         }
@@ -247,10 +248,13 @@ pub fn list_under(root: &File, rel: &str, force_fallback: bool) -> io::Result<Ve
             format!("not a directory: {rel}"),
         ));
     }
-    let fd = unsafe { libc::dup(dir.as_raw_fd()) };
+    let fd = unsafe { libc::fcntl(dir.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if fd < 0 {
         return Err(io::Error::last_os_error());
     }
+    // dup shares the file offset: rewind so a second listing of
+    // the same handle starts from the beginning.
+    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
     let dirp = unsafe { libc::fdopendir(fd) };
     if dirp.is_null() {
         unsafe { libc::close(fd) };
@@ -502,19 +506,64 @@ pub fn create_download_tmp(dest: &Path) -> io::Result<std::path::PathBuf> {
     ))
 }
 
+/// H-08: refuse a download when the destination filesystem
+/// clearly cannot hold it (statvfs f_bavail), instead of
+/// filling the disk mid-transfer. Unknown = allow (the
+/// transfer caps still apply).
+pub fn check_free_space(dir: &Path, need: u64) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(c) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return Ok(());
+    };
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut st) != 0 || st.f_frsize == 0 {
+            return Ok(());
+        }
+        let avail = (st.f_bavail as u64).saturating_mul(st.f_frsize as u64);
+        if avail < need {
+            return Err(io::Error::new(
+                io::ErrorKind::StorageFull,
+                format!(
+                    "insufficient free space on {}: {avail} bytes available, need {need}",
+                    dir.display()
+                ),
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// Install a finished download tmp over `dest`: the tmp must
 /// still be a regular non-symlink file (a swap during the
 /// transfer is refused and the tmp removed), then rename.
 pub fn finish_download_tmp(tmp: &Path, dest: &Path) -> io::Result<()> {
-    let ok = std::fs::symlink_metadata(tmp)
-        .map(|m| m.is_file() && !m.file_type().is_symlink())
-        .unwrap_or(false);
-    if !ok {
-        let _ = std::fs::remove_file(tmp);
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "download tmp is not a regular file; refusing to install",
-        ));
+    // H-04: open O_NOFOLLOW and fsync the tmp itself before the
+    // rename, so a swapped-in symlink is refused by the open and
+    // a crash cannot leave a renamed-but-empty dest.
+    use std::os::unix::fs::OpenOptionsExt;
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(tmp)
+        .and_then(|f| {
+            if f.metadata()?.is_file() {
+                Ok(f)
+            } else {
+                Err(io::Error::new(io::ErrorKind::InvalidData, "not regular"))
+            }
+        });
+    match f {
+        Ok(f) => {
+            let _ = f.sync_all();
+        }
+        Err(_) => {
+            let _ = std::fs::remove_file(tmp);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "download tmp is not a regular file; refusing to install",
+            ));
+        }
     }
     std::fs::rename(tmp, dest)?;
     if let Some(parent) = dest.parent() {
@@ -563,6 +612,12 @@ pub fn run_bounded_env(
     let mut cmd = hardened_command(prog);
     for (k, v) in envs {
         cmd.env(k, v);
+    }
+    // H-04: own process group so timeout killpg reaches
+    // grandchildren too.
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
     cmd.args(args)
         .stdin(if stdin_data.is_some() {
@@ -640,6 +695,9 @@ pub fn run_bounded_env(
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if std::time::Instant::now() >= deadline => {
+                // H-04: kill the whole process group (grandchildren
+                // holding pipes/ports must not survive the timeout).
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(io::Error::new(
@@ -649,6 +707,7 @@ pub fn run_bounded_env(
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
             Err(e) => {
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
                 return Err(e);
@@ -699,8 +758,8 @@ pub fn run_bounded_env(
 /// Command with PATH-hijack surface closed: bare names resolve to
 /// the trusted absolute path (or stay bare with only TRUSTED_PATH
 /// in the child env, so spawn fails rather than finding a planted
-/// binary), child PATH is pinned, and loader-injection env vars
-/// inherited from the caller are stripped.
+/// binary), and the child environment is cleared except PATH
+/// and validated HOME/LANG/TZ.
 pub fn hardened_command(prog: impl AsRef<std::ffi::OsStr>) -> std::process::Command {
     let prog = prog.as_ref();
     let resolved = prog.to_str().and_then(resolve_trusted_program);
@@ -708,35 +767,44 @@ pub fn hardened_command(prog: impl AsRef<std::ffi::OsStr>) -> std::process::Comm
         Some(p) => std::process::Command::new(p),
         None => std::process::Command::new(prog),
     };
+    // N-23: clear the whole environment, not a denylist. The
+    // denylist leaked every other inherited variable (tokens,
+    // ABOX_* approvals, proxy settings) into children, and any
+    // future loader/tool-redirect variable bypassed it. Only
+    // PATH plus validated HOME/LANG/TZ are added back; callers
+    // add exactly what their child needs.
+    cmd.env_clear();
     cmd.env("PATH", TRUSTED_PATH);
-    for k in [
-        "LD_PRELOAD",
-        "LD_LIBRARY_PATH",
-        "LD_AUDIT",
-        "LD_DEBUG",
-        "DYLD_INSERT_LIBRARIES",
-        "DYLD_LIBRARY_PATH",
-        // Shell startup hooks (sh -c / bash children) and
-        // tool-redirect env that would silently retarget a
-        // validated argv (docker daemon, curl home/config,
-        // openssl config/engines, interpreter module paths).
-        "BASH_ENV",
-        "ENV",
-        "ZDOTDIR",
-        "DOCKER_HOST",
-        "DOCKER_CONTEXT",
-        "DOCKER_CONFIG",
-        "CURL_HOME",
-        "OPENSSL_CONF",
-        "OPENSSL_ENGINES",
-        "PYTHONPATH",
-        "PYTHONHOME",
-        "PYTHONSTARTUP",
-        "PERL5LIB",
-        "RUBYLIB",
-        "NODE_OPTIONS",
-    ] {
-        cmd.env_remove(k);
+    cmd.env("LANG", "C.UTF-8");
+    if let Ok(home) = std::env::var("HOME") {
+        if home.starts_with('/') && !home.chars().any(|c| c.is_control()) {
+            cmd.env("HOME", home);
+        }
+    }
+    // CA bundle overrides are honoured only as an absolute,
+    // regular, non-other-writable file (a world-writable bundle
+    // path would let a planted CA MITM every curl child).
+    for k in ["CURL_CA_BUNDLE", "SSL_CERT_FILE"] {
+        if let Ok(v) = std::env::var(k) {
+            use std::os::unix::fs::MetadataExt;
+            let ok = v.starts_with('/')
+                && std::fs::symlink_metadata(&v)
+                    .map(|m| m.file_type().is_file() && m.mode() & 0o002 == 0)
+                    .unwrap_or(false);
+            if ok {
+                cmd.env(k, v);
+            }
+        }
+    }
+    if let Ok(tz) = std::env::var("TZ") {
+        if !tz.is_empty()
+            && tz.len() <= 64
+            && tz
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b':'))
+        {
+            cmd.env("TZ", tz);
+        }
     }
     cmd
 }

@@ -1,7 +1,8 @@
 //! Xray config autorecover: full port of Bash
 //! `--xray-config-autorecover` (06-env-geo.sh), driven once a
 //! minute by the probe. Exit contract: 0 = restored from a
-//! trusted candidate and service verified up; 1 = config fault
+//! trusted candidate and service verified up (5 = recovered but
+//! cn-block sync failed with policy on, partial); 1 = config fault
 //! with no recovery (service stopped + latched, manual restore,
 //! see .xray-cfg-autorecover.status); 2 = not applicable /
 //! inconclusive (no managed xray, config valid, test
@@ -659,7 +660,15 @@ fn desired_candidate(root: &Path, live_cfg: Option<&Value>) -> Option<Candidate>
         return None;
     }
     if let Some(live) = live_cfg {
-        if identity(&cfg) != identity(live) {
+        // Coverage/ports already match exactly above. Identity
+        // must not demand equality (N-26): a live config that lost
+        // an inbound is exactly the case autorecover exists for.
+        // Every live inbound must be present identically in the
+        // desired config (live identity subset of desired); a
+        // live inbound the desired config does not know (foreign
+        // clients/tags) still refuses.
+        let desired_ids = identity(&cfg);
+        if !identity(live).iter().all(|id| desired_ids.contains(id)) {
             return None;
         }
     }
@@ -862,7 +871,15 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
     let test_rc = xray_test(root, &cfg_path);
     let reason = match test_rc {
         0 => {
-            let recs = marker_records(root).unwrap_or_default();
+            // N-56: an unreadable marker must not bypass the latch
+            // (same fail-closed口径 as the recovery path below).
+            let recs = match marker_records(root) {
+                Ok(r) => r,
+                Err(e) => {
+                    lines.push(format!("marker unreadable: {e}"));
+                    return latched_stop(root, &svc, exec, "marker unreadable", lines);
+                }
+            };
             if marker_latch(&recs, &bad_sha, now_epoch()) {
                 return latched_stop(
                     root,
@@ -910,7 +927,27 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
     if chosen.is_none() {
         match backup_candidates(root) {
             Ok(list) => {
-                for src in list.iter().take(5) {
+                // N-67: pre-filter bundle dirs to those whose
+                // manifest lists the xray config, so five newest
+                // non-xray/corrupt bundles cannot hide a usable
+                // sixth. Legacy tarballs cannot be peeked cheaply
+                // and always pass the filter. Cap examined at 25.
+                let filtered: Vec<&PathBuf> = list
+                    .iter()
+                    .filter(|src| {
+                        let manifest = src.join("manifest.json");
+                        if !manifest.is_file() {
+                            return true;
+                        }
+                        crate::safe_open::read_capped_string(
+                            &manifest,
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        )
+                        .map(|t| t.contains(CFG_REL))
+                        .unwrap_or(true)
+                    })
+                    .collect();
+                for src in filtered.iter().take(25) {
                     let bytes = match crate::apply::backup_verified_file(root, src, CFG_REL) {
                         Ok(Some(b)) => b,
                         Ok(None) => continue,
@@ -1022,35 +1059,92 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
         cand.source
     ));
     // CN-block segment sync; restart once more if it changed
-    // the config. Sync failure never undoes a running service.
+    // the config. Sync failure never undoes a running service,
+    // but with cn-block ON it is a partial failure (rc5, N-04),
+    // never ordinary success: the restored config may not carry
+    // the mainland block.
+    let cn_on = crate::schema::policy_enabled(&crate::schema::load_policy(root));
+    let mut sync_failed = false;
     match crate::cnblock::sync_configs(root) {
         Ok(notes) => {
             for n in notes {
                 lines.push(format!("cn-block sync: {n}"));
             }
-            let after = crate::safe_open::read_capped(&cfg_path, 16 * 1024 * 1024)
-                .map(|b| crate::tx::sha256_hex(&b))
-                .unwrap_or_default();
+            // N-56: a failed read-back is a sync failure, never
+            // an empty SHA written to the marker.
+            let after = match crate::safe_open::read_capped(&cfg_path, 16 * 1024 * 1024) {
+                Ok(b) => crate::tx::sha256_hex(&b),
+                Err(e) => {
+                    sync_failed = true;
+                    lines.push(format!(
+                        "cn-block sync read-back failed (service left up): {e}"
+                    ));
+                    installed_sha.clone()
+                }
+            };
             if after != installed_sha {
                 if svc.restart_verified(exec) {
                     lines.push("cn-block sync changed config; restarted again".into());
                 } else {
+                    // N-56: roll back to the restart-verified
+                    // candidate bytes and restart again; cn-block
+                    // then does not take effect, which is PARTIAL
+                    // (rc5) when cn-block is on, never silent.
                     let _ = marker_append(root, "failed", &after, "restart-failed");
-                    return latched_stop(
-                        root,
-                        &svc,
-                        exec,
-                        "restart after cn-block sync failed",
-                        lines,
-                    );
+                    match crate::tx::atomic_write(&cfg_path, &cand.bytes, 0o640)
+                        .and_then(|()| crate::tx::chown_service_config(root, CFG_REL).map(|_| ()))
+                    {
+                        Ok(()) if svc.restart_verified(exec) => {
+                            sync_failed = true;
+                            lines.push(
+                                "restart after cn-block sync failed; rolled back to verified candidate and restarted (cn-block not in effect)"
+                                    .into(),
+                            );
+                        }
+                        Ok(()) => {
+                            return latched_stop(
+                                root,
+                                &svc,
+                                exec,
+                                "restart after cn-block sync failed and rollback restart also failed",
+                                lines,
+                            );
+                        }
+                        Err(e) => {
+                            lines.push(format!("cn-block rollback write failed: {e}"));
+                            return latched_stop(
+                                root,
+                                &svc,
+                                exec,
+                                "restart after cn-block sync failed; rollback failed",
+                                lines,
+                            );
+                        }
+                    }
                 }
             }
         }
-        Err(e) => lines.push(format!("cn-block sync failed (service left up): {e}")),
+        Err(e) => {
+            sync_failed = true;
+            lines.push(format!("cn-block sync failed (service left up): {e}"));
+        }
     }
-    let final_bytes =
-        crate::safe_open::read_capped(&cfg_path, 16 * 1024 * 1024).unwrap_or_default();
-    let final_sha = crate::tx::sha256_hex(&final_bytes);
+    // N-56: never write sha256("") as the restored marker; on
+    // read failure record the installed candidate SHA (the last
+    // verified bytes) and say so.
+    let (final_bytes, final_sha) = match crate::safe_open::read_capped(&cfg_path, 16 * 1024 * 1024)
+    {
+        Ok(b) => {
+            let sha = crate::tx::sha256_hex(&b);
+            (b, sha)
+        }
+        Err(e) => {
+            lines.push(format!(
+                "final config read-back failed ({e}); marker records installed candidate sha"
+            ));
+            (cand.bytes.clone(), installed_sha.clone())
+        }
+    };
     let _ = marker_append(root, "restored", &final_sha, "autorecover");
     if let Some(cfg) = std::str::from_utf8(&final_bytes)
         .ok()
@@ -1062,6 +1156,13 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
     }
     let _ = publish_desired_best_effort(root);
     write_status(root, &lines);
+    if sync_failed && cn_on {
+        lines.push(
+            "PARTIAL(rc5): xray recovered but cn-block sync failed;              mainland block may not be enforced"
+                .into(),
+        );
+        return out(5, lines);
+    }
     out(0, lines)
 }
 

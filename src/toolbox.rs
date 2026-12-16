@@ -34,8 +34,8 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 /// Empty CN sets refuse (a truncated download must never replace a
 /// working pair). Returns notes.
 pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result<Vec<String>> {
-    let cn_site = cnblock::parse_geosite(geosite, "CN");
-    let cn_ip = cnblock::parse_geoip(geoip, "CN");
+    let cn_site = cnblock::parse_geosite(geosite, "CN")?;
+    let cn_ip = cnblock::parse_geoip(geoip, "CN")?;
     if cn_site.suffix.is_empty() || cn_ip.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -64,8 +64,37 @@ pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result
     Ok(notes)
 }
 
+/// Parse one upstream `.sha256sum` body (`<64-hex>  <name>`)
+/// for `name`; anything else is refused (N-38).
+fn parse_sha256sum(body: &str, name: &str) -> io::Result<String> {
+    let mut fields = body.split_whitespace();
+    let hash = fields.next().unwrap_or("");
+    let file = fields.next().unwrap_or("").trim_start_matches('*');
+    if hash.len() == 64
+        && hash.bytes().all(|b| b.is_ascii_hexdigit())
+        && (file.is_empty() || file == name)
+        && fields.next().is_none()
+    {
+        Ok(hash.to_ascii_lowercase())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("geo {name}.sha256sum malformed; refusing install"),
+        ))
+    }
+}
+
 /// Download via executor curl (argv, https proto pinned). Caller
 /// enforces the live gate; RecordExecutor just records in tests.
+///
+/// Integrity (N-38): each .dat is verified against the upstream
+/// `.sha256sum` asset from the same release before install --
+/// that catches truncation/corruption/wrong-file, but it is
+/// same-origin, NOT a signature: a compromised upstream release
+/// can ship matching sums. The root fix is a signed geo mirror
+/// (CI pulls upstream, Ed25519-signs SHA256SUMS, clients verify
+/// via fetch_verified_sums); until that exists the residual is
+/// named in the notes, never dressed up as verified origin.
 pub fn geo_update(root: &Path, exec: &mut dyn Executor) -> io::Result<Vec<String>> {
     // Private exclusive stage (0700, urandom name): a fixed
     // .geo-stage path lets a pre-planted symlink redirect the
@@ -91,12 +120,48 @@ pub fn geo_update(root: &Path, exec: &mut dyn Executor) -> io::Result<Vec<String
                 &dest_s,
                 url,
             ])?;
-            downloaded.push(crate::safe_open::read_capped(
-                &dest,
-                crate::safe_open::CAP_LARGE_BYTES,
-            )?);
+            let bytes = crate::safe_open::read_capped(&dest, crate::safe_open::CAP_LARGE_BYTES)?;
+            // Same-release checksum asset, verified fail-closed
+            // before the pair can install. A latest-roll between
+            // the two downloads mismatches and refuses; the next
+            // tick retries against a consistent release.
+            let sum_dest = stage.join(format!("{name}.sha256sum"));
+            let sum_dest_s = sum_dest.to_string_lossy().into_owned();
+            let sum_url = format!("{url}.sha256sum");
+            exec.run(&[
+                "curl",
+                "-fsSL",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-time",
+                "60",
+                "--max-filesize",
+                "4096",
+                "-o",
+                &sum_dest_s,
+                &sum_url,
+            ])?;
+            let sum_body = crate::safe_open::read_capped_string(&sum_dest, 4096)?;
+            let want = parse_sha256sum(&sum_body, name)?;
+            let got = tx::sha256_hex(&bytes);
+            if got != want {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "geo {name} sha256 mismatch (got {got}, upstream .sha256sum {want}); refusing install, retry next tick"
+                    ),
+                ));
+            }
+            downloaded.push(bytes);
         }
-        install_geo_pair(root, &downloaded[0], &downloaded[1])
+        let mut notes = install_geo_pair(root, &downloaded[0], &downloaded[1])?;
+        notes.push(
+            "geo sha256 verified against upstream .sha256sum (same-origin integrity only, not a signature; signed geo mirror still pending)"
+                .into(),
+        );
+        Ok(notes)
     })();
     let _ = fs::remove_dir_all(&stage);
     result
@@ -1873,6 +1938,24 @@ mod leg_d_tests {
 #[cfg(test)]
 mod leg_d_tests2 {
     use super::*;
+
+    #[test]
+    fn n38_parse_sha256sum_strict() {
+        let h = "a".repeat(64);
+        assert_eq!(
+            parse_sha256sum(&format!("{h}  geoip.dat\n"), "geoip.dat").unwrap(),
+            h
+        );
+        assert_eq!(
+            parse_sha256sum(&format!("{h} *geosite.dat\n"), "geosite.dat").unwrap(),
+            h
+        );
+        // Wrong file, short hash, extra tokens, garbage: refused.
+        assert!(parse_sha256sum(&format!("{h}  other.dat\n"), "geoip.dat").is_err());
+        assert!(parse_sha256sum("abcd  geoip.dat\n", "geoip.dat").is_err());
+        assert!(parse_sha256sum(&format!("{h}  geoip.dat extra\n"), "geoip.dat").is_err());
+        assert!(parse_sha256sum("", "geoip.dat").is_err());
+    }
 
     #[test]
     fn leg_d_locale_and_yaml_key_validation() {

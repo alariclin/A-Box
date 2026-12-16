@@ -13,7 +13,8 @@ use crate::schema::{self, Init};
 use crate::tx::{self, Tx};
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 pub struct CoreService {
@@ -174,13 +175,423 @@ pub fn openrc_confd() -> &'static str {
     "rc_ulimit=\"-n 1048576\"\n"
 }
 
+/// Whitelist of service identities (mirrors live::ABOX_SERVICE_USERS;
+/// duplicated so this module's pure argv builder stays testable).
+pub const SERVICE_USERS: &[&str] = &[
+    "abox-xray",
+    "abox-singbox",
+    "abox-hysteria",
+    "abox-shadowsocks",
+];
+
+const NOLOGIN_SHELLS: &[&str] = &["/usr/sbin/nologin", "/sbin/nologin", "/bin/false"];
+
+/// Exact argv to create one whitelisted system identity (N-03).
+/// `tool` is groupadd/addgroup (group) or useradd/adduser (user);
+/// the user name must be on the whitelist and the shell a nologin
+/// shell -- anything else is refused before any exec. The same
+/// shapes are enforced again by live::validate_argv.
+pub fn identity_create_argv(tool: &str, user: &str, shell: &str) -> io::Result<Vec<String>> {
+    if !SERVICE_USERS.contains(&user) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("refusing to create non-whitelisted service user {user:?}"),
+        ));
+    }
+    let v = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    Ok(match tool {
+        "groupadd" => v(&["groupadd", "--system", user]),
+        "addgroup" => v(&["addgroup", "-S", user]),
+        "addgroup-debian" => v(&["addgroup", "--system", user]),
+        "useradd" | "adduser" | "adduser-debian" => {
+            if !NOLOGIN_SHELLS.contains(&shell) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("refusing login shell {shell:?} for service user {user}"),
+                ));
+            }
+            match tool {
+                "useradd" => v(&[
+                    "useradd",
+                    "--system",
+                    "--no-create-home",
+                    "--home-dir",
+                    "/nonexistent",
+                    "--shell",
+                    shell,
+                    "--gid",
+                    user,
+                    user,
+                ]),
+                "adduser" => v(&["adduser", "-S", "-D", "-H", "-s", shell, "-G", user, user]),
+                _ => v(&[
+                    "adduser",
+                    "--system",
+                    "--no-create-home",
+                    "--home",
+                    "/nonexistent",
+                    "--shell",
+                    shell,
+                    "--ingroup",
+                    user,
+                    user,
+                ]),
+            }
+        }
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("unknown identity tool {other:?}"),
+            ))
+        }
+    })
+}
+
+fn parse_passwd_entry(text: &str, user: &str) -> Option<(u32, u32, String)> {
+    for line in text.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 7 && f[0] == user {
+            return Some((f[2].parse().ok()?, f[3].parse().ok()?, f[6].to_string()));
+        }
+    }
+    None
+}
+
+fn parse_group_entry(text: &str, group: &str) -> Option<(u32, Vec<String>)> {
+    for line in text.lines() {
+        let f: Vec<&str> = line.split(':').collect();
+        if f.len() >= 3 && f[0] == group {
+            let members = if f.len() >= 4 {
+                f[3].split(',').map(str::to_string).collect()
+            } else {
+                Vec::new()
+            };
+            return Some((f[2].parse().ok()?, members));
+        }
+    }
+    None
+}
+
+fn read_etc(root: &Path, rel: &str) -> io::Result<String> {
+    crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot read {rel} to verify service identity: {e}"),
+            )
+        })
+}
+
+fn is_alpine(root: &Path) -> bool {
+    read_etc(root, "etc/os-release")
+        .map(|t| t.lines().any(|l| l == "ID=alpine" || l == "ID=\"alpine\""))
+        .unwrap_or(false)
+}
+
+/// Resolve an identity tool in trusted dirs only; the file must be
+/// root-owned and not group/world-writable (same bar as
+/// safe_open::resolve_trusted_program, checked here against root).
+fn identity_tool(root: &Path, name: &str) -> Option<std::path::PathBuf> {
+    for dir in ["usr/sbin", "sbin", "usr/bin", "bin"] {
+        let p = root.join(dir).join(name);
+        if let Ok(m) = fs::metadata(&p) {
+            if m.is_file()
+                && m.uid() == 0
+                && m.permissions().mode() & 0o111 != 0
+                && m.permissions().mode() & 0o022 == 0
+            {
+                // Production root: exec the logical absolute path.
+                return Some(std::path::PathBuf::from(format!("/{dir}/{name}")));
+            }
+        }
+    }
+    None
+}
+
+fn run_identity_argv(argv: &[String]) -> io::Result<()> {
+    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+    crate::apply::live::validate_argv(&refs)?;
+    let (code, _out, err) = crate::safe_open::run_bounded(
+        &argv[0],
+        &refs[1..],
+        None,
+        std::time::Duration::from_secs(30),
+        64 * 1024,
+        64 * 1024,
+    )?;
+    if code != 0 {
+        return Err(io::Error::other(format!(
+            "{} failed (rc={code}): {}",
+            argv.join(" "),
+            String::from_utf8_lossy(&err).trim()
+        )));
+    }
+    Ok(())
+}
+
+fn pick_shell(root: &Path) -> io::Result<&'static str> {
+    for shell in NOLOGIN_SHELLS {
+        if root.join(shell.trim_start_matches('/')).exists() {
+            return Ok(shell);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "no nologin shell (/usr/sbin/nologin, /sbin/nologin, /bin/false) found; \
+         refusing to create a service user with a login shell",
+    ))
+}
+
+/// Record a self-created user for uninstall cleanup (Bash
+/// .created-service-users, name:uid lines, 0600, symlink-refused).
+fn record_created_user(root: &Path, user: &str, uid: u32) -> io::Result<String> {
+    let rel = "etc/ddr/.created-service-users";
+    let path = root.join(rel);
+    if let Ok(m) = fs::symlink_metadata(&path) {
+        if m.file_type().is_symlink() || !m.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel} is a symlink/non-regular file; refusing"),
+            ));
+        }
+    }
+    let mut lines: Vec<String> =
+        crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
+            .map(|t| t.lines().map(str::to_string).collect())
+            .unwrap_or_default();
+    let entry = format!("{user}:{uid}");
+    if !lines.iter().any(|l| l == &entry || l == user) {
+        lines.push(entry);
+    }
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    tx::atomic_write(&path, format!("{}\n", lines.join("\n")).as_bytes(), 0o600)?;
+    Ok(rel.to_string())
+}
+
+/// Ensure the abox-* system group+user for one core exist and are
+/// sane (N-03): whitelisted name, uid/gid != 0, nologin shell,
+/// primary group (or membership) correct. Idempotent: an existing
+/// sane identity is left untouched; an existing INSANE one (root
+/// uid, login shell, wrong group) fails closed instead of being
+/// silently used or rewritten. Production root only -- a sandbox
+/// root must never create host accounts; returns the group id when
+/// known (production) for log ownership.
+pub fn ensure_service_identity(
+    root: &Path,
+    svc: &CoreService,
+) -> io::Result<(Option<u32>, Vec<String>)> {
+    if root != Path::new("/") {
+        return Ok((None, Vec::new()));
+    }
+    let user = svc.user;
+    let alpine = is_alpine(root);
+    // Group first.
+    let group_text = read_etc(root, "etc/group")?;
+    let gid = match parse_group_entry(&group_text, user) {
+        Some((gid, _)) => {
+            if gid == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("service group {user} has gid 0; refusing"),
+                ));
+            }
+            gid
+        }
+        None => {
+            let (tool, argv) = if identity_tool(root, "groupadd").is_some() {
+                ("groupadd", identity_create_argv("groupadd", user, "")?)
+            } else if identity_tool(root, "addgroup").is_some() {
+                let kind = if alpine {
+                    "addgroup"
+                } else {
+                    "addgroup-debian"
+                };
+                ("addgroup", identity_create_argv(kind, user, "")?)
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "no groupadd/addgroup to create service group {user}; \
+                         create it manually (system group, nologin user {user}) and retry"
+                    ),
+                ));
+            };
+            let _ = tool;
+            run_identity_argv(&argv)?;
+            let text = read_etc(root, "etc/group")?;
+            match parse_group_entry(&text, user) {
+                Some((gid, _)) if gid != 0 => gid,
+                _ => {
+                    return Err(io::Error::other(format!(
+                        "service group {user} still absent after creation attempt"
+                    )))
+                }
+            }
+        }
+    };
+    // Then the user.
+    let passwd_text = read_etc(root, "etc/passwd")?;
+    let mut notes = Vec::new();
+    let validate = |uid: u32, pgid: u32, shell: &str, root: &Path| -> io::Result<()> {
+        if uid == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("service user {user} has uid 0; refusing"),
+            ));
+        }
+        if !NOLOGIN_SHELLS.contains(&shell) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "service user {user} has login shell {shell:?}; refusing \
+                     (expected a nologin shell)"
+                ),
+            ));
+        }
+        if pgid != gid {
+            let members = read_etc(root, "etc/group")
+                .ok()
+                .and_then(|t| parse_group_entry(&t, user))
+                .map(|(_, m)| m)
+                .unwrap_or_default();
+            if !members.iter().any(|m| m == user) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "service user {user} is not in group {user} (primary gid {pgid} != {gid}); refusing"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    };
+    match parse_passwd_entry(&passwd_text, user) {
+        Some((uid, pgid, shell)) => validate(uid, pgid, &shell, root)?,
+        None => {
+            let shell = pick_shell(root)?;
+            let argv = if identity_tool(root, "useradd").is_some() {
+                identity_create_argv("useradd", user, shell)?
+            } else if identity_tool(root, "adduser").is_some() {
+                let kind = if alpine { "adduser" } else { "adduser-debian" };
+                identity_create_argv(kind, user, shell)?
+            } else {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!(
+                        "no useradd/adduser to create service user {user}; \
+                         create it manually (system user, nologin, group {user}) and retry"
+                    ),
+                ));
+            };
+            run_identity_argv(&argv)?;
+            let text = read_etc(root, "etc/passwd")?;
+            let (uid, pgid, shell_now) = parse_passwd_entry(&text, user).ok_or_else(|| {
+                io::Error::other(format!(
+                    "service user {user} still absent after creation attempt"
+                ))
+            })?;
+            validate(uid, pgid, &shell_now, root)?;
+            notes.push(record_created_user(root, user, uid)?);
+            notes.push(format!("created service user {user} (uid {uid})"));
+        }
+    }
+    Ok((Some(gid), notes))
+}
+
+/// Pre-create the core log file (N-03): root:<group> 0660 in
+/// production, 0660 in a sandbox root. Symlink / non-regular /
+/// hard-linked logs are refused (never chown/chmod through them);
+/// an existing regular log keeps its contents (append-open).
+pub fn ensure_service_log(root: &Path, svc: &CoreService, gid: Option<u32>) -> io::Result<String> {
+    let rel = svc.log.trim_start_matches('/');
+    let dir = root.join("var/log");
+    if let Ok(m) = fs::symlink_metadata(&dir) {
+        if m.file_type().is_symlink() || !m.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "var/log is a symlink/non-directory; refusing to pre-create service logs",
+            ));
+        }
+    }
+    fs::create_dir_all(&dir)?;
+    if root == Path::new("/") {
+        // The service user must be able to traverse /var/log to
+        // reach its log; a 0700 root-owned dir would restart-loop
+        // exactly like a missing log file.
+        let m = fs::metadata(&dir)?;
+        let mode = m.permissions().mode();
+        let traversable =
+            mode & 0o001 != 0 || gid.is_some_and(|g| m.gid() == g && mode & 0o010 != 0);
+        if !traversable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "/var/log (mode {:o}) is not traversable by {}; refusing",
+                    mode & 0o777,
+                    svc.user
+                ),
+            ));
+        }
+    }
+    let path = root.join(rel);
+    let f = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o660)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot pre-create service log {rel} (symlink refused): {e}"),
+            )
+        })?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "service log {rel} is not a singly-linked regular file (nlink={}); refusing",
+                m.nlink()
+            ),
+        ));
+    }
+    if root == Path::new("/") {
+        let gid = gid.ok_or_else(|| {
+            io::Error::other(format!(
+                "service group {} unknown; cannot own log {rel}",
+                svc.user
+            ))
+        })?;
+        if unsafe { libc::fchown(f.as_raw_fd(), 0, gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    if unsafe { libc::fchmod(f.as_raw_fd(), 0o660) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rel.to_string())
+}
+
 /// Write units for `cores` under the chosen init family in one Tx,
 /// then record ownership for each family. Returns changed rel paths
 /// plus ownership notes. Live daemon-reload/enable/start is the
 /// caller's executor step (live::systemctl/openrc).
 pub fn apply_units(root: &Path, cores: &[&str], init: Init) -> io::Result<Vec<String>> {
-    let mut tx = Tx::begin(root)?;
+    // N-03: identity + log pre-creation BEFORE any unit is written.
+    // A unit naming a nonexistent User=abox-* (217/USER) or a log
+    // the service user cannot create in root-owned /var/log is a
+    // restart loop; failing here, before the Tx, is fail-closed.
     let mut changed = Vec::new();
+    for core in cores {
+        let svc = core_service(core)?;
+        let (gid, notes) = ensure_service_identity(root, &svc)?;
+        changed.extend(notes);
+        changed.push(ensure_service_log(root, &svc, gid)?);
+    }
+    let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
         for core in cores {
             let svc = core_service(core)?;
@@ -281,6 +692,17 @@ pub fn rollback_core(
             format!("no retained history for {core}"),
         ));
     }
+    // N-30: an empty selector prefix-matches the first
+    // generation; refuse it (and 1-3 char prefixes are too
+    // ambiguous to name a generation).
+    if let Some(sel) = selector {
+        if sel.len() < 4 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("rollback selector {sel:?} too short (need >=4 chars or a version label)"),
+            ));
+        }
+    }
     let chosen = match selector {
         Some(sel) => gens
             .iter()
@@ -317,6 +739,21 @@ pub fn rollback_core(
         ));
     }
     let new_sha = tx::sha256_hex(&bytes);
+    // N-30: rolling back to the running binary is a no-op, not a
+    // "rolled back" success.
+    if let Ok(cur) =
+        crate::safe_open::read_capped(root.join(bin_rel), crate::safe_open::CAP_LARGE_BYTES)
+    {
+        if tx::sha256_hex(&cur) == new_sha {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "{core} already runs generation {} (sha256={new_sha}); nothing to roll back",
+                    chosen.0
+                ),
+            ));
+        }
+    }
     let mut notes = Vec::new();
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
@@ -340,7 +777,8 @@ pub fn rollback_core(
             return Err(e);
         }
     }
-    let _ = fs::set_permissions(root.join(bin_rel), fs::Permissions::from_mode(0o755));
+    // tx.write already lands 0o755; no post-commit chmod (it
+    // followed symlinks and raced the commit).
     notes.push(format!(
         "rolled back {core} to generation {} sha256={new_sha}",
         chosen.0

@@ -254,14 +254,14 @@ fn ssh_trial_rolls_back_unconfirmed_and_confirm_keeps() {
     assert!(fs::read_to_string(&drop)
         .unwrap()
         .contains("PasswordAuthentication no"));
-    // Expired unconfirmed -> snapshot (empty) restored.
+    // Expired unconfirmed -> absence restored (N-22: no empty file).
     let o = run_env(
         &r,
         &["guard", "trial-check", "--json"],
         &[("ABOX_RS_NOW_EPOCH", "9999999999")],
     );
     assert!(o.status.success(), "{}", out(&o));
-    assert_eq!(fs::read(&drop).unwrap(), b"");
+    assert!(!drop.exists());
     // Confirm path keeps the change.
     let o = run(&r, &["guard", "ssh-key-only-trial", "--json"]);
     assert!(o.status.success(), "{}", out(&o));
@@ -291,7 +291,7 @@ fn reality_patrol_switches_after_three_failures() {
                 "patrol",
                 "--force",
                 "--tier",
-                "bad.example.com=N,good.example.com=A",
+                "bad.example.com=D,good.example.com=A",
                 "--json",
             ],
         );

@@ -97,26 +97,39 @@ pub fn dns_probe_once(
         SocketAddr::from((std::net::Ipv4Addr::UNSPECIFIED, 0))
     };
     let sock = UdpSocket::bind(bind)?;
-    sock.set_read_timeout(Some(timeout))?;
     let target = SocketAddr::new(server, port);
     let start = Instant::now();
+    let deadline = start + timeout;
     sock.send_to(&pkt, target)?;
+    // H-17: stray/wrong-source packets do not fail the probe;
+    // keep receiving until the deadline.
     let mut buf = [0u8; 4096];
-    let (n, from) = sock.recv_from(&mut buf)?;
-    let elapsed = start.elapsed();
-    if from != target {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "dns reply from unexpected source",
-        ));
+    loop {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "dns probe deadline",
+            ));
+        }
+        sock.set_read_timeout(Some(remain))?;
+        match sock.recv_from(&mut buf) {
+            Ok((n, from)) => {
+                if from == target && dns_response_ok(&buf[..n], ident) {
+                    return Ok(start.elapsed());
+                }
+            }
+            Err(e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "dns probe deadline",
+                ));
+            }
+            Err(e) => return Err(e),
+        }
     }
-    if !dns_response_ok(&buf[..n], ident) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "dns query failed validation",
-        ));
-    }
-    Ok(elapsed)
 }
 
 /// Spawn argv (no shell), feed stdin, collect stdout incrementally
@@ -161,7 +174,7 @@ fn run_probe_process(
             // after the query, exactly like Bash's sendall+read.
         });
     }
-    let (tx, rx) = mpsc::channel::<Vec<u8>>();
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(16); // H-17 bounded
     if let Some(mut sout) = child.stdout.take() {
         std::thread::spawn(move || {
             let mut buf = [0u8; 8192];
@@ -213,6 +226,15 @@ fn run_probe_process(
                     loop {
                         if complete(&out) || Instant::now() >= grace {
                             break;
+                        }
+                        // N-59: the grace drain honours the same CAP.
+                        if out.len() > CAP {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidData,
+                                "probe output exceeds cap",
+                            ));
                         }
                         match rx.recv_timeout(Duration::from_millis(50)) {
                             Ok(chunk) => out.extend_from_slice(&chunk),
@@ -502,6 +524,31 @@ pub fn ssh_ports_from_sshd_t(text: &str) -> Vec<u16> {
 }
 
 /// Bash order: ss sshd ports, else sshd -T, else [22].
+/// Port lines from an sshd_config text (N-27 offline discovery).
+/// Only top-level `Port N` (a Match block's Port is not global;
+/// sshd actually forbids Port in Match, so any Port line counts),
+/// comments ignored.
+pub fn ssh_ports_from_config(text: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let mut f = line.split_whitespace();
+        if let (Some(k), Some(v)) = (f.next(), f.next()) {
+            if k.eq_ignore_ascii_case("port") {
+                if let Ok(n) = v.parse::<u32>() {
+                    if (1..=65535).contains(&n) && !ports.contains(&(n as u16)) {
+                        ports.push(n as u16);
+                    }
+                }
+            }
+        }
+    }
+    ports
+}
+
 pub fn ssh_ports_discover(ss_text: &str, sshd_t_text: &str) -> Vec<u16> {
     let p = ssh_ports_from_ss(ss_text);
     if !p.is_empty() {
@@ -517,9 +564,14 @@ pub fn ssh_ports_discover(ss_text: &str, sshd_t_text: &str) -> Vec<u16> {
 /// SSH banner liveness: connect, read one line (<=255 bytes per
 /// RFC 4253), require the `SSH-` identification prefix.
 pub fn ssh_banner_probe(addr: SocketAddr, timeout: Duration) -> io::Result<String> {
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
-    stream.set_read_timeout(Some(timeout))?;
+    // H-17: one deadline for connect + read (not 2x timeout).
     let deadline = Instant::now() + timeout;
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    let remain = deadline.saturating_duration_since(Instant::now());
+    if remain.is_zero() {
+        return Err(io::Error::new(io::ErrorKind::TimedOut, "ssh banner"));
+    }
+    stream.set_read_timeout(Some(remain))?;
     let mut buf = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
     while buf.len() < 255 {
@@ -720,6 +772,27 @@ pub fn sni_resolve_public_ip(domain: &str, is_public: &dyn Fn(IpAddr) -> bool) -
 /// an old curl degrades to a plain probe instead of failing
 /// every candidate on an unknown option.
 pub fn sni_curl_features() -> (bool, bool) {
+    // N-59: `curl --version` is small and stable; `--help all`
+    // grows unboundedly and could trip the probe output CAP,
+    // silently disabling tls1.3/http2. Version output lists
+    // feature tokens (TLSv1.3 via the SSL backend line is not
+    // guaranteed, so fall back to --help all only when the
+    // version text carries neither marker).
+    let args: Vec<String> = vec!["curl".into(), "--version".into()];
+    if let Ok((out, _)) = run_probe_process(&args, b"", Duration::from_secs(5), &|_| false) {
+        let text = String::from_utf8_lossy(&out);
+        let tls13 = text.contains("TLSv1.3") || text.contains("tlsv1.3");
+        let http2 = text
+            .split_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("http2"));
+        if tls13 || http2 {
+            // http2 token is authoritative; TLSv1.3 absence in
+            // version text is not, so only trust a positive.
+            if tls13 {
+                return (true, http2);
+            }
+        }
+    }
     let args: Vec<String> = vec!["curl".into(), "--help".into(), "all".into()];
     match run_probe_process(&args, b"", Duration::from_secs(5), &|_| false) {
         Ok((out, _)) => {
@@ -794,25 +867,33 @@ pub fn sni_san_matches_domain(domain: &str, san_ext_text: &str) -> bool {
     if !sni_probe_domain_shape(&domain) {
         return false;
     }
-    // Extract DNS:<name> tokens the way Bash's awk does.
-    let mut rest = san_ext_text;
-    while let Some(pos) = rest.find("DNS:") {
-        let tail = &rest[pos + 4..];
-        let end = tail
-            .find(|c: char| c == ',' || c.is_whitespace())
-            .unwrap_or(tail.len());
-        let name = tail[..end].to_ascii_lowercase();
+    // H-17/N-53: parse comma-separated SAN entries and require an
+    // exact "DNS:" prefix per entry (URI:DNS:... must not match),
+    // and a wildcard suffix must contain a dot (*.com never
+    // covers example.com).
+    for entry in san_ext_text.split(',') {
+        // A whitespace-delimited token starting exactly "DNS:"
+        // (the openssl header line may precede the first entry;
+        // "URI:DNS:..." is one token not starting with DNS:).
+        let Some(name) = entry
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("DNS:"))
+        else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
         if name == domain {
             return true;
         }
         if let Some(suffix) = name.strip_prefix("*.") {
-            if let Some((_, parent)) = domain.split_once('.') {
-                if parent == suffix {
-                    return true;
+            if suffix.contains('.') {
+                if let Some((_, parent)) = domain.split_once('.') {
+                    if parent == suffix {
+                        return true;
+                    }
                 }
             }
         }
-        rest = &tail[end..];
     }
     false
 }
@@ -830,7 +911,7 @@ pub fn parse_sni_openssl_output(out: &str) -> (bool, String, Option<String>) {
         if let Some((_, v)) = line.split_once("ALPN protocol") {
             let v = v.trim().trim_start_matches(':').trim();
             if !v.is_empty() {
-                alpn = v.to_string();
+                alpn = v.to_ascii_lowercase();
             }
             break;
         }
@@ -2182,5 +2263,28 @@ while True:
         )
         .unwrap();
         assert!(matches!(outcome, RealityVerifyOutcome::Unverified { .. }));
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    #[test]
+    fn n53_n59_h17_san_alpn() {
+        assert!(!sni_san_matches_domain(
+            "example.com",
+            "URI:DNS:example.com"
+        ));
+        assert!(!sni_san_matches_domain("example.com", "DNS:*.com"));
+        assert!(sni_san_matches_domain(
+            "example.com",
+            "DNS:example.com, DNS:www.example.com"
+        ));
+        assert!(sni_san_matches_domain(
+            "www.example.com",
+            "DNS:*.example.com"
+        ));
+        let (_, alpn, _) = parse_sni_openssl_output("ALPN protocol: H2\n");
+        assert_eq!(alpn, "h2");
     }
 }

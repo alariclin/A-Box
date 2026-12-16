@@ -21,9 +21,13 @@
 //! * Signature: base64 (standard alphabet, padded) of the raw 64-byte
 //!   signature `R || S`, exactly what
 //!   `openssl pkeyutl -sign -rawin` produces and what the `.sig` files hold.
-//! * Existing mirror metadata (`CORE-VERSIONS`, `SHA256SUMS`,
-//!   `wallos-manifest.txt`) is signed over the **raw file bytes**; verify it
-//!   with [`verify_any`] passing the file contents as `msg`.
+//! * Mirror metadata (`SHA256SUMS` on the test-tools mirror) is
+//!   signed over the **raw file bytes**; verify it with
+//!   [`verify_any`] passing the file contents as `msg`. (The
+//!   Bash-era `CORE-VERSIONS` / `wallos-manifest.txt` consumers
+//!   do not exist in this tree: core downloads verify the GitHub
+//!   release digest / explicit `--sha256`, wallos uses its own
+//!   manifest logic -- N-38 comment drift, corrected.)
 //!
 //! # OTA meta signing convention (chosen here, binding for signers)
 //!
@@ -1108,14 +1112,22 @@ pub fn x25519_public(seed: &[u8; 32]) -> [u8; 32] {
         b[..3].copy_from_slice(&121665u32.to_le_bytes()[..3]);
         b
     });
+    // H-03: constant-time conditional swap (mask xor), no
+    // secret-dependent branch.
+    fn cswap(a: &mut Fe, b: &mut Fe, swap: u8) {
+        let mask = (swap as u64).wrapping_neg();
+        for i in 0..5 {
+            let d = mask & (a[i] ^ b[i]);
+            a[i] ^= d;
+            b[i] ^= d;
+        }
+    }
     let mut swap = 0u8;
     for t in (0..255).rev() {
         let bit = (k[t / 8] >> (t % 8)) & 1;
         swap ^= bit;
-        if swap == 1 {
-            std::mem::swap(&mut x2, &mut x3);
-            std::mem::swap(&mut z2, &mut z3);
-        }
+        cswap(&mut x2, &mut x3, swap);
+        cswap(&mut z2, &mut z3, swap);
         swap = bit;
         let a = fe_add(&x2, &z2);
         let aa = fe_sq(&a);
@@ -1131,10 +1143,8 @@ pub fn x25519_public(seed: &[u8; 32]) -> [u8; 32] {
         x2 = fe_mul(&aa, &bb);
         z2 = fe_mul(&e, &fe_add(&aa, &fe_mul(&a24, &e)));
     }
-    if swap == 1 {
-        std::mem::swap(&mut x2, &mut x3);
-        std::mem::swap(&mut z2, &mut z3);
-    }
+    cswap(&mut x2, &mut x3, swap);
+    cswap(&mut z2, &mut z3, swap);
     fe_to_bytes(&fe_mul(&x2, &fe_inv(&z2)))
 }
 

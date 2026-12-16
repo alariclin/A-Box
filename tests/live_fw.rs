@@ -2,6 +2,7 @@
 //! Binary crate has no lib target, so modules are included by path
 //! (same files main.rs compiles via apply::live).
 
+#[allow(dead_code)]
 #[path = "../src/live.rs"]
 mod live;
 #[allow(dead_code)]
@@ -174,7 +175,7 @@ fn real_executor_stdin_stdout() {
 fn spec_validation_and_dedupe() {
     let s = spec();
     assert_eq!(s.proxy_ports, vec![443, 8443]);
-    assert_eq!(s.ssh_port, 22);
+    assert_eq!(s.ssh_ports, vec![22]);
     for bad in [
         "999.1.1.1",
         "203.0.113.7/33",
@@ -201,19 +202,24 @@ fn iptables_generate_ssh_first_v4_v6_and_remove() {
     assert!(v6.contains("-s 2001:db8::1/128 --dport 443 -j ACCEPT"));
     assert!(!v6.contains("203.0.113"));
     let steps = argv_join(&plan.steps);
+    // N-02: jump position re-asserted (delete + insert at 1),
+    // skipped only when -S proves it is already first.
     assert_eq!(
         steps,
         vec![
             "iptables-nft-restore --noflush /etc/ddr/iptables.v4",
             "ip6tables-nft-restore --noflush /etc/ddr/iptables.v6",
+            "iptables-nft -D INPUT -j ABOX",
             "iptables-nft -I INPUT 1 -j ABOX",
+            "ip6tables-nft -D INPUT -j ABOX",
             "ip6tables-nft -I INPUT 1 -j ABOX",
         ]
     );
     assert_eq!(
-        plan.steps[2].check_argv.as_ref().unwrap().join(" "),
-        "iptables-nft -C INPUT -j ABOX"
+        plan.steps[2].check_first_jump.as_deref(),
+        Some("iptables-nft")
     );
+    assert!(plan.steps[2].check_argv.is_none());
     let remove = argv_join(&generate_remove(
         FwBackend::Iptables(IptablesVariant::Legacy),
         &spec(),
@@ -276,7 +282,7 @@ fn firewalld_rich_rule_priorities_and_remove() {
     let text = &plan.files[0].1;
     let ssh = text.find("priority=\"-100\"").unwrap();
     let accept = text.find("priority=\"-50\"").unwrap();
-    let drop = text.find("priority=\"100\"").unwrap();
+    let drop = text.find("priority=\"-40\"").unwrap();
     assert!(ssh < accept && accept < drop);
     assert!(text.contains("family=\"ipv6\" source address=\"2001:db8::1/128\""));
     assert!(text.contains("family=\"ipv4\" source address=\"203.0.113.7/32\""));
@@ -404,8 +410,12 @@ fn live_failure_after_persist_is_error() {
 #[test]
 fn iptables_jump_ensure_skips_when_present() {
     let r = root("jump");
-    // -C succeeds (canned) => no -I insert executed.
-    let mut rec = RecordExecutor::new().respond("iptables -C INPUT", "");
+    // -S shows the jump FIRST (canned) => no delete/insert (N-02:
+    // mere existence somewhere in INPUT no longer skips).
+    let canned = "-P INPUT ACCEPT\n-A INPUT -j ABOX\n-A INPUT -p tcp --dport 443 -j ACCEPT\n";
+    let mut rec = RecordExecutor::new()
+        .respond("iptables -S INPUT", canned)
+        .respond("ip6tables -S INPUT", canned);
     apply_firewall_live(
         &r,
         FwBackend::Iptables(IptablesVariant::Unknown),
@@ -419,6 +429,7 @@ fn iptables_jump_ensure_skips_when_present() {
         r.join("etc/ddr/iptables.v4").display()
     )));
     assert!(!log.iter().any(|l| l.contains(" -I INPUT")), "{log:?}");
+    assert!(!log.iter().any(|l| l.contains(" -D INPUT")), "{log:?}");
     let _ = fs::remove_dir_all(&r);
 }
 
@@ -587,10 +598,16 @@ fn allow_ports_opens_and_records_per_backend() {
         "{:?}",
         rec.log()
     );
+    // N-02: append, never head-insert in front of the ABOX jump.
     assert!(
         rec.log()
             .iter()
-            .any(|l| l.contains("iptables -I INPUT") && l.contains("A-Box-443-tcp")),
+            .any(|l| l.contains("iptables -A INPUT") && l.contains("A-Box-443-tcp")),
+        "{:?}",
+        rec.log()
+    );
+    assert!(
+        !rec.log().iter().any(|l| l.contains("iptables -I INPUT -p")),
         "{:?}",
         rec.log()
     );

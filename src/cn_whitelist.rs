@@ -13,7 +13,7 @@ pub struct StrTable {
 
 impl StrTable {
     pub fn len(&self) -> usize {
-        self.offsets.len() - 1
+        self.offsets.len().saturating_sub(1)
     }
     pub fn get(&self, i: usize) -> Option<&'static str> {
         if i >= self.len() {

@@ -577,8 +577,55 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     d
 }
 
+/// CPU model from cpuinfo text (N-64): x86 "model name", else
+/// aarch64 Hardware/model/CPU part, else the arch.
+fn cpu_model_from_cpuinfo(cpuinfo: &str) -> String {
+    for line in cpuinfo.lines() {
+        if line.starts_with("model name") {
+            let model = line
+                .split_once(':')
+                .map(|(_, v)| v.trim())
+                .unwrap_or("")
+                .replace(" Processor", "")
+                .replace("(R)", "")
+                .replace("(TM)", "");
+            let model = model.split(" CPU @").next().unwrap_or("").trim();
+            let m = model
+                .split_whitespace()
+                .take(3)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if !m.is_empty() {
+                return m;
+            }
+        }
+    }
+    for key in ["Hardware", "model", "CPU part"] {
+        for line in cpuinfo.lines() {
+            if line.starts_with(key) {
+                if let Some((_, v)) = line.split_once(':') {
+                    let v = v.trim();
+                    if !v.is_empty() {
+                        return if key == "CPU part" {
+                            format!("{} {}", std::env::consts::ARCH, v)
+                        } else {
+                            v.split_whitespace().take(3).collect::<Vec<_>>().join(" ")
+                        };
+                    }
+                }
+            }
+        }
+    }
+    std::env::consts::ARCH.to_string()
+}
+
 fn firewall_cell(root: &Path, prod: bool) -> CellState {
     if prod {
+        // N-64: firewalld hosts (firewall-cmd --state prints
+        // "running" and exits 0 only when running).
+        if in_path("firewall-cmd") && cmd_out("firewall-cmd", &["--state"]).trim() == "running" {
+            return Run;
+        }
         if in_path("ufw")
             && cmd_out("ufw", &["status"])
                 .to_lowercase()
@@ -594,6 +641,15 @@ fn firewall_cell(root: &Path, prod: bool) -> CellState {
         }
         if cmd_ok("systemctl", &["is-failed", "A-Box-firewall.service"]) {
             return Stop;
+        }
+        // N-64: OpenRC -- an owned A-Box-firewall init script that
+        // is not running is Stop, not Off (systemctl is absent).
+        if owns_service(root, "A-Box-firewall") {
+            return if service_running(root, "A-Box-firewall") {
+                Run
+            } else {
+                Stop
+            };
         }
         Off
     } else if owns_service(root, "A-Box-firewall") {
@@ -674,24 +730,7 @@ fn probe_static_system() -> StaticSystem {
     if !cpuinfo.contains("processor") {
         st.cpu_n = "?".into();
     }
-    for line in cpuinfo.lines() {
-        if line.starts_with("model name") {
-            let model = line
-                .split_once(':')
-                .map(|(_, v)| v.trim())
-                .unwrap_or("")
-                .replace(" Processor", "")
-                .replace("(R)", "")
-                .replace("(TM)", "");
-            let model = model.split(" CPU @").next().unwrap_or("").trim();
-            st.cpu_model = model
-                .split_whitespace()
-                .take(3)
-                .collect::<Vec<_>>()
-                .join(" ");
-            break;
-        }
-    }
+    st.cpu_model = cpu_model_from_cpuinfo(&cpuinfo);
     // Independent spawns, concurrently: wall time is the slowest
     // probe, not the sum. Results are assigned in the original
     // order, so the panel bytes are unchanged.
@@ -752,19 +791,8 @@ fn collect_system(d: &mut PanelData) {
     {
         d.up_days = format!("{}", (up / 86400.0) as u64);
     }
-    if in_path("free") {
-        for line in cmd_out("free", &["-m"]).lines() {
-            if line.starts_with("Mem:") {
-                let f: Vec<&str> = line.split_whitespace().collect();
-                if f.len() >= 3 {
-                    if let (Ok(tot), Ok(used)) = (f[1].parse::<f64>(), f[2].parse::<f64>()) {
-                        d.mem_tot = format!("{:.1}", tot / 1024.0);
-                        d.mem_used = format!("{:.1}", used / 1024.0);
-                    }
-                }
-            }
-        }
-    }
+    // Q4: no `free -m` fork; /proc/meminfo carries the same
+    // numbers (used = total - available, noted below).
     let meminfo = read(Path::new("/proc/meminfo"));
     let mut tot_kb = 0f64;
     let mut avail_kb = 0f64;
@@ -784,7 +812,7 @@ fn collect_system(d: &mut PanelData) {
                 .unwrap_or(0.0);
         }
     }
-    if tot_kb > 0.0 && d.mem_tot == "?" {
+    if tot_kb > 0.0 {
         // free -m used = total - free - buffers - cache; the
         // closest /proc equivalent is total - available.
         d.mem_tot = format!("{:.1}", tot_kb / 1048576.0);
@@ -811,7 +839,16 @@ fn dns_group(root: &Path, v6: bool, env: &crate::envfile::EnvFile) -> String {
     // deployment state comes from root).
     let mut sources: Vec<String> = Vec::new();
     for rel in ["etc/resolv.conf", "run/systemd/resolve/resolv.conf"] {
-        let text = read(&rp(root, rel));
+        // N-30: on the production root resolv.conf is normally a
+        // symlink (systemd-resolved/NetworkManager); read() refuses
+        // symlinks and the panel showed no DNS. Host files are
+        // followed (read_host); sandbox roots keep the nofollow
+        // read so a planted link cannot leak host files as state.
+        let text = if root == Path::new("/") {
+            read_host(Path::new(&format!("/{rel}")))
+        } else {
+            read(&rp(root, rel))
+        };
         if !text.is_empty() {
             sources.push(text);
         }
@@ -1064,6 +1101,7 @@ fn singbox_node_name(ib: &Value) -> String {
         "shadowsocks" => "SS".into(),
         "hysteria2" => "Hy2".into(),
         "mixed" | "socks" => "SOCKS5".into(),
+        "trojan" => "Trojan".into(),
         "tuic" => "TUIC".into(),
         "anytls" => "AnyTLS".into(),
         "shadowtls" => "ShadowTLS".into(),
@@ -1793,5 +1831,20 @@ mod n28_tests {
         assert!(!cmd_ok("false", &[]));
         assert!(!cmd_ok("abox-no-such-prog-xyz", &[]));
         assert_eq!(cmd_out("abox-no-such-prog-xyz", &[]), "");
+    }
+}
+
+#[cfg(test)]
+mod fixc_tests {
+    use super::*;
+    #[test]
+    fn n64_cpu_model_aarch64_fallback() {
+        let arm = "processor\t: 0\nBogoMIPS\t: 50.00\nFeatures\t: fp asimd\nCPU part\t: 0xd0c\n";
+        let m = cpu_model_from_cpuinfo(arm);
+        assert!(m.contains("0xd0c"), "{m}");
+        assert_eq!(cpu_model_from_cpuinfo("Hardware\t: BCM2835\n"), "BCM2835");
+        let x86 = "model name\t: Intel(R) Core(TM) i7-9700 CPU @ 3.00GHz\n";
+        assert_eq!(cpu_model_from_cpuinfo(x86), "Intel Core i7-9700");
+        assert_eq!(cpu_model_from_cpuinfo(""), std::env::consts::ARCH);
     }
 }

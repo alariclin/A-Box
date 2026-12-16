@@ -348,7 +348,21 @@ const HY2_ACL_END: &str = "# A-Box cn-block end\n";
 /// Hysteria2 acl block (yaml fragment) under policy.
 pub fn hy2_acl_yaml(policy: &Value) -> String {
     let mut out = String::from(HY2_ACL_BEGIN);
-    out.push_str("acl:\n  inline:\n");
+    // Geo databases are pinned to the shared Loyalsoldier pair
+    // (N-04): without explicit paths Hysteria auto-downloads its
+    // own databases into the working directory (systemd cwd=/,
+    // unwritable for abox-hysteria -> ACL load failure, or a
+    // divergent dataset when writable).
+    out.push_str(
+        "acl:\n  geoip: /usr/local/share/xray/geoip.dat\n  \
+         geosite: /usr/local/share/xray/geosite.dat\n  inline:\n",
+    );
+    // Private/loopback/link-local reject FIRST (N-04): a Hy2
+    // client must never reach loopback, LAN, or cloud metadata
+    // (169.254.169.254) through the proxy, whitelist or not.
+    for cidr in PRIVATE_CIDRS {
+        out.push_str(&format!("    - reject({cidr})\n"));
+    }
     for d in effective_whitelist(policy) {
         out.push_str(&format!("    - direct(full:{d})\n"));
     }
@@ -357,6 +371,7 @@ pub fn hy2_acl_yaml(policy: &Value) -> String {
         out.push_str("    - reject(suffix:hk)\n    - reject(suffix:tw)\n    - reject(suffix:mo)\n");
         out.push_str("    - reject(geoip:hk)\n    - reject(geoip:tw)\n    - reject(geoip:mo)\n");
     }
+    out.push_str("    - direct(all)\n");
     out.push_str(HY2_ACL_END);
     out
 }
@@ -403,6 +418,13 @@ fn acl_block_is_managed(block: &str) -> bool {
         };
         saw_entry = true;
         let entry = entry.trim();
+        if entry == "direct(all)"
+            || PRIVATE_CIDRS
+                .iter()
+                .any(|c| entry == format!("reject({c})"))
+        {
+            continue;
+        }
         if matches!(
             entry,
             "reject(geosite:cn)"
@@ -518,58 +540,59 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
 }
 
 /// Iterate protobuf fields: (field_no, wire_type, payload slice).
-fn fields(data: &[u8]) -> Vec<(u64, u64, &[u8])> {
+/// N-29: strict -- a truncated/corrupt .dat is an error, never a
+/// silently smaller blocklist.
+fn fields(data: &[u8]) -> io::Result<Vec<(u64, u64, &[u8])>> {
+    fn bad() -> io::Error {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "geo .dat: truncated/corrupt protobuf",
+        )
+    }
     let mut out = Vec::new();
     let mut pos = 0;
     while pos < data.len() {
-        let Some(tag) = read_varint(data, &mut pos) else {
-            break;
-        };
+        let tag = read_varint(data, &mut pos).ok_or_else(bad)?;
         let (no, wire) = (tag >> 3, tag & 7);
+        if no == 0 {
+            return Err(bad());
+        }
         match wire {
             0 => {
                 let start = pos;
-                if read_varint(data, &mut pos).is_none() {
-                    break;
-                }
+                read_varint(data, &mut pos).ok_or_else(bad)?;
                 out.push((no, wire, &data[start..pos]));
             }
             2 => {
-                let Some(len) = read_varint(data, &mut pos) else {
-                    break;
-                };
-                let Ok(len) = usize::try_from(len) else {
-                    break;
-                };
-                let Some(end) = pos.checked_add(len) else {
-                    break;
-                };
+                let len = read_varint(data, &mut pos).ok_or_else(bad)?;
+                let len = usize::try_from(len).map_err(|_| bad())?;
+                let end = pos.checked_add(len).ok_or_else(bad)?;
                 if end > data.len() {
-                    break;
+                    return Err(bad());
                 }
                 out.push((no, wire, &data[pos..end]));
                 pos = end;
             }
             5 => {
-                let Some(end) = pos.checked_add(4) else { break };
+                let end = pos.checked_add(4).ok_or_else(bad)?;
                 if end > data.len() {
-                    break;
+                    return Err(bad());
                 }
                 out.push((no, wire, &data[pos..end]));
                 pos = end;
             }
             1 => {
-                let Some(end) = pos.checked_add(8) else { break };
+                let end = pos.checked_add(8).ok_or_else(bad)?;
                 if end > data.len() {
-                    break;
+                    return Err(bad());
                 }
                 out.push((no, wire, &data[pos..end]));
                 pos = end;
             }
-            _ => break,
+            _ => return Err(bad()),
         }
     }
-    out
+    Ok(out)
 }
 
 fn varint_value(payload: &[u8]) -> u64 {
@@ -579,20 +602,20 @@ fn varint_value(payload: &[u8]) -> u64 {
 
 /// Parse geosite.dat (GeoSiteList) for `code` (e.g. "CN").
 /// Domain types: 0 keyword, 1 regex, 2 suffix(domain), 3 full.
-pub fn parse_geosite(data: &[u8], code: &str) -> GeoSets {
+pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
     let mut sets = GeoSets::default();
-    for (no, wire, entry) in fields(data) {
+    for (no, wire, entry) in fields(data)? {
         if no != 1 || wire != 2 {
             continue;
         }
         let mut entry_code = String::new();
         let mut domains: Vec<(u64, String)> = Vec::new();
-        for (fno, fwire, payload) in fields(entry) {
+        for (fno, fwire, payload) in fields(entry)? {
             match (fno, fwire) {
                 (1, 2) => entry_code = String::from_utf8_lossy(payload).into_owned(),
                 (2, 2) => {
                     let (mut ty, mut val) = (0u64, String::new());
-                    for (dno, dwire, dp) in fields(payload) {
+                    for (dno, dwire, dp) in fields(payload)? {
                         match (dno, dwire) {
                             (1, 0) => ty = varint_value(dp),
                             (2, 2) => val = String::from_utf8_lossy(dp).into_owned(),
@@ -618,24 +641,24 @@ pub fn parse_geosite(data: &[u8], code: &str) -> GeoSets {
             }
         }
     }
-    sets
+    Ok(sets)
 }
 
 /// Parse geoip.dat (GeoIPList) for `code`: CIDR strings.
-pub fn parse_geoip(data: &[u8], code: &str) -> BTreeSet<String> {
+pub fn parse_geoip(data: &[u8], code: &str) -> io::Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    for (no, wire, entry) in fields(data) {
+    for (no, wire, entry) in fields(data)? {
         if no != 1 || wire != 2 {
             continue;
         }
         let mut entry_code = String::new();
         let mut cidrs: Vec<(Vec<u8>, u64)> = Vec::new();
-        for (fno, fwire, payload) in fields(entry) {
+        for (fno, fwire, payload) in fields(entry)? {
             match (fno, fwire) {
                 (1, 2) => entry_code = String::from_utf8_lossy(payload).into_owned(),
                 (2, 2) => {
                     let (mut ip, mut prefix) = (Vec::new(), 0u64);
-                    for (cno, cwire, cp) in fields(payload) {
+                    for (cno, cwire, cp) in fields(payload)? {
                         match (cno, cwire) {
                             (1, 2) => ip = cp.to_vec(),
                             (2, 0) => prefix = varint_value(cp),
@@ -669,13 +692,13 @@ pub fn parse_geoip(data: &[u8], code: &str) -> BTreeSet<String> {
             }
         }
     }
-    out
+    Ok(out)
 }
 
 fn regex_escape(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
-        if ".+*?()|[]{}^$#&-~".contains(c) {
+        if ".+*?()|[]{}^$#&-~\\".contains(c) {
             out.push('\\');
         }
         out.push(c);
@@ -724,6 +747,69 @@ pub fn ss_acl_text(
     out
 }
 
+/// APNIC delegated-stats CN allocations as CIDRs
+/// (`apnic|CN|ipv4|1.0.1.0|256|date|allocated`,
+/// `apnic|CN|ipv6|2001:200::|32|date|allocated`). IPv4 value is
+/// an address count, decomposed into exact CIDRs; IPv6 value
+/// is the prefix length. Malformed lines are skipped, never
+/// guessed.
+pub fn parse_apnic_delegated(text: &str) -> BTreeSet<String> {
+    let mut out = BTreeSet::new();
+    for line in text.lines() {
+        let f: Vec<&str> = line.trim().split('|').collect();
+        if f.len() < 7 || f[1] != "CN" {
+            continue;
+        }
+        match f[2] {
+            "ipv4" => {
+                let Ok(start) = f[3].parse::<std::net::Ipv4Addr>() else {
+                    continue;
+                };
+                let Ok(count) = f[4].parse::<u64>() else {
+                    continue;
+                };
+                if count == 0 {
+                    continue;
+                }
+                let mut addr = u32::from(start) as u64;
+                let mut remaining = count;
+                while remaining > 0 {
+                    // Largest aligned block at addr fitting remaining.
+                    let align = if addr == 0 {
+                        1u64 << 32
+                    } else {
+                        addr & addr.wrapping_neg()
+                    };
+                    let mut size = align.min(1u64 << 32);
+                    while size > remaining {
+                        size >>= 1;
+                    }
+                    let prefix = 32 - size.trailing_zeros();
+                    out.insert(format!(
+                        "{}/{prefix}",
+                        std::net::Ipv4Addr::from(addr as u32)
+                    ));
+                    addr += size;
+                    remaining -= size;
+                }
+            }
+            "ipv6" => {
+                let Ok(addr) = f[3].parse::<std::net::Ipv6Addr>() else {
+                    continue;
+                };
+                let Ok(prefix) = f[4].parse::<u32>() else {
+                    continue;
+                };
+                if prefix <= 128 {
+                    out.insert(format!("{addr}/{prefix}"));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
 /// The derived artifact file set (rel, bytes), without writing:
 /// etc/ddr/cn-block/{abox-cn.json,abox-hktwmo.json,ss-cn.acl,
 /// ss-cn-hktwmo.acl,full.txt}. Callers that need atomicity fold
@@ -741,9 +827,29 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
         crate::safe_open::CAP_LARGE_BYTES,
     )
     .map_err(|e| io::Error::new(e.kind(), format!("geoip.dat unreadable: {e}")))?;
-    let mut cn = parse_geosite(&geosite, "CN");
-    cn.cidrs = parse_geoip(&geoip, "CN");
-    if cn.suffix.is_empty() && cn.cidrs.is_empty() {
+    let mut cn = parse_geosite(&geosite, "CN")?;
+    cn.cidrs = parse_geoip(&geoip, "CN")?;
+    // N-24: ip_merge_apnic actually merges. When the policy
+    // switch is on and an APNIC delegated-stats file sits in
+    // the geo dir, its CN allocations union into the derived
+    // CIDR set; absent file is reported, not silently claimed.
+    let policy = schema::load_policy(root);
+    let ip_merge = schema::policy_bool(&policy, "ip_merge_apnic", true);
+    let mut apnic_note = "apnic=off".to_string();
+    if ip_merge {
+        let apnic_path = root.join(geo_dir_rel).join("delegated-apnic-latest");
+        match crate::safe_open::read_capped_string(&apnic_path, crate::safe_open::CAP_LARGE_BYTES) {
+            Ok(text) => {
+                let extra = parse_apnic_delegated(&text);
+                let before = cn.cidrs.len();
+                cn.cidrs.extend(extra);
+                apnic_note = format!("apnic_cidr=+{}", cn.cidrs.len() - before);
+            }
+            Err(_) => apnic_note = "apnic=absent".to_string(),
+        }
+    }
+    // N-29: either side empty = broken pair, refuse (was &&).
+    if cn.suffix.is_empty() || cn.cidrs.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "geosite/geoip CN sets empty; refusing to derive empty blocklist",
@@ -751,7 +857,7 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
     }
     let mut hktwmo_cidrs = BTreeSet::new();
     for code in ["HK", "TW", "MO"] {
-        hktwmo_cidrs.extend(parse_geoip(&geoip, code));
+        hktwmo_cidrs.extend(parse_geoip(&geoip, code)?);
     }
     let mut rule = json!({
         "domain_suffix": cn.suffix.iter().collect::<Vec<_>>(),
@@ -797,7 +903,7 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
         ),
     ];
     let summary = format!(
-        "derived suffix={} full={} keyword={} regex={} cidr={} hktwmo_cidr={}",
+        "derived suffix={} full={} keyword={} regex={} cidr={} hktwmo_cidr={} {apnic_note}",
         cn.suffix.len(),
         cn.full.len(),
         cn.keyword.len(),
@@ -838,8 +944,11 @@ pub fn ss_acl_rel(policy: &Value) -> &'static str {
 /// (systemd ExecStart sh -c line or OpenRC command_args). Returns
 /// true when the file changed. No unit yet: apply_units wires it
 /// from policy at write time (service.rs).
-fn wire_ss_unit(root: &Path, acl_arg: Option<&str>) -> io::Result<Vec<String>> {
-    let mut notes = Vec::new();
+/// Compute SS unit --acl wiring without writing: (rel, new text,
+/// mode, note) per changed unit. sync_configs folds these into its
+/// single Tx (N-04 atomicity).
+fn ss_unit_wiring(root: &Path, acl_arg: Option<&str>) -> Vec<(String, Vec<u8>, u32, String)> {
+    let mut out = Vec::new();
     for rel in [
         "etc/systemd/system/shadowsocks.service",
         "etc/init.d/shadowsocks",
@@ -865,7 +974,7 @@ fn wire_ss_unit(root: &Path, acl_arg: Option<&str>) -> io::Result<Vec<String>> {
             }
         }
         stripped.push_str(rest);
-        let out = match acl_arg {
+        let new_text = match acl_arg {
             Some(acl) => {
                 // Insert after the ssserver config argument.
                 let needle = "-c /etc/shadowsocks/config.json";
@@ -879,7 +988,7 @@ fn wire_ss_unit(root: &Path, acl_arg: Option<&str>) -> io::Result<Vec<String>> {
             }
             None => stripped,
         };
-        if out != text {
+        if new_text != text {
             // OpenRC init scripts must stay executable (0755);
             // systemd units are plain config (0644). Writing both
             // 0644 silently breaks `rc-service shadowsocks start`.
@@ -888,22 +997,122 @@ fn wire_ss_unit(root: &Path, acl_arg: Option<&str>) -> io::Result<Vec<String>> {
             } else {
                 0o644
             };
-            tx::atomic_write(&path, out.as_bytes(), mode)?;
-            notes.push(format!("{rel}: ss --acl {}", acl_arg.unwrap_or("removed")));
+            out.push((
+                rel.to_string(),
+                new_text.into_bytes(),
+                mode,
+                format!("{rel}: ss --acl {}", acl_arg.unwrap_or("removed")),
+            ));
         }
     }
+    out
+}
+
+/// Back-compat wrapper (unit tests): compute + write immediately.
+#[cfg(test)]
+fn wire_ss_unit(root: &Path, acl_arg: Option<&str>) -> io::Result<Vec<String>> {
+    let mut notes = Vec::new();
+    for (rel, data, mode, note) in ss_unit_wiring(root, acl_arg) {
+        tx::atomic_write(&root.join(&rel), &data, mode)?;
+        notes.push(note);
+    }
     Ok(notes)
+}
+
+/// Geo pair gate for the Hy2 ACL (N-04): both databases must exist
+/// as non-empty regular files readable by abox-hysteria. Missing
+/// or unreadable geo data fails closed BEFORE any config write --
+/// injecting an ACL that points at absent databases would leave
+/// Hysteria unable to load (or auto-downloading its own pair).
+pub fn check_hy2_geo_readable(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    for name in ["geoip.dat", "geosite.dat"] {
+        let rel = format!("usr/local/share/xray/{name}");
+        let path = root.join(&rel);
+        let m = std::fs::symlink_metadata(&path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "cn-block on: {rel} missing ({e}); Hy2 ACL needs the geo pair -- \
+                     run geo-update first"
+                ),
+            )
+        })?;
+        if m.file_type().is_symlink() || !m.is_file() || m.len() == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("cn-block on: {rel} is a symlink/non-regular/empty file; refusing"),
+            ));
+        }
+        let mode = m.permissions().mode();
+        // Sandbox root: ownership is the fixture's, any read bit
+        // proves the file is meant to be read; production checks
+        // abox-hysteria specifically.
+        let readable = mode & 0o004 != 0
+            || (root != Path::new("/") && mode & 0o444 != 0)
+            || (root == Path::new("/")
+                && tx::service_account("abox-hysteria").is_some_and(|(uid, gid)| {
+                    (m.uid() == uid && mode & 0o400 != 0) || (m.gid() == gid && mode & 0o040 != 0)
+                }));
+        if !readable {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cn-block on: {rel} (mode {:o}) is not readable by abox-hysteria; refusing",
+                    mode & 0o777
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Sync all present core configs to policy (Bash cn_block_sync_live,
 /// file half; restart is caller's executor step). Core configs may
 /// be JSONC (Bash writes comments) — parse via jsonc, never strict
 /// JSON. Shadowsocks syncs its ACL artifact + unit --acl wiring.
+///
+/// Two-phase (N-04): every core's new content is computed and
+/// validated first (including the Hy2 geo gate and derived
+/// artifacts), then all writes land in ONE Tx. A failure on any
+/// core leaves every config byte-identical -- never xray synced
+/// and hy2 not.
 pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
     let policy = schema::load_policy(root);
     let on = schema::policy_enabled(&policy);
     let mut notes = Vec::new();
+    // (rel, bytes, mode)
+    let mut writes: Vec<(String, Vec<u8>, u32)> = Vec::new();
+    let mut derived_needed = false;
+
     let xray_rel = "usr/local/etc/xray/config.json";
+    let sb_rel = "etc/sing-box/config.json";
+    let hy_rel = "etc/hysteria/config.yaml";
+    let ss_rel = "etc/shadowsocks/config.json";
+
+    if on && root.join(hy_rel).is_file() {
+        check_hy2_geo_readable(root)?;
+    }
+    if on
+        && ((root.join(sb_rel).is_file()
+            && (!root.join("etc/ddr/cn-block/abox-cn.json").is_file()
+                // N-29: block_hktwmo references abox-hktwmo.json;
+                // its absence must also trigger derivation.
+                || (schema::policy_bool(&policy, "block_hktwmo", false)
+                    && !root.join("etc/ddr/cn-block/abox-hktwmo.json").is_file())))
+            || (root.join(ss_rel).is_file() && !root.join(ss_acl_rel(&policy)).is_file()))
+    {
+        derived_needed = true;
+    }
+    if derived_needed {
+        let (files, summary) = derived_files(root, "usr/local/share/xray")?;
+        for (rel, data) in files {
+            notes.push(format!("{rel} ({} bytes)", data.len()));
+            writes.push((rel, data, 0o644));
+        }
+        notes.push(summary);
+    }
+
     if root.join(xray_rel).is_file() {
         let mut cfg: Value = crate::jsonc::parse_jsonc(&crate::safe_open::read_capped_string(
             root.join(xray_rel),
@@ -911,48 +1120,41 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
         )?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         inject_xray(&mut cfg, on, &policy)?;
-        tx::atomic_write(
-            &root.join(xray_rel),
+        writes.push((
+            xray_rel.to_string(),
             format!(
                 "{}\n",
                 serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
             )
-            .as_bytes(),
+            .into_bytes(),
             0o600,
-        )?;
-        tx::chown_service_config(root, xray_rel)?;
+        ));
         notes.push(format!(
             "{xray_rel}: cn-block {}",
             if on { "on" } else { "off" }
         ));
     }
-    let sb_rel = "etc/sing-box/config.json";
     if root.join(sb_rel).is_file() {
-        if on && !root.join("etc/ddr/cn-block/abox-cn.json").is_file() {
-            notes.extend(derive_artifacts(root, "usr/local/share/xray")?);
-        }
         let mut cfg: Value = crate::jsonc::parse_jsonc(&crate::safe_open::read_capped_string(
             root.join(sb_rel),
             crate::safe_open::CAP_CONFIG_BYTES,
         )?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         inject_singbox(&mut cfg, on, &policy, "/etc/ddr/cn-block")?;
-        tx::atomic_write(
-            &root.join(sb_rel),
+        writes.push((
+            sb_rel.to_string(),
             format!(
                 "{}\n",
                 serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
             )
-            .as_bytes(),
+            .into_bytes(),
             0o600,
-        )?;
-        tx::chown_service_config(root, sb_rel)?;
+        ));
         notes.push(format!(
             "{sb_rel}: cn-block {}",
             if on { "on" } else { "off" }
         ));
     }
-    let hy_rel = "etc/hysteria/config.yaml";
     if root.join(hy_rel).is_file() {
         let text = crate::safe_open::read_capped_string(
             root.join(hy_rel),
@@ -960,8 +1162,7 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
         )?;
         let out = inject_hy2_yaml(&text, on, &policy)?;
         if out != text {
-            tx::atomic_write(&root.join(hy_rel), out.as_bytes(), 0o600)?;
-            tx::chown_service_config(root, hy_rel)?;
+            writes.push((hy_rel.to_string(), out.into_bytes(), 0o600));
         }
         notes.push(format!(
             "{hy_rel}: cn-block {}",
@@ -971,29 +1172,59 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
     // shadowsocks-rust: ACL file + --acl unit wiring (the config
     // JSON cannot express it). On without a derivable ACL is an
     // error, never a silent "on" with no blocking.
-    let ss_rel = "etc/shadowsocks/config.json";
     if root.join(ss_rel).is_file() {
         if on {
             let acl_rel = ss_acl_rel(&policy);
-            if !root.join(acl_rel).is_file() {
-                notes.extend(derive_artifacts(root, "usr/local/share/xray")?);
-            }
-            if !root.join(acl_rel).is_file() {
+            let acl_present =
+                root.join(acl_rel).is_file() || writes.iter().any(|(rel, _, _)| rel == acl_rel);
+            if !acl_present {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
                     format!("ss cn-block ACL {acl_rel} missing and underivable"),
                 ));
             }
             let acl_arg = format!("/{acl_rel}");
-            notes.extend(wire_ss_unit(root, Some(&acl_arg))?);
+            for (rel, data, mode, note) in ss_unit_wiring(root, Some(&acl_arg)) {
+                writes.push((rel, data, mode));
+                notes.push(note);
+            }
             notes.push(format!("{ss_rel}: cn-block on (acl {acl_arg})"));
         } else {
-            notes.extend(wire_ss_unit(root, None)?);
+            for (rel, data, mode, note) in ss_unit_wiring(root, None) {
+                writes.push((rel, data, mode));
+                notes.push(note);
+            }
             notes.push(format!("{ss_rel}: cn-block off"));
         }
     }
     if notes.is_empty() {
         notes.push("no core configs present to sync".into());
+    }
+    // Single Tx for the whole sync.
+    let mut tx = tx::Tx::begin(root)?;
+    let r = (|| -> io::Result<()> {
+        for (rel, data, mode) in &writes {
+            tx.write(rel, data, *mode)?;
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => tx.commit()?,
+        Err(e) => {
+            let _ = tx.rollback();
+            return Err(e);
+        }
+    }
+    for rel in [xray_rel, sb_rel, hy_rel] {
+        if writes.iter().any(|(r, _, _)| r == rel) {
+            tx::chown_service_config(root, rel)?;
+        }
+    }
+    if derived_needed {
+        match schema::record_family(root, "cn-block", schema::Init::detect(root)) {
+            Ok(n) => notes.extend(n),
+            Err(e) => notes.push(format!("ownership cn-block: {e}")),
+        }
     }
     // Configs/units just edited: refresh recorded ownership hashes.
     notes.extend(schema::refresh_recorded_families(
@@ -1009,6 +1240,22 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
 #[cfg(test)]
 mod leg_d_tests {
     use super::*;
+
+    #[test]
+    fn n24_apnic_delegated_parse() {
+        let text = "2.3|apnic|20260101|10|20260101|20260101|+1000\n\
+                    apnic|CN|ipv4|1.0.1.0|256|20110414|allocated\n\
+                    apnic|CN|ipv4|1.0.2.0|768|20110414|allocated\n\
+                    apnic|CN|ipv6|2001:200::|32|20110414|allocated\n\
+                    apnic|JP|ipv4|1.0.3.0|256|20110414|allocated\n\
+                    garbage line\n";
+        let cidrs = parse_apnic_delegated(text);
+        assert!(cidrs.contains("1.0.1.0/24"), "{cidrs:?}");
+        assert!(cidrs.contains("1.0.2.0/23"), "{cidrs:?}");
+        assert!(cidrs.contains("1.0.4.0/24"), "{cidrs:?}");
+        assert!(cidrs.contains("2001:200::/32"), "{cidrs:?}");
+        assert_eq!(cidrs.len(), 4, "{cidrs:?}");
+    }
     use std::os::unix::fs::PermissionsExt;
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
@@ -1073,15 +1320,16 @@ mod leg_d_tests {
         data.extend([0xff; 9]);
         data.push(0x01); // varint u64::MAX
         data.extend(b"abc");
-        assert!(fields(&data).is_empty());
-        assert!(parse_geosite(&data, "CN").suffix.is_empty());
+        // N-29: corrupt input is an error, not an empty set.
+        assert!(fields(&data).is_err());
+        assert!(parse_geosite(&data, "CN").is_err());
         // Overflowing varint (10th byte 0x02: bits beyond u64) must
         // not wrap to a small length 3 and parse.
         let mut data = vec![0x0a, 0x83];
         data.extend([0x80; 8]);
         data.push(0x02);
         data.extend(b"abc");
-        assert!(fields(&data).is_empty(), "overflow varint wrapped");
+        assert!(fields(&data).is_err(), "overflow varint wrapped");
         // Legit u64::MAX varint still decodes.
         let mut pos = 0;
         let enc = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
@@ -1098,7 +1346,7 @@ mod leg_d_tests {
         entry.extend(&cidr);
         let mut data = vec![0x0a, entry.len() as u8];
         data.extend(&entry);
-        assert!(parse_geoip(&data, "CN").is_empty());
+        assert!(parse_geoip(&data, "CN").unwrap().is_empty());
         // prefix 33 for IPv4 also invalid; 32 valid.
         let mk = |prefix: u8| {
             let cidr = [0x0a, 4, 1, 2, 3, 4, 0x10, prefix];
@@ -1108,8 +1356,8 @@ mod leg_d_tests {
             data.extend(entry);
             data
         };
-        assert!(parse_geoip(&mk(33), "CN").is_empty());
-        assert!(parse_geoip(&mk(32), "CN").contains("1.2.3.4/32"));
+        assert!(parse_geoip(&mk(33), "CN").unwrap().is_empty());
+        assert!(parse_geoip(&mk(32), "CN").unwrap().contains("1.2.3.4/32"));
     }
 }
 

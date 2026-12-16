@@ -5,6 +5,7 @@
 //! `src/ed25519.rs` is included directly because `main.rs` is not wired to
 //! it yet (Phase 4 leg 3 delivers the module + tests only).
 
+#[allow(dead_code)]
 #[path = "../src/ed25519.rs"]
 mod ed25519;
 

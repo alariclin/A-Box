@@ -803,6 +803,22 @@ fn rollback_journal(root: &Path, journal: &Path) -> io::Result<()> {
 /// Only transaction journals (is_journal_name) are touched; any
 /// other entry under etc/ddr/.tx is left exactly as found (N2).
 pub fn recover(root: &Path) -> io::Result<usize> {
+    // H-05: every ancestor of the journal dir must be a real
+    // directory; a symlinked etc/ddr would redirect rollback
+    // deletes/writes outside the root.
+    for rel in ["etc", "etc/ddr", "etc/ddr/.tx"] {
+        match fs::symlink_metadata(root.join(rel)) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("tx journal ancestor {rel} is not a real directory; refusing recover"),
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+            Err(e) => return Err(e),
+        }
+    }
     let base = root.join("etc/ddr/.tx");
     let rd = match fs::read_dir(&base) {
         Ok(rd) => rd,
@@ -811,9 +827,12 @@ pub fn recover(root: &Path) -> io::Result<usize> {
         // proceeding would start a new tx over a half-applied tree.
         Err(e) => return Err(e),
     };
+    // Deterministic order: oldest journal first (name sorts by
+    // the embedded timestamp/pid shape).
+    let mut entries: Vec<_> = rd.collect::<io::Result<Vec<_>>>()?;
+    entries.sort_by_key(|e| e.file_name());
     let mut n = 0;
-    for e in rd {
-        let e = e?;
+    for e in entries {
         let name = match e.file_name().into_string() {
             Ok(n) => n,
             Err(_) => continue, // foreign non-UTF8 entry: not ours
@@ -1020,7 +1039,7 @@ pub fn publish_xray_desired(root: &Path) -> bool {
                 "live xray config exceeds 1MiB",
             )),
             Ok(_) => {
-                let bytes = crate::safe_open::read_capped(&cfg, 1024 * 1024)?;
+                let bytes = crate::safe_open::read_capped_nofollow(&cfg, 1024 * 1024)?;
                 if let Some(parent) = desired.parent() {
                     fs::create_dir_all(parent)?;
                 }

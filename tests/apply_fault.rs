@@ -42,6 +42,10 @@ fn manifest(root: &Path, body: &str) -> PathBuf {
 fn config_apply_lossless_and_idempotent() {
     let r = root("config");
     seed_env(&r);
+    // cn_block deploy with Hy2 needs the geo pair (N-04 fail-closed).
+    fs::create_dir_all(r.join("usr/local/share/xray")).unwrap();
+    fs::write(r.join("usr/local/share/xray/geoip.dat"), b"geoip").unwrap();
+    fs::write(r.join("usr/local/share/xray/geosite.dat"), b"geosite").unwrap();
     fs::write(r.join("etc/ddr/.cn-block-policy.json"), "{\"future\":1}\n").unwrap();
     let m = manifest(
         &r,

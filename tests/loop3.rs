@@ -68,7 +68,7 @@ fn patrol_offline_does_not_accumulate_fails() {
             "patrol",
             "--force",
             "--tier",
-            "bad.example.com=N",
+            "bad.example.com=D",
             "--json",
         ],
     );
@@ -97,7 +97,7 @@ fn patrol_falls_back_to_auto_select_library() {
             "patrol",
             "--force",
             "--tier",
-            "old.example.com=N,lib.example.com=A,api.lib.example.com=A",
+            "old.example.com=D,lib.example.com=A,api.lib.example.com=A",
             "--json",
         ],
     );
@@ -133,7 +133,7 @@ fn patrol_reads_bash_last_successful_tsv_first() {
             "patrol",
             "--force",
             "--tier",
-            "old.example.com=N,saved.example.com=A,lib.example.com=A",
+            "old.example.com=D,saved.example.com=A,lib.example.com=A",
             "--json",
         ],
     );

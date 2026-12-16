@@ -434,6 +434,29 @@ fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Option<String>
     if meta.file_type().is_symlink() || !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
         return None;
     }
+    // N-23: a read-only status probe must not execute whatever
+    // was planted at the core path. Only a real ELF binary,
+    // not group/other-writable, owned by root (production) or
+    // root/the invoking user (sandbox root), is executed; a
+    // script or writable/foreign-owned file reports no version.
+    {
+        use std::os::unix::fs::MetadataExt;
+        if meta.mode() & 0o022 != 0 {
+            return None;
+        }
+        let euid = unsafe { libc::geteuid() };
+        let prod = fs_root == Path::new("/");
+        if meta.uid() != 0 && (prod || meta.uid() != euid) {
+            return None;
+        }
+        let mut magic = [0u8; 4];
+        use std::io::Read as _;
+        let mut f = std::fs::File::open(&path).ok()?;
+        f.read_exact(&mut magic).ok()?;
+        if &magic != b"\x7fELF" {
+            return None;
+        }
+    }
     let arg_sets: &[&[&str]] = if core == "shadowsocks" {
         &[&["--version"], &["-V"], &["version"]]
     } else {
@@ -506,7 +529,9 @@ fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Option<String>
                 Err(_) => break None,
             }
         };
-        if status.is_some() {
+        // N-60: a non-zero exit (glibc/loader error printing a
+        // version-looking string) is not a version.
+        if status.is_some_and(|st| st.success()) {
             // Collect the tail the readers already pulled from the
             // pipes. EOF disconnects the channel at once in the
             // normal case; a grandchild holding a pipe open only
@@ -901,27 +926,18 @@ mod n31_tests {
     }
 
     #[test]
-    fn probe_drains_pipes_concurrently_no_deadlock() {
-        // Version line first, then far more than a pipe buffer on
-        // BOTH streams. The old wait-then-read probe deadlocked:
-        // child blocked on write, parent on wait, timeout kill
-        // discarded the version (x3 arg sets = ~6s, None).
+    fn probe_refuses_planted_script_binary() {
+        // N-23: a script planted at the core path is never
+        // executed by a read-only status probe, however
+        // convincing its version output would be.
         let root = fs_root("drain");
-        write_bin(
-            &root,
-            "xray",
-            "#!/bin/sh\necho 'Xray 26.11.9 (test)'\n\
-             head -c 400000 /dev/zero | tr '\\0' 'a'\necho\n\
-             head -c 400000 /dev/zero | tr '\\0' 'b' >&2\necho >&2\n",
-        );
-        let started = std::time::Instant::now();
-        let v = probe_binary_version(&root, "xray", "xray");
-        assert_eq!(v.as_deref(), Some("26.11.9"));
-        assert!(
-            started.elapsed() < std::time::Duration::from_secs(2),
-            "probe took {:?} (pipe deadlock?)",
-            started.elapsed()
-        );
+        write_bin(&root, "xray", "#!/bin/sh\necho 'Xray 26.11.9 (test)'\n");
+        assert_eq!(probe_binary_version(&root, "xray", "xray"), None);
+        // Group/other-writable ELF is refused too.
+        let elf = root.join("usr/local/bin/xray");
+        std::fs::write(&elf, b"\x7fELF-not-a-real-binary").unwrap();
+        std::fs::set_permissions(&elf, std::fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(probe_binary_version(&root, "xray", "xray"), None);
         let _ = std::fs::remove_dir_all(&root);
     }
 

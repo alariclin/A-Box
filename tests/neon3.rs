@@ -21,6 +21,9 @@ mod ed25519;
 #[path = "../src/envfile.rs"]
 mod envfile;
 #[allow(dead_code)]
+#[path = "../src/inflate.rs"]
+mod inflate;
+#[allow(dead_code)]
 #[path = "../src/jsonc.rs"]
 mod jsonc;
 #[allow(dead_code)]
@@ -185,7 +188,8 @@ fn state_real_layout_and_binary_version_probe() {
     let sample_crt = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sample.crt");
     fs::copy(&sample_crt, r.join("etc/hysteria/cert.pem")).unwrap();
     fs::write(r.join("etc/hysteria/key.pem"), "not a cert").unwrap();
-    // Fake core binaries that answer version probes.
+    // Planted script "binaries" must NOT be executed by the
+    // version probe (N-23): version falls back, never "binary".
     fs::create_dir_all(r.join("usr/local/bin")).unwrap();
     for (bin, line) in [
         ("xray", "Xray 26.11.9 (Xray, Penetrates Everything.)"),
@@ -203,8 +207,8 @@ fn state_real_layout_and_binary_version_probe() {
     assert_eq!(xray["config"], "/usr/local/etc/xray/config.json");
     assert_eq!(xray["present"], true);
     assert_eq!(xray["inbounds"][0]["tag"], "real-in");
-    assert_eq!(xray["version"], "26.11.9");
-    assert_eq!(xray["version_source"], "binary");
+    assert_ne!(xray["version"], "26.11.9");
+    assert_ne!(xray["version_source"], "binary");
     let sb = cores.iter().find(|c| c["core"] == "sing-box").unwrap();
     assert_eq!(sb["config"], "/etc/sing-box/config.json");
     assert_eq!(sb["present"], true);
@@ -213,7 +217,7 @@ fn state_real_layout_and_binary_version_probe() {
     assert_eq!(hy["inbounds"][0]["port"], 8444);
     let ss = cores.iter().find(|c| c["core"] == "shadowsocks").unwrap();
     assert_eq!(ss["config"], "/etc/shadowsocks/config.json");
-    assert_eq!(ss["version"], "1.25.0");
+    assert_ne!(ss["version"], "1.25.0");
     let certs = v["certificates"].as_array().unwrap();
     assert_eq!(certs.len(), 1, "{certs:?}");
     assert_eq!(certs[0]["file"], "/etc/hysteria/cert.pem");
@@ -608,21 +612,21 @@ else:
     // tar.xz with ./ssserver (the audited failure)
     let archive = make("tar.xz", "./ssserver", &elf("ss"));
     let spec = core::asset_spec(CoreKind::Shadowsocks, "1.25.0", Arch::X86_64).unwrap();
-    let rep = core::install_core(&r, &spec, &archive, None).unwrap();
+    let rep = core::install_core_allow_unverified(&r, &spec, &archive).unwrap();
     assert_eq!(fs::read(r.join(&rep.bin_rel)).unwrap(), elf("ss"));
-    // tar.gz with ./sing-box-<ver>-linux-amd64/sing-box
+    // tar.gz with ./sing-box-<ver>-linux-amd64-glibc/sing-box
     let archive = make(
         "tar.gz",
-        "./sing-box-1.14.8-linux-amd64/sing-box",
+        "./sing-box-1.14.8-linux-amd64-glibc/sing-box",
         &elf("sb"),
     );
     let spec = core::asset_spec(CoreKind::SingBox, "1.14.8", Arch::X86_64).unwrap();
-    let rep = core::install_core(&r, &spec, &archive, None).unwrap();
+    let rep = core::install_core_allow_unverified(&r, &spec, &archive).unwrap();
     assert_eq!(fs::read(r.join(&rep.bin_rel)).unwrap(), elf("sb"));
     // zip with ./xray
     let archive = make("zip", "./xray", &elf("xr"));
     let spec = core::asset_spec(CoreKind::Xray, "26.11.9", Arch::X86_64).unwrap();
-    let rep = core::install_core(&r, &spec, &archive, None).unwrap();
+    let rep = core::install_core_allow_unverified(&r, &spec, &archive).unwrap();
     assert_eq!(fs::read(r.join(&rep.bin_rel)).unwrap(), elf("xr"));
 }
 
@@ -655,7 +659,7 @@ fn install_core_writes_managed_registry() {
     let archive = r.join("hysteria-linux-amd64");
     fs::write(&archive, &elf).unwrap();
     let spec = core::asset_spec(CoreKind::Hysteria, "2.9.2", Arch::X86_64).unwrap();
-    let rep = core::install_core(&r, &spec, &archive, None).unwrap();
+    let rep = core::install_core_allow_unverified(&r, &spec, &archive).unwrap();
     assert_eq!(rep.registry_rel, "etc/ddr/.managed-core-files.tsv");
     let tsv = fs::read_to_string(r.join(&rep.registry_rel)).unwrap();
     assert!(
@@ -678,7 +682,7 @@ fn install_core_writes_managed_registry() {
     let mut elf2 = elf.clone();
     elf2[10] = 1;
     fs::write(&archive, &elf2).unwrap();
-    core::install_core(&r, &spec, &archive, None).unwrap();
+    core::install_core_allow_unverified(&r, &spec, &archive).unwrap();
     let tsv = fs::read_to_string(r.join(&rep.registry_rel)).unwrap();
     assert_eq!(
         tsv.lines()
@@ -692,7 +696,7 @@ fn install_core_writes_managed_registry() {
     // Identical binary but manifest deleted: ownership re-recorded
     // even though the binary itself is unchanged.
     fs::remove_file(r.join(&rep.registry_rel)).unwrap();
-    let rep = core::install_core(&r, &spec, &archive, None).unwrap();
+    let rep = core::install_core_allow_unverified(&r, &spec, &archive).unwrap();
     assert!(rep.unchanged);
     let tsv = fs::read_to_string(r.join(&rep.registry_rel)).unwrap();
     assert!(

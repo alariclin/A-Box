@@ -850,6 +850,12 @@ pub fn build_enc_inbounds_from_templates(
             continue;
         };
         let template_tag = template_tags[0];
+        if template.get("protocol").and_then(|v| v.as_str()) != Some("vless") {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{template_tag} template inbound is not vless; refusing ENC clone"),
+            ));
+        }
         let mut inbound = template.clone();
         let obj = inbound.as_object_mut().ok_or_else(|| {
             io::Error::new(
@@ -878,13 +884,18 @@ pub fn build_enc_inbounds_from_templates(
                     format!("{template_tag} inbound has no settings.clients[0]"),
                 )
             })?;
-        let first = clients[0].as_object_mut().ok_or_else(|| {
+        // N-20: clone ONLY the main client. Registry users on
+        // the template inbound must not silently gain ENC
+        // access (their uuids/emails rode along verbatim).
+        let mut main_client = clients[0].clone();
+        let first = main_client.as_object_mut().ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{template_tag} settings.clients[0] is not an object"),
             )
         })?;
         first.insert("email".into(), json!(format!("{enc_tag}/main")));
+        settings.insert("clients".into(), json!([main_client]));
         settings.insert("decryption".into(), json!(pair.decryption));
         out.push(inbound);
     }
@@ -1400,11 +1411,8 @@ mod tests {
             out[0]["settings"]["clients"][0]["email"],
             json!("vision-enc/main")
         );
-        // Extra clients ride along untouched (Bash clone semantics).
-        assert_eq!(
-            out[0]["settings"]["clients"][1]["email"],
-            json!("vision/alice")
-        );
+        // N-20: registry clients do NOT ride along into ENC.
+        assert_eq!(out[0]["settings"]["clients"].as_array().unwrap().len(), 1);
         assert_eq!(cfg, before, "input config must not be mutated");
         // No legs requested: empty, templates not consulted.
         assert!(build_enc_inbounds_from_templates(&cfg, &pair(), None, None)

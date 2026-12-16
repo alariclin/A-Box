@@ -1217,6 +1217,27 @@ fn deploy_converge(
     // Pure preflight first: spec/secrets/link generation failures
     // must surface before the hy2 cert pair is touched.
     core::config_files(&spec, &secrets)?;
+    // Service identities BEFORE the hy2 cert pair, the ACME dir
+    // and the config Tx (live verification 2026-12-16, twice):
+    // every ownership normalization (config chown, cert dir/key
+    // root:group 0750/0640, ACME dir 0700 chown) is a no-op when
+    // the abox-* account does not exist yet, so a fresh deploy
+    // that created the user later in apply_units left root-owned
+    // 0600/0700 paths the service user could not read -- hysteria
+    // FATALed "open /etc/hysteria/config.yaml: permission denied"
+    // on first start (dir 0700 root) under both OpenRC and
+    // systemd, and only a redeploy self-healed it.
+    {
+        let mut cores = vec![spec.core.name()];
+        if spec.core == core::CoreKind::Xray && matches!(spec.mode.as_str(), "ALL" | "HY2") {
+            cores.push("hysteria");
+        }
+        for core_name in cores {
+            let svc = service::core_service(core_name)?;
+            let (_, notes) = service::ensure_service_identity(root, &svc)?;
+            changed.extend(notes);
+        }
+    }
     let cert_before = crate::safe_open::read_capped(
         root.join(core::HY2_CERT_REL),
         crate::safe_open::CAP_LARGE_BYTES,
@@ -1375,24 +1396,6 @@ fn deploy_converge(
         files.retain(|(r, _, _)| r != &rel);
         files.push((rel, data, 0o600));
     }
-    // Service identities BEFORE the config Tx (live OpenRC
-    // verification 2026-12-16): config writes chown to the abox-*
-    // account only when it already exists, so a fresh deploy that
-    // created the user later in apply_units left a root-owned
-    // 0600 config the service user could not read -- the core
-    // FATALed on first start under both OpenRC and systemd, and
-    // only a redeploy (user now existing) self-healed it.
-    {
-        let mut cores = vec![spec.core.name()];
-        if spec.core == core::CoreKind::Xray && matches!(spec.mode.as_str(), "ALL" | "HY2") {
-            cores.push("hysteria");
-        }
-        for core_name in cores {
-            let svc = service::core_service(core_name)?;
-            let (_, notes) = service::ensure_service_identity(root, &svc)?;
-            changed.extend(notes);
-        }
-    }
     // --- one Tx for everything ---
     let mut tx = tx::Tx::begin(root)?;
     let r = (|| -> std::io::Result<()> {
@@ -1479,6 +1482,20 @@ fn deploy_converge(
             std::io::Error::new(
                 e.kind(),
                 format!("deploy configs committed but chown {rel} to service user failed: {e}"),
+            )
+        })?;
+    }
+    // Same belt for the hy2 cert pair: re-running ensure reuses
+    // the pair and re-normalizes dir/key ownership now that the
+    // account certainly exists (fresh-deploy ordering above is
+    // the primary fix; this closes any other late-identity path).
+    if hy2_pin.is_some() {
+        core::ensure_hy2_self_signed_cert(root, &spec).map_err(|e| {
+            std::io::Error::new(
+                e.kind(),
+                format!(
+                    "deploy configs committed but hy2 cert ownership normalization failed: {e}"
+                ),
             )
         })?;
     }

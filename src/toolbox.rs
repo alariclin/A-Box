@@ -145,14 +145,19 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
         ss_port: get_port("SS_PORT", 8443),
         hy2_port: get_port("HY2_BASE_PORT", 443),
         api_port: core::xray_api_port(root),
+        // VISION_SNI is the legacy Bash key (SNI switch writes
+        // both); a root carrying only it must not fall back to
+        // the default SNI in rebuilt links (best-v196 leg1).
         sni: if env.get("MODE") == "XHTTP" && !env.get("XHTTP_SNI").is_empty() {
-            env.get("XHTTP_SNI").to_string()
-        } else if env.get("VLESS_SNI").is_empty() {
-            "www.microsoft.com".into()
+            env.get("XHTTP_SNI").to_ascii_lowercase()
+        } else if !env.get("VLESS_SNI").is_empty() {
+            env.get("VLESS_SNI").to_ascii_lowercase()
+        } else if !env.get("VISION_SNI").is_empty() {
+            env.get("VISION_SNI").to_ascii_lowercase()
         } else {
-            env.get("VLESS_SNI").to_string()
+            "www.microsoft.com".into()
         },
-        hy2_domain: env.get("HY2_DOMAIN").to_string(),
+        hy2_domain: env.get("HY2_DOMAIN").to_ascii_lowercase(),
         acme_type: env.get("HY2_ACME_TYPE").to_ascii_lowercase(),
         acme_provider: env.get("HY2_ACME_DNS_PROVIDER").to_ascii_lowercase(),
         acme_token: env.get("HY2_ACME_DNS_CF_API_TOKEN").to_string(),

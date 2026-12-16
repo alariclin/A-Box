@@ -4,14 +4,18 @@ DEFLATE-embedded layout src/sni_library.rs consumes.
 
 Usage: gen-sni-library.py PLAIN_SNI_LIBRARY_RS > src/sni_library.rs
 
-Same block format as scripts/gen-i18n-data.py: raw DEFLATE of
-`blob bytes || offsets as little-endian u32`, with plain length
-and FNV-1a64 recorded for runtime verification in
+Same front-coding as the i18n key block in
+scripts/gen-i18n-data.py: the sorted hosts are stored as
+per-entry varint shared-prefix + suffix lengths followed by
+all suffixes, raw-DEFLATE compressed (zlib level 9,
+memLevel 8). Measured 21,903 -> 3,605 stored bytes: sorted
+hostnames share long prefixes, and the old u32 offsets were
+DEFLATE-hostile. Plain length and FNV-1a64 of the
+transformed bytes are recorded for runtime verification in
 src/inflate.rs. The plain file is generated from
 data/sni-candidates.txt in a-box-repo.
 """
 import re
-import struct
 import sys
 import zlib
 
@@ -34,8 +38,31 @@ def main():
     assert all(offsets[i] < offsets[i + 1] for i in range(len(offsets) - 1))
     for i, h in enumerate(hosts):
         assert blob[offsets[i]:offsets[i + 1]].decode() == h
-    plain = blob + struct.pack("<%dI" % len(offsets), *offsets)
-    c = zlib.compressobj(9, zlib.DEFLATED, -15, 9)
+    def varint(n):
+        out = bytearray()
+        while True:
+            b = n & 0x7F
+            n >>= 7
+            if n:
+                out.append(b | 0x80)
+            else:
+                out.append(b)
+                return bytes(out)
+
+    meta = bytearray()
+    suffixes = bytearray()
+    prev = b""
+    for h in hosts:
+        e = h.encode()
+        shared = 0
+        while shared < min(len(prev), len(e)) and prev[shared] == e[shared]:
+            shared += 1
+        meta += varint(shared)
+        meta += varint(len(e) - shared)
+        suffixes += e[shared:]
+        prev = e
+    plain = bytes(meta) + bytes(suffixes)
+    c = zlib.compressobj(9, zlib.DEFLATED, -15, 8)
     comp = c.compress(plain) + c.flush()
 
     out = []
@@ -47,8 +74,10 @@ def main():
     out.append("//!")
     out.append("//! A hostname here is only a candidate: it enters use after a")
     out.append("//! live tier probe from the current VPS. The block is raw")
-    out.append("//! DEFLATE of `blob || u32-LE offsets` (same format as")
-    out.append("//! i18n_data.rs); it is decompressed and FNV-verified once,")
+    out.append("//! DEFLATE of the front-coded table (per entry: varint")
+    out.append("//! shared-prefix + suffix lengths, then all suffixes; same")
+    out.append("//! format as the i18n key block); it is decompressed")
+    out.append("//! and FNV-verified once,")
     out.append("//! on first use, by src/inflate.rs. Order is preserved")
     out.append("//! exactly. len() does not decompress.")
     out.append("")
@@ -63,12 +92,25 @@ def main():
         out.append("    " + ",".join(str(b) for b in comp[i:i + 16]) + ",")
     out.append("];")
     out.append("")
-    out.append("/// Lazily decompressed blob+offsets table (leaked to 'static,")
-    out.append("/// bounded by the one library block).")
+    out.append("/// Lazily reconstructed blob+offsets table (leaked to")
+    out.append("/// 'static, bounded by the one library block).")
     out.append("#[derive(Clone, Copy)]")
     out.append("pub struct StrTable {")
     out.append("    blob: &'static str,")
     out.append("    offsets: &'static [u32],")
+    out.append("}")
+    out.append("")
+    out.append("fn read_varint(bytes: &[u8], pos: &mut usize) -> Option<usize> {")
+    out.append("    let mut value: u64 = 0;")
+    out.append("    for shift in (0..35).step_by(7) {")
+    out.append("        let byte = *bytes.get(*pos)?;")
+    out.append("        *pos += 1;")
+    out.append("        value |= u64::from(byte & 0x7f) << shift;")
+    out.append("        if byte & 0x80 == 0 {")
+    out.append("            return usize::try_from(value).ok();")
+    out.append("        }")
+    out.append("    }")
+    out.append("    None")
     out.append("}")
     out.append("")
     out.append("fn table() -> Option<StrTable> {")
@@ -78,23 +120,39 @@ def main():
     out.append("        if crate::inflate::fnv1a64(&plain) != FNV1A64 {")
     out.append("            return None;")
     out.append("        }")
-    out.append("        let off_bytes = (SNI_LIBRARY_LEN + 1) * 4;")
-    out.append("        let (blob, off_raw) = plain.split_at(plain.len().checked_sub(off_bytes)?);")
-    out.append("        let offsets: Vec<u32> = off_raw")
-    out.append("            .as_chunks::<4>()")
-    out.append("            .0")
-    out.append("            .iter()")
-    out.append("            .map(|c| u32::from_le_bytes(*c))")
-    out.append("            .collect();")
-    out.append("        if offsets.len() != SNI_LIBRARY_LEN + 1")
-    out.append("            || offsets[0] != 0")
-    out.append("            || *offsets.last()? as usize != blob.len()")
-    out.append("            || !offsets.windows(2).all(|w| w[0] < w[1])")
-    out.append("        {")
+    out.append("        // Front-coded: per entry varint shared-prefix length +")
+    out.append("        // varint suffix length, then every suffix. Any")
+    out.append("        // inconsistency fails closed to no candidates.")
+    out.append("        let mut pos = 0usize;")
+    out.append("        let mut meta: Vec<(usize, usize)> = Vec::with_capacity(SNI_LIBRARY_LEN);")
+    out.append("        for _ in 0..SNI_LIBRARY_LEN {")
+    out.append("            meta.push((")
+    out.append("                read_varint(&plain, &mut pos)?,")
+    out.append("                read_varint(&plain, &mut pos)?,")
+    out.append("            ));")
+    out.append("        }")
+    out.append("        let suffixes = &plain[pos..];")
+    out.append("        if meta.iter().map(|m| m.1).sum::<usize>() != suffixes.len() {")
     out.append("            return None;")
     out.append("        }")
+    out.append("        let mut blob: Vec<u8> = Vec::new();")
+    out.append("        let mut offsets: Vec<u32> = Vec::with_capacity(SNI_LIBRARY_LEN + 1);")
+    out.append("        offsets.push(0);")
+    out.append("        let mut suffix_pos = 0usize;")
+    out.append("        let mut prev_len = 0usize;")
+    out.append("        for &(shared, suffix_len) in &meta {")
+    out.append("            if shared > prev_len || shared + suffix_len == 0 {")
+    out.append("                return None;")
+    out.append("            }")
+    out.append("            let start = blob.len() - prev_len;")
+    out.append("            blob.extend_from_within(start..start + shared);")
+    out.append("            blob.extend_from_slice(&suffixes[suffix_pos..suffix_pos + suffix_len]);")
+    out.append("            suffix_pos += suffix_len;")
+    out.append("            prev_len = shared + suffix_len;")
+    out.append("            offsets.push(u32::try_from(blob.len()).ok()?);")
+    out.append("        }")
     out.append("        Some(StrTable {")
-    out.append("            blob: Box::leak(String::from_utf8(blob.to_vec()).ok()?.into_boxed_str()),")
+    out.append("            blob: Box::leak(String::from_utf8(blob).ok()?.into_boxed_str()),")
     out.append("            offsets: Box::leak(offsets.into_boxed_slice()),")
     out.append("        })")
     out.append("    })")
@@ -136,8 +194,8 @@ def main():
     out.append("        assert_eq!(SNI_LIBRARY.get(0), hosts.first().copied());")
     out.append("        assert_eq!(SNI_LIBRARY.get(SNI_LIBRARY_LEN - 1), hosts.last().copied());")
     out.append("        assert_eq!(SNI_LIBRARY.get(SNI_LIBRARY_LEN), None);")
-    out.append("        // Compression must stay a clear win (leg3: ~16 KB stored")
-    out.append("        // vs ~85 KB plain).")
+    out.append("        // Compression must stay a clear win (3,605 stored vs")
+    out.append("        // ~45 KB front-coded plain, ~85 KB blob+offsets).")
     out.append("        assert!(DATA.len() * 2 < PLAIN_LEN as usize);")
     out.append("    }")
     out.append("}")

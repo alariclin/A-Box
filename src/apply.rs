@@ -16,7 +16,7 @@ use std::path::Path;
 /// optional promotion to a top-level `mod live;`.
 #[path = "live.rs"]
 pub mod live;
-#[allow(unused_imports)] // RealExecutor: prod wiring in main, pending
+#[allow(unused_imports)] // re-export for main + standalone test harnesses
 pub use live::{Executor, RealExecutor, RecordExecutor};
 
 /// OTA signature verification: apply_ota enforces require-sig

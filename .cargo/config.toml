@@ -1,2 +1,15 @@
+# Both musl targets link with rust-lld (ships with the pinned
+# toolchain, no system linker needed) and identical-code-folding:
+# measured on v196 x86_64, rust-lld alone -1,408 B vs the default
+# linker and --icf=all a further -14,464 B, with byte-identical
+# CLI output. --icf=safe folds nothing here (every candidate is
+# address-taken); --icf=all can merge functions whose addresses
+# are taken, which is safe for this crate: nothing compares
+# function-pointer identity (grep-verified, best-v196 leg2).
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"
+rustflags = ["-C", "link-arg=--icf=all"]
+
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
+rustflags = ["-C", "link-arg=--icf=all"]

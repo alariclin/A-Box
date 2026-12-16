@@ -286,6 +286,12 @@ fn validate_semantics(m: &BTreeMap<String, String>) -> Vec<String> {
         ) {
             p.push(format!("MODE='{mode}' invalid"));
         }
+        // N-62: (xray|singbox, SOCKS) is a legacy sole-inbound
+        // shape kept readable so old .env state still loads and
+        // reports; it is read-only legacy -- deploy/manifest do
+        // not create it (manifest deploy rejects mode SOCKS).
+        // New SOCKS5 service is the socks5 add-on inbound
+        // (SOCKS_PORT/... below), which is unaffected.
         let ok_pair = matches!(
             (core, mode),
             ("xray", "VISION")
@@ -419,7 +425,10 @@ fn validate_semantics(m: &BTreeMap<String, String>) -> Vec<String> {
         }
     }
     if mode == "SOCKS" && g("SOCKS_PORT").is_empty() {
-        p.push("MODE=SOCKS but SOCKS_PORT is empty".into());
+        p.push(
+            "MODE=SOCKS but SOCKS_PORT is empty (legacy sole-inbound shape, read-only: manifest deploy does not support it; the socks5 add-on is unaffected)"
+                .into(),
+        );
     }
     p
 }

@@ -247,7 +247,18 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
         ));
     }
     let mode = deploy.get("mode").and_then(|v| v.as_str()).unwrap_or("ALL");
-    if deploy.get("mode").map(|v| !v.is_null()).unwrap_or(false)
+    // N-62: SOCKS is a legacy envfile-only sole-inbound shape
+    // (MODE=SOCKS in an old .env). Deploy has no SOCKS
+    // sole-inbound and manifest deploy does not support it;
+    // that is a deliberate non-feature, not a missing mode.
+    // The socks5 add-on inbound (menu / `socks5` command) is a
+    // separate feature and is unaffected.
+    if mode == "SOCKS" {
+        problems.push(
+            "deploy.mode 'SOCKS' is a legacy envfile-only sole-inbound shape; manifest deploy does not support it (the socks5 add-on is unaffected)"
+                .into(),
+        );
+    } else if deploy.get("mode").map(|v| !v.is_null()).unwrap_or(false)
         && !matches!(mode, "ALL" | "VISION" | "VLESS_SS" | "SS" | "HY2" | "XHTTP")
     {
         problems.push(format!("deploy.mode '{mode}' invalid"));
@@ -256,9 +267,10 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
         problems.push("deploy.mode XHTTP requires deploy.core xray".into());
     }
     // N-62: core/mode pairing aligned with envfile for the cores
-    // deploy supports. (SOCKS remains envfile-legacy only: deploy
-    // has no SOCKS sole-inbound, so manifest does not accept it.)
-    if deploy.get("core").map(|v| !v.is_null()).unwrap_or(false)
+    // deploy supports. SOCKS is reported once, above, with its
+    // legacy-shape explanation; do not also flag the pair.
+    if mode != "SOCKS"
+        && deploy.get("core").map(|v| !v.is_null()).unwrap_or(false)
         && deploy.get("mode").map(|v| !v.is_null()).unwrap_or(false)
     {
         let ok_pair = matches!(

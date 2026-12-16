@@ -12,7 +12,7 @@ exactly what it accepts:
 
 Meta shape (all fields signed, so none can be swapped post-signing):
   protocol     "abox-ota-meta-v1"
-  version      semver from Cargo.toml, e.g. "0.1.198" (downgrade gate)
+  version      semver from Cargo.toml, e.g. "0.1.199" (downgrade gate)
   build        "2026-12-14-rust-v195"  ([package.metadata.abox])
   build_epoch  20261214195
   arch         "x86_64" | "aarch64"  (apply_ota refuses a foreign arch)
@@ -287,7 +287,7 @@ def cmd_drill(a):
 
         meta_f, signed_f = os.path.join(td, "meta.json"), os.path.join(td, "signed.json")
         cmd_mint(argparse.Namespace(
-            pkg=pkg, arch="x86_64", version="0.1.198",
+            pkg=pkg, arch="x86_64", version="0.1.199",
             build="2026-12-14-rust-v195", build_epoch=20261214195,
             seq=None, expires=None, expires_days=90, out=meta_f))
         cmd_sign(argparse.Namespace(

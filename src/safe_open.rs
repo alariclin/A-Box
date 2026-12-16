@@ -404,6 +404,241 @@ pub fn chown_nofollow(path: &Path, uid: u32, gid: u32, mode: Option<u32>) -> io:
     Ok(())
 }
 
+// ------------------------------------------------- safe directory ensure
+/// H-15: the one way state/backup/key directories are created.
+/// `create_dir_all` followed ancestor symlinks and left the mode
+/// to the umask (0755 under the usual 022, 0700 under 077 -- the
+/// latter locks abox-* service users out of traverse-needed
+/// dirs). This walk opens each component below `base` with
+/// O_NOFOLLOW (a planted symlink ancestor or leaf refuses),
+/// creates missing components, and fchmods the leaf to the exact
+/// `mode` regardless of umask. Ancestors above the leaf are
+/// created 0755 exact when missing and left untouched when they
+/// exist (their own classification is the caller's chain: ensure
+/// `etc/ddr` before `etc/ddr/users.d`). `base` itself may sit
+/// under a symlinked /tmp in a sandbox; components below it may
+/// not be links. With `chmod_existing=false` a pre-existing leaf
+/// keeps its mode (operator-specified destination dirs); a leaf
+/// we create always lands exact. In production (base == "/",
+/// euid 0) with `chown_root`, the leaf is pinned 0:0 so a
+/// pre-planted non-root-owned dir cannot keep access to its
+/// contents; sandbox roots never chown.
+pub struct EnsureDir {
+    pub mode: u32,
+    pub chmod_existing: bool,
+    pub chown_root: bool,
+}
+
+impl EnsureDir {
+    /// Root-only state/backup/key dir: exact 0700, existing
+    /// tightened too, root-owned in production.
+    pub fn private() -> Self {
+        EnsureDir {
+            mode: 0o700,
+            chmod_existing: true,
+            chown_root: true,
+        }
+    }
+    /// Exact mode, existing tightened, ownership left alone
+    /// (ACME storage chowned to its abox-* reader by the caller;
+    /// traverse dirs like etc/ddr and cn-block).
+    pub fn exact(mode: u32) -> Self {
+        EnsureDir {
+            mode,
+            chmod_existing: true,
+            chown_root: false,
+        }
+    }
+}
+
+/// etc/ddr itself: root state with 0600 secret files, but the
+/// abox-* cores must traverse it to etc/ddr/cn-block rule files
+/// (sing-box/shadowsocks/hysteria read them as non-root), so it
+/// is traverse-only 0711, never 0700 and never listable.
+pub const STATE_DIR_MODE: u32 = 0o711;
+
+/// H-15 directory classification: the exact mode a managed
+/// directory must carry, or None when the dir is not ours to
+/// chmod (core config dirs etc/sing-box, etc/hysteria,
+/// etc/shadowsocks, usr/local/etc/xray keep abox-* traverse --
+/// etc/hysteria is normalized root:group 0750 in production --
+/// and system dirs like etc/systemd/system, var/log, opt/wallos
+/// keep their platform modes; creation there is 0755 exact via
+/// tx::open_parent_dir so a 077 umask cannot lock services out).
+pub fn managed_dir_mode(rel: &str) -> Option<u32> {
+    let rel = rel.trim_matches('/');
+    match rel {
+        "etc/ddr" => Some(STATE_DIR_MODE),
+        // Public geo rule files read by abox-* cores: listable +
+        // traversable, exact so umask cannot lock the cores out.
+        "etc/ddr/cn-block" => Some(0o755),
+        "root" | "root/A-Box-backups" | "root/A-Box-backup-keys" => Some(0o700),
+        // ACME storage holds issued private keys; owner is the
+        // reading abox-* account (caller chowns), mode is 0700.
+        "etc/hysteria/acme" | "etc/sing-box/acme" => Some(0o700),
+        _ => {
+            // Private etc/ddr subdirs: registries, subscription
+            // links, WARP/xhttp-cdn keys, standalone links,
+            // optbatch secrets, core history binaries, firewall
+            // rules, tx journals, legacy backups, stage/download
+            // dirs. Root processes only; no abox-* reader.
+            const PRIVATE: &[&str] = &[
+                "etc/ddr/users.d",
+                "etc/ddr/subscribe",
+                "etc/ddr/warp",
+                "etc/ddr/xhttp-cdn",
+                "etc/ddr/standalone-links.d",
+                "etc/ddr/optbatch",
+                "etc/ddr/core-history",
+                "etc/ddr/fw",
+                "etc/ddr/tools",
+                "etc/ddr/.tx",
+                "etc/ddr/backups",
+                "etc/ddr/.core-download",
+            ];
+            if PRIVATE
+                .iter()
+                .any(|p| rel == *p || rel.starts_with(&format!("{p}/")))
+            {
+                Some(0o700)
+            } else {
+                None
+            }
+        }
+    }
+}
+
+pub fn ensure_dir_mode(base: &Path, rel: &str, opts: &EnsureDir) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    let parts = check_rel(rel)?;
+    // Open base following a symlink AT base (sandbox root may be
+    // one); every component below it is O_NOFOLLOW.
+    let base_c = CString::new(base.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in base"))?;
+    let fd = unsafe {
+        libc::open(
+            base_c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut dir = unsafe { File::from_raw_fd(fd) };
+    let last = parts.len() - 1;
+    for (i, part) in parts.iter().enumerate() {
+        let c = cstring(part)?;
+        let open_at = |dir: &File| -> io::Result<File> {
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    c.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(unsafe { File::from_raw_fd(fd) })
+            }
+        };
+        let (next, created) = match open_at(&dir) {
+            Ok(f) => (f, false),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                let want = if i == last { opts.mode } else { 0o755 };
+                let rc = unsafe {
+                    libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), (want & 0o777) as libc::mode_t)
+                };
+                if rc != 0 {
+                    let e = io::Error::last_os_error();
+                    if e.kind() != io::ErrorKind::AlreadyExists {
+                        return Err(e);
+                    }
+                    // Raced creation: re-open nofollow; a symlink
+                    // planted in the race refuses here.
+                    (open_at(&dir)?, false)
+                } else {
+                    (open_at(&dir)?, true)
+                }
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "refusing symlinked/non-directory component {part} under {}: {e}",
+                        base.display()
+                    ),
+                ))
+            }
+        };
+        if i == last {
+            if (created || opts.chmod_existing)
+                && unsafe { libc::fchmod(next.as_raw_fd(), (opts.mode & 0o777) as libc::mode_t) }
+                    != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            if opts.chown_root
+                && base == Path::new("/")
+                && unsafe { libc::geteuid() } == 0
+                && unsafe { libc::fchown(next.as_raw_fd(), 0, 0) } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+        } else if created && unsafe { libc::fchmod(next.as_raw_fd(), 0o755 as libc::mode_t) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        dir = next;
+    }
+    Ok(base.join(rel))
+}
+
+/// Convenience: root-only 0700 dir under `base`.
+pub fn ensure_private_dir(base: &Path, rel: &str) -> io::Result<std::path::PathBuf> {
+    ensure_dir_mode(base, rel, &EnsureDir::private())
+}
+
+/// Convenience: etc/ddr state dir (0711 traverse-only, root-owned
+/// in production) under `root`.
+pub fn ensure_state_dir(root: &Path) -> io::Result<std::path::PathBuf> {
+    ensure_dir_mode(
+        root,
+        "etc/ddr",
+        &EnsureDir {
+            mode: STATE_DIR_MODE,
+            chmod_existing: true,
+            chown_root: true,
+        },
+    )
+}
+
+/// Ensure every managed ancestor dir of a root-relative file
+/// path carries its classified mode (H-15), shallow first so
+/// etc/ddr lands 0711 before etc/ddr/users.d lands 0700.
+/// Unmanaged ancestors (core config dirs, system dirs) are left
+/// to creation-time 0755 in tx::open_parent_dir.
+pub fn ensure_managed_ancestors(root: &Path, rel: &str) -> io::Result<()> {
+    let parts: Vec<&str> = rel.trim_matches('/').split('/').collect();
+    for i in 1..parts.len() {
+        let dir_rel = parts[..i].join("/");
+        if let Some(mode) = managed_dir_mode(&dir_rel) {
+            // ACME dirs keep their abox-* owner; everything else
+            // managed is root-owned in production.
+            let chown_root = !dir_rel.ends_with("/acme");
+            ensure_dir_mode(
+                root,
+                &dir_rel,
+                &EnsureDir {
+                    mode,
+                    chmod_existing: true,
+                    chown_root,
+                },
+            )?;
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------- PATH hardening
 /// Only root-owned system dirs may resolve a bare program name.
 /// Caller PATH (cron/systemd/user shell, possibly containing
@@ -474,6 +709,9 @@ pub fn create_download_tmp(dest: &Path) -> io::Result<std::path::PathBuf> {
     use std::os::unix::fs::OpenOptionsExt as _;
     let parent = dest.parent().unwrap_or_else(|| Path::new("."));
     if !parent.as_os_str().is_empty() {
+        // Parent dirs are ensured by callers (private stage /
+        // .core-download / system bin dirs); the tmp itself is
+        // O_EXCL 0600 and the rename never follows a dest symlink.
         std::fs::create_dir_all(parent)?;
     }
     let leaf = dest
@@ -968,5 +1206,71 @@ mod legf_tests {
             .output()
             .unwrap();
         assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), TRUSTED_PATH);
+    }
+
+    // H-15: ensure_dir_mode exact modes, symlink refusal, and the
+    // managed-dir classification (etc/ddr traverse-only, private
+    // subdirs 0700, cn-block 0755, core dirs unmanaged).
+    #[test]
+    fn h15_ensure_dir_mode_and_classification() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = std::env::temp_dir().join(format!("abox-h15-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let mode = |p: &std::path::Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        ensure_state_dir(&base).unwrap();
+        assert_eq!(mode(&base.join("etc/ddr")), 0o711);
+        ensure_private_dir(&base, "etc/ddr/users.d").unwrap();
+        assert_eq!(mode(&base.join("etc/ddr/users.d")), 0o700);
+        assert_eq!(mode(&base.join("etc/ddr")), 0o711, "ancestor untouched");
+        // Existing loose dir tightened; chmod_existing=false keeps it.
+        std::fs::set_permissions(
+            base.join("etc/ddr/users.d"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        ensure_private_dir(&base, "etc/ddr/users.d").unwrap();
+        assert_eq!(mode(&base.join("etc/ddr/users.d")), 0o700);
+        std::fs::create_dir_all(base.join("opdest")).unwrap();
+        std::fs::set_permissions(base.join("opdest"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        ensure_dir_mode(
+            &base,
+            "opdest",
+            &EnsureDir {
+                mode: 0o700,
+                chmod_existing: false,
+                chown_root: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(mode(&base.join("opdest")), 0o755);
+        // Symlink ancestor and leaf refuse, target untouched.
+        let outside = std::env::temp_dir().join(format!("abox-h15-out-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&outside);
+        std::fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, base.join("etc/ddr/link")).unwrap();
+        assert!(ensure_private_dir(&base, "etc/ddr/link/sub").is_err());
+        assert!(ensure_private_dir(&base, "etc/ddr/link").is_err());
+        assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+        // Classification table.
+        assert_eq!(managed_dir_mode("etc/ddr"), Some(0o711));
+        assert_eq!(managed_dir_mode("etc/ddr/cn-block"), Some(0o755));
+        assert_eq!(managed_dir_mode("etc/ddr/subscribe"), Some(0o700));
+        assert_eq!(managed_dir_mode("root/A-Box-backups"), Some(0o700));
+        assert_eq!(managed_dir_mode("etc/hysteria/acme"), Some(0o700));
+        for unmanaged in [
+            "etc/sing-box",
+            "etc/hysteria",
+            "etc/shadowsocks",
+            "usr/local/etc/xray",
+            "etc/systemd/system",
+            "var/log",
+            "opt/wallos",
+        ] {
+            assert_eq!(managed_dir_mode(unmanaged), None, "{unmanaged}");
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&outside);
     }
 }

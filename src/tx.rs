@@ -182,6 +182,7 @@ fn open_parent_dir(path: &Path) -> io::Result<(File, CString)> {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         let c = cstr(bytes)?;
                         let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o755) };
+                        let created = rc == 0;
                         if rc != 0 {
                             let e = io::Error::last_os_error();
                             if e.kind() != io::ErrorKind::AlreadyExists {
@@ -198,6 +199,19 @@ fn open_parent_dir(path: &Path) -> io::Result<(File, CString)> {
                                 ),
                             )
                         })?;
+                        if created {
+                            // H-15: exact 0755 for a dir we just
+                            // created, umask-proof: mkdirat's mode
+                            // is masked, and a 077 umask would make
+                            // core config dirs 0700 root-owned,
+                            // locking the abox-* service user out
+                            // of its own config. Managed private
+                            // dirs are tightened separately by
+                            // safe_open::ensure_managed_ancestors.
+                            if unsafe { libc::fchmod(dir.as_raw_fd(), 0o755) } != 0 {
+                                return Err(io::Error::last_os_error());
+                            }
+                        }
                     }
                     Err(e) => {
                         return Err(io::Error::new(
@@ -472,6 +486,9 @@ impl Tx {
         // etc/ddr/.tx and every journal/backup dir are 0700: backups
         // hold copies of secret-bearing configs (Neon Q4). The walk
         // to etc/ddr refuses symlink ancestors like atomic_write.
+        // H-15: etc/ddr itself is 0711 traverse-only (abox-* cores
+        // traverse to cn-block; nobody lists the secret files).
+        crate::safe_open::ensure_state_dir(root)?;
         let (ddr, _) = open_parent_dir(&root.join("etc/ddr/.tx-probe"))?;
         let base = private_subdir(&ddr, ".tx")?;
         let mut journal = None;
@@ -629,6 +646,11 @@ impl Tx {
 
     pub fn write(&mut self, rel: &str, data: &[u8], mode: u32) -> io::Result<()> {
         validate_rel(rel)?;
+        // H-15: managed ancestor dirs carry their classified
+        // mode (etc/ddr 0711, private subdirs 0700, cn-block
+        // 0755) before any bytes land; core config dirs stay
+        // abox-*-traversable (unmanaged here).
+        crate::safe_open::ensure_managed_ancestors(&self.root, rel)?;
         self.backup_once(rel)?;
         atomic_write(&self.root.join(rel), data, mode)
     }
@@ -641,6 +663,7 @@ impl Tx {
         owner: Option<(u32, u32)>,
     ) -> io::Result<()> {
         validate_rel(rel)?;
+        crate::safe_open::ensure_managed_ancestors(&self.root, rel)?;
         self.backup_once(rel)?;
         atomic_write_owned(&self.root.join(rel), data, mode, owner)
     }
@@ -1040,9 +1063,7 @@ pub fn publish_xray_desired(root: &Path) -> bool {
             )),
             Ok(_) => {
                 let bytes = crate::safe_open::read_capped_nofollow(&cfg, 1024 * 1024)?;
-                if let Some(parent) = desired.parent() {
-                    fs::create_dir_all(parent)?;
-                }
+                crate::safe_open::ensure_state_dir(root)?;
                 atomic_write(&desired, &bytes, 0o600)?;
                 let _ = fs::remove_file(&pending);
                 Ok(())
@@ -1052,9 +1073,7 @@ pub fn publish_xray_desired(root: &Path) -> bool {
     match result {
         Ok(()) => true,
         Err(_) => {
-            if let Some(parent) = pending.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
+            let _ = crate::safe_open::ensure_state_dir(root);
             let _ = atomic_write(&pending, b"pending\n", 0o600);
             false
         }
@@ -1140,6 +1159,33 @@ mod leg2_tests {
         // Must not silently discard the journal as committed.
         assert!(recover(&root).is_err());
         assert!(journal.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // H-15: Tx writes land managed ancestor modes (etc/ddr 0711,
+    // private subdirs 0700, cn-block 0755) while core config dirs
+    // stay abox-*-traversable.
+    #[test]
+    fn h15_tx_write_managed_ancestor_modes() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("h15modes");
+        let mode = |rel: &str| fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o777;
+        let mut tx = Tx::begin(&root).unwrap();
+        tx.write("etc/ddr/users.d/alice.json", b"{}", 0o600)
+            .unwrap();
+        tx.write("etc/ddr/subscribe/uri-list.txt", b"x", 0o600)
+            .unwrap();
+        tx.write("etc/ddr/cn-block/abox-cn.json", b"{}", 0o644)
+            .unwrap();
+        tx.write("etc/sing-box/config.json", b"{}", 0o600).unwrap();
+        tx.write("etc/hysteria/config.yaml", b"x", 0o600).unwrap();
+        tx.commit().unwrap();
+        assert_eq!(mode("etc/ddr"), 0o711);
+        assert_eq!(mode("etc/ddr/users.d"), 0o700);
+        assert_eq!(mode("etc/ddr/subscribe"), 0o700);
+        assert_eq!(mode("etc/ddr/cn-block"), 0o755);
+        assert_ne!(mode("etc/sing-box") & 0o001, 0, "core dir traversable");
+        assert_ne!(mode("etc/hysteria") & 0o001, 0, "core dir traversable");
         let _ = fs::remove_dir_all(&root);
     }
 }

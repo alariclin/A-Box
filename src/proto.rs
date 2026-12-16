@@ -3,8 +3,9 @@
 //! Equivalence model (from .env semantics): TROJAN_PORT /
 //! SOCKS_PORT+SOCKS_USER+SOCKS_PASS+SOCKS_PROTO are add-on inbounds
 //! merged into the running core config by tag, not a MODE of their
-//! own (MODE=SOCKS is the sole-inbound special case of the same
-//! generator). Merge is idempotent: re-running replaces the
+//! own (MODE=SOCKS is the legacy sole-inbound special case of
+//! the same generator: readable from old .env state, read-only,
+//! not creatable via manifest deploy -- N-62). Merge is idempotent: re-running replaces the
 //! trojan-landing / socks-in inbound in place and preserves every
 //! other inbound; a missing config gets a minimal valid skeleton.
 //! Trojan is Trojan-Reality exactly as Bash

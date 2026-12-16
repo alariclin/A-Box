@@ -480,17 +480,13 @@ fn marker_append(root: &Path, status: &str, sha: &str, detail: &str) -> io::Resu
         text.push('\n');
     }
     text.push_str(&format!("{status} {sha} {} {detail}\n", now_epoch()));
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
+    crate::safe_open::ensure_state_dir(root)?;
     crate::tx::atomic_write(&path, text.as_bytes(), 0o600)
 }
 
 fn write_status(root: &Path, lines: &[String]) {
     let path = root.join(STATUS_REL);
-    if let Some(parent) = path.parent() {
-        let _ = fs::create_dir_all(parent);
-    }
+    let _ = crate::safe_open::ensure_state_dir(root);
     let mut text = lines.join("\n");
     text.push('\n');
     let _ = crate::tx::atomic_write(&path, text.as_bytes(), 0o600);
@@ -603,10 +599,9 @@ fn xray_test(root: &Path, cfg_path: &Path) -> i32 {
 }
 
 fn test_candidate_bytes(root: &Path, bytes: &[u8]) -> i32 {
-    let dir = root.join("etc/ddr");
-    if fs::create_dir_all(&dir).is_err() {
+    let Ok(dir) = crate::safe_open::ensure_state_dir(root) else {
         return 126;
-    }
+    };
     let mut rnd = [0u8; 8];
     use std::io::Read as _;
     let _ = fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut rnd));

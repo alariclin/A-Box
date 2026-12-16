@@ -1083,6 +1083,42 @@ pub fn renew_action(configured: bool, cert: CertStatus) -> RenewAction {
     }
 }
 
+/// N-65: OpenRC daily periodic script, the renewal-check
+/// equivalent of the systemd timer: same command and env gates
+/// as the unit's ExecStart/Environment, executable 0755, marker
+/// line for uninstall ownership (foreign same-name files are
+/// kept). Same content as core::acme_periodic_file.
+pub const ACME_PERIODIC_REL: &str = "etc/periodic/daily/abox-acme-renew";
+pub fn acme_renew_periodic_file(binary: &str) -> (String, String, u32) {
+    // Shell-quote the binary path when it is not a plain word.
+    let binary = if binary
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || "/._-".contains(c))
+    {
+        binary.to_string()
+    } else {
+        format!("'{}'", binary.replace('\'', "'\\''"))
+    };
+    (
+        ACME_PERIODIC_REL.into(),
+        format!(
+            "#!/bin/sh\n# Managed by A-Box: daily ACME renewal check (OpenRC periodic).\nexport ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1\nexec {binary} acme renew --root / --live\n"
+        ),
+        0o755,
+    )
+}
+
+/// Renewal-check files for the host init: OpenRC gets the
+/// periodic script only (no systemd units), systemd gets the
+/// unit+timer only.
+pub fn acme_renew_files(binary: &str, openrc: bool) -> Vec<(String, String, u32)> {
+    if openrc {
+        vec![acme_renew_periodic_file(binary)]
+    } else {
+        acme_renew_timer_units(binary)
+    }
+}
+
 /// Daily renewal-check timer (systemd). CertMagic auto-renews
 /// in-process; this is the belt-and-braces check that restarts
 /// hysteria when a cert is due and reports if issuance is stuck.

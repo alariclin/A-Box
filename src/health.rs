@@ -192,10 +192,28 @@ const BONUS_60_SUFFIXES: &[&str] = &[
     "openstreetmap.org",
 ];
 
+/// N-66 bare-domain penalty: a registrable domain with no
+/// subdomain prefix (exactly two labels, e.g. `example.com`)
+/// takes a small penalty so an otherwise-equal subdomain
+/// (`www.example.com`) ranks first -- apex names more often
+/// redirect or sit behind different edge behaviour than the
+/// www host a Reality SNI wants to mimic. 60 is the smallest
+/// step already in this table (the -60 bonus tier), far below
+/// the +120/+350 probe penalties, the +400/+500 domain
+/// penalties and the 300 CDN-risk tier threshold, and the
+/// domain penalty never feeds the fit tier at all: a bare
+/// domain stays fully usable and can still win on latency
+/// (60 raw-score points is ~60ms of app-connect time), it just
+/// loses ties. Two-label detection has no public-suffix list,
+/// so a bare `example.co.uk` (three labels) is not penalised;
+/// the embedded candidate library carries no such names.
+pub const SNI_BARE_DOMAIN_PENALTY: i64 = 60;
+
 /// Bash `sni_domain_penalty`: two `case` statements, first matching
 /// branch wins in each, results add. microsoft/bing get no
 /// preference; amazon is neutral (0). Pure CDN hostnames are not
-/// rewarded in stage 1 (+400; stage 2 may add more).
+/// rewarded in stage 1 (+400; stage 2 may add more). N-66 adds
+/// the bare-domain penalty above on top of the Bash cases.
 pub fn sni_domain_penalty(domain: &str) -> i64 {
     // No allocation on the common already-lowercase path (callers
     // in the ranked pool pass lowercased hosts); to_ascii_lowercase
@@ -236,6 +254,10 @@ pub fn sni_domain_penalty(domain: &str) -> i64 {
         penalty -= 120;
     } else if BONUS_60_SUFFIXES.iter().any(|s| has_subdomain_of(d, s)) {
         penalty -= 60;
+    }
+    // N-66: bare registrable domain (no subdomain prefix).
+    if d.matches('.').count() == 1 {
+        penalty += SNI_BARE_DOMAIN_PENALTY;
     }
     penalty
 }
@@ -536,16 +558,62 @@ fn counter_u64(v: Option<&Value>, field: &str) -> Result<u64, TrafficError> {
     }
 }
 
+/// Interface name shape safe for a vnstat `-i` argv slot and for
+/// matching a vnStat document entry: 1-64 chars of
+/// `[A-Za-z0-9._-]`, never leading with `-` or `.` (option/path
+/// injection shapes). Linux IFNAMSIZ is 16, but vnStat aliases and
+/// bonded/VLAN names in fixtures stay legal under the wider cap.
+pub fn valid_iface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.starts_with(['-', '.'])
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+/// Default-route interface from `/proc/net/route` text (N-46):
+/// rows whose Destination is `00000000`, lowest Metric wins
+/// (first row wins ties, matching kernel order). `None` when
+/// there is no default route or no row parses -- callers must
+/// then report usage unknown, never guess interfaces[0].
+pub fn parse_default_route_iface(route_text: &str) -> Option<String> {
+    let mut best: Option<(u64, String)> = None;
+    for line in route_text.lines().skip(1) {
+        let f: Vec<&str> = line.split_whitespace().collect();
+        // Iface Destination Gateway Flags RefCnt Use Metric ...
+        if f.len() < 7 || f[1] != "00000000" || !valid_iface_name(f[0]) {
+            continue;
+        }
+        let metric: u64 = f[6].parse().unwrap_or(u64::MAX);
+        if best.as_ref().is_none_or(|(m, _)| metric < *m) {
+            best = Some((metric, f[0].to_string()));
+        }
+    }
+    best.map(|(_, name)| name)
+}
+
+/// Default-route interface for `root` (production `/` reads the
+/// real `/proc/net/route`; a sandbox root reads
+/// `<root>/proc/net/route`, the fixture injection seam).
+pub fn default_route_iface(root: &std::path::Path) -> Option<String> {
+    let text = std::fs::read_to_string(root.join("proc/net/route")).ok()?;
+    parse_default_route_iface(&text)
+}
+
 /// Parse `vnstat -i IFACE --json m 1` output for one billing month.
 ///
-/// vnStat 2.x: `interfaces[0].traffic.month[]`, counters in bytes,
+/// vnStat 2.x: `interfaces[].traffic.month[]`, counters in bytes,
 /// month identified by `date: {year, month}`. vnStat 1.x:
 /// `traffic.months[]`, counters in KiB (normalized x1024), month
 /// identified by flat `year`/`month` fields. Bash concatenates
 /// both series (month first, months second) and takes the LAST
-/// entry matching the month; so does this. `iface: None` reads
-/// `interfaces[0]` exactly like Bash (the `-i` flag already
-/// filtered); `Some(name)` selects by the `name` field instead.
+/// entry matching the month; so does this. `Some(name)` selects
+/// by the `name` field. `iface: None` is only unambiguous with
+/// exactly one interface in the document (N-46): with several
+/// present it refuses visibly instead of reporting
+/// `interfaces[0]` (often `lo`) as the quota interface -- live
+/// callers resolve the default-route interface and pass it.
 pub fn parse_vnstat_month(
     json_text: &str,
     iface: Option<&str>,
@@ -560,15 +628,25 @@ pub fn parse_vnstat_month(
         .filter(|a| !a.is_empty())
         .ok_or_else(|| TrafficError::Malformed("no interfaces array".into()))?;
     let entry = match iface {
-        None => &interfaces[0],
+        None if interfaces.len() == 1 => &interfaces[0],
+        None => {
+            let names: Vec<&str> = interfaces
+                .iter()
+                .filter_map(|i| i.get("name").and_then(Value::as_str))
+                .collect();
+            return Err(TrafficError::Malformed(format!(
+                "vnstat document has {} interfaces ({}) and none was selected;                  refusing to guess interfaces[0] -- pass the default-route interface",
+                interfaces.len(),
+                names.join(", ")
+            )));
+        }
         Some(name) => interfaces
             .iter()
             .find(|i| i.get("name").and_then(Value::as_str) == Some(name))
             .ok_or_else(|| TrafficError::Malformed(format!("interface {name} not in document")))?,
     };
-    // N-46: the selected entry must carry a real interface name.
-    // (Which interface `None` selects stays interfaces[0] Bash
-    // parity; a nameless entry is not a vnStat document at all.)
+    // N-46: the selected entry must carry a real interface name;
+    // a nameless entry is not a vnStat document at all.
     if entry
         .get("name")
         .and_then(Value::as_str)
@@ -2410,17 +2488,17 @@ mod tests {
     fn domain_penalty_matches_bash_cases() {
         assert_eq!(sni_domain_penalty("www.apple.com"), 1800);
         assert_eq!(sni_domain_penalty("foo.apple.com"), 2400);
-        assert_eq!(sni_domain_penalty("apple.com"), 2400);
+        assert_eq!(sni_domain_penalty("apple.com"), 2460); // 2400 + bare 60 (N-66)
         assert_eq!(sni_domain_penalty("www.google.com"), 500);
         assert_eq!(sni_domain_penalty("mail.google.com"), 2400);
         assert_eq!(sni_domain_penalty("www.nike.com"), 500);
         assert_eq!(sni_domain_penalty("docs.example.com"), -120);
         assert_eq!(sni_domain_penalty("support.apple.com"), 2280);
         assert_eq!(sni_domain_penalty("www.apache.org"), -220);
-        assert_eq!(sni_domain_penalty("apache.org"), 0); // *. only
+        assert_eq!(sni_domain_penalty("apache.org"), 60); // *. bonus only, + bare 60 (N-66)
         assert_eq!(sni_domain_penalty("cdn.cloudflare.com"), 400);
         assert_eq!(sni_domain_penalty("www.samsung.com"), -60);
-        assert_eq!(sni_domain_penalty("example.com"), 0);
+        assert_eq!(sni_domain_penalty("example.com"), 60); // bare-domain penalty (N-66)
         assert_eq!(sni_domain_penalty("WWW.APPLE.COM"), 1800);
     }
 
@@ -2442,9 +2520,9 @@ mod tests {
     fn raw_and_probe_scores() {
         assert_eq!(sni_raw_score(0.03, 0.05, 0.08, -220), Some(-174));
         assert_eq!(sni_raw_score(f64::NAN, 0.0, 0.0, 0), None);
-        assert_eq!(sni_probe_penalty("example.com", "1.1", 503), 470);
-        assert_eq!(sni_probe_penalty("example.com", "2", 200), 0);
-        assert_eq!(sni_probe_penalty("example.com", "3", 404), 0);
+        assert_eq!(sni_probe_penalty("example.com", "1.1", 503), 530); // 60 bare + 350 + 120
+        assert_eq!(sni_probe_penalty("example.com", "2", 200), 60);
+        assert_eq!(sni_probe_penalty("example.com", "3", 404), 60);
         assert!(valid_sni("www.example.com"));
         assert!(!valid_sni("-bad.example.com"));
         assert!(!valid_sni("localhost"));
@@ -3000,5 +3078,52 @@ mod fixc_tests {
         assert!(test_script_structural_ok(&mk("#!/usr/bin/env bash\n")).is_ok());
         assert!(test_script_structural_ok(&mk("#! /usr/bin/python3 # env bash\n")).is_err());
         assert!(test_script_structural_ok(&mk("#!/bin/sh # bash\n")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod v199_batch1_tests {
+    use super::*;
+
+    // N-66: bare domain takes the smallest-step penalty, an
+    // otherwise-equal subdomain ranks first, and the bare domain
+    // is neither tier-D nor unselectable.
+    #[test]
+    fn n66_bare_domain_small_penalty_subdomain_first() {
+        assert_eq!(SNI_BARE_DOMAIN_PENALTY, 60);
+        assert_eq!(sni_domain_penalty("example.com"), 60);
+        assert_eq!(sni_domain_penalty("www.example.com"), 0);
+        assert_eq!(sni_domain_penalty("EXAMPLE.COM"), 60);
+        // Brand penalties still dominate: bare google.com stays
+        // ahead of the penalised www host, just less far ahead.
+        assert_eq!(sni_domain_penalty("google.com"), 60);
+        assert_eq!(sni_domain_penalty("www.google.com"), 500);
+        // Same latency, same checks: subdomain ranks first, bare
+        // second, and the bare candidate is still a safe fit.
+        let mk = |domain: &str| SniCandidate {
+            domain: domain.into(),
+            raw_score: sni_raw_score(0.03, 0.05, 0.08, sni_domain_penalty(domain)).unwrap(),
+            tls13: Check::Yes,
+            alpn: "h2".into(),
+            san: Check::Yes,
+            asn_match: true,
+            same_country: true,
+            cdn_penalty: 0,
+        };
+        let ranked = rank_sni_candidates(vec![mk("example.com"), mk("www.example.com")]);
+        assert_eq!(ranked[0].domain, "www.example.com");
+        assert_eq!(ranked[1].domain, "example.com");
+        assert_eq!(ranked[1].tier(), SniTier::A);
+        assert!(ranked[1].tier().is_safe_fit());
+        assert_eq!(
+            select_sni(&ranked).map(|c| c.domain.as_str()),
+            Some("www.example.com")
+        );
+        // Bare alone is still selected (penalty, not a ban).
+        let only_bare = rank_sni_candidates(vec![mk("example.com")]);
+        assert_eq!(
+            select_sni(&only_bare).map(|c| c.domain.as_str()),
+            Some("example.com")
+        );
     }
 }

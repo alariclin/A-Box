@@ -108,8 +108,9 @@ fn stage_dir(root: &Path) -> io::Result<PathBuf> {
     // exclusive create, urandom suffix, 0700, under the managed
     // etc/ddr (never /tmp, never a predictable path a planted
     // symlink could redirect).
-    let base = root.join("etc/ddr");
-    fs::create_dir_all(&base)?;
+    // H-15: state dir 0711, ancestor symlinks refused (a
+    // symlinked etc/ddr must not redirect the OTA stage).
+    let base = crate::safe_open::ensure_state_dir(root)?;
     for _ in 0..64 {
         let mut rand = [0u8; 8];
         {

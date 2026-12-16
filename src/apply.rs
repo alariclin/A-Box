@@ -621,6 +621,32 @@ const BACKUP_FILES: &[&str] = &[
 
 pub const BACKUP_KEY_REL: &str = "etc/ddr/.backup-hmac.key";
 pub const RECOVERY_KEYS_REL: &str = "root/A-Box-backup-keys";
+/// N-40 follow-up: default backups live under /root (0700 home,
+/// outside the etc/ddr state tree a full uninstall removes), so
+/// uninstall retention is structural, not a migration rescue.
+/// In a sandbox root this maps to <root>/root/A-Box-backups --
+/// never the host's real /root.
+pub const BACKUP_HOME_REL: &str = "root/A-Box-backups";
+/// Pre-migration default home. Read-only compatibility: bundles
+/// here still list/verify/restore (and autorecover still scans
+/// them, uninstall still migrates them out), but no new default
+/// backup is written here. An explicit operator dest may still
+/// point anywhere, including here.
+pub const LEGACY_BACKUP_HOME_REL: &str = "etc/ddr/backups";
+
+/// Default bundle dest for a fresh backup: <home>/<prefix>-<epoch>,
+/// suffixed -2, -3... on collision so a same-second rerun never
+/// overwrites the previous bundle's manifest.
+pub fn unique_backup_dest(root: &Path, prefix: &str, epoch: i64) -> std::path::PathBuf {
+    let home = root.join(BACKUP_HOME_REL);
+    let mut dest = home.join(format!("{prefix}-{epoch}"));
+    let mut n = 2;
+    while fs::symlink_metadata(&dest).is_ok() {
+        dest = home.join(format!("{prefix}-{epoch}-{n}"));
+        n += 1;
+    }
+    dest
+}
 
 fn hex_decode(s: &str) -> Option<Vec<u8>> {
     // Byte-based: slicing &s[i..i+2] panics on a non-ASCII input
@@ -808,6 +834,12 @@ pub fn backup_key_fingerprint(key_hex_lower: &str) -> String {
 fn write_key_create_new(path: &Path, key_hex: &str) -> io::Result<()> {
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    // Parent creation only: for the trust key the parent is the
+    // state dir, already ensured 0711 by ensure_backup_auth_key;
+    // for an exported recovery key the parent is the operator's
+    // chosen path, whose mode/ancestors are theirs to choose.
+    // The key file itself is create-new 0600 either way, so a
+    // planted symlink at the leaf is never followed.
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
@@ -828,6 +860,9 @@ fn write_key_create_new(path: &Path, key_hex: &str) -> io::Result<()> {
 pub fn ensure_backup_auth_key(root: &Path) -> io::Result<([u8; 32], String)> {
     let path = root.join(BACKUP_KEY_REL);
     refuse_symlink_under(root, &path)?;
+    // H-15: the key's parent is the state dir (0711 traverse-only,
+    // ancestor symlinks refused), not a umask-shaped create_dir_all.
+    crate::safe_open::ensure_state_dir(root)?;
     if path.exists() || fs::symlink_metadata(&path).is_ok() {
         return read_backup_key(&path);
     }
@@ -1278,7 +1313,33 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
     // Preflight the destination tree: a pre-planted symlink at any
     // component under dest (etc/, etc/ddr/, manifest, sidecars)
     // refuses before writing, not midway through the bundle.
-    fs::create_dir_all(dest)?;
+    // H-15: a dest inside the root first ensures its managed
+    // ancestors (root/A-Box-backups 0700, etc/ddr 0711, ancestor
+    // symlinks refused -- a symlinked backup home must not
+    // redirect the bundle outside). The bundle dir itself is
+    // 0700 when we create it (it holds credential files); a
+    // pre-existing operator dest keeps its mode.
+    if let Ok(rel) = dest.strip_prefix(root) {
+        if let Some(rel) = rel.to_str() {
+            if !rel.is_empty() {
+                crate::safe_open::ensure_managed_ancestors(root, &format!("{rel}/manifest.json"))?;
+            }
+        }
+    }
+    match (dest.parent(), dest.file_name()) {
+        (Some(parent), Some(name)) => {
+            crate::safe_open::ensure_dir_mode(
+                parent,
+                &name.to_string_lossy(),
+                &crate::safe_open::EnsureDir {
+                    mode: 0o700,
+                    chmod_existing: false,
+                    chown_root: false,
+                },
+            )?;
+        }
+        _ => fs::create_dir_all(dest)?,
+    }
     for (rel, _) in &staged {
         refuse_symlink_under(dest, &dest.join(rel))?;
     }
@@ -1292,10 +1353,14 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
     let mut entries = Vec::new();
     for (rel, data) in &staged {
         let dst = dest.join(rel);
-        if let Some(parent) = dst.parent() {
-            fs::create_dir_all(parent)?;
-            refuse_symlink_under(dest, &dst)?;
+        // H-15: bundle-internal dirs are 0700 at every level, so
+        // the credential files stay private even inside a
+        // pre-existing loose operator dest.
+        let parts: Vec<&str> = rel.split('/').collect();
+        for i in 1..parts.len() {
+            crate::safe_open::ensure_private_dir(dest, &parts[..i].join("/"))?;
         }
+        refuse_symlink_under(dest, &dst)?;
         tx::atomic_write(&dst, data, 0o600)?;
         entries.push(json!({"path": rel, "sha256": tx::sha256_hex(data), "size": data.len()}));
     }
@@ -1342,12 +1407,12 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
         if !name.is_empty() && !name.contains('/') {
             let dir = root.join(RECOVERY_KEYS_REL);
             refuse_symlink_under(root, &dir)?;
-            fs::create_dir_all(&dir)?;
-            // H-15: recovery-keys dir is 0700, not umask-default.
-            {
-                use std::os::unix::fs::PermissionsExt;
-                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
-            }
+            // H-15: recovery-keys dir (and root/ above it) is
+            // 0700 exact, ancestor symlinks refused.
+            crate::safe_open::ensure_managed_ancestors(
+                root,
+                &format!("{RECOVERY_KEYS_REL}/{name}.key"),
+            )?;
             let key_path = dir.join(format!("{name}.key"));
             refuse_symlink_under(root, &key_path)?;
             tx::atomic_write(
@@ -1554,6 +1619,75 @@ pub fn backup_verify_with_root(root: &Path, src: &Path) -> io::Result<Vec<String
     Ok(lines)
 }
 
+/// List default backups in both homes (N-40): the current
+/// root/A-Box-backups and the legacy etc/ddr/backups (read-only
+/// compatibility -- legacy bundles still verify/restore from
+/// there). A symlinked home is reported, never followed. Bundle
+/// dirs carry their verify verdict; wallos dirs and legacy
+/// tarballs are named by shape.
+pub fn backup_list(root: &Path) -> io::Result<Vec<String>> {
+    let mut lines = Vec::new();
+    for (rel, legacy) in [(BACKUP_HOME_REL, false), (LEGACY_BACKUP_HOME_REL, true)] {
+        let home = root.join(rel);
+        let tag = if legacy { "legacy" } else { "default" };
+        match fs::symlink_metadata(&home) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                lines.push(format!("backup home /{rel} ({tag}): absent"));
+                continue;
+            }
+            Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+                lines.push(format!(
+                    "backup home /{rel} ({tag}): symlinked/non-directory, not followed"
+                ));
+                continue;
+            }
+            Ok(_) => {}
+            Err(e) => return Err(e),
+        }
+        if refuse_symlink_under(root, &home).is_err() {
+            lines.push(format!(
+                "backup home /{rel} ({tag}): unsafe ancestor, not followed"
+            ));
+            continue;
+        }
+        let mut names: Vec<String> = Vec::new();
+        for e in fs::read_dir(&home)? {
+            names.push(e?.file_name().to_string_lossy().into_owned());
+        }
+        names.sort();
+        lines.push(format!(
+            "backup home /{rel} ({tag}): {} entr{}",
+            names.len(),
+            if names.len() == 1 { "y" } else { "ies" }
+        ));
+        for name in names {
+            let path = home.join(&name);
+            let meta = fs::symlink_metadata(&path);
+            let shape = match &meta {
+                Ok(m) if m.file_type().is_symlink() => "symlink (skipped)".to_string(),
+                Ok(m) if m.is_dir() && path.join("manifest.json").is_file() => {
+                    match backup_verify_with_root(root, &path) {
+                        Ok(v) => format!("bundle {}", v.first().cloned().unwrap_or_default()),
+                        Err(e) => format!("bundle verify FAILED: {e}"),
+                    }
+                }
+                Ok(m) if m.is_dir() && path.join("backup-manifest.txt").is_file() => {
+                    "wallos backup".to_string()
+                }
+                Ok(m) if m.is_file() && name.ends_with(".tar.gz") => "legacy tarball".to_string(),
+                Ok(m) if m.is_dir() => "directory".to_string(),
+                Ok(_) => "file".to_string(),
+                Err(e) => format!("unreadable: {e}"),
+            };
+            lines.push(format!(
+                "backup {name} home={tag} path={} {shape}",
+                path.display()
+            ));
+        }
+    }
+    Ok(lines)
+}
+
 /// ACME storage dir: create 0700 and, in production, chown to
 /// the reading core's abox-* account. A root-owned 0700 dir
 /// locks the service (running as abox-hysteria/abox-singbox) out
@@ -1571,25 +1705,19 @@ pub fn acme_storage_owner(rel: &str) -> Option<&'static str> {
 }
 
 pub fn ensure_acme_dir_owned(root: &Path, rel: &str) -> io::Result<String> {
-    use std::os::unix::fs::PermissionsExt;
     let user = acme_storage_owner(rel).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("not an ACME storage dir: {rel}"),
         )
     })?;
-    let dir = root.join(rel);
-    if fs::symlink_metadata(&dir)
-        .map(|m| m.file_type().is_symlink())
-        .unwrap_or(false)
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("ACME storage dir is a symlink: {rel}"),
-        ));
-    }
-    fs::create_dir_all(&dir)?;
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    // H-15: 0700 exact with ancestor symlink refusal (a symlinked
+    // etc/hysteria must not redirect issued keys outside).
+    let dir = crate::safe_open::ensure_dir_mode(
+        root,
+        rel.trim_matches('/'),
+        &crate::safe_open::EnsureDir::exact(0o700),
+    )?;
     if root == Path::new("/") {
         if let Some((uid, gid)) = tx::service_account(user) {
             crate::safe_open::chown_nofollow(&dir, uid, gid, Some(0o700))?;
@@ -1656,8 +1784,8 @@ pub fn acme_live_steps(
                 }
             }
             crate::schema::Init::OpenRc => notes.push(
-                "acme renew timer skipped: OpenRC has no systemd timer; \
-                 schedule `acme renew --live` via cron instead"
+                "acme renew periodic installed at etc/periodic/daily/abox-acme-renew \
+                 (OpenRC daily cron; needs a running cron daemon)"
                     .into(),
             ),
         }

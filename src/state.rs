@@ -89,6 +89,10 @@ pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
 }
 
 /// -1 below, 0 equal, 1 above; None unparseable. Mirrors floor_ok rc 1/0/2.
+/// Floor semantics only (N-67): the numeric triple is extracted
+/// and any prerelease suffix ignored, like
+/// ops::compare_versions_floor -- general ordering with semver
+/// prerelease precedence is ops::compare_versions.
 pub fn version_cmp(a: &str, b: &str) -> Option<i32> {
     let (x, y) = (parse_version(a)?, parse_version(b)?);
     Some(match x.cmp(&y) {

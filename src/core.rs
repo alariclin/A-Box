@@ -437,6 +437,9 @@ pub fn asset_spec_libc(
 pub fn download(exec: &mut dyn Executor, spec: &AssetSpec, dest: &Path) -> io::Result<()> {
     if let Some(parent) = dest.parent() {
         if !parent.as_os_str().is_empty() {
+            // Callers ensure the download dir first
+            // (etc/ddr/.core-download 0700, symlink ancestors
+            // refused); this only materializes it if absent.
             fs::create_dir_all(parent)?;
         }
     }
@@ -2484,24 +2487,9 @@ fn valid_hy2_stats_secret(s: &str) -> bool {
 /// use; malformed content is regenerated (Bash semantics).
 /// Symlinked dir/file is refused, never followed.
 pub fn hy2_stats_secret(root: &Path) -> io::Result<String> {
-    let dir = root.join("etc/ddr/optbatch");
-    match fs::symlink_metadata(&dir) {
-        Ok(m) if m.file_type().is_dir() => {}
-        Ok(_) => {
-            return Err(invalid_data(format!(
-                "hy2 stats state dir {} is not a real directory",
-                dir.display()
-            )))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(&dir)?;
-            if !fs::symlink_metadata(&dir)?.file_type().is_dir() {
-                return Err(invalid_data("hy2 stats state dir is not a real directory"));
-            }
-        }
-        Err(e) => return Err(e),
-    }
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    // H-15: state dir 0711 + optbatch 0700, symlinks refused.
+    crate::safe_open::ensure_state_dir(root)?;
+    crate::safe_open::ensure_private_dir(root, "etc/ddr/optbatch")?;
     let path = root.join(HY2_STATS_SECRET_REL);
     match fs::symlink_metadata(&path) {
         Ok(m) if m.file_type().is_file() => {
@@ -2558,20 +2546,8 @@ fn hy2_stats_secret_preserving(root: &Path, live_yaml: Option<&str>) -> io::Resu
                     if valid_hy2_stats_secret(v) {
                         // Persist the adopted secret (0600) via the
                         // same creation path, then return it.
-                        let dir = root.join("etc/ddr/optbatch");
-                        match fs::symlink_metadata(&dir) {
-                            Ok(m) if m.file_type().is_dir() => {}
-                            Ok(_) => {
-                                return Err(invalid_data(
-                                    "hy2 stats state dir is not a real directory",
-                                ))
-                            }
-                            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                                fs::create_dir_all(&dir)?;
-                            }
-                            Err(e) => return Err(e),
-                        }
-                        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+                        crate::safe_open::ensure_state_dir(root)?;
+                        crate::safe_open::ensure_private_dir(root, "etc/ddr/optbatch")?;
                         tx::atomic_write(&path, format!("{v}\n").as_bytes(), 0o600)?;
                         return Ok(v.to_string());
                     }
@@ -3331,6 +3307,21 @@ pub fn preserve_existing(
     Ok(notes)
 }
 
+/// N-65: OpenRC daily periodic script, the renewal-check
+/// equivalent of the systemd timer (same command + env gates as
+/// the unit's ExecStart/Environment). Executable 0755, marker
+/// line for uninstall ownership. Same content as
+/// wallos_acme::acme_renew_periodic_file; duplicated here so
+/// core stays standalone in test crates.
+pub const ACME_PERIODIC_REL: &str = "etc/periodic/daily/abox-acme-renew";
+pub fn acme_periodic_file() -> (String, Vec<u8>, u32) {
+    (
+        ACME_PERIODIC_REL.into(),
+        b"#!/bin/sh\n# Managed by A-Box: daily ACME renewal check (OpenRC periodic).\nexport ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1\nexec /usr/local/bin/abox-rs acme renew --root / --live\n".to_vec(),
+        0o755,
+    )
+}
+
 /// Renewal-check timer units written whenever ACME is deployed
 /// (same content as wallos_acme::acme_renew_timer_units; duplicated
 /// here so core stays standalone in test crates).
@@ -3379,24 +3370,10 @@ pub fn ensure_acme_dir(root: &Path, spec: &DeploySpec) -> io::Result<Option<Stri
     } else {
         "etc/hysteria/acme"
     };
-    let dir = root.join(rel);
-    match fs::symlink_metadata(&dir) {
-        Ok(m) if m.file_type().is_dir() => {}
-        Ok(_) => {
-            return Err(invalid_data(format!(
-                "acme dir {} is not a real directory; refusing",
-                dir.display()
-            )))
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            fs::create_dir_all(&dir)?;
-            if !fs::symlink_metadata(&dir)?.file_type().is_dir() {
-                return Err(invalid_data("acme dir is not a real directory"));
-            }
-        }
-        Err(e) => return Err(e),
-    }
-    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    // H-15: 0700 exact, ancestor symlinks refused (a symlinked
+    // etc/hysteria must not redirect issued keys outside).
+    let dir =
+        crate::safe_open::ensure_dir_mode(root, rel, &crate::safe_open::EnsureDir::exact(0o700))?;
     if root == Path::new("/") && unsafe { libc::geteuid() } == 0 {
         if let Some((uid, gid)) = tx::service_account(acme_service_user(spec)) {
             let chown = |path: &Path, uid: u32, gid: u32, mode: u32| -> io::Result<()> {

@@ -6,9 +6,9 @@
 
 | Surface | Value (v199) | Source |
 |---|---|---|
-| Cargo semver / OTA meta `version` | `0.1.199` | `[package] version` |
-| `BUILD` (`--version`, status JSON) | `2026-12-16-rust-v199` | `[package.metadata.abox] build` |
-| `BUILD_EPOCH` | `20261216199` | `[package.metadata.abox] build_epoch` |
+| Cargo semver / OTA meta `version` | `0.1.200` | `[package] version` |
+| `BUILD` (`--version`, status JSON) | `2026-12-16-rust-v200` | `[package.metadata.abox] build` |
+| `BUILD_EPOCH` | `20261216200` | `[package.metadata.abox] build_epoch` |
 
 `build`/`build_epoch` keep the Bash `install.sh`
 `ABOX_BUILD`/`ABOX_BUILD_EPOCH` shape (unified at v194 on

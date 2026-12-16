@@ -91,6 +91,12 @@ pub const ALLOWED_PROGRAMS: &[&str] = &[
     "groupadd",
     "adduser",
     "addgroup",
+    // Full-uninstall identity removal: exact shapes only
+    // (validate_guard_argv), whitelisted abox-* names only.
+    "userdel",
+    "groupdel",
+    "deluser",
+    "delgroup",
 ];
 
 /// The only service identities A-Box may create (N-03 whitelist).
@@ -505,6 +511,9 @@ fn validate_guard_argv(base: &str, argv: &[&str]) -> io::Result<()> {
                     && args[7] == args[8]
                     && ABOX_SERVICE_USERS.contains(&args[8]))
         }
+        "userdel" | "groupdel" | "deluser" | "delgroup" => {
+            args.len() == 1 && ABOX_SERVICE_USERS.contains(&args[0])
+        }
         "mkswap" | "swapon" | "swapoff" => args == ["/swapfile"],
         "timedatectl" => args == ["set-ntp", "true"],
         "sysctl" => args == ["--system"],
@@ -617,9 +626,9 @@ fn validate_guard_argv(base: &str, argv: &[&str]) -> io::Result<()> {
                 // Strict Reality SNI patrol probe (N-39): the one
                 // s_client shape bootstrap_guard::sni_probe_tier
                 // builds -- ALPN h2 + hostname/chain verification
-                // pinned. (The old 7-arg expectation matched no
-                // caller; the 6-arg caller was refused forever.)
-                || (args.len() == 11
+                // pinned, no -brief (its stderr summary has no
+                // ALPN line, so tier A was unreachable live).
+                || (args.len() == 10
                     && args[0] == "s_client"
                     && args[1] == "-connect"
                     && args[3] == "-servername"
@@ -628,7 +637,6 @@ fn validate_guard_argv(base: &str, argv: &[&str]) -> io::Result<()> {
                     && args[7] == "-verify_hostname"
                     && args[8] == args[4]
                     && args[9] == "-verify_return_error"
-                    && args[10] == "-brief"
                     && args[2].ends_with(":443")
                     && !args[2].starts_with('-')
                     && !args[4].starts_with('-'))
@@ -2585,6 +2593,125 @@ pub fn remove_firewall_live(
     }
 }
 
+/// Full-uninstall firewall cleanup (live OpenRC verification
+/// 2026-12-16): remove every registry-owned rule -- specified-IP
+/// restrictions via remove_firewall_live, plus the allowPort
+/// ACCEPT rows that remove_firewall_live deliberately retains.
+/// Without this, full uninstall left A-Box ACCEPT rules in INPUT
+/// after the cores and state were gone. Registry absent = nothing
+/// owned, nothing touched.
+pub fn remove_all_firewall_live(root: &Path, exec: &mut dyn Executor) -> io::Result<Vec<String>> {
+    let Some(text) = read_registry_text(root)? else {
+        return Ok(vec!["firewall: no A-Box registry; nothing removed".into()]);
+    };
+    let reg = parse_registry(&text);
+    let Some(backend) = reg.backend else {
+        return Ok(vec![
+            "firewall: registry has no backend; rules left (cannot prove ownership)".into(),
+        ]);
+    };
+    let mut notes = Vec::new();
+    if !reg.port_sources.is_empty() {
+        let spec = FwSpec::new(&[], &[])?;
+        notes.extend(remove_firewall_live(root, backend, &spec, exec)?);
+        if backend == FwBackend::Ufw {
+            // The abox-ssh allow is deliberately kept (deleting
+            // it under an active default-deny ufw locks SSH
+            // out); name the residue instead of leaving it
+            // silent (live v199 verification).
+            notes.push(
+                "firewall: ufw abox-ssh allow kept (SSH lockout guard); remove manually with `ufw delete allow <ssh-port>/tcp` if unwanted"
+                    .into(),
+            );
+        }
+    }
+    for row in &reg.allow_rows {
+        let parts: Vec<&str> = row.split('|').collect();
+        if parts.len() != 5 || parts[0] != "allow" {
+            continue;
+        }
+        let (spec, proto) = (parts[2], parts[3]);
+        if normalize_port_spec(spec).is_err() || !matches!(proto, "tcp" | "udp") {
+            notes.push(format!("firewall: skipped malformed allow row {row}"));
+            continue;
+        }
+        // The row names the backend that installed it; the
+        // registry header backend moves with the latest
+        // specified-IP apply (deploy allowPort on iptables-nft,
+        // later ufw specified-IP, uninstall then deleted via
+        // ufw and left the INPUT ACCEPT rules -- live v199).
+        let row_backend = FwBackend::parse(parts[1]).unwrap_or(backend);
+        match row_backend {
+            FwBackend::Iptables(_) => {
+                let (v4, v6, _, _) = row_backend.iptables_bins();
+                let comment = format!("A-Box-{spec}-{proto}");
+                for bin in [v4, v6] {
+                    if bin == v6 && !ipv6_enabled(root) {
+                        continue;
+                    }
+                    let rule = [
+                        "INPUT",
+                        "-p",
+                        proto,
+                        "--dport",
+                        spec,
+                        "-m",
+                        "comment",
+                        "--comment",
+                        &comment,
+                        "-j",
+                        "ACCEPT",
+                    ];
+                    let mut check = vec![bin, "-C"];
+                    check.extend_from_slice(&rule);
+                    if matches!(exec.run_status(&check, b""), Ok((true, _))) {
+                        let mut del = vec![bin, "-D"];
+                        del.extend_from_slice(&rule);
+                        exec.run(&del)?;
+                        notes.push(format!("firewall: removed {spec}/{proto} ({bin})"));
+                    }
+                }
+            }
+            FwBackend::Ufw => {
+                let argv = [
+                    "ufw", "delete", "allow", "proto", proto, "from", "any", "to", "any", "port",
+                    spec,
+                ];
+                match exec.run(&argv) {
+                    Ok(_) => notes.push(format!("firewall: removed {spec}/{proto} (ufw)")),
+                    Err(e) => {
+                        notes.push(format!("firewall: ufw delete {spec}/{proto} failed: {e}"))
+                    }
+                }
+            }
+            FwBackend::Firewalld => {
+                let fw_spec = spec.replace(':', "-");
+                for argv in [
+                    vec![
+                        "firewall-cmd".to_string(),
+                        format!("--remove-port={fw_spec}/{proto}"),
+                    ],
+                    vec![
+                        "firewall-cmd".to_string(),
+                        "--permanent".to_string(),
+                        format!("--remove-port={fw_spec}/{proto}"),
+                    ],
+                ] {
+                    let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+                    let _ = exec.run(&refs);
+                }
+                notes.push(format!("firewall: removed {spec}/{proto} (firewalld)"));
+            }
+            FwBackend::Nftables => {
+                notes.push(format!(
+                    "firewall: allow {spec}/{proto} on nftables left (allowPort never installs there)"
+                ));
+            }
+        }
+    }
+    Ok(notes)
+}
+
 // ---------------------------------------------------------------- Detect
 
 #[derive(Debug)]
@@ -3306,6 +3433,27 @@ mod legf_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("etc/ddr")).unwrap();
         dir
+    }
+
+    #[test]
+    fn remove_all_allow_row_uses_row_backend() {
+        // Registry header moved to ufw; allow rows were installed
+        // by iptables-nft and must be deleted there, not via ufw.
+        let dir = tmp_root("allowrow");
+        std::fs::write(
+            dir.join(REGISTRY_REL),
+            "# backend=ufw\nallow|iptables-nft|443|tcp|rule\n",
+        )
+        .unwrap();
+        let mut exec = RecordExecutor::new();
+        let notes = remove_all_firewall_live(&dir, &mut exec).unwrap();
+        let log = exec.log();
+        assert!(
+            log.iter().any(|l| l.starts_with("iptables-nft -D INPUT")),
+            "{log:?} {notes:?}"
+        );
+        assert!(!log.iter().any(|l| l.starts_with("ufw delete")), "{log:?}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

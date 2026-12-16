@@ -4,7 +4,7 @@ Large binary archives belong in GitHub Releases rather than the Git tree.
 
 ## A-Box OTA binaries
 
-The A-Box Rust binaries (0.1.199, static musl for x86_64 and aarch64,
+The A-Box Rust binaries (0.1.200, static musl for x86_64 and aarch64,
 about 3.4–3.9 MB) are distributed from the fixed-tag `abox-ota`
 Release: versioned, immutable assets `abox-rs-<version>-<arch>` plus
 per-architecture signed meta `ota-meta-<arch>.json` (protocol

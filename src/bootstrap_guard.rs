@@ -2625,12 +2625,17 @@ pub fn classify_sni_probe_output(out: &str) -> &'static str {
 
 /// Probe tier for a candidate. Live: strict TLS handshake via
 /// openssl s_client (argv, no shell; shape pinned in
-/// live::validate_argv -- the old 6-arg shape was refused by
-/// the validator's 7-arg expectation, so every live probe
-/// silently read N). Only tier A passes; see
-/// classify_sni_probe_output. Offline/fixture: caller-supplied
-/// tier map wins; unknown offline = N (never switch on
-/// unverified data).
+/// live::validate_argv). No `-brief`: OpenSSL 3.5 `-brief`
+/// writes its summary to stderr and never prints an ALPN line,
+/// so tier A was unreachable live and every patrol read N
+/// (stdout was empty; InstaBox live verification 2026-12-16).
+/// The full output carries `ALPN protocol: h2` on stdout;
+/// connect/verify failures land on stderr with a non-zero exit,
+/// so both streams are classified regardless of exit status --
+/// only a spawn/validator failure reads N. Only tier A passes;
+/// see classify_sni_probe_output. Offline/fixture:
+/// caller-supplied tier map wins; unknown offline = N (never
+/// switch on unverified data).
 pub fn sni_probe_tier(
     exec: &mut dyn Executor,
     live: bool,
@@ -2644,7 +2649,7 @@ pub fn sni_probe_tier(
         return "N".into();
     }
     let connect = format!("{domain}:443");
-    match exec.run_stdin(
+    match exec.run_status_stderr(
         &[
             "openssl",
             "s_client",
@@ -2657,11 +2662,12 @@ pub fn sni_probe_tier(
             "-verify_hostname",
             domain,
             "-verify_return_error",
-            "-brief",
         ],
         b"",
     ) {
-        Ok(out) => classify_sni_probe_output(&out).into(),
+        Ok((_ok, stdout, stderr)) => {
+            classify_sni_probe_output(&format!("{stdout}\n{stderr}")).into()
+        }
         Err(_) => "N".into(),
     }
 }
@@ -6120,12 +6126,15 @@ mod leg_g_tests {
     #[test]
     fn n39_sni_probe_strict_classification_and_argv_accepted() {
         // Strict pass needs TLS1.3 + ALPN h2 + Verification OK.
-        let good = "CONNECTION ESTABLISHED\nProtocol version: TLSv1.3\nALPN protocol: h2\nVerification: OK\n";
+        // Real non-brief s_client stdout shape (InstaBox OpenSSL
+        // 3.5, 2026-12-16): -brief never emits the ALPN line and
+        // writes to stderr, which made tier A unreachable live.
+        let good = "Verification: OK\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nProtocol: TLSv1.3\nALPN protocol: h2\nVerify return code: 0 (ok)\n";
         assert_eq!(classify_sni_probe_output(good), "A");
         // TLS1.2 / no-h2 / garbage never pass (old B/C hole).
-        let tls12 = "CONNECTION ESTABLISHED\nProtocol version: TLSv1.2\nALPN protocol: h2\nVerification: OK\n";
+        let tls12 = "Verification: OK\nNew, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256\nProtocol: TLSv1.2\nALPN protocol: h2\n";
         assert_eq!(classify_sni_probe_output(tls12), "D");
-        let no_h2 = "CONNECTION ESTABLISHED\nProtocol version: TLSv1.3\nVerification: OK\n";
+        let no_h2 = "Verification: OK\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nProtocol: TLSv1.3\nNo ALPN negotiated\n";
         assert_eq!(classify_sni_probe_output(no_h2), "D");
         assert_eq!(classify_sni_probe_output("total garbage\n"), "N");
         assert_eq!(classify_sni_probe_output(""), "N");
@@ -6139,6 +6148,7 @@ mod leg_g_tests {
         let log = crate::apply::Executor::log(&exec);
         assert_eq!(log.len(), 1, "{log:?}");
         assert!(log[0].contains("-alpn h2"), "{log:?}");
+        assert!(!log[0].contains("-brief"), "brief hides ALPN: {log:?}");
         assert!(
             log[0].contains("-verify_hostname good.example.com"),
             "{log:?}"

@@ -315,14 +315,32 @@ pub fn prune_families_except(
         if allowed.contains(&srv) || !rows.iter().any(|r| r.srv == srv) {
             continue;
         }
+        // Prune removes the SERVING stack (config/unit/registries)
+        // of the old family, never its core binary: a binary
+        // installed standalone (`core --name sing-box`) is a tool
+        // the operator may still run as a client, and deleting
+        // it under a running process was a live-v199 surprise.
+        // The binary row is retained, so an explicit
+        // `uninstall --family <srv>` still removes it.
+        let binary = match srv {
+            "xray" => "/usr/local/bin/xray",
+            "sing-box" => "/usr/local/bin/sing-box",
+            "hysteria" => "/usr/local/bin/hysteria",
+            _ => "/usr/local/bin/ssserver",
+        };
+        let mut keep: Vec<String> = preserve.iter().map(|s| s.to_string()).collect();
+        if !keep.iter().any(|p| p == binary) {
+            keep.push(binary.to_string());
+        }
         // A family whose every recorded row is preserved (fresh
-        // sing-box hy2: only the cert pair rows under hysteria)
-        // has nothing to prune; stopping its service would hit a
+        // sing-box hy2: only the cert pair rows under hysteria;
+        // or a standalone-installed binary with no stack) has
+        // nothing to prune; stopping its service would hit a
         // foreign/native install this deploy never owned.
         if rows
             .iter()
             .filter(|r| r.srv == srv)
-            .all(|r| preserve.contains(&r.path.as_str()))
+            .all(|r| keep.contains(&r.path))
         {
             notes.push(format!(
                 "prune {srv}: all recorded paths preserved for the new stack, skipped"
@@ -337,7 +355,7 @@ pub fn prune_families_except(
                 force: false,
                 force_family: false,
                 keep_state: true,
-                preserve: preserve.iter().map(|s| s.to_string()).collect(),
+                preserve: keep,
             },
             exec,
         )?;
@@ -1321,6 +1339,40 @@ mod sydney_cert_tests {
         let rep = uninstall_family(&dir, "hysteria", Init::Systemd, &opts, &mut exec).unwrap();
         assert!(!dir.join("etc/hysteria/server.crt").exists(), "{rep:?}");
         assert!(!dir.join("etc/hysteria").exists(), "{rep:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_keeps_core_binary_removes_stack() {
+        // Live v199: deploy xray deleted a standalone-installed
+        // sing-box binary (still running as traffic client).
+        // Prune drops config/unit, keeps binary + its row.
+        let dir = root("keepbin");
+        fs::create_dir_all(dir.join("usr/local/bin")).unwrap();
+        fs::create_dir_all(dir.join("etc/sing-box")).unwrap();
+        fs::create_dir_all(dir.join("etc/systemd/system")).unwrap();
+        fs::write(dir.join("usr/local/bin/sing-box"), "BIN\n").unwrap();
+        fs::write(dir.join("etc/sing-box/config.json"), "{}\n").unwrap();
+        fs::write(
+            dir.join("etc/systemd/system/sing-box.service"),
+            "[Unit]\nDescription=sb\n",
+        )
+        .unwrap();
+        schema::record_family(&dir, "sing-box", Init::Systemd).unwrap();
+        let mut exec = RecordExecutor::new();
+        let notes = prune_families_except(&dir, &["xray"], &[], Init::Systemd, &mut exec).unwrap();
+        assert!(dir.join("usr/local/bin/sing-box").exists(), "{notes:?}");
+        assert!(!dir.join("etc/sing-box/config.json").exists(), "{notes:?}");
+        assert!(
+            !dir.join("etc/systemd/system/sing-box.service").exists(),
+            "{notes:?}"
+        );
+        let (rows, _) = schema::load_managed(&dir).unwrap();
+        assert!(
+            rows.iter()
+                .any(|r| r.srv == "sing-box" && r.path == "/usr/local/bin/sing-box"),
+            "{rows:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

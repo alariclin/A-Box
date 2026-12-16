@@ -864,7 +864,14 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
         return cert::read_regular_nofollow_capped(archive, MAX_BINARY_BYTES)
             .map_err(|_| invalid_data("raw asset is not a plausible binary file"));
     };
-    let archive_s = archive.to_string_lossy().into_owned();
+    // Absolute archive path: a leading '/' puts a slash before any
+    // colon, so GNU tar never reads it as remote-shell syntax --
+    // without --force-local, which BusyBox tar (Alpine) rejects
+    // outright (live OpenRC verification 2026-12-16).
+    let archive_s = std::path::absolute(archive)
+        .unwrap_or_else(|_| archive.to_path_buf())
+        .to_string_lossy()
+        .into_owned();
     if spec.archive == ArchiveKind::Zip {
         // Pure-Rust first (no unzip dependency at all); fall back to
         // system unzip only for shapes it refuses (zip64, exotic
@@ -928,7 +935,7 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
     let extracted = match spec.archive {
         ArchiveKind::Zip => unreachable!("handled above"),
         ArchiveKind::TarGz | ArchiveKind::TarXz => {
-            let listing = run_capture(&["tar", "--force-local", "-tf", &archive_s])?;
+            let listing = run_capture(&["tar", "-tf", &archive_s])?;
             // GNU tar writes ./ssserver for some upstream tarballs;
             // requesting the bare member then fails "Not found in
             // archive". Match normalized, extract by actual name,
@@ -944,17 +951,9 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
                     actual.len()
                 )));
             }
-            // GNU/BSD tar auto-detect gz/xz from content with -xf.
-            run_capture(&[
-                "tar",
-                "--force-local",
-                "-xf",
-                &archive_s,
-                "-C",
-                &dir_s,
-                "--",
-                actual[0],
-            ])?;
+            // GNU/BSD/BusyBox tar auto-detect gz/xz from content
+            // with -xf (BusyBox via its gzip/unxz applets).
+            run_capture(&["tar", "-xf", &archive_s, "-C", &dir_s, "--", actual[0]])?;
             dir.0.join(member)
         }
         ArchiveKind::Raw => unreachable!("member is None for raw"),

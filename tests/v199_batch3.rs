@@ -169,14 +169,14 @@ fn plan_argv_clean(argv: &[String], secrets: &[&str]) {
 fn h20_notify_payload_in_config_stdin_not_argv() {
     let evil = "line1\nurl = \"https://evil.example\"\noutput = \"/tmp/pwn\"\r\n\"q\" \\ slash";
     let tg = ops::NotifyMessage::Telegram {
-        token: "123456:AAEabcdefghijklmnopqrstuvwxyz012345".into(),
+        token: "123456:ABC-DEF_123".into(),
         chat_id: "-100123456".into(),
         text: format!("[A-Box myhost] TitleX\n{evil}"),
     };
     let (argv, config) = ops::notify_curl_plan(&tg, 10).unwrap();
     plan_argv_clean(
         &argv,
-        &["-100123456", "TitleX", "myhost", "evil.example", "AAEabc"],
+        &["-100123456", "TitleX", "myhost", "evil.example", "ABC-DEF"],
     );
     assert!(live::validate_argv(&argv.iter().map(String::as_str).collect::<Vec<_>>()).is_ok());
     // Config carries everything, escaped: no raw newline inside a

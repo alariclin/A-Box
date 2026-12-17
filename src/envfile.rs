@@ -240,25 +240,7 @@ fn valid_port(v: &str) -> bool {
 }
 
 fn valid_domain(v: &str) -> bool {
-    // Approximation of valid_domain sufficient for state validation:
-    // labels of [a-zA-Z0-9-], not leading/trailing '-', at least one dot
-    // is NOT required by every caller, so only shape is checked here.
-    if v.is_empty() || v.len() > 253 {
-        return false;
-    }
-    let v = v.strip_suffix('.').unwrap_or(v);
-    if v.is_empty() {
-        return false;
-    }
-    v.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-    })
+    crate::domain::valid_domain(v, crate::domain::STATE_SHAPE)
 }
 
 fn is_uuid(v: &str) -> bool {

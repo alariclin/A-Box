@@ -188,9 +188,15 @@ fn menu_deploy_ss_reprompts_and_cancel() {
     // 3=SS: bad port re-asked, bad password re-asked, then ok.
     let input = format!("3\n203.0.113.8\n99999\n2053\nplain\n{PW32}\ny\n0\n");
     let out = run_menu(Some(&r), "en", &input);
-    assert!(out.contains("port must be 1-65535"), "{out}");
-    assert!(out.contains("SS-2022 password must be base64"), "{out}");
-    assert!(out.contains("deploy ok:"), "{out}");
+    assert!(
+        out.contains("Port must be a number from 1 to 65535"),
+        "{out}"
+    );
+    assert!(
+        out.contains("SS-2022 password must be 16- or 32-byte base64"),
+        "{out}"
+    );
+    assert!(out.contains("Deploy complete:"), "{out}");
     assert!(r.join("usr/local/etc/xray/config.json").exists());
     // Cancel at confirm: nothing deployed in a fresh root.
     let r2 = root("cancel");
@@ -199,17 +205,17 @@ fn menu_deploy_ss_reprompts_and_cancel() {
         "en",
         "1\n203.0.113.9\n443\nwww.microsoft.com\nn\n0\n",
     );
-    assert!(out.contains("deploy cancelled"), "{out}");
+    assert!(out.contains("Deploy canceled"), "{out}");
     assert!(!r2.join("usr/local/etc/xray/config.json").exists());
 }
 
 #[test]
 fn menu_deploy_prod_gate_and_toolbox_dispatch() {
-    // No --root: prod gate refuses in Chinese, no CLI-hint
-    // substitute, deploys nothing.
+    // No --root: prod gate refuses (localized, v202), no
+    // CLI-hint substitute, deploys nothing.
     let out = run_menu(None, "en", "1\n0\n");
     assert!(!out.contains("deploy-stack --core"), "{out}");
-    assert!(out.contains("生产环境未批准"), "{out}");
+    assert!(out.contains("production not approved"), "{out}");
     // Toolbox 19 opens the cn-block sub-page (0 = back), then
     // 13 opens backup/restore and 1 really creates a backup.
     let r = root("tb");

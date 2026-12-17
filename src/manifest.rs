@@ -89,19 +89,7 @@ fn secret_key_found(v: &Value, path: &str, out: &mut Vec<String>) {
 }
 
 pub fn valid_domain(v: &str) -> bool {
-    // routing_valid_domain: lowercase, >=1 dot, total 3..=253.
-    if v.len() < 3 || v.len() > 253 || !v.contains('.') {
-        return false;
-    }
-    v.split('.').all(|label| {
-        !label.is_empty()
-            && label.len() <= 63
-            && label
-                .bytes()
-                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-            && !label.starts_with('-')
-            && !label.ends_with('-')
-    })
+    crate::domain::valid_domain(v, crate::domain::ROUTING)
 }
 
 fn valid_cidr(v: &str) -> bool {

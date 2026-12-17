@@ -22,11 +22,17 @@ mod cnblock;
 #[path = "../src/core.rs"]
 mod core;
 #[allow(dead_code)]
+#[path = "../src/domain.rs"]
+mod domain;
+#[allow(dead_code)]
 #[path = "../src/i18n.rs"]
 mod i18n;
 #[allow(dead_code)]
 #[path = "../src/i18n_data.rs"]
 mod i18n_data;
+#[allow(dead_code)]
+#[path = "../src/i18n_v202.rs"]
+mod i18n_v202;
 #[allow(dead_code)]
 #[path = "../src/inflate.rs"]
 mod inflate;

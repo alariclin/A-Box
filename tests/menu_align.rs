@@ -1,6 +1,9 @@
 //! Menu alignment vs Bash: semantic two-column layout, group
 //! titles, labels, prompts, digit normalization, info panel.
 #[allow(dead_code)]
+#[path = "../src/domain.rs"]
+mod domain;
+#[allow(dead_code)]
 #[path = "../src/envfile.rs"]
 mod envfile;
 #[allow(dead_code)]
@@ -9,6 +12,9 @@ mod i18n;
 #[allow(dead_code)]
 #[path = "../src/i18n_data.rs"]
 mod i18n_data;
+#[allow(dead_code)]
+#[path = "../src/i18n_v202.rs"]
+mod i18n_v202;
 #[allow(dead_code)]
 #[path = "../src/inflate.rs"]
 mod inflate;

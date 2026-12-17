@@ -1,0 +1,55 @@
+# README pin / count / showcase gate (arch-opt leg 3, 2026-12-18).
+# Read-only by design: an auto re-pin PR opened with GITHUB_TOKEN
+# would not trigger the required rust-ci checks and could not merge,
+# so drift fails red here and the fix is one local command:
+#   python3 tools/check-readme-pins.py --write
+# Screenshot *generation* is deliberately not gated: the 30 showcase
+# PNGs carry virtualised fixture data (documentation IP, fixed
+# hardware/uptime) that a live PTY run on a CI runner cannot
+# reproduce; only presence + README reference integrity is checked.
+name: README pin gate
+on:
+  push:
+    branches: [main]
+    paths:
+      - install.sh
+      - "README*.md"
+      - data/sni-candidates.txt
+      - "docs/showcase-*.png"
+      - tools/check-readme-pins.py
+      - .github/workflows/readme-pin.yml
+  pull_request:
+    paths:
+      - install.sh
+      - "README*.md"
+      - data/sni-candidates.txt
+      - "docs/showcase-*.png"
+      - tools/check-readme-pins.py
+      - .github/workflows/readme-pin.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: readme-pin-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  check:
+    name: readme pin / count / showcase
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
+        with:
+          persist-credentials: false
+          fetch-depth: 0 # pin resolution needs install.sh history
+      - name: Check pins, counts, showcase references
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -Eeuo pipefail
+          if [[ -n "${BASE_SHA:-}" ]]; then
+            python3 tools/check-readme-pins.py --base "$BASE_SHA"
+          else
+            python3 tools/check-readme-pins.py
+          fi

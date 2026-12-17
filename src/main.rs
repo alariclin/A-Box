@@ -27,11 +27,13 @@ mod cn_whitelist;
 mod cnblock;
 mod core;
 mod dns;
+mod domain;
 mod ed25519;
 mod envfile;
 mod health;
 mod i18n;
 mod i18n_data;
+mod i18n_v202;
 mod inflate;
 mod jsonc;
 mod manifest;
@@ -2499,6 +2501,43 @@ fn wlive(
 /// Service action routed by init family (OpenRC hosts have no
 /// systemctl): restart / enable-now / disable-now. Offline the
 /// exact would-run argv for THIS init is reported.
+/// H-18 argo deploy preflight: refuse foreign unit files,
+/// ensure the abox-argo identity (production) and pre-create
+/// unit logs root:abox-argo 0660 BEFORE any unit naming
+/// User=abox-argo is written or started. A managed legacy
+/// (root) unit is migrated by the caller's rewrite; note it.
+fn argo_prepare(
+    root: &std::path::Path,
+    init: schema::Init,
+    units: &[&str],
+) -> std::io::Result<Vec<String>> {
+    let mut notes = Vec::new();
+    for u in units {
+        let rel = match init {
+            schema::Init::Systemd => format!("etc/systemd/system/{u}.service"),
+            schema::Init::OpenRc => format!("etc/init.d/{u}"),
+        };
+        if service::check_argo_unit_ours(root, &rel)? {
+            let text = crate::safe_open::read_capped_string(
+                root.join(&rel),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .unwrap_or_default();
+            if !text.contains("abox-argo") {
+                notes.push(format!(
+                    "argo unit {u}: legacy root unit migrated to abox-argo"
+                ));
+            }
+        }
+    }
+    let (gid, id_notes) = service::ensure_argo_identity(root)?;
+    notes.extend(id_notes);
+    for u in units {
+        notes.push(service::ensure_argo_log(root, u, gid)?);
+    }
+    Ok(notes)
+}
+
 fn wsvc(
     g: &Global,
     exec: &mut dyn apply::Executor,
@@ -3094,7 +3133,9 @@ fn core_upgrade_guarded(
 /// previous bytes so the saved list never claims a state the
 /// firewall does not enforce. `run_fw` returns the firewall
 /// command rc (menu: domain_cmd("firewall", ..)).
+#[allow(clippy::too_many_arguments)]
 fn specip_commit(
+    lang: &str,
     root: &std::path::Path,
     port: u64,
     prev_allow: &[String],
@@ -3116,12 +3157,10 @@ fn specip_commit(
     let mut dirty_prev: Vec<String> = Vec::new();
     let prev_valid: Vec<String> = if enabled {
         if allow.is_empty() {
-            return Err(werr(
-                "名单为空，不能启用指定 IP 模式（先添加 IP，否则会把自己锁在外面）",
-            ));
+            return Err(werr(i18n::tr(lang, "v202_specip_empty")));
         }
         apply::live::FwSpec::new(&[port16], allow)
-            .map_err(|e| werr(format!("指定 IP 名单不合法，未保存：{e}")))?;
+            .map_err(|e| werr(i18n::trf(lang, "v202_specip_invalid", &[&(e).to_string()])))?;
         prev_allow.to_vec()
     } else {
         let mut valid = Vec::new();
@@ -3144,8 +3183,10 @@ fn specip_commit(
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => {
-                return Err(werr(format!(
-                    "etc/ddr/.env 读取失败（{e}），未保存指定 IP 名单（拒绝覆盖原文件）"
+                return Err(werr(i18n::trf(
+                    lang,
+                    "v202_specip_env_read",
+                    &[&(e).to_string()],
                 )))
             }
         };
@@ -3169,14 +3210,14 @@ fn specip_commit(
                 "--allow".into(),
                 allow.join(","),
             ]),
-            "指定 IP 名单已保存并下发防火墙规则",
-            "指定 IP 名单已保存；防火墙规则未下发（需 live 双门）",
+            i18n::tr(lang, "v202_specip_saved_fw"),
+            i18n::tr(lang, "v202_specip_saved_no_fw"),
         )
     } else if prev_valid.is_empty() {
         (
             None,
-            "指定 IP 模式已关闭（名单本为空）",
-            "指定 IP 模式已关闭（名单本为空）",
+            i18n::tr(lang, "v202_specip_off_empty"),
+            i18n::tr(lang, "v202_specip_off_empty"),
         )
     } else {
         (
@@ -3187,8 +3228,8 @@ fn specip_commit(
                 prev_valid.join(","),
                 "--remove".into(),
             ]),
-            "已全开放：名单清空且防火墙限制规则已移除",
-            "名单已清空；防火墙旧规则未移除（需 live 双门），端口仍可能受限",
+            i18n::tr(lang, "v202_specip_open_all"),
+            i18n::tr(lang, "v202_specip_cleared_fw_kept"),
         )
     };
     if let Some(argv) = argv {
@@ -3202,11 +3243,11 @@ fn specip_commit(
                 std::fs::remove_file(&env_path)
             };
             return Err(werr(match rb {
-                Ok(()) => format!(
-                    "防火墙下发失败（rc={rc}），.env 已回滚到变更前，名单未生效"
-                ),
-                Err(e) => format!(
-                    "防火墙下发失败（rc={rc}）且 .env 回滚失败（{e}），名单与防火墙可能不一致，须人工核对"
+                Ok(()) => i18n::trf(lang, "v202_specip_fw_fail_rollback", &[&(rc).to_string()]),
+                Err(e) => i18n::trf(
+                    lang,
+                    "v202_specip_fw_fail_rb_fail",
+                    &[&(rc).to_string(), &(e).to_string()],
                 ),
             }));
         }
@@ -3218,9 +3259,10 @@ fn specip_commit(
         offline_note.to_string()
     }];
     if !dirty_prev.is_empty() {
-        notes.push(format!(
-            "旧名单含不合法条目已强制清空：{}（如曾下发对应防火墙规则需人工核对移除）",
-            dirty_prev.join(" ")
+        notes.push(i18n::trf(
+            lang,
+            "v202_specip_dirty_cleared",
+            &[&(dirty_prev.join(" ")).to_string()],
         ));
     }
     Ok(notes)
@@ -3238,6 +3280,7 @@ const TUNE_BODY: &str = "# A-Box tuning\nnet.core.default_qdisc=fq\nnet.ipv4.tcp
 /// exact `sysctl --system` shape this fails closed here and
 /// the tune file is rolled back, never claimed applied).
 fn optimize_apply(
+    lang: &str,
     root: &std::path::Path,
     exec: &mut dyn apply::Executor,
     live: bool,
@@ -3263,18 +3306,20 @@ fn optimize_apply(
                 std::fs::remove_file(&path)
             };
             return Err(werr(match rb {
-                Ok(()) => format!("sysctl --system 失败（{e}），调优文件已回滚，未生效"),
-                Err(re) => format!(
-                    "sysctl --system 失败（{e}）且调优文件回滚失败（{re}），须人工核对 {TUNE_REL}"
+                Ok(()) => i18n::trf(lang, "v202_tune_sysctl_fail", &[&(e).to_string()]),
+                Err(re) => i18n::trf(
+                    lang,
+                    "v202_tune_sysctl_rb_fail",
+                    &[&(e).to_string(), &(re).to_string(), TUNE_REL],
                 ),
             }));
         }
-        Ok(vec![format!(
-            "已写入 {TUNE_REL}（BBR/FQ）并已执行 sysctl --system 生效"
-        )])
+        Ok(vec![i18n::trf(lang, "v202_tune_applied", &[TUNE_REL])])
     } else {
-        Ok(vec![format!(
-            "已写入 {TUNE_REL}（BBR/FQ）；未执行 sysctl --system（需 live 双门），宿主机尚未生效"
+        Ok(vec![i18n::trf(
+            lang,
+            "v202_tune_written_not_live",
+            &[TUNE_REL],
         )])
     }
 }
@@ -3284,13 +3329,14 @@ fn optimize_apply(
 /// Live, sysctl --system reloads; a reload failure is an
 /// error even though the file was restored.
 fn optimize_restore(
+    lang: &str,
     root: &std::path::Path,
     exec: &mut dyn apply::Executor,
     live: bool,
 ) -> std::io::Result<Vec<String>> {
     let snap_path = root.join(TUNE_SNAP_REL);
     let prev = crate::safe_open::read_capped_string(&snap_path, crate::safe_open::CAP_CONFIG_BYTES)
-        .map_err(|_| werr("没有调优前快照可恢复（先在本页选 1 应用调优）"))?;
+        .map_err(|_| werr(i18n::tr(lang, "v202_tune_no_snapshot")))?;
     let path = root.join(TUNE_REL);
     if prev.is_empty() {
         match std::fs::remove_file(&path) {
@@ -3303,16 +3349,15 @@ fn optimize_restore(
     }
     if live {
         exec.run(&["sysctl", "--system"]).map_err(|e| {
-            werr(format!(
-                "调优文件已恢复快照，但 sysctl --system 失败（{e}），运行中内核参数尚未恢复"
+            werr(i18n::trf(
+                lang,
+                "v202_tune_restored_sysctl_fail",
+                &[&(e).to_string()],
             ))
         })?;
-        Ok(vec!["已恢复调优前快照并已执行 sysctl --system".into()])
+        Ok(vec![i18n::tr(lang, "v202_tune_restored").into()])
     } else {
-        Ok(vec![
-            "已恢复调优前快照；未执行 sysctl --system（需 live 双门），运行中内核参数尚未恢复"
-                .into(),
-        ])
+        Ok(vec![i18n::tr(lang, "v202_tune_restored_not_live").into()])
     }
 }
 
@@ -3324,6 +3369,7 @@ fn optimize_restore(
 /// file; fstab rewrite errors propagate instead of being
 /// swallowed.
 fn swap_delete(
+    lang: &str,
     root: &std::path::Path,
     exec: &mut dyn apply::Executor,
     live: bool,
@@ -3332,7 +3378,7 @@ fn swap_delete(
     let existed = f.exists();
     if live && existed {
         exec.run(&["swapoff", "/swapfile"])
-            .map_err(|e| werr(format!("swapoff 失败，未删除 swapfile/fstab/标记：{e}")))?;
+            .map_err(|e| werr(i18n::trf(lang, "v202_swapoff_fail", &[&(e).to_string()])))?;
     }
     let fstab_path = root.join("etc/fstab");
     if fstab_path.exists() {
@@ -3358,32 +3404,38 @@ fn swap_delete(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(werr(format!(
-                "swapfile/fstab 已删除，但管理标记清除失败：{e}"
+            return Err(werr(i18n::trf(
+                lang,
+                "v202_swap_marker_fail",
+                &[&(e).to_string()],
             )))
         }
     }
     if !existed {
-        return Ok(vec!["无磁盘 swapfile（标记已清理）".into()]);
+        return Ok(vec![i18n::tr(lang, "v202_swap_none").into()]);
     }
     Ok(vec![if live {
-        "swapfile 已 swapoff 并删除，fstab 与管理标记已清理".into()
+        i18n::tr(lang, "v202_swap_deleted").into()
     } else {
-        "swapfile 文件已删除，fstab 与管理标记已清理（离线：宿主机 swap 未实际停用，需 live 双门 swapoff）"
-            .into()
+        i18n::tr(lang, "v202_swap_deleted_offline").into()
     }])
 }
 
 /// N29: quota GB -- finite, >= 0 (0 = unlimited). Illegal
 /// input is rejected, never silently coerced to 0/unlimited.
-fn parse_quota_gb(value: &str) -> std::io::Result<f64> {
-    let q: f64 = value
-        .trim()
-        .parse()
-        .map_err(|_| werr(format!("配额不合法：{value:?}（须为 >=0 的数字，0=不限）")))?;
+fn parse_quota_gb(lang: &str, value: &str) -> std::io::Result<f64> {
+    let q: f64 = value.trim().parse().map_err(|_| {
+        werr(i18n::trf(
+            lang,
+            "v202_quota_invalid",
+            &[&format!("{:?}", value)],
+        ))
+    })?;
     if !q.is_finite() || q < 0.0 {
-        return Err(werr(format!(
-            "配额不合法：{value:?}（须为 >=0 的有限数字，0=不限）"
+        return Err(werr(i18n::trf(
+            lang,
+            "v202_quota_invalid_finite",
+            &[&format!("{:?}", value)],
         )));
     }
     Ok(q)
@@ -3392,15 +3444,19 @@ fn parse_quota_gb(value: &str) -> std::io::Result<f64> {
 /// N29: valid days -> expire_at epoch (0 days = forever ->
 /// 0). Negative / non-numeric / overflowing input rejected,
 /// never coerced to forever.
-fn parse_valid_days(value: &str, now: i64) -> std::io::Result<i64> {
+fn parse_valid_days(lang: &str, value: &str, now: i64) -> std::io::Result<i64> {
     let days: i64 = value.trim().parse().map_err(|_| {
-        werr(format!(
-            "天数不合法：{value:?}（须为 0-36500 的整数，0=永久）"
+        werr(i18n::trf(
+            lang,
+            "v202_days_invalid",
+            &[&format!("{:?}", value)],
         ))
     })?;
     if !(0..=36500).contains(&days) {
-        return Err(werr(format!(
-            "天数不合法：{value:?}（须为 0-36500 的整数，0=永久）"
+        return Err(werr(i18n::trf(
+            lang,
+            "v202_days_invalid",
+            &[&format!("{:?}", value)],
         )));
     }
     if days == 0 {
@@ -3408,14 +3464,20 @@ fn parse_valid_days(value: &str, now: i64) -> std::io::Result<i64> {
     }
     days.checked_mul(86400)
         .and_then(|s| now.checked_add(s))
-        .ok_or_else(|| werr(format!("天数不合法：{value:?}（到期时间溢出）")))
+        .ok_or_else(|| {
+            werr(i18n::trf(
+                lang,
+                "v202_days_overflow",
+                &[&format!("{:?}", value)],
+            ))
+        })
 }
 
 /// N29: allowed window -- empty (all day) or HH:MM-HH:MM
 /// with real clock values and start != end (an equal or
 /// malformed window is never-inside in the guard, i.e. it
 /// would silently block the user around the clock).
-fn parse_user_window(value: &str) -> std::io::Result<String> {
+fn parse_user_window(lang: &str, value: &str) -> std::io::Result<String> {
     let v = value.trim();
     if v.is_empty() {
         return Ok(String::new());
@@ -3432,8 +3494,10 @@ fn parse_user_window(value: &str) -> std::io::Result<String> {
         _ => false,
     };
     if !ok {
-        return Err(werr(format!(
-            "时段不合法：{value:?}（须为 HH:MM-HH:MM 且起止不同，空=全天）"
+        return Err(werr(i18n::trf(
+            lang,
+            "v202_window_invalid",
+            &[&format!("{:?}", value)],
         )));
     }
     Ok(v.to_string())
@@ -5094,6 +5158,42 @@ fn wired_cmd(
                     a,
                     b,
                 ];
+                // H-18: report the unit run user; a legacy root
+                // unit (pre-v202) is flagged for redeploy, a
+                // foreign unit is named, never silently trusted.
+                {
+                    let units: Vec<&str> = match cfg.mode {
+                        argo_cdn::ArgoMode::Temp => vec!["argo-vmess", "argo-vless"],
+                        argo_cdn::ArgoMode::Fixed => vec!["argo"],
+                    };
+                    for u in units {
+                        let rel = match init {
+                            schema::Init::Systemd => {
+                                format!("etc/systemd/system/{u}.service")
+                            }
+                            schema::Init::OpenRc => format!("etc/init.d/{u}"),
+                        };
+                        match crate::safe_open::read_capped_string(
+                            root.join(&rel),
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        ) {
+                            Ok(t) if t.contains("abox-argo") => {
+                                notes.push(format!("argo {u} run_user=abox-argo"));
+                            }
+                            Ok(t) if t.contains("# Managed by A-Box") => {
+                                notes.push(format!(
+                                    "argo {u} run_user=root (legacy unit; redeploy argo to migrate to abox-argo)"
+                                ));
+                            }
+                            Ok(_) => {
+                                notes.push(format!("argo {u} unit is foreign (no A-Box marker)"));
+                            }
+                            Err(_) => {
+                                notes.push(format!("argo {u} unit file missing"));
+                            }
+                        }
+                    }
+                }
                 // Tunnel readiness from the cloudflared logs when
                 // present: a stale log (previous run) must not
                 // read as ready, hence the fresh-since anchor.
@@ -5208,6 +5308,7 @@ fn wired_cmd(
                         };
                         boot_extra.push((rel, text.into_bytes(), mode));
                     }
+                    pre_notes.extend(argo_prepare(root, init, &["argo-vmess", "argo-vless"])?);
                     pre_notes.extend(winbounds(
                         root,
                         sb,
@@ -5263,6 +5364,7 @@ fn wired_cmd(
                 } else {
                     vec!["argo"]
                 };
+                pre_notes.extend(argo_prepare(root, init, &units)?);
                 let mut extra: Vec<(String, Vec<u8>, u32)> = vec![
                     (
                         "etc/ddr/.argo-state".into(),
@@ -5355,6 +5457,28 @@ fn wired_cmd(
                 }
                 let mut notes = Vec::new();
                 for u in ["argo-vmess", "argo-vless", "argo"] {
+                    // Temp mode never creates argo.service (fixed
+                    // mode never creates the temp pair): disabling
+                    // a unit that was never installed fails live
+                    // ("Unit file argo.service does not exist")
+                    // and used to abort remove with state/inbounds
+                    // stranded and every re-run stuck. Missing
+                    // unit file = Skipped, same semantics as
+                    // uninstall / live::systemctl; a genuine
+                    // disable failure on an installed unit still
+                    // aborts before anything is deleted.
+                    let rel = match init {
+                        schema::Init::Systemd => format!("etc/systemd/system/{u}.service"),
+                        schema::Init::OpenRc => format!("etc/init.d/{u}"),
+                    };
+                    match std::fs::symlink_metadata(root.join(&rel)) {
+                        Ok(_) => {}
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                            notes.push(format!("{u} unit not installed; disable skipped"));
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    }
                     wsvc(g, exec, init, "disable-now", u, &mut notes).map_err(|e| {
                         werr(format!(
                             "argo remove: disabling {u} failed ({e}); tunnel may still be running, nothing deleted yet -- fix and re-run remove"
@@ -5415,7 +5539,12 @@ fn wired_cmd(
                         files.push((rel, text.into_bytes(), mode));
                     }
                 }
-                let mut notes = wwrite(root, &files)?;
+                let mut notes = if units.is_empty() {
+                    Vec::new()
+                } else {
+                    argo_prepare(root, init, &units)?
+                };
+                notes.extend(wwrite(root, &files)?);
                 if units.is_empty() {
                     notes.push(format!(
                         "cf protocol={} saved for the next argo deploy (no tunnel configured yet)",
@@ -9183,7 +9312,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // N29: an illegal --quota-gb is an
                         // error, never silently "no quota".
                         let quota = match arg("--quota-gb") {
-                            Some(v) => Some(parse_quota_gb(&v)?),
+                            Some(v) => Some(parse_quota_gb(&g.lang, &v)?),
                             None => None,
                         };
                         // Fail before writing the registry when
@@ -10312,7 +10441,11 @@ impl MenuCtx<'_> {
     /// Missing backend / closed gate: say so plainly (Chinese
     /// reason), never print a CLI hint as the feature.
     fn not_impl(&mut self, reason: &str) {
-        println!("{}", self.theme.yellow(&format!("未实现：{reason}")));
+        println!(
+            "{}",
+            self.theme
+                .yellow(&i18n::trf(&self.lang, "v202_not_implemented", &[reason]))
+        );
         self.pause();
     }
 
@@ -10325,8 +10458,11 @@ impl MenuCtx<'_> {
             Err(e) => {
                 println!(
                     "{}",
-                    self.theme
-                        .red(&format!("另一进程正在写入（锁被占用），未保存：{e}"))
+                    self.theme.red(&i18n::trf(
+                        &self.lang,
+                        "v202_lock_busy",
+                        &[&(e).to_string()]
+                    ))
                 );
                 self.pause();
                 None
@@ -10340,9 +10476,8 @@ impl MenuCtx<'_> {
         }
         println!(
             "{}",
-            self.theme.yellow(
-                "未执行：生产环境未批准（需 --root 沙箱目录，或 ABOX_RS_ALLOW_PROD_APPLY=1）"
-            )
+            self.theme
+                .yellow(i18n::tr(&self.lang, "v202_prod_not_approved"))
         );
         self.pause();
         true
@@ -10374,7 +10509,11 @@ impl MenuCtx<'_> {
                     println!("{}", self.theme.green(&n));
                 }
             }
-            Err(e) => println!("{}", self.theme.red(&format!("失败：{e}"))),
+            Err(e) => println!(
+                "{}",
+                self.theme
+                    .red(&i18n::trf(&self.lang, "v202_failed", &[&(e).to_string()]))
+            ),
         }
         self.pause();
     }
@@ -10513,24 +10652,34 @@ impl MenuCtx<'_> {
                         Ok(t) => print!("{t}"),
                         Err(_) => println!(
                             "{}",
-                            self.theme
-                                .yellow("尚无订阅链接（先部署节点，或用多用户导出）")
+                            self.theme.yellow(i18n::tr(&self.lang, "v202_no_sub_links"))
                         ),
                     }
                     self.pause();
                 }
                 Flow::Choice(_) => {
                     let mut exec = make_executor(self.g);
-                    match toolbox::probe_public_ip(exec.as_mut(), toolbox::read_ip_pref(self.root()))
-                    {
+                    match toolbox::probe_public_ip(
+                        exec.as_mut(),
+                        toolbox::read_ip_pref(self.root()),
+                    ) {
                         Ok(ip) => {
                             let _ = toolbox::cache_public_ip(self.root(), ip);
-                            println!("{}", self.theme.green(&format!("公网 IP：{ip}")));
+                            println!(
+                                "{}",
+                                self.theme.green(&i18n::trf(
+                                    &self.lang,
+                                    "v202_public_ip",
+                                    &[&(ip).to_string()]
+                                ))
+                            );
                         }
                         Err(e) => println!(
                             "{}",
-                            self.theme.red(&format!(
-                                "刷新公网 IP 失败：{e}（联网探测需 --live + ABOX_RS_ALLOW_LIVE=1 双门）"
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_public_ip_fail",
+                                &[&(e).to_string()]
                             ))
                         ),
                     }
@@ -10561,9 +10710,7 @@ impl MenuCtx<'_> {
             return;
         }
         if !live_allowed(self.g) {
-            self.not_impl(
-                "核心升级需 --live + ABOX_RS_ALLOW_LIVE=1 双门（下载校验、重启与健康门离线无法执行，不假装升级）",
-            );
+            self.not_impl(i18n::tr(&self.lang, "v202_core_upgrade_live"));
             return;
         }
         let _lock = match tx::acquire_lock(self.root()) {
@@ -10593,9 +10740,7 @@ impl MenuCtx<'_> {
                 Flow::Eof => return true,
                 Flow::Back => return false,
                 Flow::Choice(1) => {
-                    let Some(pkg) =
-                        self.ask("OTA 包文件路径（回车=联网下载签名更新，需 live 双门；0 取消）：")
-                    else {
+                    let Some(pkg) = self.ask(i18n::tr(&self.lang, "v202_ask_ota_pkg")) else {
                         return true;
                     };
                     if pkg == "0" {
@@ -10605,34 +10750,31 @@ impl MenuCtx<'_> {
                         self.run_domain("ota", &["update"]);
                         continue;
                     }
-                    let Some(meta) = self.ask("OTA 元数据文件路径：") else {
+                    let Some(meta) = self.ask(i18n::tr(&self.lang, "v202_ask_ota_meta")) else {
                         return true;
                     };
                     self.run_domain("ota", &["--pkg", &pkg, "--meta", &meta]);
                 }
                 Flow::Choice(2) => {
-                    let Some(dir) = self.ask("本地 Geo 目录（回车=联网拉取，需 live 双门）：")
-                    else {
+                    let Some(dir) = self.ask(i18n::tr(&self.lang, "v202_ask_geo_dir")) else {
                         return true;
                     };
                     if dir.is_empty() {
                         if live_allowed(self.g) {
                             self.run_phase("geo-update", &[], true);
                         } else {
-                            self.not_impl(
-                                "联网拉取 Geo 需 --live + ABOX_RS_ALLOW_LIVE=1 双门；或在本页填本地 Geo 目录离线更新",
-                            );
+                            self.not_impl(i18n::tr(&self.lang, "v202_geo_fetch_live"));
                         }
                     } else {
                         self.run_phase("geo-update", &["--from-dir", &dir], true);
                     }
                 }
                 Flow::Choice(3) => {
-                    let Some(core) = self.ask("核心名 xray/sing-box/hysteria/shadowsocks：")
-                    else {
+                    let Some(core) = self.ask(i18n::tr(&self.lang, "v202_ask_core_name")) else {
                         return true;
                     };
-                    let Some(ver) = self.ask("目标版本（回车取消）：") else {
+                    let Some(ver) = self.ask(i18n::tr(&self.lang, "v202_ask_target_version"))
+                    else {
                         return true;
                     };
                     if core.is_empty() || ver.is_empty() {
@@ -10640,14 +10782,13 @@ impl MenuCtx<'_> {
                     }
                     // N23: digest is mandatory; restart +
                     // health gate + rollback inside the helper.
-                    let Some(sha) = self.ask("上游 release 资产 SHA-256（64 位 hex，必填）：")
-                    else {
+                    let Some(sha) = self.ask(i18n::tr(&self.lang, "v202_ask_sha256")) else {
                         return true;
                     };
                     if !valid_sha256_hex(&sha) {
                         println!(
                             "{}",
-                            self.theme.red("SHA-256 不合法（须 64 位 hex），未升级")
+                            self.theme.red(i18n::tr(&self.lang, "v202_sha256_invalid"))
                         );
                         self.pause();
                         continue;
@@ -10662,8 +10803,12 @@ impl MenuCtx<'_> {
                     );
                     for core in ["xray", "sing-box", "hysteria", "shadowsocks"] {
                         println!(
-                            "{core}: auto-stable（最新官方稳定版），版本下限 {}",
-                            ops::core_version_floor(core).unwrap_or("-")
+                            "{}",
+                            i18n::trf(
+                                &self.lang,
+                                "v202_auto_stable",
+                                &[core, ops::core_version_floor(core).unwrap_or("-")]
+                            )
                         );
                     }
                     println!("Auto-stable selects the latest official stable tag at install/update time (draft/prerelease excluded); config, client compatibility, and post-upgrade health gates still apply.");
@@ -10671,32 +10816,33 @@ impl MenuCtx<'_> {
                     self.pause();
                 }
                 Flow::Choice(5) => {
-                    let Some(core) = self.ask("试用 latest 的核心名 xray/sing-box/hysteria：")
-                    else {
+                    let Some(core) = self.ask(i18n::tr(&self.lang, "v202_ask_latest_core")) else {
                         return true;
                     };
-                    let Some(ver) = self.ask("latest 版本号（回车取消）：") else {
+                    let Some(ver) = self.ask(i18n::tr(&self.lang, "v202_ask_latest_version"))
+                    else {
                         return true;
                     };
                     if core.is_empty() || ver.is_empty() {
                         continue;
                     }
-                    let Some(sha) = self.ask("上游 release 资产 SHA-256（64 位 hex，必填）：")
-                    else {
+                    let Some(sha) = self.ask(i18n::tr(&self.lang, "v202_ask_sha256")) else {
                         return true;
                     };
                     if !valid_sha256_hex(&sha) {
                         println!(
                             "{}",
-                            self.theme.red("SHA-256 不合法（须 64 位 hex），未升级")
+                            self.theme.red(i18n::tr(&self.lang, "v202_sha256_invalid"))
                         );
                         self.pause();
                         continue;
                     }
-                    match self.confirm_yn("危险操作：升级失败将自动回退，确认试用？")
-                    {
+                    match self.confirm_yn(i18n::tr(&self.lang, "v202_confirm_trial")) {
                         Some(true) => self.run_core_upgrade(&core, &ver, &sha),
-                        Some(false) => println!("{}", self.theme.yellow("已取消")),
+                        Some(false) => println!(
+                            "{}",
+                            self.theme.yellow(i18n::tr(&self.lang, "v202_cancelled"))
+                        ),
                         None => return true,
                     }
                 }
@@ -10791,7 +10937,8 @@ impl MenuCtx<'_> {
                     // refusal fails closed and rolls the file
                     // back inside optimize_apply).
                     let mut exec = make_executor(self.g);
-                    let r = optimize_apply(self.root(), &mut *exec, live_allowed(self.g));
+                    let r =
+                        optimize_apply(&self.lang, self.root(), &mut *exec, live_allowed(self.g));
                     if r.is_ok() {
                         let _ = phase5_cmd("ops", &["audit".to_string()], self.g);
                     }
@@ -10802,7 +10949,8 @@ impl MenuCtx<'_> {
                         continue;
                     }
                     let mut exec = make_executor(self.g);
-                    let r = optimize_restore(self.root(), &mut *exec, live_allowed(self.g));
+                    let r =
+                        optimize_restore(&self.lang, self.root(), &mut *exec, live_allowed(self.g));
                     self.report(r);
                 }
                 Flow::Choice(_) => {
@@ -10916,9 +11064,9 @@ impl MenuCtx<'_> {
                             _ if tag.ends_with("-ws-in") => {
                                 self.run_phase("argo", &["remove"], true)
                             }
-                            _ if tag == "api" => self.not_impl(
-                                "api 是本机管理入站（用户守卫/统计用），不是节点，不能单删",
-                            ),
+                            _ if tag == "api" => {
+                                self.not_impl(i18n::tr(&self.lang, "v202_api_inbound_keep"))
+                            }
                             // Main-stack inbound: delete just this
                             // one (config + routing refs + link +
                             // .env/MODE), other inbounds untouched.
@@ -11056,7 +11204,13 @@ impl MenuCtx<'_> {
                         continue;
                     }
                     let r = self.save_traffic_limit(&gb, &mode);
-                    self.report(r.map(|_| vec![format!("流量上限已设：{gb} GB ({mode})")]));
+                    self.report(r.map(|_| {
+                        vec![i18n::trf(
+                            &self.lang,
+                            "v202_traffic_cap_set",
+                            &[&(gb).to_string(), &mode],
+                        )]
+                    }));
                 }
                 Flow::Choice(_) => {
                     if self.gate_refused() {
@@ -11064,8 +11218,19 @@ impl MenuCtx<'_> {
                     }
                     // N-28: report the real outcome.
                     match self.save_traffic_limit("", "total") {
-                        Ok(()) => println!("{}", self.theme.green("流量上限已解除")),
-                        Err(e) => println!("{}", self.theme.red(&format!("解除流量上限失败：{e}"))),
+                        Ok(()) => println!(
+                            "{}",
+                            self.theme
+                                .green(i18n::tr(&self.lang, "v202_traffic_cap_cleared"))
+                        ),
+                        Err(e) => println!(
+                            "{}",
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_traffic_cap_clear_fail",
+                                &[&(e).to_string()]
+                            ))
+                        ),
                     }
                     self.pause();
                 }
@@ -11092,7 +11257,8 @@ impl MenuCtx<'_> {
     fn proto_deploy(&mut self, name: &str) -> bool {
         println!(
             "{}",
-            self.theme.cyan(&format!("{name}（回车用默认，0 取消）"))
+            self.theme
+                .cyan(&i18n::trf(&self.lang, "v202_ask_default_zero", &[name]))
         );
         let core = match name {
             "trojan" | "socks5" => {
@@ -11125,8 +11291,7 @@ impl MenuCtx<'_> {
             }
             _ => "sing-box",
         };
-        let Some(server) = self.ask("服务器域名/IP（分享链接用，回车占位）：")
-        else {
+        let Some(server) = self.ask(i18n::tr(&self.lang, "v202_ask_server_link")) else {
             return true;
         };
         if server == "0" {
@@ -11139,7 +11304,11 @@ impl MenuCtx<'_> {
             "snell" => 8388,
             _ => 8443,
         };
-        let Some(port_s) = self.ask(&format!("端口 [{default_port}]：")) else {
+        let Some(port_s) = self.ask(&i18n::trf(
+            &self.lang,
+            "v202_ask_port",
+            &[&(default_port).to_string()],
+        )) else {
             return true;
         };
         if port_s == "0" {
@@ -11148,7 +11317,10 @@ impl MenuCtx<'_> {
         let port = match menu::parse_port(&port_s, default_port) {
             Ok(p) => p.to_string(),
             Err(_) => {
-                println!("{}", self.theme.red("端口必须是 1-65535 的数字"));
+                println!(
+                    "{}",
+                    self.theme.red(i18n::tr(&self.lang, "v202_port_invalid"))
+                );
                 self.pause();
                 return false;
             }
@@ -11156,7 +11328,7 @@ impl MenuCtx<'_> {
         let need_sni = matches!(name, "trojan" | "tuic" | "anytls" | "shadowtls");
         let mut sni = String::new();
         if need_sni {
-            let Some(v) = self.ask("SNI 域名 [www.microsoft.com]：") else {
+            let Some(v) = self.ask(i18n::tr(&self.lang, "v202_ask_sni")) else {
                 return true;
             };
             if v == "0" {
@@ -11168,7 +11340,14 @@ impl MenuCtx<'_> {
                 v
             };
             if !menu::valid_hostname(&sni) {
-                println!("{}", self.theme.red(&format!("SNI 域名不合法：{sni}")));
+                println!(
+                    "{}",
+                    self.theme.red(&i18n::trf(
+                        &self.lang,
+                        "v202_sni_invalid",
+                        &[&(sni).to_string()]
+                    ))
+                );
                 self.pause();
                 return false;
             }
@@ -11182,14 +11361,13 @@ impl MenuCtx<'_> {
                 true,
             ),
             "socks5" => {
-                let Some(user) = self.ask("用户名（回车免认证，仅本机 loopback）：")
-                else {
+                let Some(user) = self.ask(i18n::tr(&self.lang, "v202_ask_username")) else {
                     return true;
                 };
                 let mut args = vec!["--core", core, "--port", &port, "--server", &server];
                 let pass;
                 if !user.is_empty() {
-                    let Some(p) = self.ask_secret("密码：") else {
+                    let Some(p) = self.ask_secret(i18n::tr(&self.lang, "v202_ask_password")) else {
                         return true;
                     };
                     pass = p;
@@ -11212,13 +11390,31 @@ impl MenuCtx<'_> {
                     Ok(_l) => match deploy_stack(self.g, "shadowsocks", "SS", &ans, None, init) {
                         Ok(notes) => println!(
                             "{}",
-                            self.theme.green(&format!("部署完成：{}", notes.join("; ")))
+                            self.theme.green(&i18n::trf(
+                                &self.lang,
+                                "v202_deploy_done",
+                                &[&(notes.join("; ")).to_string()]
+                            ))
                         ),
                         Err(e) => {
-                            println!("{}", self.theme.red(&format!("部署失败：{e}")))
+                            println!(
+                                "{}",
+                                self.theme.red(&i18n::trf(
+                                    &self.lang,
+                                    "v202_deploy_failed",
+                                    &[&(e).to_string()]
+                                ))
+                            )
                         }
                     },
-                    Err(e) => println!("{}", self.theme.red(&format!("部署失败：锁：{e}"))),
+                    Err(e) => println!(
+                        "{}",
+                        self.theme.red(&i18n::trf(
+                            &self.lang,
+                            "v202_deploy_failed_lock",
+                            &[&(e).to_string()]
+                        ))
+                    ),
                 }
                 self.pause();
             }
@@ -11293,20 +11489,22 @@ impl MenuCtx<'_> {
                 Flow::Back => return false,
                 Flow::Choice(1) => self.run_phase("argo", &["temp"], true),
                 Flow::Choice(2) => {
-                    let Some(domain) = self.ask("固定域名（回车取消）：") else {
+                    let Some(domain) = self.ask(i18n::tr(&self.lang, "v202_ask_fixed_domain"))
+                    else {
                         return true;
                     };
                     if domain.is_empty() {
                         continue;
                     }
-                    let Some(token) = self.ask_secret("Cloudflare Tunnel Token（回车取消）：")
+                    let Some(token) = self.ask_secret(i18n::tr(&self.lang, "v202_ask_cf_token"))
                     else {
                         return true;
                     };
                     if token.is_empty() {
                         println!(
                             "{}",
-                            self.theme.yellow("固定隧道必须填 Tunnel Token，已取消")
+                            self.theme
+                                .yellow(i18n::tr(&self.lang, "v202_fixed_token_required"))
                         );
                         self.pause();
                         continue;
@@ -11320,7 +11518,7 @@ impl MenuCtx<'_> {
                 Flow::Choice(3) => self.run_phase("argo", &["status"], false),
                 Flow::Choice(4) => self.run_phase("argo", &["remove"], true),
                 Flow::Choice(5) => {
-                    let Some(p) = self.ask("Cloudflare 协议 http2/quic [http2]：") else {
+                    let Some(p) = self.ask(i18n::tr(&self.lang, "v202_ask_cf_protocol")) else {
                         return true;
                     };
                     let p = if p.is_empty() { "http2".into() } else { p };
@@ -11377,16 +11575,16 @@ impl MenuCtx<'_> {
                 Flow::Eof => return true,
                 Flow::Back => return false,
                 Flow::Choice(1) => {
-                    let Some(domain) = self.ask("CDN 域名（回车取消）：") else {
+                    let Some(domain) = self.ask(i18n::tr(&self.lang, "v202_ask_cdn_domain")) else {
                         return true;
                     };
                     if domain.is_empty() {
                         continue;
                     }
-                    let Some(cert) = self.ask("证书文件路径：") else {
+                    let Some(cert) = self.ask(i18n::tr(&self.lang, "v202_ask_cert_path")) else {
                         return true;
                     };
-                    let Some(keyf) = self.ask("私钥文件路径：") else {
+                    let Some(keyf) = self.ask(i18n::tr(&self.lang, "v202_ask_key_path")) else {
                         return true;
                     };
                     self.run_phase(
@@ -11397,15 +11595,19 @@ impl MenuCtx<'_> {
                 }
                 Flow::Choice(2) => self.run_phase("xhttp-cdn", &["off"], true),
                 Flow::Choice(3) => self.run_phase("xhttp-cdn", &["enable"], true),
-                Flow::Choice(_) => match self.confirm_yn("删除 XHTTP-CDN 配置与保存的证书/私钥？")
-                {
-                    Some(true) => self.run_phase("xhttp-cdn", &["remove"], true),
-                    Some(false) => {
-                        println!("{}", self.theme.yellow("已取消"));
-                        self.pause();
+                Flow::Choice(_) => {
+                    match self.confirm_yn(i18n::tr(&self.lang, "v202_confirm_delete_xhttp_cdn")) {
+                        Some(true) => self.run_phase("xhttp-cdn", &["remove"], true),
+                        Some(false) => {
+                            println!(
+                                "{}",
+                                self.theme.yellow(i18n::tr(&self.lang, "v202_cancelled"))
+                            );
+                            self.pause();
+                        }
+                        None => return true,
                     }
-                    None => return true,
-                },
+                }
             }
         }
     }
@@ -11436,15 +11638,25 @@ impl MenuCtx<'_> {
                             match backup_create_nonempty(self.root(), &dest) {
                                 Ok(files) => println!(
                                     "{}",
-                                    self.theme.green(&format!(
-                                        "备份已创建：{}（{} 个文件）",
-                                        dest.display(),
-                                        files.len()
+                                    self.theme.green(&i18n::trf(
+                                        &self.lang,
+                                        "v202_backup_created",
+                                        &[
+                                            &(dest.display()).to_string(),
+                                            &(files.len()).to_string()
+                                        ]
                                     ))
                                 ),
                                 Err(e) => {
                                     backup_failed = true;
-                                    println!("{}", self.theme.red(&format!("备份失败：{e}")))
+                                    println!(
+                                        "{}",
+                                        self.theme.red(&i18n::trf(
+                                            &self.lang,
+                                            "v202_backup_failed",
+                                            &[&(e).to_string()]
+                                        ))
+                                    )
                                 }
                             }
                         }
@@ -11459,11 +11671,15 @@ impl MenuCtx<'_> {
                 // abort; continuing needs an explicit second
                 // confirmation that names the missing backup.
                 if backup_failed {
-                    match self.confirm_yn("备份已失败，继续卸载将没有备份可恢复。仍要继续卸载吗？")
+                    match self.confirm_yn(i18n::tr(&self.lang, "v202_confirm_uninstall_no_backup"))
                     {
                         Some(true) => {}
                         Some(false) => {
-                            println!("{}", self.theme.yellow("已取消（备份失败）"));
+                            println!(
+                                "{}",
+                                self.theme
+                                    .yellow(i18n::tr(&self.lang, "v202_cancelled_backup_failed"))
+                            );
                             self.pause();
                             return false;
                         }
@@ -11490,7 +11706,10 @@ impl MenuCtx<'_> {
                         false
                     }
                     Some(false) => {
-                        println!("{}", self.theme.yellow("已取消"));
+                        println!(
+                            "{}",
+                            self.theme.yellow(i18n::tr(&self.lang, "v202_cancelled"))
+                        );
                         self.pause();
                         false
                     }
@@ -11525,15 +11744,11 @@ impl MenuCtx<'_> {
                 Flow::Eof => return true,
                 Flow::Back => return false,
                 Flow::Choice(1) => {
-                    let Some(profile) =
-                        self.ask("wgcf 配置文件路径（回车=自动下载 wgcf 并匿名注册 WARP）：")
-                    else {
+                    let Some(profile) = self.ask(i18n::tr(&self.lang, "v202_ask_wgcf_path")) else {
                         return true;
                     };
                     if profile.is_empty() {
-                        let Some(yes) = self
-                            .ask("将下载 wgcf 并匿名注册 WARP 账号（凭据只存本机），继续？[y/N]：")
-                        else {
+                        let Some(yes) = self.ask(i18n::tr(&self.lang, "v202_confirm_wgcf")) else {
                             return true;
                         };
                         if yes.trim().eq_ignore_ascii_case("y") {
@@ -11549,10 +11764,11 @@ impl MenuCtx<'_> {
                     }
                 }
                 Flow::Choice(3) => {
-                    let Some(csv) = self.ask("匹配域名（逗号分隔）：") else {
+                    let Some(csv) = self.ask(i18n::tr(&self.lang, "v202_ask_match_domains")) else {
                         return true;
                     };
-                    let Some(out) = self.ask("SOCKS5 出站标签 [warp-out]：") else {
+                    let Some(out) = self.ask(i18n::tr(&self.lang, "v202_ask_socks5_out_tag"))
+                    else {
                         return true;
                     };
                     let out = if out.is_empty() {
@@ -11570,7 +11786,10 @@ impl MenuCtx<'_> {
                 Flow::Choice(5) => {
                     match self.confirm(menu_pages::trx(&self.lang, "warp_uninstall_confirm")) {
                         Some(true) => self.run_phase("warp", &["remove"], true),
-                        Some(false) => println!("{}", self.theme.yellow("已取消")),
+                        Some(false) => println!(
+                            "{}",
+                            self.theme.yellow(i18n::tr(&self.lang, "v202_cancelled"))
+                        ),
                         None => return true,
                     }
                 }
@@ -11648,11 +11867,10 @@ impl MenuCtx<'_> {
                 Flow::Eof => return true,
                 Flow::Back => return false,
                 Flow::Choice(1) => {
-                    let Some(csv) = self.ask("匹配域名（逗号分隔）：") else {
+                    let Some(csv) = self.ask(i18n::tr(&self.lang, "v202_ask_match_domains")) else {
                         return true;
                     };
-                    let Some(out) = self.ask("出站标签（direct/warp-out/落地标签）：")
-                    else {
+                    let Some(out) = self.ask(i18n::tr(&self.lang, "v202_ask_out_tag")) else {
                         return true;
                     };
                     self.run_phase("warp", &["rule", "--match", &csv, "--outbound", &out], true);
@@ -11687,7 +11905,8 @@ impl MenuCtx<'_> {
                 }
                 Flow::Choice(n) if !editor => {
                     let name = ["streaming", "social", "ai"][(n - 3) as usize];
-                    let Some(out) = self.ask("出站标签 [warp-out]：") else {
+                    let Some(out) = self.ask(i18n::tr(&self.lang, "v202_ask_out_tag_default"))
+                    else {
                         return true;
                     };
                     let out = if out.is_empty() {
@@ -11703,11 +11922,11 @@ impl MenuCtx<'_> {
                         for (i, r) in self.routing_rules().iter().enumerate() {
                             println!("{}. {r}", i + 1);
                         }
-                        println!("冲突检查：同域名多规则时首匹配生效（与核心路由一致）");
+                        println!("{}", i18n::tr(&self.lang, "v202_route_conflict_note"));
                         self.pause();
                         continue;
                     }
-                    let Some(idx) = self.ask("规则编号：") else {
+                    let Some(idx) = self.ask(i18n::tr(&self.lang, "v202_ask_rule_index")) else {
                         return true;
                     };
                     if self.gate_refused() {
@@ -11720,11 +11939,15 @@ impl MenuCtx<'_> {
                         rules.swap(i - 1, j - 1);
                         let r = self.save_routing_rules(rules);
                         self.report(r.map(|mut notes| {
-                            notes.insert(0, "规则顺序已调整".into());
+                            notes.insert(0, i18n::tr(&self.lang, "v202_rule_reordered").into());
                             notes
                         }));
                     } else {
-                        println!("{}", self.theme.red("编号超出范围，无法移动"));
+                        println!(
+                            "{}",
+                            self.theme
+                                .red(i18n::tr(&self.lang, "v202_index_out_of_range"))
+                        );
                         self.pause();
                     }
                 }
@@ -11771,8 +11994,10 @@ impl MenuCtx<'_> {
                         )
                     });
                     self.report(r.map(|_| {
-                        vec![format!(
-                            "zram 配置已写入 etc/systemd/zram-generator.conf（{size} MB）；宿主机启用需 live 双门"
+                        vec![i18n::trf(
+                            &self.lang,
+                            "v202_zram_written",
+                            &[&(size).to_string()],
                         )]
                     }));
                 }
@@ -11784,8 +12009,14 @@ impl MenuCtx<'_> {
                     }
                     let f = self.root().join("etc/systemd/zram-generator.conf");
                     match std::fs::remove_file(&f) {
-                        Ok(()) => println!("{}", self.theme.green("zram 配置已删除")),
-                        Err(_) => println!("{}", self.theme.yellow("无 zram 配置")),
+                        Ok(()) => println!(
+                            "{}",
+                            self.theme.green(i18n::tr(&self.lang, "v202_zram_deleted"))
+                        ),
+                        Err(_) => println!(
+                            "{}",
+                            self.theme.yellow(i18n::tr(&self.lang, "v202_zram_none"))
+                        ),
                     }
                     self.pause();
                 }
@@ -11796,7 +12027,7 @@ impl MenuCtx<'_> {
                     // N25: swapoff before delete, marker
                     // cleared, fstab errors propagate.
                     let mut exec = make_executor(self.g);
-                    let r = swap_delete(self.root(), &mut *exec, live_allowed(self.g));
+                    let r = swap_delete(&self.lang, self.root(), &mut *exec, live_allowed(self.g));
                     self.report(r);
                 }
             }
@@ -11866,13 +12097,18 @@ impl MenuCtx<'_> {
         let label = mode.label();
         println!(
             "{}",
-            self.theme.cyan(&if self.zh() {
-                format!("{label} 自动测速：每个候选对 example.com 发起 3 次真实查询{}；本机有 IPv6 时另测胜出者的 IPv6 配对",
-                    if mode == dns::BenchMode::Plain { "" } else { "（含 TLS 握手）" })
-            } else {
-                format!("{label} auto-benchmark: three real example.com queries per candidate{}",
-                    if mode == dns::BenchMode::Plain { "" } else { " (TLS handshake included)" })
-            })
+            self.theme.cyan(&i18n::trf(
+                &self.lang,
+                "v202_dns_bench_note",
+                &[
+                    label,
+                    if mode == dns::BenchMode::Plain {
+                        ""
+                    } else {
+                        i18n::tr(&self.lang, "v202_with_tls_handshake")
+                    }
+                ]
+            ))
         );
         let res = dns_benchmark_live(self.root(), mode);
         for line in dns_benchmark_lines(&res) {
@@ -11882,21 +12118,14 @@ impl MenuCtx<'_> {
             self.pause();
             return false;
         };
-        let prompt = if self.zh() {
-            format!("将该 {label} 解析器应用为本机 DNS？")
-        } else {
-            format!("Apply this {label} resolver as host DNS?")
-        };
+        let prompt = i18n::trf(&self.lang, "v202_confirm_apply_dns", &[label]);
         match self.confirm_yn(&prompt) {
             None => true,
             Some(false) => {
                 println!(
                     "{}",
-                    self.theme.yellow(if self.zh() {
-                        "已取消，未修改本机 DNS。"
-                    } else {
-                        "Canceled; host DNS was not changed."
-                    })
+                    self.theme
+                        .yellow(i18n::tr(&self.lang, "v202_cancelled_dns_unchanged"))
                 );
                 self.pause();
                 false
@@ -11955,8 +12184,7 @@ impl MenuCtx<'_> {
                     self.run_phase("dns", &args, true);
                 }
                 Flow::Choice(5) => {
-                    let Some(p) = self.ask("DoT 预置 1=Cloudflare 2=Google 3=Quad9 4=自定义：")
-                    else {
+                    let Some(p) = self.ask(i18n::tr(&self.lang, "v202_ask_dot_preset")) else {
                         return true;
                     };
                     match p.as_str() {
@@ -11975,7 +12203,8 @@ impl MenuCtx<'_> {
                             let Some(v4) = self.ask("DoT IPv4: ") else {
                                 return true;
                             };
-                            let Some(name) = self.ask("DoT 主机名：") else {
+                            let Some(name) = self.ask(i18n::tr(&self.lang, "v202_ask_dot_host"))
+                            else {
                                 return true;
                             };
                             self.run_phase(
@@ -12019,7 +12248,7 @@ impl MenuCtx<'_> {
                     }
                 }
                 Flow::Choice(2) => {
-                    let Some(q) = self.ask("时区关键词: ") else {
+                    let Some(q) = self.ask(i18n::tr(&self.lang, "v202_ask_tz_keyword")) else {
                         return true;
                     };
                     if self.pick_timezone(&q) {
@@ -12027,7 +12256,7 @@ impl MenuCtx<'_> {
                     }
                 }
                 Flow::Choice(3) => {
-                    let Some(loc) = self.ask("Locale（如 en_US.UTF-8）：") else {
+                    let Some(loc) = self.ask(i18n::tr(&self.lang, "v202_ask_locale")) else {
                         return true;
                     };
                     if loc.is_empty() || self.gate_refused() {
@@ -12036,7 +12265,13 @@ impl MenuCtx<'_> {
                     // Validated write: a crafted locale must not
                     // inject extra keys into etc/locale.conf.
                     let r = toolbox::write_locale_conf(self.root(), &loc);
-                    self.report(r.map(|_| vec![format!("Locale 已写入 etc/locale.conf：{loc}")]));
+                    self.report(r.map(|_| {
+                        vec![i18n::trf(
+                            &self.lang,
+                            "v202_locale_written",
+                            &[&(loc).to_string()],
+                        )]
+                    }));
                 }
                 Flow::Choice(4) => {
                     if live_allowed(self.g) {
@@ -12054,9 +12289,7 @@ impl MenuCtx<'_> {
                                         .run(&["rc-update", "add", svc, "default"])
                                         .and_then(|()| exec.run(&["rc-service", svc, "start"]))
                                         .map(|()| vec![format!("NTP enabled via OpenRC {svc}")]),
-                                    None => Err(werr(
-                                        "OpenRC 上未找到 ntpd/chronyd 服务（etc/init.d），请先安装 openntpd/chrony",
-                                    )),
+                                    None => Err(werr(i18n::tr(&self.lang, "v202_openrc_no_ntp"))),
                                 }
                             }
                             schema::Init::Systemd => exec
@@ -12074,9 +12307,7 @@ impl MenuCtx<'_> {
                         };
                         self.report(r);
                     } else {
-                        self.not_impl(
-                            "启用 NTP 需 live 双门（--live + ABOX_RS_ALLOW_LIVE=1）；systemd 走 timedatectl，OpenRC 走 ntpd/chronyd",
-                        );
+                        self.not_impl(i18n::tr(&self.lang, "v202_ntp_live"));
                     }
                 }
                 Flow::Choice(_) => {
@@ -12106,14 +12337,17 @@ impl MenuCtx<'_> {
         }
         let zones: Vec<String> = zones.into_iter().take(50).collect();
         if zones.is_empty() {
-            println!("{}", self.theme.yellow("无匹配时区"));
+            println!(
+                "{}",
+                self.theme.yellow(i18n::tr(&self.lang, "v202_no_tz_match"))
+            );
             self.pause();
             return false;
         }
         for (i, z) in zones.iter().enumerate() {
             println!("{}. {z}", i + 1);
         }
-        let Some(sel) = self.ask("编号（0 取消）：") else {
+        let Some(sel) = self.ask(i18n::tr(&self.lang, "v202_ask_index_zero")) else {
             return true;
         };
         let i: usize = sel.parse().unwrap_or(0);
@@ -12136,13 +12370,14 @@ impl MenuCtx<'_> {
 
     fn page_ux_mode(&mut self) -> bool {
         loop {
-            let mut notes = vec![menu_pages::raw(format!(
-                "当前模式: {}",
-                if toolbox::read_fast_mode(self.root()) {
+            let mut notes = vec![menu_pages::raw(i18n::trf(
+                &self.lang,
+                "v202_current_mode",
+                &[if toolbox::read_fast_mode(self.root()) {
                     "fast"
                 } else {
                     "strict"
-                }
+                }],
             ))];
             notes.extend(
                 toolbox::download_source_lines()
@@ -12183,9 +12418,7 @@ impl MenuCtx<'_> {
             Flow::Eof => true,
             Flow::Back => false,
             Flow::Choice(_) => {
-                let Some(file) =
-                    self.ask("候选 CSV 路径（回车=内置库真实探测；填 CSV 则只做离线排名）：")
-                else {
+                let Some(file) = self.ask(i18n::tr(&self.lang, "v202_ask_sni_csv")) else {
                     return true;
                 };
                 if file.is_empty() {
@@ -12229,9 +12462,7 @@ impl MenuCtx<'_> {
             }
         }
         if notes.is_empty() {
-            notes.push(menu_pages::raw(
-                "[!] 未发现 SNI 优选记录。请先运行工具箱 9 或 10。",
-            ));
+            notes.push(menu_pages::raw(i18n::tr(&self.lang, "v202_no_sni_record")));
         }
         self.clear();
         print!(
@@ -12397,20 +12628,27 @@ impl MenuCtx<'_> {
                     match backup_create_nonempty(self.root(), &dest) {
                         Ok(files) => println!(
                             "{}",
-                            self.theme.green(&format!(
-                                "备份已创建：{}（{} 个文件）",
-                                dest.display(),
-                                files.len()
+                            self.theme.green(&i18n::trf(
+                                &self.lang,
+                                "v202_backup_created",
+                                &[&(dest.display()).to_string(), &(files.len()).to_string()]
                             ))
                         ),
                         Err(e) => {
-                            println!("{}", self.theme.red(&format!("备份失败：{e}")))
+                            println!(
+                                "{}",
+                                self.theme.red(&i18n::trf(
+                                    &self.lang,
+                                    "v202_backup_failed",
+                                    &[&(e).to_string()]
+                                ))
+                            )
                         }
                     }
                     self.pause();
                 }
                 Flow::Choice(2) => {
-                    let Some(src) = self.ask("备份目录路径（回车取消）：") else {
+                    let Some(src) = self.ask(i18n::tr(&self.lang, "v202_ask_backup_dir")) else {
                         return true;
                     };
                     if src.is_empty() {
@@ -12449,12 +12687,27 @@ impl MenuCtx<'_> {
                     match apply::backup_export_recovery_key(self.root(), &dst) {
                         Ok(fingerprint) => {
                             self.report(Ok(vec![
-                                format!("恢复密钥已导出：{}", dst.display()),
-                                format!("密钥指纹 (SHA256)：{fingerprint}"),
+                                i18n::trf(
+                                    &self.lang,
+                                    "v202_recovery_key_exported",
+                                    &[&(dst.display()).to_string()],
+                                ),
+                                i18n::trf(
+                                    &self.lang,
+                                    "v202_key_fingerprint",
+                                    &[&(fingerprint).to_string()],
+                                ),
                             ]));
                         }
                         Err(e) => {
-                            println!("{}", self.theme.red(&format!("恢复密钥导出失败：{e}")));
+                            println!(
+                                "{}",
+                                self.theme.red(&i18n::trf(
+                                    &self.lang,
+                                    "v202_recovery_key_export_fail",
+                                    &[&(e).to_string()]
+                                ))
+                            );
                             self.pause();
                         }
                     }
@@ -12498,8 +12751,11 @@ impl MenuCtx<'_> {
                     if out_path == legacy_path || out_path.join("manifest.json").exists() {
                         println!(
                             "{}",
-                            self.theme
-                                .red(&format!("转换目标已存在或与源相同：{}", out_path.display()))
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_convert_target_exists",
+                                &[&(out_path.display()).to_string()]
+                            ))
                         );
                         self.pause();
                         continue;
@@ -12526,7 +12782,11 @@ impl MenuCtx<'_> {
                     .is_err()
                         || crate::safe_open::ensure_private_dir(self.root(), &staging_rel).is_err()
                     {
-                        println!("{}", self.theme.red("转换失败：无法创建私有暂存目录"));
+                        println!(
+                            "{}",
+                            self.theme
+                                .red(i18n::tr(&self.lang, "v202_convert_stage_fail"))
+                        );
                         self.pause();
                         continue;
                     }
@@ -12552,10 +12812,14 @@ impl MenuCtx<'_> {
                             let dst_dir = self.root().join(apply::RECOVERY_KEYS_REL);
                             let dst_key = dst_dir.join(format!("{}.key", name.to_string_lossy()));
                             if src_key.is_file() && copy_key_atomic(&src_key, &dst_key) {
-                                key_note = format!("；恢复密钥已保存到 {}", dst_key.display());
+                                key_note = i18n::trf(
+                                    &self.lang,
+                                    "v202_key_note_saved",
+                                    &[&(dst_key.display()).to_string()],
+                                );
                                 key_saved = true;
                             } else {
-                                key_note = "；错误：恢复密钥未能保存，转换包可能无法验证".into();
+                                key_note = i18n::tr(&self.lang, "v202_key_note_failed").into();
                             }
                         }
                     }
@@ -12564,22 +12828,37 @@ impl MenuCtx<'_> {
                         // N-28: no key = red partial failure.
                         Ok(files) if !key_saved => println!(
                             "{}",
-                            self.theme.red(&format!(
-                                "旧版备份已转换但恢复密钥未保存（部分失败）：{}（{} 个文件）{key_note}",
-                                out_path.display(),
-                                files.len()
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_convert_partial",
+                                &[
+                                    &(out_path.display()).to_string(),
+                                    &(files.len()).to_string(),
+                                    &(key_note).to_string()
+                                ]
                             ))
                         ),
                         Ok(files) => println!(
                             "{}",
-                            self.theme.green(&format!(
-                                "旧版备份已转换为 manifest v4 + HMAC：{}（{} 个文件）{key_note}",
-                                out_path.display(),
-                                files.len()
+                            self.theme.green(&i18n::trf(
+                                &self.lang,
+                                "v202_convert_done",
+                                &[
+                                    &(out_path.display()).to_string(),
+                                    &(files.len()).to_string(),
+                                    &(key_note).to_string()
+                                ]
                             ))
                         ),
                         Err(e) => {
-                            println!("{}", self.theme.red(&format!("转换失败：{e}")))
+                            println!(
+                                "{}",
+                                self.theme.red(&i18n::trf(
+                                    &self.lang,
+                                    "v202_convert_failed",
+                                    &[&(e).to_string()]
+                                ))
+                            )
                         }
                     }
                     self.pause();
@@ -12617,11 +12896,18 @@ impl MenuCtx<'_> {
                     if removed > 0 {
                         println!(
                             "{}",
-                            self.theme
-                                .green(&format!("分离恢复密钥已清理（{removed} 个）"))
+                            self.theme.green(&i18n::trf(
+                                &self.lang,
+                                "v202_detached_keys_cleaned",
+                                &[&(removed).to_string()]
+                            ))
                         );
                     } else {
-                        println!("{}", self.theme.yellow("没有分离恢复密钥可清理（0 个）"));
+                        println!(
+                            "{}",
+                            self.theme
+                                .yellow(i18n::tr(&self.lang, "v202_detached_keys_none"))
+                        );
                     }
                     self.pause();
                 }
@@ -12678,7 +12964,7 @@ impl MenuCtx<'_> {
                 Flow::Eof => return true,
                 Flow::Back => return false,
                 Flow::Choice(n) if n == base + 1 => {
-                    let Some(server) = self.ask("服务器域名/IP（回车占位）：") else {
+                    let Some(server) = self.ask(i18n::tr(&self.lang, "v202_ask_server")) else {
                         return true;
                     };
                     self.run_phase("subscription", &["--server", &server], true);
@@ -12712,18 +12998,17 @@ impl MenuCtx<'_> {
     }
 
     fn page_notify(&mut self) -> bool {
-        let Some(token) = self.ask_secret("Telegram Bot Token（回车=保留已保存，输入不回显）：")
-        else {
+        let Some(token) = self.ask_secret(i18n::tr(&self.lang, "v202_ask_tg_token")) else {
             return true;
         };
-        let Some(chat) = self.ask("Telegram Chat ID（回车=保留已保存）：") else {
+        let Some(chat) = self.ask(i18n::tr(&self.lang, "v202_ask_tg_chat")) else {
             return true;
         };
-        let Some(ntfy) = self.ask("ntfy URL（回车跳过）：") else {
+        let Some(ntfy) = self.ask(i18n::tr(&self.lang, "v202_ask_ntfy_url")) else {
             return true;
         };
         if token.is_empty() && chat.is_empty() && ntfy.is_empty() {
-            self.not_impl("未填写任何通知渠道（Telegram/ntfy 至少填一个）");
+            self.not_impl(i18n::tr(&self.lang, "v202_no_notify_channel"));
             return false;
         }
         if self.gate_refused() {
@@ -12771,7 +13056,7 @@ impl MenuCtx<'_> {
             body.as_bytes(),
             0o600,
         );
-        self.report(r.map(|_| vec!["告警通知配置已保存（流量到 80% 等）".into()]));
+        self.report(r.map(|_| vec![i18n::tr(&self.lang, "v202_alert_saved").into()]));
         false
     }
 
@@ -12863,17 +13148,17 @@ impl MenuCtx<'_> {
                         // Parse first: a rejected value leaves
                         // registry and live config untouched.
                         let quota = if n == 3 {
-                            Some(parse_quota_gb(&value)?)
+                            Some(parse_quota_gb(&self.lang, &value)?)
                         } else {
                             None
                         };
                         let expire_at = if n == 4 {
-                            Some(parse_valid_days(&value, now_epoch())?)
+                            Some(parse_valid_days(&self.lang, &value, now_epoch())?)
                         } else {
                             None
                         };
                         let window = if n == 5 {
-                            Some(parse_user_window(&value)?)
+                            Some(parse_user_window(&self.lang, &value)?)
                         } else {
                             None
                         };
@@ -12964,7 +13249,13 @@ impl MenuCtx<'_> {
                                 &root,
                                 &[hy2_login.as_str(), name.as_str()],
                             )
-                            .map_err(|e| werr(format!("hy2 累计流量清零失败，未保存重置：{e}")))?;
+                            .map_err(|e| {
+                                werr(i18n::trf(
+                                    &self.lang,
+                                    "v202_hy2_reset_fail",
+                                    &[&(e).to_string()],
+                                ))
+                            })?;
                         }
                         users::write_registry(&root, &reg)?;
                         let mut notes = users::sync_users(&root, core, tag).map_err(|e| {
@@ -12999,7 +13290,7 @@ impl MenuCtx<'_> {
                     let Some(name) = self.ask(menu_pages::trx(&self.lang, "mu_pick")) else {
                         return true;
                     };
-                    let Some(server) = self.ask("服务器域名/IP（回车=用 .env LINK_IP）：")
+                    let Some(server) = self.ask(i18n::tr(&self.lang, "v202_ask_server_link_ip"))
                     else {
                         return true;
                     };
@@ -13066,7 +13357,7 @@ impl MenuCtx<'_> {
                 Flow::Eof => return true,
                 Flow::Back => return false,
                 Flow::Choice(1) => {
-                    let Some(port) = self.ask("Wallos 端口 [8282]：") else {
+                    let Some(port) = self.ask(i18n::tr(&self.lang, "v202_ask_wallos_port")) else {
                         return true;
                     };
                     let port = if port.is_empty() { "8282".into() } else { port };
@@ -13074,23 +13365,26 @@ impl MenuCtx<'_> {
                 }
                 Flow::Choice(2) => self.run_phase("wallos", &["status"], false),
                 Flow::Choice(3) => self.run_phase("wallos", &["backup"], true),
-                Flow::Choice(4) => match self.confirm_yn("删除 Wallos 容器与数据？") {
-                    Some(true) => self.run_phase("wallos", &["remove"], true),
-                    Some(false) => println!("{}", self.theme.yellow("已取消")),
-                    None => return true,
-                },
-                Flow::Choice(5) => match self.confirm_yn(if self.zh() {
-                    "回滚 Wallos 到上一代镜像与数据快照（当前代保留，可再次回滚反转）？"
-                } else {
-                    "Roll Wallos back to the previous image + data snapshot (current generation kept; rollback again reverses)?"
-                }) {
-                    Some(true) => self.run_phase("wallos", &["rollback"], true),
-                    Some(false) => println!(
-                        "{}",
-                        self.theme.yellow(if self.zh() { "已取消" } else { "Canceled" })
-                    ),
-                    None => return true,
-                },
+                Flow::Choice(4) => {
+                    match self.confirm_yn(i18n::tr(&self.lang, "v202_confirm_delete_wallos")) {
+                        Some(true) => self.run_phase("wallos", &["remove"], true),
+                        Some(false) => println!(
+                            "{}",
+                            self.theme.yellow(i18n::tr(&self.lang, "v202_cancelled"))
+                        ),
+                        None => return true,
+                    }
+                }
+                Flow::Choice(5) => {
+                    match self.confirm_yn(i18n::tr(&self.lang, "v202_confirm_rollback_wallos")) {
+                        Some(true) => self.run_phase("wallos", &["rollback"], true),
+                        Some(false) => println!(
+                            "{}",
+                            self.theme.yellow(i18n::tr(&self.lang, "v202_cancelled"))
+                        ),
+                        None => return true,
+                    }
+                }
                 Flow::Choice(6) => self.run_phase("wallos", &["repair"], true),
                 Flow::Choice(_) => {
                     if self.gate_refused() {
@@ -13104,8 +13398,11 @@ impl MenuCtx<'_> {
                     }
                     println!(
                         "{}",
-                        self.theme
-                            .green(&format!("已放弃中断的 Wallos 安装状态（{removed}）"))
+                        self.theme.green(&i18n::trf(
+                            &self.lang,
+                            "v202_wallos_abandoned",
+                            &[&(removed).to_string()]
+                        ))
                     );
                     self.pause();
                 }
@@ -13219,9 +13516,7 @@ impl MenuCtx<'_> {
                     if n == 3 && allow.is_empty() {
                         println!(
                             "{}",
-                            self.theme.red(
-                                "名单为空，不能启用指定 IP 模式（先添加 IP，否则会把自己锁在外面）"
-                            )
+                            self.theme.red(i18n::tr(&self.lang, "v202_specip_empty"))
                         );
                         self.pause();
                         continue;
@@ -13250,7 +13545,14 @@ impl MenuCtx<'_> {
                                             .is_ok()
                                     });
                             if !ip_ok {
-                                println!("{}", self.theme.red(&format!("IP 不合法：{ip}")));
+                                println!(
+                                    "{}",
+                                    self.theme.red(&i18n::trf(
+                                        &self.lang,
+                                        "v202_ip_invalid",
+                                        &[&(ip).to_string()]
+                                    ))
+                                );
                                 self.pause();
                                 continue;
                             }
@@ -13274,12 +13576,13 @@ impl MenuCtx<'_> {
                         _ => {
                             // N-57: clearing the list is
                             // irreversible; confirm first.
-                            match self
-                                .confirm_yn("关闭指定 IP 模式并清空名单（全开放，名单不可恢复）？")
-                            {
+                            match self.confirm_yn(i18n::tr(&self.lang, "v202_confirm_specip_off")) {
                                 Some(true) => {}
                                 Some(false) => {
-                                    println!("{}", self.theme.yellow("已取消"));
+                                    println!(
+                                        "{}",
+                                        self.theme.yellow(i18n::tr(&self.lang, "v202_cancelled"))
+                                    );
                                     self.pause();
                                     continue;
                                 }
@@ -13298,8 +13601,16 @@ impl MenuCtx<'_> {
                     let g = self.g;
                     let live = live_allowed(g);
                     let mut run_fw = |argv: &[String]| domain_cmd("firewall", argv, g);
-                    let r =
-                        specip_commit(&root, port, &prev_allow, &allow, enabled, live, &mut run_fw);
+                    let r = specip_commit(
+                        &self.lang,
+                        &root,
+                        port,
+                        &prev_allow,
+                        &allow,
+                        enabled,
+                        live,
+                        &mut run_fw,
+                    );
                     self.report(r);
                 }
             }
@@ -13379,7 +13690,9 @@ impl MenuCtx<'_> {
                             break;
                         }
                     }
-                    self.report(r.map(|_| vec!["快捷命令已重置为 ab / abox".into()]));
+                    self.report(
+                        r.map(|_| vec![i18n::tr(&self.lang, "v202_shortcut_reset").into()]),
+                    );
                 }
                 Flow::Choice(_) => {
                     let Some(name) = self.ask(menu_pages::trx(&self.lang, "sc_custom_prompt"))
@@ -13408,9 +13721,15 @@ impl MenuCtx<'_> {
                             continue;
                         };
                         let r = std::fs::remove_file(&path);
-                        self.report(r.map(|_| vec![format!("快捷命令 {name} 已删除")]));
+                        self.report(r.map(|_| {
+                            vec![i18n::trf(&self.lang, "v202_shortcut_deleted", &[&name])]
+                        }));
                     } else {
-                        println!("{}", self.theme.yellow("该文件不是 A-Box 快捷命令，未删除"));
+                        println!(
+                            "{}",
+                            self.theme
+                                .yellow(i18n::tr(&self.lang, "v202_shortcut_foreign"))
+                        );
                         self.pause();
                     }
                 }
@@ -13425,7 +13744,7 @@ impl MenuCtx<'_> {
                 Flow::Eof => return true,
                 Flow::Back => return false,
                 Flow::Choice(1) => {
-                    println!("SSH 只用密钥登录：先把公钥放进 ~/.ssh/authorized_keys，新开窗口验证能登，再选 2 试运行，确认无误选 3 固定。");
+                    println!("{}", i18n::tr(&self.lang, "v202_ssh_key_only_note"));
                     println!("authorized_keys: {}", {
                         let p = self.root().join("root/.ssh/authorized_keys");
                         if p.exists() {
@@ -13512,9 +13831,14 @@ impl MenuCtx<'_> {
                         Ok(_) => {
                             println!(
                                 "{}",
-                                self.theme.green(&format!(
-                                    "IP 名单融合已{}",
-                                    if cur { "关闭" } else { "开启" }
+                                self.theme.green(&i18n::trf(
+                                    &self.lang,
+                                    "v202_ip_fusion_state",
+                                    &[if cur {
+                                        i18n::tr(&self.lang, "v202_state_off")
+                                    } else {
+                                        i18n::tr(&self.lang, "v202_state_on")
+                                    }]
                                 ))
                             );
                             // N-24: the toggle takes effect now,
@@ -13551,7 +13875,14 @@ impl MenuCtx<'_> {
                             "{}",
                             self.theme.green(menu_pages::trx(&self.lang, "lang_saved"))
                         ),
-                        Err(e) => println!("{}", self.theme.red(&format!("语言保存失败：{e}"))),
+                        Err(e) => println!(
+                            "{}",
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_lang_save_fail",
+                                &[&(e).to_string()]
+                            ))
+                        ),
                     }
                     self.pause();
                 }
@@ -13561,10 +13892,6 @@ impl MenuCtx<'_> {
 }
 
 impl MenuCtx<'_> {
-    fn zh(&self) -> bool {
-        self.lang == "zh" || self.lang == "zh-tw"
-    }
-
     /// Main 1-10 deploy Q&A: 说明行 + 中文问答提示 (localized),
     /// then deploy-stack for real under the prod gate.
     fn deploy_qa(&mut self, action: &str, _choice_n: u32) -> bool {
@@ -13576,35 +13903,18 @@ impl MenuCtx<'_> {
         let mut ans = menu::DeployAnswers::defaults();
         println!(
             "{}",
-            self.theme.cyan(&if self.zh() {
-                format!("部署 {core} {mode}（回车用默认，0 取消）")
-            } else {
-                format!("deploy {core} {mode} (Enter = default, 0 = cancel)")
-            })
+            self.theme
+                .cyan(&i18n::trf(&self.lang, "v202_deploy_title", &[core, mode]))
         );
-        println!(
-            "{}",
-            if self.zh() {
-                "说明：端口/SNI/密码按下面逐项确认，确认后立即写入配置并生成订阅链接。"
-            } else {
-                "Note: confirm port/SNI/password below; configs and subscription links are written right after."
-            }
-        );
-        let Some(server) = self.ask(if self.zh() {
-            "服务器域名/IP（分享链接用，回车占位）："
-        } else {
-            "server host/IP [placeholder]: "
-        }) else {
+        println!("{}", i18n::tr(&self.lang, "v202_deploy_note"));
+        let Some(server) = self.ask(i18n::tr(&self.lang, "v202_ask_server_link")) else {
             return true;
         };
         if server == "0" {
             println!(
                 "{}",
-                self.theme.yellow(if self.zh() {
-                    "部署已取消"
-                } else {
-                    "deploy cancelled"
-                })
+                self.theme
+                    .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
             );
             return false;
         }
@@ -13620,11 +13930,11 @@ impl MenuCtx<'_> {
                 continue;
             }
             loop {
-                let prompt = if self.zh() {
-                    format!("{name} 端口 [{}]：", *slot)
-                } else {
-                    format!("{name} port [{}]: ", *slot)
-                };
+                let prompt = i18n::trf(
+                    &self.lang,
+                    "v202_ask_named_port",
+                    &[name, &(*slot).to_string()],
+                );
                 let Some(v) = self.ask(&prompt) else {
                     return true;
                 };
@@ -13637,13 +13947,13 @@ impl MenuCtx<'_> {
                         *slot = p;
                         break;
                     }
-                    Err(e) => println!(
+                    Err(_e) => println!(
                         "{}",
-                        self.theme.red(&if self.zh() {
-                            format!("端口必须是 1-65535 的数字：{v}")
-                        } else {
-                            e
-                        })
+                        self.theme.red(&i18n::trf(
+                            &self.lang,
+                            "v202_port_invalid_value",
+                            &[&(v).to_string()]
+                        ))
                     ),
                 }
             }
@@ -13654,21 +13964,18 @@ impl MenuCtx<'_> {
         if cancelled {
             println!(
                 "{}",
-                self.theme.yellow(if self.zh() {
-                    "部署已取消"
-                } else {
-                    "deploy cancelled"
-                })
+                self.theme
+                    .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
             );
             return false;
         }
         if want_sni {
             loop {
-                let prompt = if self.zh() {
-                    format!("Reality SNI（借用网站域名）[{}]：", ans.sni)
-                } else {
-                    format!("Reality SNI [{}]: ", ans.sni)
-                };
+                let prompt = i18n::trf(
+                    &self.lang,
+                    "v202_ask_reality_sni",
+                    &[&(ans.sni).to_string()],
+                );
                 let Some(v) = self.ask(&prompt) else {
                     return true;
                 };
@@ -13693,52 +14000,42 @@ impl MenuCtx<'_> {
                 }
                 println!(
                     "{}",
-                    self.theme.red(&if self.zh() {
-                        format!("SNI 域名不合法：{v}")
-                    } else {
-                        format!("invalid SNI hostname: {v}")
-                    })
+                    self.theme.red(&i18n::trf(
+                        &self.lang,
+                        "v202_sni_invalid_value",
+                        &[&(v).to_string()]
+                    ))
                 );
             }
             if cancelled {
                 println!(
                     "{}",
-                    self.theme.yellow(if self.zh() {
-                        "部署已取消"
-                    } else {
-                        "deploy cancelled"
-                    })
+                    self.theme
+                        .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
                 );
                 return false;
             }
         }
         if mode == "HY2" || mode == "ALL" {
-            let Some(v) = self.ask(if self.zh() {
-                "Hysteria 2 域名（回车用 IP + pinSHA256）："
-            } else {
-                "Hysteria 2 domain (Enter = IP + pinSHA256): "
-            }) else {
+            let Some(v) = self.ask(i18n::tr(&self.lang, "v202_ask_hy2_domain")) else {
                 return true;
             };
             if v == "0" {
                 println!(
                     "{}",
-                    self.theme.yellow(if self.zh() {
-                        "部署已取消"
-                    } else {
-                        "deploy cancelled"
-                    })
+                    self.theme
+                        .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
                 );
                 return false;
             }
             if !v.is_empty() && !menu::valid_hostname(&v) {
                 println!(
                     "{}",
-                    self.theme.red(&if self.zh() {
-                        format!("域名不合法：{v}")
-                    } else {
-                        format!("invalid domain: {v}")
-                    })
+                    self.theme.red(&i18n::trf(
+                        &self.lang,
+                        "v202_domain_invalid",
+                        &[&(v).to_string()]
+                    ))
                 );
                 return false;
             }
@@ -13755,22 +14052,14 @@ impl MenuCtx<'_> {
                 let use_acme = if native {
                     true
                 } else {
-                    match self.confirm_yn(if self.zh() {
-                        "sing-box 内置 Hy2 使用 ACME 证书（默认自签 + pinSHA256）？"
-                    } else {
-                        "Use an ACME certificate for sing-box builtin Hy2 (default self-signed + pinSHA256)?"
-                    }) {
+                    match self.confirm_yn(i18n::tr(&self.lang, "v202_confirm_hy2_acme")) {
                         None => return true,
                         Some(b) => b,
                     }
                 };
                 if use_acme {
                     ans.acme_type = "http".to_string();
-                    match self.confirm_yn(if self.zh() {
-                        "是否使用 Cloudflare DNS-01 申请证书以避免占用 80 端口？"
-                    } else {
-                        "Use Cloudflare DNS-01 ACME instead of HTTP-01?"
-                    }) {
+                    match self.confirm_yn(i18n::tr(&self.lang, "v202_confirm_dns01")) {
                         None => return true,
                         Some(false) => {}
                         Some(true) => {
@@ -13799,11 +14088,8 @@ impl MenuCtx<'_> {
         }
         if want_pw {
             loop {
-                let Some(v) = self.ask_secret(if self.zh() {
-                    "SS-2022/Hy2 密码（回车复用已存/自动生成）："
-                } else {
-                    "SS-2022/Hy2 password (Enter = reuse/auto-generate): "
-                }) else {
+                let Some(v) = self.ask_secret(i18n::tr(&self.lang, "v202_ask_ss_hy2_password"))
+                else {
                     return true;
                 };
                 if v == "0" {
@@ -13815,24 +14101,18 @@ impl MenuCtx<'_> {
                         ans.password = v;
                         break;
                     }
-                    Err(e) => println!(
+                    Err(_e) => println!(
                         "{}",
-                        self.theme.red(&if self.zh() {
-                            "SS-2022 密码必须是 16 或 32 字节的 base64（回车自动生成）".to_string()
-                        } else {
-                            e
-                        })
+                        self.theme
+                            .red(i18n::tr(&self.lang, "v202_ss_password_invalid"))
                     ),
                 }
             }
             if cancelled {
                 println!(
                     "{}",
-                    self.theme.yellow(if self.zh() {
-                        "部署已取消"
-                    } else {
-                        "deploy cancelled"
-                    })
+                    self.theme
+                        .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
                 );
                 return false;
             }
@@ -13870,11 +14150,7 @@ impl MenuCtx<'_> {
         );
         let deploy_prompt = format!(
             "{}{}",
-            if self.zh() {
-                "现在开始部署？"
-            } else {
-                "run deploy-stack now?"
-            },
+            i18n::tr(&self.lang, "v202_confirm_deploy_now"),
             i18n::yn_suffix(&self.lang)
         );
         let Some(confirm) = self.ask(&deploy_prompt) else {
@@ -13883,11 +14159,8 @@ impl MenuCtx<'_> {
         if !i18n::is_yes(confirm.trim()) {
             println!(
                 "{}",
-                self.theme.yellow(if self.zh() {
-                    "部署已取消"
-                } else {
-                    "deploy cancelled"
-                })
+                self.theme
+                    .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
             );
             return false;
         }
@@ -13896,22 +14169,29 @@ impl MenuCtx<'_> {
             Ok(_lock) => match deploy_stack(self.g, core, mode, &ans, None, init) {
                 Ok(notes) => println!(
                     "{}",
-                    self.theme.green(&if self.zh() {
-                        format!("部署完成：{}", notes.join("; "))
-                    } else {
-                        format!("deploy ok: {}", notes.join("; "))
-                    })
+                    self.theme.green(&i18n::trf(
+                        &self.lang,
+                        "v202_deploy_done",
+                        &[&(notes.join("; ")).to_string()]
+                    ))
                 ),
                 Err(e) => println!(
                     "{}",
-                    self.theme.red(&if self.zh() {
-                        format!("部署失败：{e}")
-                    } else {
-                        format!("deploy failed: {e}")
-                    })
+                    self.theme.red(&i18n::trf(
+                        &self.lang,
+                        "v202_deploy_failed",
+                        &[&(e).to_string()]
+                    ))
                 ),
             },
-            Err(e) => println!("{}", self.theme.red(&format!("deploy failed: lock: {e}"))),
+            Err(e) => println!(
+                "{}",
+                self.theme.red(&i18n::trf(
+                    &self.lang,
+                    "v202_deploy_failed_lock",
+                    &[&(e).to_string()]
+                ))
+            ),
         }
         self.pause();
         false
@@ -13925,11 +14205,8 @@ impl MenuCtx<'_> {
         if !live_allowed(self.g) {
             println!(
                 "{}",
-                self.theme.yellow(if self.zh() {
-                    "未执行：测速/检测脚本需要联网下载（需 --live + ABOX_RS_ALLOW_LIVE=1）"
-                } else {
-                    "not run: test scripts download over the network (needs --live + ABOX_RS_ALLOW_LIVE=1)"
-                })
+                self.theme
+                    .yellow(i18n::tr(&self.lang, "v202_bench_script_live"))
             );
             self.pause();
             return false;
@@ -13959,11 +14236,7 @@ impl MenuCtx<'_> {
                 }
                 let run_prompt = format!(
                     "{}{}",
-                    if self.zh() {
-                        "现在运行？"
-                    } else {
-                        "run now?"
-                    },
+                    i18n::tr(&self.lang, "v202_confirm_run_now"),
                     i18n::yn_suffix(&self.lang)
                 );
                 match self.ask(&run_prompt) {
@@ -13982,11 +14255,8 @@ impl MenuCtx<'_> {
                     }
                     Some(_) => println!(
                         "{}",
-                        self.theme.yellow(if self.zh() {
-                            "仅已暂存，未运行"
-                        } else {
-                            "staged only, not run"
-                        })
+                        self.theme
+                            .yellow(i18n::tr(&self.lang, "v202_staged_not_run"))
                     ),
                     None => {
                         tool.cleanup();
@@ -15122,6 +15392,7 @@ mod n22_29_tests {
         // Bad CIDR: FwSpec pre-validation, .env untouched, fw never run.
         let mut calls = 0;
         let err = specip_commit(
+            "zh",
             &r,
             443,
             &["10.0.0.1".into()],
@@ -15140,6 +15411,7 @@ mod n22_29_tests {
         assert!(env().contains("10.0.0.1"));
         // Firewall failure: .env rolled back, not fake success.
         let err = specip_commit(
+            "zh",
             &r,
             443,
             &["10.0.0.1".into()],
@@ -15156,6 +15428,7 @@ mod n22_29_tests {
         // Success: env + firewall argv agree.
         let mut seen: Vec<String> = Vec::new();
         let notes = specip_commit(
+            "zh",
             &r,
             443,
             &["10.0.0.1".into()],
@@ -15174,6 +15447,7 @@ mod n22_29_tests {
         // Disable: --remove leg for the old list, env cleared.
         let mut seen: Vec<String> = Vec::new();
         specip_commit(
+            "zh",
             &r,
             443,
             &["203.0.113.7/32".into()],
@@ -15189,7 +15463,7 @@ mod n22_29_tests {
         assert!(seen.iter().any(|a| a == "--remove"), "{seen:?}");
         assert!(!env().contains("203.0.113.7"));
         // Enabled with empty list refused.
-        assert!(specip_commit(&r, 443, &[], &[], true, true, &mut |_| 0).is_err());
+        assert!(specip_commit("zh", &r, 443, &[], &[], true, true, &mut |_| 0).is_err());
     }
 
     /// Records argv without the live.rs whitelist, so the test
@@ -15222,8 +15496,8 @@ mod n22_29_tests {
             fail: false,
         };
         // Offline apply twice: snapshot keeps the ORIGINAL.
-        optimize_apply(&r, &mut exec, false).unwrap();
-        optimize_apply(&r, &mut exec, false).unwrap();
+        optimize_apply("zh", &r, &mut exec, false).unwrap();
+        optimize_apply("zh", &r, &mut exec, false).unwrap();
         assert_eq!(
             crate::safe_open::read_capped_string(
                 r.join(TUNE_SNAP_REL),
@@ -15242,7 +15516,7 @@ mod n22_29_tests {
         );
         assert!(exec.log.is_empty(), "offline must not run sysctl");
         // Restore brings the original back.
-        optimize_restore(&r, &mut exec, false).unwrap();
+        optimize_restore("zh", &r, &mut exec, false).unwrap();
         assert_eq!(
             crate::safe_open::read_capped_string(
                 r.join(TUNE_REL),
@@ -15256,7 +15530,7 @@ mod n22_29_tests {
             log: vec![],
             fail: false,
         };
-        let notes = optimize_apply(&r, &mut exec, true).unwrap();
+        let notes = optimize_apply("zh", &r, &mut exec, true).unwrap();
         assert_eq!(exec.log, vec!["sysctl --system"]);
         assert!(
             notes.join(" ").contains("已执行 sysctl --system"),
@@ -15269,6 +15543,7 @@ mod n22_29_tests {
         };
         // current file is TUNE_BODY; restore first (offline)
         optimize_restore(
+            "zh",
             &r,
             &mut Rec {
                 log: vec![],
@@ -15277,7 +15552,9 @@ mod n22_29_tests {
             false,
         )
         .unwrap();
-        let err = optimize_apply(&r, &mut exec, true).unwrap_err().to_string();
+        let err = optimize_apply("zh", &r, &mut exec, true)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("sysctl --system 失败"), "{err}");
         assert_eq!(
             crate::safe_open::read_capped_string(
@@ -15298,6 +15575,7 @@ mod n22_29_tests {
         );
         // Restore with live sysctl failure is an error too.
         optimize_apply(
+            "zh",
             &r,
             &mut Rec {
                 log: vec![],
@@ -15307,6 +15585,7 @@ mod n22_29_tests {
         )
         .unwrap();
         let err = optimize_restore(
+            "zh",
             &r,
             &mut Rec {
                 log: vec![],
@@ -15320,6 +15599,7 @@ mod n22_29_tests {
         // No snapshot -> honest error.
         let r2 = root("n25opt2");
         assert!(optimize_restore(
+            "zh",
             &r2,
             &mut Rec {
                 log: vec![],
@@ -15346,7 +15626,7 @@ mod n22_29_tests {
         // Live: swapoff first, then file/fstab/marker gone.
         let r = setup("n25swap");
         let mut exec = apply::RecordExecutor::new();
-        let notes = swap_delete(&r, &mut exec, true).unwrap();
+        let notes = swap_delete("zh", &r, &mut exec, true).unwrap();
         assert!(notes.join(" ").contains("swapoff"), "{notes:?}");
         assert_eq!(apply::Executor::log(&exec), vec!["swapoff /swapfile"]);
         assert!(!r.join("swapfile").exists());
@@ -15366,7 +15646,7 @@ mod n22_29_tests {
         // swapoff failure: nothing deleted.
         let r = setup("n25swapfail");
         let mut exec = apply::RecordExecutor::new().fail_on("swapoff", "busy");
-        assert!(swap_delete(&r, &mut exec, true).is_err());
+        assert!(swap_delete("zh", &r, &mut exec, true).is_err());
         assert!(r.join("swapfile").exists());
         assert!(r.join("etc/ddr/.swapfile.managed").exists());
         assert!(crate::safe_open::read_capped_string(
@@ -15378,7 +15658,7 @@ mod n22_29_tests {
         // Offline: files+marker cleared, host swap honestly not stopped.
         let r = setup("n25swapoff");
         let mut exec = apply::RecordExecutor::new();
-        let notes = swap_delete(&r, &mut exec, false).unwrap();
+        let notes = swap_delete("zh", &r, &mut exec, false).unwrap();
         assert!(notes.join(" ").contains("离线"), "{notes:?}");
         assert!(apply::Executor::log(&exec).is_empty());
         assert!(!r.join("swapfile").exists());
@@ -15387,19 +15667,28 @@ mod n22_29_tests {
 
     #[test]
     fn n29_users_validation_rejects_illegal() {
-        assert_eq!(parse_quota_gb("0").unwrap(), 0.0);
-        assert_eq!(parse_quota_gb("1.5").unwrap(), 1.5);
+        assert_eq!(parse_quota_gb("zh", "0").unwrap(), 0.0);
+        assert_eq!(parse_quota_gb("zh", "1.5").unwrap(), 1.5);
         for bad in ["", "abc", "-1", "inf", "NaN", "1,5"] {
-            assert!(parse_quota_gb(bad).is_err(), "quota {bad:?}");
+            assert!(parse_quota_gb("zh", bad).is_err(), "quota {bad:?}");
         }
-        assert_eq!(parse_valid_days("0", 1000).unwrap(), 0);
-        assert_eq!(parse_valid_days("30", 1000).unwrap(), 1000 + 30 * 86400);
+        assert_eq!(parse_valid_days("zh", "0", 1000).unwrap(), 0);
+        assert_eq!(
+            parse_valid_days("zh", "30", 1000).unwrap(),
+            1000 + 30 * 86400
+        );
         for bad in ["", "abc", "-1", "36501", "1.5", "999999999999999999"] {
-            assert!(parse_valid_days(bad, 1000).is_err(), "days {bad:?}");
+            assert!(parse_valid_days("zh", bad, 1000).is_err(), "days {bad:?}");
         }
-        assert_eq!(parse_user_window("").unwrap(), "");
-        assert_eq!(parse_user_window("09:00-18:00").unwrap(), "09:00-18:00");
-        assert_eq!(parse_user_window("22:00-06:00").unwrap(), "22:00-06:00");
+        assert_eq!(parse_user_window("zh", "").unwrap(), "");
+        assert_eq!(
+            parse_user_window("zh", "09:00-18:00").unwrap(),
+            "09:00-18:00"
+        );
+        assert_eq!(
+            parse_user_window("zh", "22:00-06:00").unwrap(),
+            "22:00-06:00"
+        );
         for bad in [
             "abc",
             "9:00-18:00",
@@ -15409,7 +15698,7 @@ mod n22_29_tests {
             "09:00",
             "09:00-18:00-20:00",
         ] {
-            assert!(parse_user_window(bad).is_err(), "window {bad:?}");
+            assert!(parse_user_window("zh", bad).is_err(), "window {bad:?}");
         }
         // Restart argv the users page runs after a change.
         assert_eq!(

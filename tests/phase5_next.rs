@@ -28,6 +28,9 @@ mod core;
 #[path = "../src/dns.rs"]
 mod dns;
 #[allow(dead_code)]
+#[path = "../src/domain.rs"]
+mod domain;
+#[allow(dead_code)]
 #[path = "../src/ed25519.rs"]
 mod ed25519;
 #[allow(dead_code)]

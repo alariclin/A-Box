@@ -59,38 +59,7 @@ pub type PResult<T> = Result<T, Invalid>;
 /// `[A-Za-z0-9-]` not starting/ending with `-`, at least one dot,
 /// TLD `[A-Za-z]{2,63}` or an `xn--` punycode label.
 pub fn valid_domain(domain: &str) -> bool {
-    if domain.is_empty() || domain.len() > 253 || !domain.contains('.') {
-        return false;
-    }
-    let labels: Vec<&str> = domain.split('.').collect();
-    for (i, label) in labels.iter().enumerate() {
-        if label.is_empty() || label.len() > 63 {
-            return false;
-        }
-        let bytes = label.as_bytes();
-        if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
-            return false;
-        }
-        if !label
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            return false;
-        }
-        if i == labels.len() - 1 {
-            let tld_ok =
-                (2..=63).contains(&label.len()) && label.bytes().all(|b| b.is_ascii_alphabetic());
-            let puny_ok = label.len() >= 6
-                && label[..4].eq_ignore_ascii_case("xn--")
-                && label[4..]
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-');
-            if !tld_ok && !puny_ok {
-                return false;
-            }
-        }
-    }
-    true
+    crate::domain::valid_domain(domain, crate::domain::STRICT_WALLOS)
 }
 
 /// Bash `valid_single_line_secret` (src/03): non-empty, length cap,

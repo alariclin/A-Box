@@ -21,6 +21,9 @@ mod cnblock;
 mod core;
 #[path = "../src/dns.rs"]
 mod dns;
+#[allow(dead_code)]
+#[path = "../src/domain.rs"]
+mod domain;
 #[path = "../src/ed25519.rs"]
 mod ed25519;
 #[path = "../src/envfile.rs"]
@@ -31,6 +34,9 @@ mod health;
 mod i18n;
 #[path = "../src/i18n_data.rs"]
 mod i18n_data;
+#[allow(dead_code)]
+#[path = "../src/i18n_v202.rs"]
+mod i18n_v202;
 #[allow(dead_code)]
 #[path = "../src/inflate.rs"]
 mod inflate;
@@ -170,7 +176,7 @@ fn legc_valid_public_ip_parity() {
     for ok in [
         "8.8.8.8",
         "1.1.1.1",
-        "129.225.188.103",
+        "9.9.9.9",
         "2606:4700:4700::1111",
         "2001:4860:4860::8888",
     ] {

@@ -8,7 +8,7 @@ name = "abox-rs"
 # build.rs fails the build if the three drift apart (build -vNNN,
 # epoch YYYYMMDDNNN, semver patch NNN, dates agree). Bump all three
 # together, in this file only; src/state.rs reads them via env!.
-version = "0.1.201"
+version = "0.1.202"
 edition = "2021"
 # MSRV tracks the newest std APIs actually used, not the pinned
 # build toolchain (rust-toolchain.toml): slice::as_chunks and
@@ -22,8 +22,8 @@ license = "GPL-3.0-only"
 description = "A-Box proxy deployment and management tool (Rust rewrite of the A-Box shell script)"
 
 [package.metadata.abox]
-build = "2026-12-16-rust-v201"
-build_epoch = 20261216201
+build = "2026-12-17-rust-v202"
+build_epoch = 20261217202
 
 [features]
 # Fault-injection hooks (kill9/sighup/enospc env gate in tx.rs).

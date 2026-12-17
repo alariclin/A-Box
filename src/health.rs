@@ -30,40 +30,7 @@ use serde_json::{json, Value};
 /// 1-63 chars (alnum, interior hyphens), final label either
 /// 2-63 ASCII letters or an `xn--` punycode label.
 pub fn valid_domain(domain: &str) -> bool {
-    if domain.len() > 253 || domain.is_empty() {
-        return false;
-    }
-    let labels: Vec<&str> = domain.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    let label_ok = |l: &str| {
-        !l.is_empty()
-            && l.len() <= 63
-            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-    };
-    if !labels[..labels.len() - 1].iter().all(|l| label_ok(l)) {
-        return false;
-    }
-    let tld = labels[labels.len() - 1];
-    if (2..=63).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return true;
-    }
-    // xn--[A-Za-z0-9]([A-Za-z0-9-]{0,57}[A-Za-z0-9])?
-    if let Some(rest) = tld
-        .get(..4)
-        .filter(|p| p.eq_ignore_ascii_case("xn--"))
-        .map(|_| &tld[4..])
-    {
-        return !rest.is_empty()
-            && rest.len() <= 59
-            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && !rest.starts_with('-')
-            && !rest.ends_with('-');
-    }
-    false
+    crate::domain::valid_domain(domain, crate::domain::STRICT)
 }
 
 pub fn valid_sni(domain: &str) -> bool {

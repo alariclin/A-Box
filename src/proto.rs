@@ -30,17 +30,7 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 }
 
 pub(crate) fn valid_domain(v: &str) -> bool {
-    v.len() >= 3
-        && v.len() <= 253
-        && v.contains('.')
-        && v.split('.').all(|l| {
-            !l.is_empty()
-                && l.len() <= 63
-                && l.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && !l.starts_with('-')
-                && !l.ends_with('-')
-        })
+    crate::domain::valid_domain(v, crate::domain::ROUTING)
 }
 
 fn check_secret(name: &str, v: &str) -> io::Result<()> {

@@ -182,6 +182,7 @@ pub const SERVICE_USERS: &[&str] = &[
     "abox-singbox",
     "abox-hysteria",
     "abox-shadowsocks",
+    "abox-argo",
 ];
 
 const NOLOGIN_SHELLS: &[&str] = &["/usr/sbin/nologin", "/sbin/nologin", "/bin/false"];
@@ -380,10 +381,22 @@ pub fn ensure_service_identity(
     root: &Path,
     svc: &CoreService,
 ) -> io::Result<(Option<u32>, Vec<String>)> {
+    ensure_identity_for_user(root, svc.user)
+}
+
+/// H-18: argo/cloudflared identity. Same fail-closed rules as
+/// the core identities (whitelisted name, uid/gid != 0, nologin
+/// shell, own group); an existing insane abox-argo (e.g. a
+/// foreign account with a login shell) refuses the deploy
+/// instead of being silently used. Production root only.
+pub fn ensure_argo_identity(root: &Path) -> io::Result<(Option<u32>, Vec<String>)> {
+    ensure_identity_for_user(root, "abox-argo")
+}
+
+fn ensure_identity_for_user(root: &Path, user: &str) -> io::Result<(Option<u32>, Vec<String>)> {
     if root != Path::new("/") {
         return Ok((None, Vec::new()));
     }
-    let user = svc.user;
     let alpine = is_alpine(root);
     // Group first.
     let group_text = read_etc(root, "etc/group")?;
@@ -579,6 +592,93 @@ pub fn ensure_service_log(root: &Path, svc: &CoreService, gid: Option<u32>) -> i
         return Err(io::Error::last_os_error());
     }
     Ok(rel.to_string())
+}
+
+/// H-18: pre-create one argo unit log etc/ddr/{unit}.log as
+/// root:abox-argo 0660 (production) / 0660 (sandbox), so the
+/// de-privileged cloudflared can append under both init
+/// systems: systemd opens StandardOutput=append: as root, but
+/// OpenRC's output_log is opened for command_user. Migrates a
+/// legacy root-owned 0600 log in place (contents kept).
+/// Symlink / non-regular / hard-linked logs are refused.
+pub fn ensure_argo_log(root: &Path, unit: &str, gid: Option<u32>) -> io::Result<String> {
+    if !matches!(unit, "argo" | "argo-vmess" | "argo-vless") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("unknown argo unit {unit}"),
+        ));
+    }
+    crate::safe_open::ensure_state_dir(root)?;
+    let rel = format!("etc/ddr/{unit}.log");
+    let path = root.join(&rel);
+    let f = fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o660)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)
+        .map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!("cannot pre-create argo log {rel} (symlink refused): {e}"),
+            )
+        })?;
+    let m = f.metadata()?;
+    if !m.is_file() || m.nlink() != 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "argo log {rel} is not a singly-linked regular file (nlink={}); refusing",
+                m.nlink()
+            ),
+        ));
+    }
+    if root == Path::new("/") {
+        let gid = gid.ok_or_else(|| {
+            io::Error::other(format!(
+                "service group abox-argo unknown; cannot own log {rel}"
+            ))
+        })?;
+        if unsafe { libc::fchown(f.as_raw_fd(), 0, gid) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+    if unsafe { libc::fchmod(f.as_raw_fd(), 0o660) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(rel)
+}
+
+/// H-18 migration guard: an existing argo unit file that does
+/// not carry the A-Box managed marker is foreign (hand-written
+/// or another tool's) and must not be overwritten by a
+/// redeploy. A managed legacy unit (root, no User=) is ours
+/// and is rewritten de-privileged by the deploy path.
+/// Returns Ok(true) when a legacy managed unit is present.
+pub fn check_argo_unit_ours(root: &Path, rel: &str) -> io::Result<bool> {
+    let path = root.join(rel);
+    match fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{rel} is a symlink/non-regular file; refusing to overwrite"),
+        )),
+        Ok(_) => {
+            let text =
+                crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)?;
+            if text.contains("# Managed by A-Box") {
+                Ok(true)
+            } else {
+                Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "{rel} exists without the A-Box managed marker (foreign unit); refusing to overwrite -- remove it manually and re-run"
+                    ),
+                ))
+            }
+        }
+    }
 }
 
 /// Write units for `cores` under the chosen init family in one Tx,
@@ -791,4 +891,65 @@ pub fn rollback_core(
     ));
     notes.extend(schema::record_family(root, core, init)?);
     Ok(notes)
+}
+
+#[cfg(test)]
+mod v202_argo_tests {
+    use super::*;
+
+    fn sandbox(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-v202-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("etc/ddr")).unwrap();
+        d
+    }
+
+    #[test]
+    fn argo_identity_whitelisted_and_sandbox_noop() {
+        assert!(SERVICE_USERS.contains(&"abox-argo"));
+        let argv = identity_create_argv("useradd", "abox-argo", "/usr/sbin/nologin").unwrap();
+        assert!(argv.iter().any(|a| a == "abox-argo"));
+        // Sandbox root must never create host accounts.
+        let root = sandbox("ident");
+        let (gid, notes) = ensure_argo_identity(&root).unwrap();
+        assert!(gid.is_none() && notes.is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn argo_log_precreate_and_legacy_migration() {
+        let root = sandbox("log");
+        // Legacy root-era log: 0600 with content.
+        let log = root.join("etc/ddr/argo-vmess.log");
+        fs::write(&log, "old banner\n").unwrap();
+        fs::set_permissions(&log, fs::Permissions::from_mode(0o600)).unwrap();
+        let rel = ensure_argo_log(&root, "argo-vmess", None).unwrap();
+        assert_eq!(rel, "etc/ddr/argo-vmess.log");
+        let m = fs::metadata(&log).unwrap();
+        assert_eq!(m.permissions().mode() & 0o777, 0o660);
+        assert_eq!(fs::read_to_string(&log).unwrap(), "old banner\n");
+        // Symlink log refused.
+        let link = root.join("etc/ddr/argo.log");
+        std::os::unix::fs::symlink(&log, &link).unwrap();
+        assert!(ensure_argo_log(&root, "argo", None).is_err());
+        assert!(ensure_argo_log(&root, "bogus", None).is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn argo_unit_foreign_refused_legacy_ours() {
+        let root = sandbox("unit");
+        fs::create_dir_all(root.join("etc/systemd/system")).unwrap();
+        let rel = "etc/systemd/system/argo.service";
+        assert!(!check_argo_unit_ours(&root, rel).unwrap());
+        fs::write(root.join(rel), "[Service]\nExecStart=/bin/true\n").unwrap();
+        assert!(check_argo_unit_ours(&root, rel).is_err());
+        fs::write(
+            root.join(rel),
+            "# Managed by A-Box\n[Service]\nExecStart=/usr/local/bin/cloudflared tunnel run\n",
+        )
+        .unwrap();
+        assert!(check_argo_unit_ours(&root, rel).unwrap());
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -190,6 +190,9 @@ fn lookup(lang: &str, key: &str) -> Option<&'static str> {
 /// Binary search over the sorted generated table.
 pub fn tr(lang: &str, key: &str) -> &'static str {
     let lang = if valid_lang(lang) { lang } else { "zh" };
+    if let Some(v) = crate::i18n_v202::lookup(lang, key) {
+        return v;
+    }
     let found = lookup(lang, key).or_else(|| (lang != "zh").then(|| lookup("zh", key)).flatten());
     if let Some(v) = found {
         return v;

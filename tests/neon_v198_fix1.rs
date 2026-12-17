@@ -17,6 +17,9 @@ mod cn_whitelist;
 mod cnblock;
 #[path = "../src/core.rs"]
 mod core;
+#[allow(dead_code)]
+#[path = "../src/domain.rs"]
+mod domain;
 #[path = "../src/ed25519.rs"]
 mod ed25519;
 #[path = "../src/envfile.rs"]

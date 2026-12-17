@@ -33,42 +33,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 
 /// valid_domain: labels of alnum/hyphen, TLD alpha 2..=63 or xn--.
 pub fn valid_domain(d: &str) -> bool {
-    if d.is_empty() || d.len() > 253 || !d.is_ascii() {
-        return false;
-    }
-    let labels: Vec<&str> = d.split('.').collect();
-    if labels.len() < 2 {
-        return false;
-    }
-    let label_ok = |l: &str| {
-        !l.is_empty()
-            && l.len() <= 63
-            && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && l.bytes().next().is_some_and(|b| b.is_ascii_alphanumeric())
-            && l.bytes().last().is_some_and(|b| b.is_ascii_alphanumeric())
-    };
-    if !labels[..labels.len() - 1].iter().all(|l| label_ok(l)) {
-        return false;
-    }
-    let tld = labels[labels.len() - 1];
-    if (2..=63).contains(&tld.len()) && tld.bytes().all(|b| b.is_ascii_alphabetic()) {
-        return true;
-    }
-    // xn--<alnum>([alnum-]{0,57}[alnum])?
-    if let Some(rest) = tld.strip_prefix("xn--") {
-        return !rest.is_empty()
-            && rest.len() <= 59
-            && rest.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            && rest
-                .bytes()
-                .next()
-                .is_some_and(|b| b.is_ascii_alphanumeric())
-            && rest
-                .bytes()
-                .last()
-                .is_some_and(|b| b.is_ascii_alphanumeric());
-    }
-    false
+    crate::domain::valid_domain(d, crate::domain::STRICT_ARGO)
 }
 
 /// valid_uuid (any version/variant shape).
@@ -358,6 +323,11 @@ pub fn argo_unit_args(unit: &str, cfg: &ArgoConfig) -> Result<String> {
 }
 
 /// systemd unit text (`argo_write_unit`, mode 0600 at install time).
+/// H-18: cloudflared runs as the dedicated abox-argo system
+/// user (created by service::ensure_argo_identity before the
+/// unit is written); systemd reads the EnvironmentFile and
+/// opens the append log as root, then drops to User=, so the
+/// token file stays root-owned 0600.
 /// The fixed unit reads the token from the EnvironmentFile; the token
 /// itself never appears in the unit.
 pub fn render_argo_systemd_unit(unit: &str, cfg: &ArgoConfig) -> Result<String> {
@@ -368,7 +338,7 @@ pub fn render_argo_systemd_unit(unit: &str, cfg: &ArgoConfig) -> Result<String> 
         ""
     };
     Ok(format!(
-        "# Managed by A-Box\n[Unit]\nDescription=A-Box Argo Tunnel ({unit})\nAfter=network-online.target nss-lookup.target\nWants=network-online.target\n\n[Service]\n{env}UMask=0077\nExecStart=/usr/local/bin/cloudflared {args}\nRestart=on-failure\nRestartSec=5\nStandardOutput=append:/etc/ddr/{unit}.log\nStandardError=append:/etc/ddr/{unit}.log\n\n[Install]\nWantedBy=multi-user.target\n"
+        "# Managed by A-Box\n[Unit]\nDescription=A-Box Argo Tunnel ({unit})\nAfter=network-online.target nss-lookup.target\nWants=network-online.target\n\n[Service]\n{env}User=abox-argo\nGroup=abox-argo\nUMask=0077\nNoNewPrivileges=true\nPrivateTmp=true\nExecStart=/usr/local/bin/cloudflared {args}\nRestart=on-failure\nRestartSec=5\nStandardOutput=append:/etc/ddr/{unit}.log\nStandardError=append:/etc/ddr/{unit}.log\n\n[Install]\nWantedBy=multi-user.target\n"
     ))
 }
 
@@ -399,6 +369,7 @@ pub fn render_argo_openrc_unit(unit: &str, cfg: &ArgoConfig) -> Result<String> {
 description=\"A-Box Argo Tunnel ({unit})\"
 command=\"/usr/local/bin/cloudflared\"
 command_args=\"{args}\"
+command_user=\"abox-argo:abox-argo\"
 umask=077
 command_background=\"yes\"
 pidfile=\"/run/{unit}.pid\"
@@ -1323,19 +1294,7 @@ impl MatchToken {
 
 /// routing_valid_domain: lowercase, >=3 chars, dotted labels.
 fn valid_routing_domain(d: &str) -> bool {
-    (3..=253).contains(&d.len())
-        && d.contains('.')
-        && d.split('.').all(|l| {
-            !l.is_empty()
-                && l.bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && l.bytes()
-                    .next()
-                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-                && l.bytes()
-                    .last()
-                    .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
-        })
+    crate::domain::valid_domain(d, crate::domain::ROUTING)
 }
 
 fn valid_geo_name(v: &str) -> bool {

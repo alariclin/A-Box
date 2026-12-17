@@ -1469,18 +1469,7 @@ impl DeploySpec {
 
 /// Lowercase domain, >=1 dot, labels [a-z0-9-] not starting/ending '-'.
 fn valid_domain(v: &str) -> bool {
-    v.len() >= 3
-        && v.len() <= 253
-        && v.contains('.')
-        && v.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-        })
+    crate::domain::valid_domain(v, crate::domain::ROUTING)
 }
 
 /// Domain, IPv4, or bare IPv6 literal (no brackets, no zone).

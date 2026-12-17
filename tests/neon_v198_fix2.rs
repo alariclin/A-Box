@@ -147,6 +147,13 @@ fn n12_argo_remove_order_and_restart() {
     );
     write(&r, "etc/ddr/.argo-state", "mode=fixed\n");
     write(&r, "etc/ddr/.argo-token", "TOKEN=x\n");
+    // Fixed mode installs argo.service; without the unit file
+    // remove now skips the disable (v202 leg3 temp-mode fix).
+    write(
+        &r,
+        "etc/systemd/system/argo.service",
+        "# Managed by A-Box\n[Service]\nUser=abox-argo\n",
+    );
     // Make the token undeletable-by-shape (a directory): removal
     // must fail BEFORE the inbound is deleted (token/state are
     // deleted last), leaving a coherent still-configured tunnel.
@@ -507,4 +514,95 @@ fn n17_uninstall_foreign_family_refused() {
     assert!(out(&o).contains("no ownership record"), "{}", out(&o));
     assert!(r.join("usr/local/bin/xray").exists());
     assert!(r.join("etc/systemd/system/xray.service").exists());
+}
+
+// ------------------------------------------------- v202 leg3
+// argo remove in temp mode: argo.service was never created, so
+// live `systemctl disable --now argo` fails ("Unit file
+// argo.service does not exist") and remove aborted with state /
+// WS inbounds left behind, re-runs stuck the same way (leg2
+// real-systemd finding). A missing unit file must be Skipped
+// (uninstall/live::systemctl semantics); a genuine disable
+// failure on an installed unit must still abort before deletion.
+#[test]
+fn v202_argo_remove_temp_only_skips_missing_unit() {
+    let r = root("v202rm");
+    let setup = |r: &Path| {
+        write(
+            r,
+            "etc/sing-box/config.json",
+            r#"{"inbounds":[{"type":"vmess","tag":"vmess-ws-in","listen_port":10001},{"type":"vless","tag":"vless-ws-in","listen_port":10002}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}"#,
+        );
+        write(r, "etc/ddr/.argo-state", "mode=temp\n");
+        for u in ["argo-vmess", "argo-vless"] {
+            write(
+                r,
+                &format!("etc/systemd/system/{u}.service"),
+                "# Managed by A-Box\n[Service]\nUser=abox-argo\n",
+            );
+        }
+    };
+
+    // Temp-only: no argo.service ever existed. Offline notes are
+    // the would-run plan: installed units get disable-now, the
+    // missing one is noted skipped (live: no systemctl call).
+    setup(&r);
+    let o = run(&r, &["argo", "remove", "--json"]);
+    assert!(o.status.success(), "temp-only remove: {}", out(&o));
+    assert!(!r.join("etc/ddr/.argo-state").exists(), "state left");
+    let cfg = fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
+    assert!(!cfg.contains("vmess-ws-in"), "inbounds left: {cfg}");
+    let s = out(&o);
+    assert!(s.contains("disable-now argo-vmess"), "{s}");
+    assert!(s.contains("disable-now argo-vless"), "{s}");
+    assert!(
+        !s.contains("disable-now argo)"),
+        "missing unit must be skipped, not disabled: {s}"
+    );
+    assert!(
+        s.contains("argo unit not installed; disable skipped"),
+        "skip must be noted: {s}"
+    );
+    // Re-run is a clean no-op success (was: stuck rc=4 forever).
+    let o = run(&r, &["argo", "remove", "--json"]);
+    assert!(o.status.success(), "re-run remove: {}", out(&o));
+
+    // Genuine failure still aborts before any deletion: all three
+    // units installed under root, live disable against the host
+    // systemctl fails (no such unit on the host / no systemctl),
+    // so state and inbounds must survive untouched.
+    setup(&r);
+    write(
+        &r,
+        "etc/systemd/system/argo.service",
+        "# Managed by A-Box\n[Service]\nUser=abox-argo\n",
+    );
+    let o = run_env(
+        &r,
+        &["argo", "remove", "--live", "--json"],
+        &[
+            ("ABOX_RS_ALLOW_LIVE", "1"),
+            ("ABOX_RS_ALLOW_SANDBOX_LIVE", "1"),
+        ],
+    );
+    assert!(
+        !o.status.success(),
+        "genuine disable failure must error: {}",
+        out(&o)
+    );
+    assert!(
+        out(&o).contains("disabling argo-vmess failed"),
+        "{}",
+        out(&o)
+    );
+    assert!(
+        r.join("etc/ddr/.argo-state").exists(),
+        "state deleted on failure"
+    );
+    let cfg = fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
+    assert!(
+        cfg.contains("vmess-ws-in"),
+        "inbounds deleted on failure: {cfg}"
+    );
+    let _ = fs::remove_dir_all(&r);
 }

@@ -214,18 +214,7 @@ impl DnsSpec {
 
 /// Bash `valid_domain` shape for a DoT TLS authentication name.
 fn valid_dot_name(v: &str) -> bool {
-    !v.is_empty()
-        && v.len() <= 253
-        && v.contains('.')
-        && v.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && label
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-        })
+    crate::domain::valid_domain(v, crate::domain::DOT_NAME)
 }
 
 fn check_ip(s: &str, want_v6: bool) -> io::Result<String> {

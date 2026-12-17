@@ -105,6 +105,7 @@ pub const ABOX_SERVICE_USERS: &[&str] = &[
     "abox-singbox",
     "abox-hysteria",
     "abox-shadowsocks",
+    "abox-argo",
 ];
 
 pub fn validate_argv(argv: &[&str]) -> io::Result<()> {

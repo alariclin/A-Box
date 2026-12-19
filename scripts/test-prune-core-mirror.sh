@@ -146,7 +146,9 @@ lines.append(f"998\t{residue}\t{hashlib.sha256(residue.encode()).hexdigest()}")
 open(p, "w").write("\n".join(lines) + "\n")
 PY
 out="$(run_prune)"; rc=$?
-[[ $rc != 0 ]]
+[[ $rc != 0 ]] && grep -q 'final verification\|verification failed' "$WORK/prune.err" \
+  && grep -q 'cloudflared-2026.10.2' "$GH_STATE/assets.tsv" \
+  && [[ "$out" != *"DELETE cloudflared-2026.10.2"* ]]
 check "unplannable residue fails final verification" $?
 
 exit "$FAIL"

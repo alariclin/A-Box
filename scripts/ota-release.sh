@@ -55,7 +55,7 @@ section = ""
 for line in open("Cargo.toml", encoding="utf-8"):
     t = line.strip()
     if t.startswith("["):
-        section = t
+        section = t.split("#")[0].strip()
         continue
     m = re.match(rf'{re.escape(key)}\s*=\s*"?([^"\s#]+)"?\s*(?:#.*)?$', t)
     if m and ((key == "version" and section == "[package]")
@@ -83,6 +83,9 @@ if [[ "$SKIP_BUILD" == 0 ]]; then
 fi
 
 mkdir -p "$OUT"
+# Drop stale artifacts from a previous run so an unsigned/failed run
+# never leaves a mixed signed set behind.
+rm -f "$OUT"/abox-rs-* "$OUT"/ota-meta-*.json "$OUT"/SHA256SUMS
 PROD_PUBKEY_B64="7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ="
 for t in "${TARGETS[@]}"; do
   arch="${t%%-*}"
@@ -101,6 +104,9 @@ for t in "${TARGETS[@]}"; do
     *"statically linked"*|*"static-pie linked"*) ;;
     *) echo "ota-release: $bin is not statically linked: $file_desc" >&2; exit 1 ;;
   esac
+  # Embedded build string must match Cargo.toml (catches --skip-build
+  # reusing a stale binary under a new version label).
+  grep -a -q -F "$BUILD" "$bin" || { echo "ota-release: $bin does not embed build $BUILD (stale binary?)" >&2; exit 1; }
   pkg="$OUT/abox-rs-$VERSION-$arch"
   cp "$bin" "$pkg"
   chmod 755 "$pkg"

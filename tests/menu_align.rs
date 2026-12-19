@@ -234,11 +234,11 @@ fn panel_collect_empty_root_and_orphan() {
         d.cells
     );
     assert!(d.nodes.is_empty() && d.user_segments.is_empty());
-    assert!(menu_info::orphan_line(&root).is_none());
+    assert!(menu_info::orphan_line(&root, "en").is_none());
     // Orphan evidence: sing-box binary survives, config missing.
     std::fs::create_dir_all(root.join("usr/local/bin")).unwrap();
     std::fs::write(root.join("usr/local/bin/sing-box"), b"x").unwrap();
-    let line = menu_info::orphan_line(&root).expect("orphan line");
+    let line = menu_info::orphan_line(&root, "en").expect("orphan line");
     assert!(line.contains("orphaned"), "{line}");
     let _ = std::fs::remove_dir_all(&root);
 }

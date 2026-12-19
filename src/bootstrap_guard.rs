@@ -469,7 +469,7 @@ fn install_binary_atomic(staged: &Path, dest: &Path) -> io::Result<()> {
 // cloudflared bootstrap (Bash 07-core-deploy.sh)
 // =====================================================================
 
-pub const CF_PIN_VERSION: &str = "2026.12.0";
+pub const CF_PIN_VERSION: &str = "2026.12.2";
 pub const CF_BIN_REL: &str = "usr/local/bin/cloudflared";
 pub const CF_VERSION_REL: &str = "etc/ddr/.abox-cloudflared-version";
 pub const CF_OWNED_REL: &str = "etc/ddr/.abox-cloudflared-owned";
@@ -499,11 +499,21 @@ pub fn cf_trusted_sha256(version: &str, arch: &str) -> Option<&'static str> {
         ("2026.12.0", "arm64") => {
             Some("113022beb797eb4bb1fa4a32f451aac7ea013dbfad1a55ee22b59c424bf2d373")
         }
+        // 2026.12.2 (2026-12-17): Go 1.27.5 + crypto/tls patch,
+        // edge TLS 1.3 enforced. Digests cross-checked 2026-12-19
+        // against the GitHub release API digest and the release
+        // notes checksum list (both agree).
+        ("2026.12.2", "amd64") => {
+            Some("758796d8fdea3c095a6899865e50a7a80b99d12d63a6e0e881ac14dcb1da51c2")
+        }
+        ("2026.12.2", "arm64") => {
+            Some("4dcab96c353485a9b7f3919c2762f2875560553469460c821a696b6f16e2d947")
+        }
         _ => None,
     }
 }
 
-pub const CF_KNOWN_VERSIONS: [&str; 3] = ["2026.10.2", "2026.11.2", "2026.12.0"];
+pub const CF_KNOWN_VERSIONS: [&str; 4] = ["2026.10.2", "2026.11.2", "2026.12.0", "2026.12.2"];
 
 /// Parse one cloudflared release JSON object -> (version, sha256).
 /// Accepted only when stable tag, exactly one linux asset, its

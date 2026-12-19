@@ -1353,7 +1353,7 @@ fn collect_users(
 
 /// Bash singbox_orphan_banner_report line, or None when there is
 /// no orphan (the common case: nothing printed). Read-only.
-pub fn orphan_line(root: &Path) -> Option<&'static str> {
+pub fn orphan_line(root: &Path, lang: &str) -> Option<String> {
     // A-Box home gone (fresh / complete uninstall) or config
     // present: no orphan.
     if !rp(root, "etc/ddr").is_dir() {
@@ -1413,11 +1413,17 @@ pub fn orphan_line(root: &Path) -> Option<&'static str> {
     if service_running(root, "sing-box") {
         suspect = true;
     }
-    Some(if suspect {
-        "[!] sing-box state looks orphaned (config missing, evidence incomplete). Run menu 6/10 for details; nothing was rebuilt."
-    } else {
-        "[!] Orphaned sing-box deployment detected (config missing). Menu 6/10 can rebuild it as a fresh ALL deployment (new credentials)."
-    })
+    Some(
+        crate::i18n::tr(
+            lang,
+            if suspect {
+                "v202_orphan_suspect"
+            } else {
+                "v202_orphan_detected"
+            },
+        )
+        .to_string(),
+    )
 }
 
 fn label_row(theme: Theme, label: &str, value: &str) -> String {

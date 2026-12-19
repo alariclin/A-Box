@@ -24,7 +24,7 @@ assignees: []
 
 - A-Box tip (commit SHA):
 - OS / version (e.g. Debian 12, Ubuntu 24.04, Alpine 3.19):
-- Core and version (e.g. Xray v26.7.28, sing-box v1.14.3):
+- Core and version (e.g. Xray v26.11.9, sing-box v1.14.10):
 - Install path (fresh install / upgrade / restore):
 
 ## Logs / evidence

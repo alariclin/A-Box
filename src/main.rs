@@ -3918,6 +3918,258 @@ fn winbounds(
     let _ = tx::chown_service_config(root, rel);
     Ok(notes)
 }
+
+/// E2: real audit fact collection. Installed core binaries under
+/// `<root>/usr/local/bin` are version-probed through the same
+/// hardened probe as `inspect` (ELF + owner + mode checks, never
+/// a planted script); a present-but-unprobeable binary reports
+/// "unknown" so the floor check yields an Info finding instead
+/// of silently passing. Wallos version comes from its recorded
+/// state; cloudflared is probed like a core.
+fn waudit_cores(root: &std::path::Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for (core, bin) in [
+        ("xray", "xray"),
+        ("sing-box", "sing-box"),
+        ("hysteria", "hysteria"),
+        ("shadowsocks", "ssserver"),
+        ("cloudflared", "cloudflared"),
+    ] {
+        if root.join("usr/local/bin").join(bin).is_file() {
+            let ver = state::probe_binary_version(root, core, bin)
+                .unwrap_or_else(|| "unknown".to_string());
+            out.push((core.to_string(), ver));
+        }
+    }
+    if let Ok(text) = crate::safe_open::read_capped_string(
+        root.join("opt/wallos/.abox-state"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        let state = wallos_acme::wallos_parse_state(&text);
+        let ver = state
+            .get("VERSION")
+            .cloned()
+            .or_else(|| {
+                state
+                    .get("IMAGE")
+                    .and_then(|i| i.rsplit(':').next().map(|t| t.to_string()))
+                    // Only a version-shaped tag counts; a digest
+                    // pin (…@sha256:<hex>) or `latest` is unknown,
+                    // never a floor-comparable version.
+                    .filter(|t| {
+                        let t = t.strip_prefix('v').unwrap_or(t);
+                        let parts: Vec<&str> = t.split('.').collect();
+                        parts.len() == 3
+                            && parts
+                                .iter()
+                                .all(|x| !x.is_empty() && x.bytes().all(|b| b.is_ascii_digit()))
+                    })
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        out.push(("wallos".to_string(), ver));
+    }
+    out
+}
+
+/// E2: fail2ban presence + configured jails from
+/// `<root>/etc/fail2ban/{jail.local,jail.d/*.conf}` section
+/// headers (excluding DEFAULT and disabled jails). None only
+/// when neither config dir nor client binary exists.
+fn waudit_fail2ban(root: &std::path::Path) -> Option<Vec<String>> {
+    let dir = root.join("etc/fail2ban");
+    let present = dir.is_dir()
+        || root.join("usr/bin/fail2ban-client").is_file()
+        || root.join("usr/local/bin/fail2ban-client").is_file();
+    if !present {
+        return None;
+    }
+    // fail2ban's own read order (later overrides earlier):
+    // jail.conf, jail.d/*.conf, jail.local, jail.d/*.local.
+    let mut files = vec![dir.join("jail.conf")];
+    if let Ok(rd) = std::fs::read_dir(dir.join("jail.d")) {
+        let mut conf: Vec<_> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+            .collect();
+        conf.sort();
+        files.extend(conf);
+    }
+    files.push(dir.join("jail.local"));
+    if let Ok(rd) = std::fs::read_dir(dir.join("jail.d")) {
+        let mut local: Vec<_> = rd
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "local"))
+            .collect();
+        local.sort();
+        files.extend(local);
+    }
+    let mut jails: std::collections::BTreeMap<String, bool> = Default::default();
+    for f in files {
+        let Ok(text) = crate::safe_open::read_capped_string(&f, crate::safe_open::CAP_CONFIG_BYTES)
+        else {
+            continue;
+        };
+        let mut section = String::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.starts_with('[') && line.ends_with(']') {
+                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
+                if !section.is_empty() && section != "default" {
+                    jails.entry(section.clone()).or_insert(true);
+                }
+            } else if !section.is_empty() && section != "default" {
+                if let Some((k, v)) = line.split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("enabled") {
+                        let on = matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "true" | "yes" | "1" | "on"
+                        );
+                        jails.insert(section.clone(), on);
+                    }
+                }
+            }
+        }
+    }
+    Some(
+        jails
+            .into_iter()
+            .filter(|(_, on)| *on)
+            .map(|(name, _)| name)
+            .collect(),
+    )
+}
+
+/// E2: listening ports from `<root>/proc/net/{tcp,tcp6,udp,udp6}`
+/// (TCP state 0A = LISTEN; UDP bound sockets). None when no
+/// proc table is readable (unknown, not zero).
+fn waudit_listening_ports(root: &std::path::Path) -> Option<Vec<u16>> {
+    let mut ports = std::collections::BTreeSet::new();
+    let mut read_any = false;
+    for (name, tcp) in [
+        ("tcp", true),
+        ("tcp6", true),
+        ("udp", false),
+        ("udp6", false),
+    ] {
+        let Ok(text) = crate::safe_open::read_capped_string(
+            root.join("proc/net").join(name),
+            crate::safe_open::CAP_LARGE_BYTES,
+        ) else {
+            continue;
+        };
+        read_any = true;
+        for line in text.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() < 4 {
+                continue;
+            }
+            // TCP 0A = LISTEN; UDP 07 = bound/unconnected
+            // (01 = connected socket, not a listener).
+            if (tcp && cols[3] != "0A") || (!tcp && cols[3] != "07") {
+                continue;
+            }
+            if let Some((_, hex)) = cols[1].rsplit_once(':') {
+                if let Ok(port) = u16::from_str_radix(hex, 16) {
+                    if port != 0 {
+                        ports.insert(port);
+                    }
+                }
+            }
+        }
+    }
+    if read_any {
+        Some(ports.into_iter().collect())
+    } else {
+        None
+    }
+}
+
+/// E2 (secondary): effective sshd values with OpenSSH semantics
+/// -- Include directives expanded inline (relative to
+/// `<root>/etc/ssh`), first obtained value wins, parsing stops
+/// at the first Match block (conditional, not global).
+fn waudit_sshd(root: &std::path::Path) -> Option<std::collections::BTreeMap<String, String>> {
+    fn parse_into(
+        root: &std::path::Path,
+        path: &std::path::Path,
+        depth: usize,
+        out: &mut std::collections::BTreeMap<String, String>,
+    ) -> bool {
+        if depth > 4 {
+            return false;
+        }
+        let Ok(text) =
+            crate::safe_open::read_capped_string(path, crate::safe_open::CAP_CONFIG_BYTES)
+        else {
+            return false;
+        };
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let mut it = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
+            let Some(key) = it.next() else { continue };
+            let key = key.to_ascii_lowercase();
+            let value = it
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('=')
+                .trim();
+            if key == "match" {
+                return true; // conditional block: stop global parse
+            }
+            if key == "include" {
+                for pat in value.split_whitespace() {
+                    let rel = pat.trim_start_matches('/');
+                    let full = if pat.starts_with('/') {
+                        root.join(rel)
+                    } else {
+                        root.join("etc/ssh").join(pat)
+                    };
+                    if let Some((dir, file)) = full.to_str().and_then(|s| s.rsplit_once('/')) {
+                        if let Some((pre, suf)) = file.split_once('*') {
+                            if let Ok(rd) = std::fs::read_dir(dir) {
+                                let mut names: Vec<_> = rd
+                                    .flatten()
+                                    .map(|e| e.path())
+                                    .filter(|p| {
+                                        p.file_name()
+                                            .map(|n| {
+                                                let n = n.to_string_lossy();
+                                                n.starts_with(pre) && n.ends_with(suf)
+                                            })
+                                            .unwrap_or(false)
+                                    })
+                                    .collect();
+                                names.sort();
+                                for n in names {
+                                    parse_into(root, &n, depth + 1, out);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                    parse_into(root, &full, depth + 1, out);
+                }
+                continue;
+            }
+            // First obtained value wins (OpenSSH semantics).
+            out.entry(key).or_insert_with(|| value.to_ascii_lowercase());
+        }
+        true
+    }
+    let mut out = std::collections::BTreeMap::new();
+    if parse_into(root, &root.join("etc/ssh/sshd_config"), 0, &mut out) {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 fn wcert_inventory(root: &std::path::Path) -> Vec<(String, Option<i64>)> {
     let mut out = Vec::new();
     for pat in ops::CERT_INVENTORY_ROOTS {
@@ -7559,32 +7811,18 @@ fn wired_cmd(
                     Ok(notes)
                 }
                 "audit" => {
-                    let sshd_text = crate::safe_open::read_capped_string(
-                        root.join("etc/ssh/sshd_config"),
-                        crate::safe_open::CAP_CONFIG_BYTES,
-                    )
-                    .unwrap_or_default();
-                    let sshd = if sshd_text.is_empty() {
-                        None
-                    } else {
-                        let mut m = std::collections::BTreeMap::new();
-                        for line in sshd_text.lines() {
-                            let mut it = line.split_whitespace();
-                            if let (Some(k), Some(v)) = (it.next(), it.next()) {
-                                m.insert(k.to_ascii_lowercase(), v.to_ascii_lowercase());
-                            }
-                        }
-                        Some(m)
-                    };
+                    // E2: collect real facts; unknowns stay
+                    // unknown (Info findings), never empty
+                    // collections that silently pass a check.
                     let facts = ops::AuditFacts {
-                        sshd,
-                        fail2ban_jails: None,
-                        listening_ports: vec![],
+                        sshd: waudit_sshd(root),
+                        fail2ban_jails: waudit_fail2ban(root),
+                        listening_ports: waudit_listening_ports(root),
                         disk_used_pct: wdisk(root)
                             .and_then(|(t, f)| ((t - f) * 100).checked_div(t))
                             .map(|v| v as u32),
                         reboot_required: root.join("var/run/reboot-required").exists(),
-                        cores: vec![],
+                        cores: waudit_cores(root),
                         certs: wcert_inventory(root),
                     };
                     let findings = ops::audit_evaluate(&facts);
@@ -10312,7 +10550,23 @@ struct MenuCtx<'a> {
     g: &'a Global,
     theme: Theme,
     lang: String,
-    lines: std::io::Lines<std::io::StdinLock<'a>>,
+    stdin: std::io::BufReader<std::io::StdinLock<'a>>,
+}
+
+/// E4: hard cap on one menu input line. The longest legitimate
+/// answer (token/password/path) is far below this; anything
+/// longer is truncated and the rest of the line discarded so a
+/// pasted megabyte cannot be echoed back or held in memory.
+const MENU_LINE_CAP: usize = 8192;
+
+/// E3: strip terminal control characters (ESC/OSC introducers,
+/// C0/C1, DEL) from operator input before it is stored or echoed,
+/// so a pasted escape sequence cannot drive the root terminal
+/// (OSC52 clipboard, title, hyperlinks). Tab is kept.
+pub fn sanitize_menu_input(s: &str) -> String {
+    s.chars()
+        .filter(|c| *c == '\t' || !c.is_control())
+        .collect()
 }
 
 use menu::Theme;
@@ -10332,18 +10586,72 @@ impl MenuCtx<'_> {
     }
 
     fn ask_plain(&mut self, prompt: &str) -> Option<String> {
-        use std::io::Write;
+        use std::io::{BufRead, Read, Write};
         print!("{prompt}");
         let _ = std::io::stdout().flush();
-        match self.lines.next() {
-            Some(Ok(l)) => Some(l),
-            _ => None,
+        // E4: bounded read. Take at most MENU_LINE_CAP+1 bytes up
+        // to the newline; if the line is longer, drain and drop
+        // the remainder in bounded chunks.
+        let mut buf: Vec<u8> = Vec::new();
+        let n = {
+            let mut limited = (&mut self.stdin).take((MENU_LINE_CAP + 1) as u64);
+            match limited.read_until(b'\n', &mut buf) {
+                Ok(n) => n,
+                Err(_) => return None,
+            }
+        };
+        if n == 0 {
+            return None; // EOF
+        }
+        let mut truncated = false;
+        if !buf.ends_with(b"\n") && buf.len() > MENU_LINE_CAP {
+            truncated = true;
+            buf.truncate(MENU_LINE_CAP);
+            // Drain the rest of the over-long line.
+            loop {
+                let mut chunk: Vec<u8> = Vec::new();
+                let mut limited = (&mut self.stdin).take(8192);
+                match limited.read_until(b'\n', &mut chunk) {
+                    Ok(0) => break,
+                    Ok(_) if chunk.ends_with(b"\n") => break,
+                    Ok(_) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+        while buf.ends_with(b"\n") || buf.ends_with(b"\r") {
+            buf.pop();
+        }
+        match String::from_utf8(buf) {
+            Ok(mut l) => {
+                if truncated {
+                    l.push('\u{2026}');
+                }
+                Some(l)
+            }
+            Err(_) => {
+                // E4: invalid UTF-8 is named, not silently EOF.
+                // The sentinel carries a control character so
+                // every downstream validator (choice, port,
+                // domain, password, confirm) rejects it instead
+                // of treating it as empty/default.
+                println!(
+                    "{}",
+                    self.theme.red(&format!(
+                        "{}: (invalid UTF-8)",
+                        menu_pages::trx(&self.lang, "invalid_input")
+                    ))
+                );
+                Some("\u{1}invalid-utf8".to_string())
+            }
         }
     }
 
     fn ask(&mut self, prompt: &str) -> Option<String> {
         let p = self.theme.cyan(prompt);
-        self.ask_plain(&p).map(|l| l.trim().to_string())
+        // E3: non-secret answers never legitimately contain
+        // terminal controls; strip them before storage/echo.
+        self.ask_plain(&p).map(|l| sanitize_menu_input(l.trim()))
     }
 
     fn ask_secret(&mut self, prompt: &str) -> Option<String> {
@@ -10375,7 +10683,11 @@ impl MenuCtx<'_> {
                 }
             }
         }
-        let r = self.ask(prompt);
+        // Raw path: a secret containing control characters must
+        // reach password_ok and be rejected, not silently
+        // rewritten by sanitize_menu_input.
+        let p = self.theme.cyan(prompt);
+        let r = self.ask_plain(&p).map(|l| l.trim().to_string());
         if let Some(t) = saved {
             unsafe {
                 libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
@@ -10812,7 +11124,7 @@ impl MenuCtx<'_> {
                         );
                     }
                     println!("Auto-stable selects the latest official stable tag at install/update time (draft/prerelease excluded); config, client compatibility, and post-upgrade health gates still apply.");
-                    println!("Explicit version overrides: ABOX_XRAY_VERSION / ABOX_SINGBOX_VERSION / ABOX_HYSTERIA_APP_VERSION; failed explicit pins do not silently switch versions.");
+                    println!("Explicit version: menu 14 or `core --name <core> --version X.Y.Z`; a failed explicit version never silently switches versions.");
                     self.pause();
                 }
                 Flow::Choice(5) => {
@@ -10869,6 +11181,10 @@ impl MenuCtx<'_> {
                 Flow::Eof => return true,
                 Flow::Back => return false,
                 Flow::Choice(5) => {
+                    // E1/N-28: direct writes take the write lock.
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     // Clear pins: remove pin state files if present.
                     let mut removed = 0;
                     // Bash core_pin_file: core-history/<core>.pin
@@ -11934,7 +12250,11 @@ impl MenuCtx<'_> {
                     }
                     let mut rules = self.routing_rules();
                     let i: usize = idx.parse().unwrap_or(0);
-                    let j = if n == 3 { i.wrapping_sub(1) } else { i + 1 };
+                    let j = if n == 3 {
+                        i.wrapping_sub(1)
+                    } else {
+                        i.saturating_add(1)
+                    };
                     if i >= 1 && i <= rules.len() && j >= 1 && j <= rules.len() {
                         rules.swap(i - 1, j - 1);
                         let r = self.save_routing_rules(rules);
@@ -11977,6 +12297,9 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     let (mem_kb, _) = wmeminfo(self.root());
                     let size = ops::zram_size_mb(mem_kb);
                     let conf = ops::render_zram_generator_conf(size, "zstd");
@@ -12007,6 +12330,9 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     let f = self.root().join("etc/systemd/zram-generator.conf");
                     match std::fs::remove_file(&f) {
                         Ok(()) => println!(
@@ -12024,6 +12350,9 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     // N25: swapoff before delete, marker
                     // cleared, fstab errors propagate.
                     let mut exec = make_executor(self.g);
@@ -13390,6 +13719,9 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     let mut removed = 0;
                     for rel in ["opt/wallos/.installing", "etc/ddr/wallos-tx.json"] {
                         if std::fs::remove_file(self.root().join(rel)).is_ok() {
@@ -14392,21 +14724,25 @@ fn menu(g: &Global) -> i32 {
             }),
         );
     }
-    use std::io::BufRead;
     let theme = menu::Theme::detect();
     let stdin = std::io::stdin();
     let mut ctx = MenuCtx {
         g,
         theme,
         lang: lang0.to_string(),
-        lines: stdin.lock().lines(),
+        stdin: std::io::BufReader::new(stdin.lock()),
     };
     loop {
         ctx.clear();
         let panel = menu_info::render(&ctx.lang, theme, &menu_info::collect(&g.root, &ctx.lang));
         print!(
             "{}",
-            menu::render_main_screen(&ctx.lang, theme, menu_info::orphan_line(&g.root), &panel,)
+            menu::render_main_screen(
+                &ctx.lang,
+                theme,
+                menu_info::orphan_line(&g.root, &ctx.lang).as_deref(),
+                &panel,
+            )
         );
         let prompt = i18n::tr(&ctx.lang, "main_command").to_string();
         let Some(raw) = ctx.ask_plain(&prompt) else {

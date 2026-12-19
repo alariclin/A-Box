@@ -4,8 +4,8 @@ Large binary archives belong in GitHub Releases rather than the Git tree.
 
 ## A-Box OTA binaries
 
-The A-Box Rust binaries (0.1.201, static musl for x86_64 and aarch64,
-about 3.4–3.9 MB) are distributed from the fixed-tag `abox-ota`
+The A-Box Rust binaries (static musl for x86_64 and aarch64,
+a few MB each; see the Release assets for exact sizes) are distributed from the fixed-tag `abox-ota`
 Release: versioned, immutable assets `abox-rs-<version>-<arch>` plus
 per-architecture signed meta `ota-meta-<arch>.json` (protocol
 `abox-ota-meta-v1`, Ed25519; see `docs/SIGNING.md`). The pinned
@@ -19,15 +19,15 @@ version.
 
 ## Core binaries
 
-The stable core recovery endpoint is the Release [`A-Box Core Binary Mirrors`](https://github.com/alariclin/A-Box/releases/tag/core-binaries), with the fixed tag `core-binaries`. Keep this tag stable across routine A-Box releases. Xray, sing-box, Hysteria and shadowsocks-rust all default to `auto-stable`; fixed-name compatibility assets are not the default installation path for Xray. When resolving a new automatic target, A-Box tries official upstream stable-release metadata before current mirror metadata. Mirror assets must pass validation against `SHA256SUMS` and the actual binary version. If an upstream asset download fails, automatic recovery first tries the exact target tag in the versioned mirror, then the current verified mirror version, which may be older; there is no automatic fixed-pin fallback. Explicit version overrides and `pinned` targets may use mirror recovery only when the asset matches the selected tag exactly, never by substituting another tag. If no usable candidate remains, installation is refused. The former versioned Release `core-mirrors-v171` has been removed; older A-Box copies that hard-code that tag can no longer download assets from it. New deployments must use `core-binaries`.
+The stable core recovery endpoint is the Release [`A-Box Core Binary Mirrors`](https://github.com/alariclin/A-Box/releases/tag/core-binaries), with the fixed tag `core-binaries`. Keep this tag stable across routine A-Box releases. Xray, sing-box, Hysteria and shadowsocks-rust all default to `auto-stable`; fixed-name compatibility assets are not the default installation path for Xray. When resolving a new automatic target, A-Box tries official upstream stable-release metadata before current mirror metadata. Mirror assets must pass validation against `SHA256SUMS` and the actual binary version. If an upstream asset download fails, automatic recovery first tries the exact target tag in the versioned mirror, then the current verified mirror version, which may be older; there is no automatic fixed-pin fallback. Explicit version requests (menu 14 or `core --name <core> --version X.Y.Z`) may use mirror recovery only when the asset matches the selected tag exactly, never by substituting another tag. If no usable candidate remains, installation is refused. The former versioned Release `core-mirrors-v171` has been removed; older A-Box copies that hard-code that tag can no longer download assets from it. New deployments must use `core-binaries`.
 
-The compatibility defaults are built into the Rust binary (the former `ABOX_XRAY_DEFAULT_VERSION`, `ABOX_SINGBOX_DEFAULT_VERSION`, `ABOX_HYSTERIA_DEFAULT_VERSION` and `ABOX_SHADOWSOCKS_DEFAULT_VERSION` values). An explicit `pinned` policy selects the corresponding default as its installation target; these defaults are not automatic recovery fallbacks. An explicit version override requests its own tag and takes precedence over policy, whether or not that tag matches a compatibility default. Historical mirror mappings do not guarantee that the corresponding versions remain available. See the `CORE-VERSIONS` asset in this Release for the current version pointer. For explicit overrides and `pinned` targets, mirror recovery never silently changes the selected version; automatic recovery may instead select the current verified mirror version. A newer installed core is never silently downgraded to match an older target: the upgrade path checks the version direction first and skips the upgrade (or refuses it) unless downgrade is explicitly allowed with `ABOX_ALLOW_CORE_DOWNGRADE=1`.
+There is no `pinned` policy and no `ABOX_*_VERSION` / `ABOX_*_UPDATE_POLICY` environment override: cores follow `auto-stable`, or an explicit version requested in menu 14 / `core --name <core> --version X.Y.Z`. Historical mirror mappings do not guarantee that the corresponding versions remain available. See the `CORE-VERSIONS` asset in this Release for the current version pointer. For explicit versions, mirror recovery never silently changes the selected version; automatic recovery may instead select the current verified mirror version. Installed cores below the security floors in `ops audit` (xray 26.10.31, sing-box 1.13.0, hysteria 2.9.2, shadowsocks 1.23.0) are flagged there; there is no `ABOX_ALLOW_CORE_DOWNGRADE` switch.
 
 ### Per-core update policy
 
-- **Xray / sing-box / Hysteria / shadowsocks-rust: `auto-stable`.** All four default to the latest official stable release, excluding drafts and prereleases. There is no cooling-off period; adoption still requires binary verification, a config check and a health gate. New automatic targets are resolved from upstream stable-release metadata first, then current mirror metadata. If an upstream download fails, recovery tries the same-tag versioned mirror before the current verified mirror version, which may be older. If no usable upstream or mirror candidate remains, installation is refused rather than falling back automatically to a fixed compatibility pin. Xray >= `v26.9.8` introduces the REALITY ML-KEM ClientHello requirement; the `ABOX_XRAY_REALITY_MLKEM_MIN_VERSION` threshold is enforced separately, and client interoperability must still be verified.
+- **Xray / sing-box / Hysteria / shadowsocks-rust: `auto-stable`.** All four default to the latest official stable release, excluding drafts and prereleases. There is no cooling-off period; adoption still requires binary verification, a config check and a health gate. New automatic targets are resolved from upstream stable-release metadata first, then current mirror metadata. If an upstream download fails, recovery tries the same-tag versioned mirror before the current verified mirror version, which may be older. If no usable upstream or mirror candidate remains, installation is refused rather than falling back automatically to a fixed compatibility pin. Xray >= `v26.9.8` introduces the REALITY ML-KEM ClientHello requirement; A-Box exports `support-x25519mlkem768` in Clash YAML, and client interoperability must still be verified when adopting a new Xray release.
 
-Override policy with `ABOX_XRAY_UPDATE_POLICY`, `ABOX_SINGBOX_UPDATE_POLICY`, `ABOX_HYSTERIA_UPDATE_POLICY` or `ABOX_SHADOWSOCKS_UPDATE_POLICY`. An explicit `pinned` policy selects the corresponding compatibility default built into the Rust binary. Exact-version overrides use `ABOX_XRAY_VERSION`, `ABOX_SINGBOX_VERSION`, `ABOX_HYSTERIA_APP_VERSION` or `ABOX_SHADOWSOCKS_VERSION` and take precedence over policy. Mirror recovery for explicit or pinned targets must match the selected tag exactly; it cannot silently substitute another version.
+Explicit versions are requested in menu 14 or with `core --name <core> --version X.Y.Z`; mirror recovery for an explicit version must match the selected tag exactly and cannot silently substitute another version.
 
 ### No multi-version rollback store
 
@@ -46,7 +46,7 @@ The stable Release name is `wallos-mirror`; asset names are fixed and contain no
 - `wallos-manifest.txt` and `SHA256SUMS` — upstream tag, image tag, retrieval time, architecture, and checksums.
 - Versioned rollback assets for the two retained generations (the latest two stable upstream releases: current + one rollback): `wallos-versions.txt` lists the retained tags, and each retained version carries `wallos-manifest-vX.Y.Z.txt` plus `wallos-linux-<arch>-vX.Y.Z.tar.gz` archives, all recorded in `SHA256SUMS`. Older published versions are pruned only after the new generation is verified and published.
 
-The Wallos workflow updates this Release with `--clobber`. A-Box still tries the official release metadata and Docker Hub image first; it uses this recovery copy only after upstream retrieval fails. Wallos data backups are staged and validated before publication; Wallos binds to loopback by default.
+The Wallos workflow updates this Release with `--clobber`. The current A-Box client installs the Docker Hub image (`bellamy/wallos:latest` by default) directly and does not consume this recovery copy automatically; the mirror is a manually usable recovery store. Wallos data backups are staged and validated before publication; Wallos binds to loopback by default.
 
 ## Benchmark and IP-quality tools
 
@@ -54,11 +54,11 @@ The stable Release name is `test-tools-mirror`; asset names also remain fixed:
 
 - `bench.sh` — upstream VPS benchmark script.
 - `Check.Place.sh` — upstream IP quality / streaming / route script.
-- `acheck.py` — the A-Check IP-quality tool (from the A-Check repository's `main` branch); refresh requires a manually reviewed `KNOWN_GOOD_SHA256` pin for `bench.sh`, `Check.Place.sh` and `acheck.py` alike.
+- `acheck-rs-x86_64` / `acheck-rs-aarch64` — the A-Check IP-quality tool (Rust binaries extracted from the upstream A-Check release zips; A-Check is Rust-only since v4.17.0); refresh requires a manually reviewed `KNOWN_GOOD_SHA256` pin for `bench.sh`, `Check.Place.sh` and both `acheck-rs-*` binaries alike.
 - `YABS-LICENSE` and `IPQuality-LICENSE` — upstream license texts.
 - `test-tools-manifest.txt` and `SHA256SUMS` — source URLs, retrieval time, validation results, and digests.
 
-The toolbox tries the upstream script first, checks size, shebang, HTML error-page signatures and Bash syntax, displays SHA-256 and asks for confirmation. The mirror copy is only executed after its digest matches `SHA256SUMS`. These checks are not a complete security audit of third-party scripts.
+For bench/IP-quality the toolbox tries the upstream script first, checks size, shebang, HTML error-page signatures and Bash syntax, displays SHA-256 and asks for confirmation; the mirror copy is only executed after its digest matches the Ed25519-signed `SHA256SUMS`. A-Check runs only the pinned signed mirror binary for the host architecture (no live fetch, no Python). These checks are not a complete security audit of third-party scripts.
 
 ## Geo data mirror
 

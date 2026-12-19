@@ -1,5 +1,7 @@
 # CODEOWNERS — review owners for A-Box.
-# @alariclin is the maintainer; every path requires their review.
+# @alariclin is the maintainer and owner of every path. (The main
+# ruleset currently requires PRs + status checks, not code-owner
+# approval; this file records ownership, it is not the gate.)
 * @alariclin
 /install.sh @alariclin
 /docs/ @alariclin

@@ -4,11 +4,12 @@
 
 ## How it was tested
 
-- [ ] `bash -n install.sh`
-- [ ] `bash install.sh --self-test` ends with `SELF_TEST_OK`
+- [ ] `cargo fmt --check && cargo clippy --all-targets --locked -- -D warnings`
+- [ ] `cargo test --locked`
+- [ ] `bash -n install.sh` (if the bootstrap changed)
 - [ ] Other (describe below):
 
-<!-- Paste the self-test tail line / relevant log excerpt. Redact keys,
+<!-- Paste the relevant test output / log excerpt. Redact keys,
 UUIDs, passwords, real IPs and real domains. -->
 
 ## Checklist
@@ -18,4 +19,4 @@ UUIDs, passwords, real IPs and real domains. -->
 - [ ] No secrets, keys, real IPs or real domains committed.
 - [ ] Menu text (if any) updated in all six languages
       (zh / en / ru / fa / zh-tw / ja), or no menu text changed.
-- [ ] Docs updated (`docs/`, `CHANGELOG.md`) if behaviour changed.
+- [ ] Docs updated (six READMEs line-aligned, `docs/`, `mirrors/README.md`) if behaviour changed.

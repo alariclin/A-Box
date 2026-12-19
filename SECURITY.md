@@ -2,9 +2,9 @@
 
 ## Supported versions
 
-Only the current tip of `main` is supported with security fixes. If you
-run an older copy of `install.sh`, update to the latest `main` first and
-re-check whether the issue still reproduces.
+Only the current release (latest signed OTA) is supported with
+security fixes. If you run an older A-Box, update first (menu 14 /
+OTA) and re-check whether the issue still reproduces.
 
 ## Reporting a vulnerability
 
@@ -13,7 +13,7 @@ re-check whether the issue still reproduces.
 Report it privately through GitHub's private vulnerability reporting:
 open the **Security** tab of https://github.com/alariclin/A-Box and
 choose **Report a vulnerability**. Describe what is affected
-(`install.sh` section, protocol, firewall/DNS path), how to reproduce
+(menu/CLI surface, protocol, firewall/DNS path), how to reproduce
 it, and what an attacker would gain. Screenshots or logs are welcome;
 redact keys, UUIDs, passwords, IPs and domain names first.
 
@@ -21,8 +21,8 @@ What happens next:
 
 1. The maintainer triages the report and may ask for clarification in
    the private advisory thread.
-2. A fix is prepared and verified (including the `install.sh`
-   self-test gate) before any public disclosure.
+2. A fix is prepared and verified (cargo test/clippy gates plus
+   sandbox matrix) before any public disclosure.
 3. Once fixed, the advisory is published with credit to the reporter
    (unless the reporter asks to stay anonymous).
 

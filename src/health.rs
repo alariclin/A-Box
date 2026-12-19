@@ -2027,39 +2027,23 @@ pub fn sha256sums_entry(sums: &str, asset: &str) -> Option<String> {
     None
 }
 
-/// Bash `_acheck_file_valid` structural half (py_compile is the
-/// caller's controlled-exec step): >=100000 bytes, exact python3
-/// shebang, `VERSION = "x.y.z"`, project URL marker. Returns the
-/// version string on success.
-pub fn acheck_structural_version(data: &[u8]) -> Result<String, String> {
+/// A-Check Rust binary structural gate: sizeable ELF executable.
+/// A-Check is Rust-only since v4.17.0 (2026-12-17); the toolbox
+/// stages the signed-mirror `acheck-rs-<arch>` binary, never the
+/// retired acheck.py. The Ed25519-signed SHA256SUMS is the trust
+/// anchor; this gate only refuses obviously wrong bytes (HTML
+/// error page, script, truncated download) before execution.
+pub fn acheck_elf_ok(data: &[u8]) -> Result<(), String> {
     if data.len() < 100_000 {
         return Err(format!(
-            "acheck.py too small: {} bytes (<100000)",
+            "acheck-rs too small: {} bytes (<100000)",
             data.len()
         ));
     }
-    let text = String::from_utf8_lossy(data);
-    if text.lines().next() != Some("#!/usr/bin/env python3") {
-        return Err("acheck.py shebang is not #!/usr/bin/env python3".into());
+    if !data.starts_with(b"\x7fELF") {
+        return Err("acheck-rs is not an ELF binary".into());
     }
-    if !text.contains("github.com/alariclin/A-Check") {
-        return Err("acheck.py lacks github.com/alariclin/A-Check marker".into());
-    }
-    for line in text.lines() {
-        if let Some(rest) = line.strip_prefix("VERSION = \"") {
-            if let Some((ver, _)) = rest.split_once('"') {
-                let parts: Vec<&str> = ver.split('.').collect();
-                if parts.len() == 3
-                    && parts
-                        .iter()
-                        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
-                {
-                    return Ok(ver.to_string());
-                }
-            }
-        }
-    }
-    Err("acheck.py lacks VERSION = \"x.y.z\"".into())
+    Ok(())
 }
 
 /// Bash `validate_test_script` structural half (bash -n is the

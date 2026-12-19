@@ -601,7 +601,7 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
     ("v202_deploy_cancelled", [
         "部署已取消",
         "部署已取消",
-        "Deploy canceled",
+        "Deploy cancelled",
         "デプロイをキャンセルしました",
         "Развёртывание отменено",
         "استقرار لغو شد",
@@ -689,7 +689,7 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
     ("v202_fixed_token_required", [
         "固定隧道必须填 Tunnel Token，已取消",
         "固定隧道必須填 Tunnel Token，已取消",
-        "A fixed tunnel requires a Tunnel Token; canceled",
+        "A fixed tunnel requires a Tunnel Token; cancelled",
         "固定トンネルには Tunnel Token が必須です。キャンセルしました",
         "Для фиксированного туннеля нужен Tunnel Token; отменено",
         "تونل ثابت به Tunnel Token نیاز دارد؛ لغو شد",
@@ -837,6 +837,22 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "OpenRC に ntpd/chronyd サービスがありません（etc/init.d）。先に openntpd/chrony をインストールしてください",
         "На OpenRC не найдена служба ntpd/chronyd (etc/init.d); сначала установите openntpd/chrony",
         "سرویس ntpd/chronyd روی OpenRC پیدا نشد (etc/init.d)؛ اول openntpd/chrony را نصب کنید",
+    ]),
+    ("v202_orphan_detected", [
+        "[!] 检测到孤儿 sing-box 部署（配置缺失）。菜单 6/10 可将其重建为全新 ALL 部署（新凭据）。",
+        "[!] 偵測到孤兒 sing-box 部署（設定缺失）。選單 6/10 可將其重建為全新 ALL 部署（新憑據）。",
+        "[!] Orphaned sing-box deployment detected (config missing). Menu 6/10 can rebuild it as a fresh ALL deployment (new credentials).",
+        "[!] 孤立した sing-box デプロイを検出しました（設定がありません）。メニュー 6/10 で新規 ALL デプロイとして再構築できます（新しい認証情報）。",
+        "[!] Обнаружено осиротевшее развёртывание sing-box (конфигурация отсутствует). Меню 6/10 может пересобрать его как новое развёртывание ALL (новые учётные данные).",
+        "[!] استقرار یتیم sing-box شناسایی شد (پیکربندی وجود ندارد). منوی 6/10 می‌تواند آن را به‌صورت استقرار ALL تازه بازسازی کند (اعتبارنامه‌های جدید).",
+    ]),
+    ("v202_orphan_suspect", [
+        "[!] sing-box 状态疑似孤儿（配置缺失，证据不完整）。运行菜单 6/10 查看详情；未做任何重建。",
+        "[!] sing-box 狀態疑似孤兒（設定缺失，證據不完整）。執行選單 6/10 查看詳情；未做任何重建。",
+        "[!] sing-box state looks orphaned (config missing, evidence incomplete). Run menu 6/10 for details; nothing was rebuilt.",
+        "[!] sing-box の状態が孤立している可能性があります（設定がなく、証拠が不完全です）。詳細はメニュー 6/10 を実行してください。何も再構築されていません。",
+        "[!] Состояние sing-box похоже на осиротевшее (конфигурация отсутствует, доказательства неполны). Запустите меню 6/10 для подробностей; ничего не пересобиралось.",
+        "[!] وضعیت sing-box یتیم به نظر می‌رسد (پیکربندی وجود ندارد، شواهد ناقص است). برای جزئیات منوی 6/10 را اجرا کنید؛ چیزی بازسازی نشد.",
     ]),
     ("v202_port_invalid", [
         "端口必须是 1-65535 的数字",
@@ -1204,7 +1220,7 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Tuning file restored from snapshot, but sysctl --system failed (%s); running kernel parameters not yet restored",
         "チューニングファイルはスナップショットに戻しましたが、sysctl --system に失敗（%s）。実行中カーネルパラメータは未復元です",
         "Файл настройки восстановлен из снимка, но sysctl --system не удался (%s); параметры работающего ядра пока не восстановлены",
-        "فایل تنظیم از снимок بازگردانده شد، اما sysctl --system ناموفق بود (%s)؛ پارامترهای هسته در حال اجرا هنوز بازنگشته‌اند",
+        "فایل تنظیم از اسنپ‌شات بازگردانده شد، اما sysctl --system ناموفق بود (%s)؛ پارامترهای هسته در حال اجرا هنوز بازنگشته‌اند",
     ]),
     ("v202_tune_sysctl_fail", [
         "sysctl --system 失败（%s），调优文件已回滚，未生效",
@@ -1332,6 +1348,6 @@ mod tests {
                 assert_ne!(cols[2], cols[0], "{key} en == zh");
             }
         }
-        assert_eq!(V202_MSGS.len(), 158);
+        assert_eq!(V202_MSGS.len(), 160);
     }
 }

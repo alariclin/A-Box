@@ -196,7 +196,7 @@ fn cmd_run(
                 let _ = child.wait();
                 return None;
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();

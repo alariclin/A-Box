@@ -157,10 +157,13 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
             // owned by root/euid -- a symlinked parent redirects
             // the exec to a planted tree.
             {
-                let mut cur = std::path::PathBuf::new();
+                // audit19 D1: accumulate from "/" -- pushing an
+                // absolute "/" each round replaced cur, so only
+                // /<single-comp> was ever checked and symlinked
+                // deeper ancestors passed unexamined.
+                let mut cur = std::path::PathBuf::from("/");
                 let comps: Vec<&str> = prog.split('/').filter(|c| !c.is_empty()).collect();
                 for comp in &comps[..comps.len().saturating_sub(1)] {
-                    cur.push("/");
                     cur.push(comp);
                     match std::fs::symlink_metadata(&cur) {
                         Ok(m) => {
@@ -178,8 +181,10 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
                                 ));
                             }
                         }
-                        Err(e) if e.kind() == io::ErrorKind::NotFound => break,
-                        Err(_) => break,
+                        // Missing/unreadable ancestor: spawn will
+                        // fail honestly, but keep checking deeper
+                        // components rather than blessing the rest.
+                        Err(_) => continue,
                     }
                 }
             }
@@ -1192,7 +1197,7 @@ impl RealExecutor {
                         format!("{} timed out after {:?}", argv.join(" "), self.timeout),
                     ));
                 }
-                Ok(None) => std::thread::sleep(Duration::from_millis(10)),
+                Ok(None) => std::thread::sleep(Duration::from_millis(1)),
                 Err(e) => {
                     unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                     let _ = child.kill();
@@ -1464,14 +1469,6 @@ impl FwSpec {
             .map(|(_, s)| s.as_slice())
             .unwrap_or(&[])
     }
-    #[allow(dead_code)]
-    fn v4_sources(&self) -> Vec<&str> {
-        self.allowed_sources
-            .iter()
-            .filter(|s| !s.contains(':'))
-            .map(String::as_str)
-            .collect()
-    }
     fn v6_sources(&self) -> Vec<&str> {
         self.allowed_sources
             .iter()
@@ -1562,11 +1559,6 @@ pub struct FwPlan {
 }
 
 pub const REGISTRY_REL: &str = "etc/ddr/.firewall-native.rules";
-
-#[allow(dead_code)] // public registry renderer (tests / callers)
-pub fn registry_text(backend: FwBackend, spec: &FwSpec) -> String {
-    registry_text_rows(backend, spec, &[], &[])
-}
 
 fn registry_text_rows(
     backend: FwBackend,
@@ -3766,5 +3758,30 @@ mod legc_tests {
             .fail_on("false", "boom");
         let _ = exec.run_stdin(&["curl", "-fsS", "--config", "-"], b"payload");
         assert_eq!(exec.stdin_log(), vec!["payload".to_string()]);
+    }
+}
+
+// audit19 regression fixtures (were RED on v202, must stay green)
+#[cfg(test)]
+mod audit19_live {
+    use super::*;
+    #[test]
+    fn audit19_managed_binary_symlinked_ancestor_refused() {
+        let base = std::env::temp_dir().join(format!("abox-audit19-live-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let real = base.join("real/usr/local/bin");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::write(real.join("xray"), b"fake").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(real.join("xray"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        std::os::unix::fs::symlink(base.join("real"), base.join("evil")).unwrap();
+        let prog = base.join("evil/usr/local/bin/xray");
+        let prog_s = prog.to_string_lossy().into_owned();
+        let r = validate_argv(&[&prog_s, "run", "-test", "-config", "/tmp/c.json"]);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(r.is_err(), "symlinked ancestor must refuse, got {r:?}");
     }
 }

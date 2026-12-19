@@ -515,6 +515,8 @@ pub struct GeoSets {
     pub keyword: BTreeSet<String>,
     pub regex: BTreeSet<String>,
     pub cidrs: BTreeSet<String>,
+    /// Entries dropped by audit19 D5 value validation.
+    pub dropped: usize,
 }
 
 fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
@@ -631,6 +633,23 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
         }
         if entry_code.eq_ignore_ascii_case(code) {
             for (ty, val) in domains {
+                // audit19 D5: values land line-wise in the SS ACL
+                // / full.txt; an unvalidated newline injected
+                // arbitrary ACL lines. Suffix/full must be domain
+                // shaped (single label allowed: hk/tw/mo),
+                // keyword/regex must at least be control-free.
+                // Dropped entries are counted, never silent.
+                let ok = match ty {
+                    0 | 1 => !val.chars().any(|c| c.is_control()),
+                    2 | 3 => crate::domain::valid_domain(&val, crate::domain::STATE_SHAPE),
+                    _ => false,
+                };
+                if !ok {
+                    if ty <= 3 {
+                        sets.dropped += 1;
+                    }
+                    continue;
+                }
                 match ty {
                     0 => sets.keyword.insert(val),
                     1 => sets.regex.insert(val),
@@ -768,7 +787,11 @@ pub fn parse_apnic_delegated(text: &str) -> BTreeSet<String> {
                 let Ok(count) = f[4].parse::<u64>() else {
                     continue;
                 };
-                if count == 0 {
+                // audit19 D4: start+count past 2^32 wrapped into
+                // bogus low CIDRs, and an astronomical count made
+                // the decomposition loop hang / exhaust memory.
+                // Malformed lines are skipped, never guessed.
+                if count == 0 || u32::from(start) as u64 + count > (1u64 << 32) {
                     continue;
                 }
                 let mut addr = u32::from(start) as u64;
@@ -801,7 +824,14 @@ pub fn parse_apnic_delegated(text: &str) -> BTreeSet<String> {
                     continue;
                 };
                 if prefix <= 128 {
-                    out.insert(format!("{addr}/{prefix}"));
+                    // Mask host bits: a non-network address is
+                    // not the CIDR it claims to be.
+                    let masked = if prefix == 0 {
+                        0
+                    } else {
+                        u128::from(addr) & (u128::MAX << (128 - prefix))
+                    };
+                    out.insert(format!("{}/{prefix}", std::net::Ipv6Addr::from(masked)));
                 }
             }
             _ => {}
@@ -903,13 +933,14 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
         ),
     ];
     let summary = format!(
-        "derived suffix={} full={} keyword={} regex={} cidr={} hktwmo_cidr={} {apnic_note}",
+        "derived suffix={} full={} keyword={} regex={} cidr={} hktwmo_cidr={} dropped={} {apnic_note}",
         cn.suffix.len(),
         cn.full.len(),
         cn.keyword.len(),
         cn.regex.len(),
         cn.cidrs.len(),
-        hktwmo_cidrs.len()
+        hktwmo_cidrs.len(),
+        cn.dropped
     );
     Ok((files, summary))
 }
@@ -1401,5 +1432,40 @@ mod leg_d_fuzz_tests {
             let _ = fields(&data);
             let _ = parse_geoip(&data, "CN");
         }
+    }
+}
+
+// audit19 regression fixtures (were RED on v202, must stay green)
+#[cfg(test)]
+mod audit19_cnblock {
+    use super::*;
+    #[test]
+    fn audit19_apnic_ipv4_count_no_wrap() {
+        let out = parse_apnic_delegated("apnic|CN|ipv4|255.255.255.0|512|20260101|allocated\n");
+        assert!(
+            !out.iter().any(|c| c.starts_with("0.0.0.0/")),
+            "wrapped past 2^32: {out:?}"
+        );
+    }
+    #[test]
+    fn audit19_geosite_suffix_newline_no_acl_injection() {
+        fn field(no: u8, payload: &[u8]) -> Vec<u8> {
+            let mut v = vec![(no << 3) | 2, payload.len() as u8];
+            v.extend_from_slice(payload);
+            v
+        }
+        let mut dom = vec![0x08, 2u8]; // type=2 suffix
+        dom.extend(field(2, b"example.com\n[accept_all]"));
+        let mut entry = field(1, b"CN");
+        entry.extend(field(2, &dom));
+        let data = field(1, &entry);
+        let sets = parse_geosite(&data, "CN").unwrap();
+        let acl = ss_acl_text(&sets, &std::collections::BTreeSet::new(), &[]);
+        assert!(
+            !acl.contains("\n[accept_all]\n[accept_all]")
+                && !sets.suffix.iter().any(|s| s.contains('\n')),
+            "newline suffix kept: {:?}",
+            sets.suffix
+        );
     }
 }

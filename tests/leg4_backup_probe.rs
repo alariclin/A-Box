@@ -11,6 +11,9 @@ mod cn_whitelist;
 #[path = "../src/cnblock.rs"]
 mod cnblock;
 #[allow(dead_code)]
+#[path = "../src/domain.rs"]
+mod domain;
+#[allow(dead_code)]
 #[path = "../src/ed25519.rs"]
 mod ed25519;
 #[allow(dead_code)]

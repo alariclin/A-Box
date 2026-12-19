@@ -249,6 +249,15 @@ pub fn add_user(
     {
         return Err(invalid("uuid collision; retry"));
     }
+    // audit19 D2: an operator-supplied secret rides into YAML
+    // userpass / JSON configs; control characters (newline above
+    // all) are an injection vector, and unbounded length bloats
+    // every synced config. Same shape as proto2::check_secret.
+    if let Some(s) = secret {
+        if s.len() > 512 || s.chars().any(|c| c.is_control()) {
+            return Err(invalid("secret too long or contains control characters"));
+        }
+    }
     let secret = match secret {
         Some(s) if !s.is_empty() => s.to_string(),
         _ => gen_password()?,
@@ -789,9 +798,23 @@ fn strip_hy2_auth(text: &str) -> String {
     }
 }
 
+/// audit19 D2: secrets are emitted into the hysteria YAML;
+/// single-quote doubling never stopped a newline from breaking
+/// out of the scalar and injecting mappings (extra userpass
+/// users). Refuse control characters fail-closed (registry hand
+/// edits included) and emit via ops::yaml_quote escaping.
+fn check_yaml_secret(what: &str, v: &str) -> io::Result<()> {
+    if v.chars().any(|c| c.is_control()) {
+        return Err(invalid(format!(
+            "hy2 {what} contains control characters; refusing sync"
+        )));
+    }
+    Ok(())
+}
+
 /// Gate every emitted userpass username on
 /// toolbox::valid_yaml_plain_key: the name is written unquoted
-/// as `name: 'secret'`, so a crafted registry login (`a: b`,
+/// as `name: "secret"`, so a crafted registry login (`a: b`,
 /// `x\ninjected: y`, ...) would inject whole extra YAML
 /// mappings into the hysteria config. Refuse the sync instead
 /// of writing a corrupt/injectable config.
@@ -809,9 +832,10 @@ fn sync_hy2_yaml(
         if main_password.is_empty() || !inject_main {
             block.push_str("auth:\n  type: userpass\n  userpass: {}\n");
         } else {
+            check_yaml_secret("main password", main_password)?;
             block.push_str(&format!(
-                "auth:\n  type: password\n  password: '{}'\n",
-                main_password.replace('\'', "''")
+                "auth:\n  type: password\n  password: {}\n",
+                crate::ops::yaml_quote(main_password)
             ));
         }
         block.push_str(HY2_USERS_END);
@@ -829,9 +853,10 @@ fn sync_hy2_yaml(
             || u.get("login").and_then(|v| v.as_str()) == Some("main")
     });
     if inject_main && !has_main && !main_password.is_empty() {
+        check_yaml_secret("main password", main_password)?;
         block.push_str(&format!(
-            "    main: '{}'\n",
-            main_password.replace('\'', "''")
+            "    main: {}\n",
+            crate::ops::yaml_quote(main_password)
         ));
     }
     for u in enabled {
@@ -846,7 +871,12 @@ fn sync_hy2_yaml(
             )));
         }
         let secret = u.get("secret").and_then(|v| v.as_str()).unwrap_or("");
-        block.push_str(&format!("    {}: '{}'\n", name, secret.replace('\'', "''")));
+        check_yaml_secret("user secret", secret)?;
+        block.push_str(&format!(
+            "    {}: {}\n",
+            name,
+            crate::ops::yaml_quote(secret)
+        ));
     }
     block.push_str(HY2_USERS_END);
     if !base.ends_with('\n') && !base.is_empty() {
@@ -1203,13 +1233,27 @@ mod hy2_yaml_gate_tests {
     fn sync_hy2_yaml_refuses_injectable_username() {
         let ok = vec![json!({"name":"alice","login":"alice","secret":"s3cret"})];
         let out = sync_hy2_yaml("listen: :443\n", &ok, "mainpw", true).unwrap();
-        assert!(out.contains("    alice: 's3cret'\n"), "{out}");
+        assert!(out.contains("    alice: \"s3cret\"\n"), "{out}"); // audit19 D2: yaml_quote
         for bad in ["a: b", "x\ninjected: y", "- item", "a #comment", ""] {
             let users = vec![json!({"name":"x","login":bad,"secret":"s"})];
             assert!(
                 sync_hy2_yaml("listen: :443\n", &users, "mainpw", true).is_err(),
                 "login {bad:?} must be refused"
             );
+        }
+    }
+}
+
+// audit19 regression fixtures (were RED on v202, must stay green)
+#[cfg(test)]
+mod audit19_users {
+    use super::*;
+    #[test]
+    fn audit19_hy2_secret_newline_no_yaml_injection() {
+        let users = vec![json!({"name":"alice","login":"alice","secret":"x'\ninjected: 'y"})];
+        match sync_hy2_yaml("listen: :443\n", &users, "mainpw", true) {
+            Err(_) => {}
+            Ok(out) => assert!(!out.contains("\ninjected:"), "YAML injection:\n{out}"),
         }
     }
 }

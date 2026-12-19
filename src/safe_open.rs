@@ -943,7 +943,7 @@ pub fn run_bounded_env(
                     format!("{prog} timed out after {timeout:?}"),
                 ));
             }
-            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
             Err(e) => {
                 unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                 let _ = child.kill();

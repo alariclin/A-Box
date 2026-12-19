@@ -37,7 +37,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
         with:
           persist-credentials: false
       - name: Verify latest stable assets without publishing
@@ -62,7 +62,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
         with:
           persist-credentials: false
       - name: Download and verify latest official stable assets
@@ -89,7 +89,7 @@ jobs:
       contents: read
     steps:
       - name: Check out repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
         with:
           persist-credentials: false
       - name: Simulate publish verification with fixtures
@@ -128,7 +128,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
         with:
           persist-credentials: false
       - name: Download verified artifacts

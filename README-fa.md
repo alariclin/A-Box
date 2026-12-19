@@ -50,7 +50,7 @@ A-Box سرویس‌های پروکسی و شبکه را روی یک VPS لینو
 روی VPS خود این دستور را اجرا کنید:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/0355141f566c0434d0528a4803c53437f2095074/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/9ff5b98aec5531b9fde3ea800f52e46b885efe21/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 - آینه‌های شخص ثالث فقط مسیر انتقال‌اند، نه درگاه رسمی: ابتدا دانلود کنید، بایت‌به‌بایت با منبع رسمی بالا مقایسه کنید (`cmp`) و تنها پس از تطابق اجرا کنید. نصب‌کننده پیش از اجرا دانلود امضاشده را بررسی می‌کند و اگر به‌علت نبود `python3`/`openssl` ناچار به تنزل بررسی شود، آن را روی صفحه اعلام می‌کند.

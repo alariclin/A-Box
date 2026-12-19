@@ -143,18 +143,16 @@ jobs:
           # un-drafted only after every asset is in place. An
           # existing release is updated in place with the upload
           # order below (fixed metas near-last, SHA256SUMS last).
-          created=0
           if ! gh release view "$TAG" >/dev/null 2>&1; then
             gh release create "$TAG" --draft --target "$GITHUB_SHA" \
               --title "A-Box OTA" \
               --notes "Fixed OTA channel for A-Box (Rust). Versioned abox-rs assets are immutable; ota-meta-<arch>.json is the current signed meta. Do not delete this tag."
-            created=1
           fi
 
           asset_exists() {
             local names
             names="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name')"
-            grep -qx "$1" <<<"$names"
+            grep -Fqx -- "$1" <<<"$names"
           }
 
           # Immutable upload: identical digest = skip, different
@@ -197,22 +195,38 @@ jobs:
           gh release upload "$TAG" \
             ota-meta-x86_64.json ota-meta-aarch64.json --clobber
 
-          # 4. SHA256SUMS last, over exactly the published set.
-          sha256sum abox-rs-* ota-meta-x86_64.json \
-            ota-meta-aarch64.json ota-meta-x86_64-*.json \
-            ota-meta-aarch64-*.json > SHA256SUMS
-          gh release upload "$TAG" SHA256SUMS --clobber
-
-          # 5. Prune generation metas: keep current + previous
-          #    per arch. Fixed-name metas and versioned binaries
-          #    are never pruned.
+          # 4. Prune generation metas before SHA256SUMS, so the
+          #    sums cover exactly the retained set: keep current
+          #    + previous per arch. Fixed-name metas and
+          #    versioned binaries are never pruned.
           for arch in x86_64 aarch64; do
-            mapfile -t gens < <(
-              gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
-                --jq '.assets[].name' \
-                | grep -E "^ota-meta-$arch-[0-9]+\.json$" \
-                | sort -t- -k4 -n || true
-            )
+            if ! all_assets="$(gh api \
+                "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+                --jq '.assets[].name')"; then
+              echo "::error::failed to list $TAG assets for pruning"
+              exit 1
+            fi
+            grep_rc=0
+            gen_text="$(grep -E "^ota-meta-$arch-[0-9]+\.json$" \
+              <<<"$all_assets")" || grep_rc=$?
+            if (( grep_rc > 1 )); then
+              echo "::error::grep failed (rc=$grep_rc) listing $arch generation metas"
+              exit 1
+            fi
+            gens=()
+            if [[ -n "$gen_text" ]]; then
+              mapfile -t gens < <(printf '%s\n' "$gen_text" \
+                | sort -t- -k4 -n)
+            fi
+            epoch="$(python3 -c "import json;print(json.load(open('ota-meta-$arch.json'))['build_epoch'])")"
+            found=0
+            for gen in "${gens[@]}"; do
+              [[ "$gen" == "ota-meta-$arch-$epoch.json" ]] && found=1
+            done
+            if (( found != 1 )); then
+              echo "::error::current generation ota-meta-$arch-$epoch.json missing from remote asset list"
+              exit 1
+            fi
             keep=2
             total="${#gens[@]}"
             if (( total > keep )); then
@@ -223,10 +237,55 @@ jobs:
             fi
           done
 
-          # 6. First publish: un-draft, never mark as latest
-          #    (mirror tags own their own channels).
-          if [[ "$created" == 1 ]]; then
+          # 5. SHA256SUMS last, over the full retained remote set
+          #    (old versioned binaries and previous-generation
+          #    metas included), not just this run's local files.
+          if ! retained_names="$(gh api \
+              "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
+              --jq '.assets[].name')"; then
+            echo "::error::failed to list $TAG assets for SHA256SUMS"
+            exit 1
+          fi
+          rm -rf retained
+          mkdir retained
+          : > SHA256SUMS.new
+          retained_count=0
+          while IFS= read -r name; do
+            [[ -n "$name" && "$name" != "SHA256SUMS" ]] || continue
+            case "$name" in
+              */*|.*) echo "::error::unsafe asset name: $name"; exit 1 ;;
+            esac
+            gh release download "$TAG" --pattern "$name" \
+              --dir retained --clobber >/dev/null
+            [[ -f "retained/$name" ]] || {
+              echo "::error::downloaded asset missing: $name"; exit 1; }
+            retained_count=$((retained_count + 1))
+          done <<<"$(printf '%s\n' "$retained_names" | sort)"
+          if (( retained_count == 0 )); then
+            echo "::error::no retained assets found for SHA256SUMS"
+            exit 1
+          fi
+          while IFS= read -r name; do
+            [[ -n "$name" && "$name" != "SHA256SUMS" ]] || continue
+            (cd retained && sha256sum -- "$name") >> SHA256SUMS.new
+          done <<<"$(printf '%s\n' "$retained_names" | sort)"
+          mv SHA256SUMS.new SHA256SUMS
+          gh release upload "$TAG" SHA256SUMS --clobber
+
+          # 6. Un-draft if still a draft (first publish, or a
+          #    previous run interrupted before un-drafting),
+          #    never mark as latest (mirror tags own their own
+          #    channels); the final state must be non-draft.
+          is_draft="$(gh release view "$TAG" \
+            --json isDraft --jq '.isDraft')"
+          if [[ "$is_draft" == "true" ]]; then
             gh release edit "$TAG" --draft=false --latest=false
+          fi
+          is_draft="$(gh release view "$TAG" \
+            --json isDraft --jq '.isDraft')"
+          if [[ "$is_draft" != "false" ]]; then
+            echo "::error::$TAG is still a draft (isDraft=$is_draft)"
+            exit 1
           fi
           echo "published to $TAG:"
           gh release view "$TAG" --json assets \

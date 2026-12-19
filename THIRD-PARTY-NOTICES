@@ -28,22 +28,33 @@ licenses.
 
 The Corresponding Source for the exact sing-box version A-Box installs
 is the upstream source tree at the matching release tag in
-https://github.com/SagerNet/sing-box (the tag of the version actually
-installed, shown by `sudo bash A-Box.sh --status` and recorded in the
-`core-binaries` Release `CORE-VERSIONS` asset). No source package is bundled
+https://github.com/SagerNet/sing-box. The version actually installed
+on your machine, as shown by `sudo bash A-Box.sh --status`, is
+authoritative for which tag that is; the `core-binaries` Release
+`CORE-VERSIONS` asset records only the mirror's current version,
+which may differ from the version installed on a given machine
+(`auto-stable` may have installed a newer upstream release, or
+mirror recovery an older one). No source package is bundled
 in the `core-binaries` Release.
 
-### Written offer
+### Network distribution and written offer
 
-In accordance with GPLv3 section 6(b), if you received a sing-box
-binary through A-Box and cannot obtain the Corresponding Source from
-the upstream repository above, you may request it in writing by opening
-an issue at https://github.com/alariclin/A-Box/issues stating the
-sing-box version you received. The maintainer will provide the
-Corresponding Source for that version (a link to the matching upstream
-source archive, or a copy of it) at no charge beyond the cost of
-distribution. This offer is valid for three years from the date you
-received the binary.
+A-Box conveys the sing-box binary by network download, so under
+GPLv3 section 6(d) the Corresponding Source is offered for access
+from the same place at no further charge: the upstream source tree
+at the tag matching the installed version (see above) is available
+for download alongside the binary.
+
+As an additional commitment beyond section 6(d), if you received a
+sing-box binary through A-Box and cannot obtain the Corresponding
+Source from the upstream repository above, you may request it in
+writing by opening an issue at
+https://github.com/alariclin/A-Box/issues stating the sing-box
+version you received (as shown by `--status`). The maintainer will
+provide the Corresponding Source for that version (a link to the
+matching upstream source archive, or a copy of it) at no charge
+beyond the cost of distribution. This offer is valid for three
+years from the date you received the binary.
 
 ## Other components
 

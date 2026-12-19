@@ -117,7 +117,11 @@ jobs:
           index_json="$(docker buildx imagetools inspect "bellamy/wallos:${image_tag}" --raw)"
           for spec in "amd64:linux/amd64" "arm64:linux/arm64" "armv7:linux/arm/v7"; do
             arch="${spec%%:*}"; platform="${spec#*:}"
-            child_digest="$(jq -r --arg p "$platform" '.manifests[] | select(.platform and ((.platform.os + "/" + .platform.architecture + (if .platform.variant then "/" + .platform.variant else "" end)) == $p)) | .digest' <<<"$index_json")"
+            # arm64/v8 and amd64/v1 are the default variants: treat as
+            # no variant so linux/arm64 / linux/amd64 still match.
+            # first // empty: never let duplicate entries yield a
+            # multi-line digest.
+            child_digest="$(jq -r --arg p "$platform" '[.manifests[] | select(.platform and ((.platform.os + "/" + .platform.architecture + (if (.platform.variant // "") == "" or (.platform.architecture == "arm64" and .platform.variant == "v8") or (.platform.architecture == "amd64" and .platform.variant == "v1") then "" else "/" + .platform.variant end)) == $p)) | .digest] | first // empty' <<<"$index_json")"
             [[ "$child_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || {
               echo "::error::Could not resolve $platform child digest for bellamy/wallos:${image_tag}"
               exit 1
@@ -137,6 +141,12 @@ jobs:
             echo "Pulling ${image_ref} for ${platform}"
             docker pull --platform "$platform" "$image_ref"
             actual="$(docker image inspect --platform "$platform" --format '{{.Os}}/{{.Architecture}}{{if .Variant}}/{{.Variant}}{{end}}' "$image_ref")"
+            # Default variants (arm64/v8, amd64/v1) count as no variant,
+            # matching the index-side normalisation above.
+            case "$actual" in
+              linux/arm64/v8) actual='linux/arm64' ;;
+              linux/amd64/v1) actual='linux/amd64' ;;
+            esac
             if [[ "$actual" != "$platform" ]]; then
               echo "::error::Expected ${platform}, but Docker inspected ${actual}"
               exit 1
@@ -215,6 +225,7 @@ jobs:
           mapfile -t _published_tags < <(printf '%s\n' "$_existing_assets" | grep -oE '^wallos-manifest-v[0-9]+[.][0-9]+[.][0-9]+[.]txt$' | sed -E 's/^wallos-manifest-//; s/[.]txt$//' | sort -u || true)
           mapfile -t _retained_tags < <(printf '%s\n' "${_latest_tags[@]}" | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$' | sort -u | sort -rV)
           ((${#_retained_tags[@]} == 2)) || { echo "::error::retained Wallos versions must be exactly current + rollback"; exit 1; }
+          [[ "${_retained_tags[0]}" == "$tag" ]] || { echo "::error::retained Wallos head ${_retained_tags[0]} != latest stable tag $tag"; exit 1; }
           # Only a release that already carries per-version manifests needs
           # its SHA256SUMS carried over; verify its signature first
           # (R11C19-01 pattern) before trusting any carried record.
@@ -254,7 +265,7 @@ jobs:
             _ver_index_json="$(docker buildx imagetools inspect "bellamy/wallos:${_ver_image_tag}" --raw)"
             for _spec in "amd64:linux/amd64" "arm64:linux/arm64" "armv7:linux/arm/v7"; do
               _arch="${_spec%%:*}"; _platform="${_spec#*:}"
-              _child="$(jq -r --arg p "$_platform" '.manifests[] | select(.platform and ((.platform.os + "/" + .platform.architecture + (if .platform.variant then "/" + .platform.variant else "" end)) == $p)) | .digest' <<<"$_ver_index_json")"
+              _child="$(jq -r --arg p "$_platform" '[.manifests[] | select(.platform and ((.platform.os + "/" + .platform.architecture + (if (.platform.variant // "") == "" or (.platform.architecture == "arm64" and .platform.variant == "v8") or (.platform.architecture == "amd64" and .platform.variant == "v1") then "" else "/" + .platform.variant end)) == $p)) | .digest] | first // empty' <<<"$_ver_index_json")"
               [[ "$_child" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::Could not resolve $_platform child digest for bellamy/wallos:${_ver_image_tag}"; exit 1; }
               printf -v "_ver_digest_${_arch}" '%s' "$_child"
             done
@@ -346,7 +357,7 @@ jobs:
 
       - name: Prepare benchmark, IP-quality and A-Check tool mirror
         id: test_tool_assets
-        if: github.event_name == 'workflow_dispatch' && inputs.refresh_test_tool_mirror
+        if: ${{ !cancelled() && github.event_name == 'workflow_dispatch' && inputs.refresh_test_tool_mirror }}
         shell: bash
         # FINAL-AUDIT fix: pass the workflow_dispatch input via env: so the
         # value is never interpolated into the run: script text. Direct
@@ -568,8 +579,10 @@ jobs:
           mapfile -t retained < wallos-versions.txt
           ((${#retained[@]} == 2)) || { echo "::error::Wallos retained set is not exactly 2"; exit 1; }
           for vtag in "${retained[@]}"; do
-            gh release download wallos-mirror --pattern "wallos-manifest-${vtag}.txt" --pattern "wallos-linux-amd64-${vtag}.tar.gz" --clobber
-            grep -E "  (wallos-manifest-${vtag}\.txt|wallos-linux-amd64-${vtag}\.tar\.gz)$" SHA256SUMS | sha256sum -c - || { echo "::error::Wallos fallback fetch mismatch for $vtag"; exit 1; }
+            gh release download wallos-mirror --pattern "wallos-manifest-${vtag}.txt" --pattern "wallos-linux-amd64-${vtag}.tar.gz" --pattern "wallos-linux-arm64-${vtag}.tar.gz" --pattern "wallos-linux-armv7-${vtag}.tar.gz" --clobber
+            _sums="$(grep -E "  (wallos-manifest-${vtag}\.txt|wallos-linux-(amd64|arm64|armv7)-${vtag}\.tar\.gz)$" SHA256SUMS)"
+            [[ "$(printf '%s\n' "$_sums" | grep -c .)" == 4 ]] || { echo "::error::Wallos SHA256SUMS lacks manifest + 3 arch records for $vtag"; exit 1; }
+            printf '%s\n' "$_sums" | sha256sum -c - || { echo "::error::Wallos fallback fetch mismatch for $vtag"; exit 1; }
           done
           echo "Wallos publish verified before prune: retained ${retained[*]}"
           while IFS= read -r asset; do
@@ -631,7 +644,7 @@ jobs:
           gh release edit "$tag" --draft=false --latest=false
           # Retired Python A-Check must not linger as a stale asset.
           published_assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"
-          if grep -qx 'acheck.py' <<<"$published_assets"; then
+          if grep -Fqx 'acheck.py' <<<"$published_assets"; then
             gh release delete-asset "$tag" acheck.py --yes
             echo "Pruned retired acheck.py asset."
           fi

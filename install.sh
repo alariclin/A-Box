@@ -220,6 +220,22 @@ PY
     return 1
 }
 
+# attempt_install DIR -- create DIR, stage $PKG inside it, then
+# rename onto DIR/abox-rs. Any failure removes the staged file
+# and returns nonzero; the caller decides fallback vs die.
+attempt_install() {
+    _dir="$1"
+    _staged="$_dir/.abox-rs.tmp.$$"
+    if mkdir -p "$_dir" 2>/dev/null \
+        && cp "$PKG" "$_staged" 2>/dev/null \
+        && chmod 755 "$_staged" 2>/dev/null \
+        && mv -f "$_staged" "$_dir/abox-rs" 2>/dev/null; then
+        return 0
+    fi
+    rm -f "$_staged" 2>/dev/null
+    return 1
+}
+
 main() {
     ARCH=''
     case "$(uname -m 2>/dev/null)" in
@@ -230,8 +246,12 @@ main() {
 
     WORKDIR=$(mktemp -d "${TMPDIR:-/tmp}/abox-bootstrap.XXXXXX") \
         || die "cannot create temp dir"
+    # EXIT cleans up; INT/TERM exit with the conventional
+    # 128+signal status (which then runs the EXIT cleanup).
     # shellcheck disable=SC2064  # expand WORKDIR now, on purpose
-    trap "rm -rf \"$WORKDIR\"" EXIT INT TERM
+    trap "rm -rf \"$WORKDIR\"" EXIT
+    trap 'exit 130' INT
+    trap 'exit 143' TERM
 
     META_FILE="$WORKDIR/ota-meta-$ARCH.json"
     log "fetching $ABOX_OTA_BASE_URL/ota-meta-$ARCH.json"
@@ -306,6 +326,9 @@ main() {
         INSTALL_DIR="${HOME:-/tmp}/.local/bin"
     fi
     DEST="$INSTALL_DIR/abox-rs"
+    # -d follows symlinks: a directory (or symlink to one) at DEST
+    # would make mv drop the staged file inside it. Refuse.
+    [ ! -d "$DEST" ] || die "$DEST is a directory; refusing to install over it"
 
     # Already-current fast path: installed binary matches meta sha.
     if [ -x "$DEST" ] && [ "$(sha256_of "$DEST")" = "$META_SHA256" ]; then
@@ -331,30 +354,22 @@ main() {
     log "sha256 verified: $_actual_sha"
 
     chmod 755 "$PKG" || die "chmod failed on downloaded binary"
-    if ! mkdir -p "$INSTALL_DIR" 2>/dev/null; then
-        die "cannot create install dir $INSTALL_DIR"
-    fi
-    # Atomic-ish install: stage inside the target dir, then rename.
-    _staged="$INSTALL_DIR/.abox-rs.tmp.$$"
-    if cp "$PKG" "$_staged" 2>/dev/null && chmod 755 "$_staged" \
-        && mv -f "$_staged" "$DEST" 2>/dev/null; then
+    # Atomic-ish install via attempt_install (stage + rename).
+    # Default (root) dir failing for any reason, mkdir included,
+    # falls back to ~/.local/bin; an explicit ABOX_INSTALL_DIR
+    # never falls back.
+    if attempt_install "$INSTALL_DIR"; then
         log "installed $DEST (abox-rs $META_VERSION)"
+    elif [ -z "${ABOX_INSTALL_DIR:-}" ] && [ "$INSTALL_DIR" != "${HOME:-/tmp}/.local/bin" ]; then
+        INSTALL_DIR="${HOME:-/tmp}/.local/bin"
+        DEST="$INSTALL_DIR/abox-rs"
+        [ ! -d "$DEST" ] || die "$DEST is a directory; refusing to install over it"
+        attempt_install "$INSTALL_DIR" \
+            || die "install to $DEST failed"
+        log "installed $DEST (abox-rs $META_VERSION; fallback dir)"
+        log "note: add $INSTALL_DIR to PATH if abox-rs is not found later"
     else
-        rm -f "$_staged" 2>/dev/null
-        if [ -z "${ABOX_INSTALL_DIR:-}" ] && [ "$INSTALL_DIR" != "${HOME:-/tmp}/.local/bin" ]; then
-            INSTALL_DIR="${HOME:-/tmp}/.local/bin"
-            DEST="$INSTALL_DIR/abox-rs"
-            mkdir -p "$INSTALL_DIR" || die "cannot create $INSTALL_DIR"
-            _staged="$INSTALL_DIR/.abox-rs.tmp.$$"
-            if ! { cp "$PKG" "$_staged" && chmod 755 "$_staged" \
-                && mv -f "$_staged" "$DEST"; }; then
-                die "install to $DEST failed"
-            fi
-            log "installed $DEST (abox-rs $META_VERSION; fallback dir)"
-            log "note: add $INSTALL_DIR to PATH if abox-rs is not found later"
-        else
-            die "install to $DEST failed (permissions?)"
-        fi
+        die "install to $DEST failed (permissions?)"
     fi
 
     trap - EXIT INT TERM

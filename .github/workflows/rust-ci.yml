@@ -115,6 +115,15 @@ jobs:
           if not base or set(base) == {"0"}:
               print(f"epoch gate: no base commit; head epoch {head_epoch} (skipped)")
               sys.exit(0)
+          # An unreachable base commit is a hard failure, not a
+          # skip: only a reachable base whose files are missing
+          # or carry no epoch may skip the comparison below.
+          reachable = subprocess.run(
+              ["git", "cat-file", "-e", f"{base}^{{commit}}"],
+              capture_output=True, text=True)
+          if reachable.returncode != 0:
+              sys.exit(f"::error::base commit {base} is unreachable "
+                       f"(git cat-file -e failed); cannot run epoch gate")
           base_epoch = epoch_from(git_show(base, "Cargo.toml"),
                                   git_show(base, "install.sh"))
           if base_epoch is None:

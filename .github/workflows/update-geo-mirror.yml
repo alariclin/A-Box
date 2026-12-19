@@ -79,10 +79,65 @@ jobs:
           cd "$out"
 
           release_json="$(gh api repos/Loyalsoldier/v2ray-rules-dat/releases/latest)"
-          tag="$(jq -er '.tag_name | select(test("^[A-Za-z0-9][A-Za-z0-9._-]*$"))' <<<"$release_json")"
+          # Upstream tags are 12-digit timestamps (YYYYMMDDHHMM, e.g.
+          # 202612152204). Require exactly that at entry so the tag
+          # always matches what the generation-prune cleanup below
+          # recognises (^[0-9]{12}$); a differently shaped tag would
+          # publish a generation prune can never see or remove.
+          tag="$(jq -er '.tag_name | select(test("^[0-9]{12}$"))' <<<"$release_json")"
           published_at="$(jq -er '.published_at | select(test("^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$"))' <<<"$release_json")"
           echo "Upstream Geo release: $tag (published $published_at)"
           echo "GEO_UPSTREAM_TAG=$tag" >> "$GITHUB_ENV"
+
+          # Unchanged upstream generation: reuse the already published
+          # signed mirror instead of republishing the same generation
+          # with a fresh retrieved_at_utc. The client freshness gate
+          # judges retrieved_at_utc, so daily republishing would keep
+          # ageing upstream data looking fresh forever. The daily
+          # schedule still runs and checks upstream every day; only
+          # the republish is skipped, and only when the published
+          # manifest matches upstream exactly (tag, publish time and
+          # both payload digests) and all fixed + generation assets
+          # are present -- otherwise fall through and publish, which
+          # also heals an incomplete mirror. Dry runs always build.
+          if [[ "$GEO_DRY_RUN" != 'true' ]]; then
+            prev_dir="$RUNNER_TEMP/geo-prev-check"
+            mkdir -p "$prev_dir"
+            if gh release download geo-mirror -p geo-manifest.txt -D "$prev_dir" 2>/dev/null \
+               && [[ -f "$prev_dir/geo-manifest.txt" ]]; then
+              prev_manifest="$prev_dir/geo-manifest.txt"
+              prev_tag="$(sed -n 's/^upstream_tag=//p' "$prev_manifest" | head -n 1)"
+              if [[ "$prev_tag" =~ ^[0-9]{12}$ ]]; then
+                echo "GEO_PREV_TAG=$prev_tag" >> "$GITHUB_ENV"
+              fi
+              prev_published="$(sed -n 's/^upstream_published_at_utc=//p' "$prev_manifest" | head -n 1)"
+              prev_geoip_sha="$(sed -n 's/^geoip\.dat\.sha256=//p' "$prev_manifest" | head -n 1)"
+              prev_geosite_sha="$(sed -n 's/^geosite\.dat\.sha256=//p' "$prev_manifest" | head -n 1)"
+              upstream_geoip_sha="$(jq -r '.assets[] | select(.name == "geoip.dat") | .digest // empty' <<<"$release_json")"
+              upstream_geosite_sha="$(jq -r '.assets[] | select(.name == "geosite.dat") | .digest // empty' <<<"$release_json")"
+              if [[ "$prev_tag" == "$tag" && "$prev_published" == "$published_at" \
+                    && "sha256:$prev_geoip_sha" == "$upstream_geoip_sha" \
+                    && "sha256:$prev_geosite_sha" == "$upstream_geosite_sha" ]]; then
+                mapfile -t _published_assets < <(gh release view geo-mirror --json assets --jq '.assets[].name' 2>/dev/null || true)
+                _complete=1
+                for _need in geoip.dat geosite.dat geo-manifest.txt SHA256SUMS SHA256SUMS.sig \
+                             "geoip.$tag.dat" "geosite.$tag.dat" "geo-manifest.$tag.txt" \
+                             "SHA256SUMS.$tag" "SHA256SUMS.$tag.sig"; do
+                  _found=0
+                  for _have in "${_published_assets[@]}"; do
+                    [[ "$_have" == "$_need" ]] && _found=1
+                  done
+                  (( _found == 1 )) || _complete=0
+                done
+                if (( _complete == 1 )); then
+                  echo "Upstream Geo generation $tag is already published complete; reusing it without refreshing retrieved_at_utc."
+                  echo "GEO_UNCHANGED=1" >> "$GITHUB_ENV"
+                  exit 0
+                fi
+                echo "Published Geo generation $tag is incomplete; republishing to heal it."
+              fi
+            fi
+          fi
 
           for name in geoip.dat geosite.dat; do
             digest="$(jq -er --arg n "$name" '.assets[] | select(.name == $n) | .digest | select(test("^sha256:[0-9a-f]{64}$"))' <<<"$release_json")"
@@ -130,6 +185,7 @@ jobs:
           cat geo-manifest.txt
 
       - name: Sign SHA256SUMS (Ed25519, fail-closed)
+        if: ${{ env.GEO_UNCHANGED != '1' }}
         shell: bash
         env:
           # Step-scoped: fetch/publish/verify steps never see the key.
@@ -159,7 +215,7 @@ jobs:
           echo "Signed: SHA256SUMS.sig (pubkey verified)"
 
       - name: Publish Geo mirror Release
-        if: ${{ env.GEO_DRY_RUN != 'true' }}
+        if: ${{ env.GEO_DRY_RUN != 'true' && env.GEO_UNCHANGED != '1' }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -190,9 +246,16 @@ jobs:
                "https://github.com/${GITHUB_REPOSITORY}/releases/download/${tag}/geo-manifest.txt" \
                -o "$RUNNER_TEMP/geo-prev-manifest.txt" 2>/dev/null; then
             prev_tag="$(sed -n 's/^upstream_tag=//p' "$RUNNER_TEMP/geo-prev-manifest.txt" | head -n 1)"
-            [[ "$prev_tag" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]] || prev_tag=''
+            # Same 12-digit shape as the entry tag check and prune.
+            [[ "$prev_tag" =~ ^[0-9]{12}$ ]] || prev_tag=''
           fi
-          echo "GEO_PREV_TAG=$prev_tag" >> "$GITHUB_ENV"
+          # Only overwrite GEO_PREV_TAG with a readable value: the
+          # fetch step may already have recorded the previous
+          # generation, and a failed re-read here must not erase it
+          # (prune prefers keeping that complete previous generation).
+          if [[ -n "$prev_tag" ]]; then
+            echo "GEO_PREV_TAG=$prev_tag" >> "$GITHUB_ENV"
+          fi
           # Generation-suffixed copies first: until the fixed names
           # below are fully replaced, the previous generation stays
           # downloadable under its own names even if this publish
@@ -216,7 +279,7 @@ jobs:
           echo "Published ${title}: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
 
       - name: Verify published mirror round-trip
-        if: ${{ env.GEO_DRY_RUN != 'true' }}
+        if: ${{ env.GEO_DRY_RUN != 'true' && env.GEO_UNCHANGED != '1' }}
         shell: bash
         run: |
           set -Eeuo pipefail
@@ -284,6 +347,18 @@ jobs:
                 echo "attempt $attempt/7: download failed: geosite.${GEO_UPSTREAM_TAG}.dat"
                 ok=0
               fi
+              if curl -fLsS --connect-timeout 10 --max-time 120 "$base/geo-manifest.${GEO_UPSTREAM_TAG}.txt" -o gen-geo-manifest.txt; then
+                cmp -s gen-geo-manifest.txt geo-manifest.txt || { echo "attempt $attempt/7: generation geo-manifest.txt copy mismatch"; ok=0; }
+              else
+                echo "attempt $attempt/7: download failed: geo-manifest.${GEO_UPSTREAM_TAG}.txt"
+                ok=0
+              fi
+              if curl -fLsS --connect-timeout 10 --max-time 120 "$base/SHA256SUMS.${GEO_UPSTREAM_TAG}.sig" -o gen-SHA256SUMS.sig; then
+                cmp -s gen-SHA256SUMS.sig SHA256SUMS.sig || { echo "attempt $attempt/7: generation SHA256SUMS.sig copy mismatch"; ok=0; }
+              else
+                echo "attempt $attempt/7: download failed: SHA256SUMS.${GEO_UPSTREAM_TAG}.sig"
+                ok=0
+              fi
             fi
             if (( ok == 1 )); then
               verified=1
@@ -308,31 +383,90 @@ jobs:
           # independent of whether the previous manifest was readable.
           export GH_REPO="$GITHUB_REPOSITORY" # verify dir is not a git repo; gh needs explicit repo
           mapfile -t _assets < <(gh release view geo-mirror --json assets --jq '.assets[].name')
-          mapfile -t _gens < <(printf '%s\n' "${_assets[@]}" | sed -nE 's/^geoip\.([0-9]{12})\.dat$/\1/p' | sort -u -r)
-          keep_gens=("$GEO_UPSTREAM_TAG")
-          for _g in "${_gens[@]}"; do
-            [[ "$_g" == "$GEO_UPSTREAM_TAG" ]] && continue
-            keep_gens+=("$_g"); break
-          done
-          echo "Geo generations present: ${_gens[*]:-none}; keeping: ${keep_gens[*]}"
-          for asset in "${_assets[@]}"; do
-            gen=''
-            case "$asset" in
-              geoip.*.dat) gen="${asset#geoip.}"; gen="${gen%.dat}" ;;
-              geosite.*.dat) gen="${asset#geosite.}"; gen="${gen%.dat}" ;;
-              geo-manifest.*.txt) gen="${asset#geo-manifest.}"; gen="${gen%.txt}" ;;
-              SHA256SUMS.*.sig) gen="${asset#SHA256SUMS.}"; gen="${gen%.sig}" ;;
-              SHA256SUMS.*) gen="${asset#SHA256SUMS.}" ;;
-              *) continue ;;
+          # A generation only counts as a keep candidate when all
+          # five of its assets are present. Counting a partial
+          # generation (e.g. only geoip.<tag>.dat survived a failed
+          # publish) as the retained rollback copy would prune the
+          # last complete generation and then fail the final count
+          # check after the deletions. So: classify every asset,
+          # verify completeness and the exact post-prune count
+          # BEFORE deleting anything, and abort with nothing deleted
+          # if the precheck does not pass.
+          declare -A _asset_set=() _gen_seen=()
+          for asset in "${_assets[@]}"; do _asset_set["$asset"]=1; done
+          gen_of() {
+            case "$1" in
+              geoip.*.dat) _g="${1#geoip.}"; printf '%s' "${_g%.dat}" ;;
+              geosite.*.dat) _g="${1#geosite.}"; printf '%s' "${_g%.dat}" ;;
+              geo-manifest.*.txt) _g="${1#geo-manifest.}"; printf '%s' "${_g%.txt}" ;;
+              SHA256SUMS.*.sig) _g="${1#SHA256SUMS.}"; printf '%s' "${_g%.sig}" ;;
+              SHA256SUMS.*) printf '%s' "${1#SHA256SUMS.}" ;;
+              *) printf '' ;;
             esac
-            [[ "$gen" =~ ^[0-9]{12}$ ]] || continue
+          }
+          gen_complete() {
+            local _need
+            for _need in "geoip.$1.dat" "geosite.$1.dat" "geo-manifest.$1.txt" \
+                         "SHA256SUMS.$1" "SHA256SUMS.$1.sig"; do
+              [[ -n "${_asset_set[$_need]:-}" ]] || return 1
+            done
+          }
+          for asset in "${_assets[@]}"; do
+            case "$asset" in
+              geoip.dat|geosite.dat|geo-manifest.txt|SHA256SUMS|SHA256SUMS.sig) ;;
+              *)
+                gen="$(gen_of "$asset")"
+                if [[ ! "$gen" =~ ^[0-9]{12}$ ]]; then
+                  echo "::error::Unexpected geo-mirror asset '$asset'; refusing to prune"
+                  exit 1
+                fi
+                _gen_seen["$gen"]=1
+                ;;
+            esac
+          done
+          for _fixed in geoip.dat geosite.dat geo-manifest.txt SHA256SUMS SHA256SUMS.sig; do
+            [[ -n "${_asset_set[$_fixed]:-}" ]] || { echo "::error::Fixed geo-mirror asset $_fixed missing; refusing to prune"; exit 1; }
+          done
+          gen_complete "$GEO_UPSTREAM_TAG" || { echo "::error::Current Geo generation $GEO_UPSTREAM_TAG is incomplete; refusing to prune"; exit 1; }
+          mapfile -t _gens < <(printf '%s\n' "${!_gen_seen[@]}" | sort -r)
+          # Keep current + one complete rollback generation,
+          # preferring the generation that was published before this
+          # run (GEO_PREV_TAG) when it is complete; otherwise the
+          # newest complete other generation. Incomplete generations
+          # never count as the rollback copy.
+          keep_gens=("$GEO_UPSTREAM_TAG")
+          if [[ -n "${GEO_PREV_TAG:-}" && "$GEO_PREV_TAG" != "$GEO_UPSTREAM_TAG" ]] \
+             && gen_complete "$GEO_PREV_TAG"; then
+            keep_gens+=("$GEO_PREV_TAG")
+          else
+            for _g in "${_gens[@]}"; do
+              [[ "$_g" == "$GEO_UPSTREAM_TAG" ]] && continue
+              if gen_complete "$_g"; then keep_gens+=("$_g"); break; fi
+            done
+          fi
+          echo "Geo generations present: ${_gens[*]:-none}; keeping complete: ${keep_gens[*]}"
+          delete_assets=()
+          for asset in "${_assets[@]}"; do
+            case "$asset" in
+              geoip.dat|geosite.dat|geo-manifest.txt|SHA256SUMS|SHA256SUMS.sig) continue ;;
+            esac
+            gen="$(gen_of "$asset")"
             keep=0; for _g in "${keep_gens[@]}"; do [[ "$gen" == "$_g" ]] && keep=1; done
-            if (( keep == 0 )); then echo "Pruning old Geo generation asset: $asset"; gh release delete-asset geo-mirror "$asset" --yes; fi
+            (( keep == 1 )) || delete_assets+=("$asset")
+          done
+          expected_count=$((5 + 5 * ${#keep_gens[@]}))
+          if (( ${#_assets[@]} - ${#delete_assets[@]} != expected_count )); then
+            echo "::error::Geo prune precheck failed: ${#_assets[@]} assets - ${#delete_assets[@]} deletions != expected $expected_count; deleting nothing"
+            printf '%s\n' "${_assets[@]}"
+            exit 1
+          fi
+          for asset in "${delete_assets[@]}"; do
+            echo "Pruning old Geo generation asset: $asset"
+            gh release delete-asset geo-mirror "$asset" --yes
           done
           final_count="$(gh release view geo-mirror --json assets --jq '.assets | length')"
-          expected_count=$((5 + 5 * ${#keep_gens[@]}))
           [[ "$final_count" == "$expected_count" ]] || { echo "::error::Geo final asset count $final_count != $expected_count"; gh release view geo-mirror --json assets --jq '.assets[].name'; exit 1; }
-          echo "Geo prune complete; final asset count $final_count (fixed 5 + ${#keep_gens[@]} generations x 5)."
+          echo "Geo prune complete; final asset count $final_count (fixed 5 + ${#keep_gens[@]} complete generations x 5)."
 
   dry-run-validate:
     if: ${{ github.event_name == 'pull_request' }}

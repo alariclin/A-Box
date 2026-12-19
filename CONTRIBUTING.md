@@ -44,11 +44,11 @@ cargo test --locked
   bump them in an unrelated PR. That channel may not be fetchable
   everywhere — CI itself builds with public stable
   (`RUSTUP_TOOLCHAIN=stable`, MSRV 1.88), and so may you.
-- The built-in self-test must pass:
-  `sudo bash A-Box.sh --self-test` (a compatibility alias forwarded
-  to the Rust binary). A passing self-test does not replace a real
-  installation or a client connectivity test — say in the PR what
-  you actually ran, and on what.
+- The built-in self-test must pass, from the repository root:
+  `cargo run --locked -- --self-test`. It is an offline check in
+  the Rust binary itself and needs no root. A passing self-test
+  does not replace a real installation or a client connectivity
+  test — say in the PR what you actually ran, and on what.
 - If you changed user-visible text, keep all six menu languages in
   sync (zh / en / ru / fa / zh-tw / ja), including the six READMEs,
   which are kept line-aligned with each other. Do not ship a feature
@@ -73,9 +73,11 @@ cargo test --locked
 
 - The version lives in `Cargo.toml`: `version`, `build` and
   `build_epoch` move together and are checked for consistency at
-  build time. Bump all three in the same commit; `build_epoch`
-  must increase monotonically, because OTA anti-rollback compares
-  sequence numbers derived from it.
+  build time. Bump all three in the same commit, and in that same
+  commit update `ABOX_BUILD` and `ABOX_BUILD_EPOCH` in `install.sh`
+  to match `build` and `build_epoch` exactly (CI fails on drift).
+  `build_epoch` must increase monotonically, because OTA
+  anti-rollback compares sequence numbers derived from it.
 - Distribution is by signed binary, not by script: the maintainer
   publishes versioned assets plus signed `ota-meta-<arch>.json`
   to the fixed-tag `abox-ota` release (see `docs/SIGNING.md`), and

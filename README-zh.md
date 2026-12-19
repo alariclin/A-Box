@@ -54,7 +54,7 @@ curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/9ff5b98aec5531b9fde
 ```
 
 - 第三方镜像仅作传输通道、不是官方入口：先下载，与上面官方来源逐字节比对（`cmp`）通过后才运行。安装程序运行前会校验签名下载；缺少 `python3`/`openssl` 需降级校验时会在屏幕上明示。
-- 再次打开菜单时重新运行 `sudo bash A-Box.sh`；参数（如 `--lang zh`）会透传，见下方命令行一节。全新的 Alpine 系统先运行 `apk add --no-cache curl sudo`。
+- 再次打开菜单时重新运行 `sudo bash A-Box.sh`；参数（如 `--lang zh`）会透传，见下方命令行一节。全新的 Alpine 系统先运行 `apk add --no-cache bash curl sudo`。
 
 ## 主菜单
 
@@ -134,7 +134,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 **指定 IP 连接（工具箱第 16 项）。** 选一个已部署的代理端口（VLESS、Hysteria 2、TUIC、AnyTLS、ShadowTLS、Snell、Shadowsocks、SOCKS5、Trojan 等），只让名单里的 IP 连这个端口，其他 IP 连不上；没选的端口不受影响。落地机填前置节点 IP、直连填本地出口 IP，填错会把自己锁在外面，所以每次改动都是试运行：限时内确认才保留，没确认自动撤销；当前 SSH 来源 IP 可以一键加入。只支持原生 iptables/ip6tables 后端，UFW、firewalld、原生 nftables 会明确拒绝、不会偷偷写入。这和上面的大陆黑名单不是一回事：那个管流量去哪里，这个管谁能连进来。
 
-**分流编辑器、核心回退与脚本化部署。** 编辑器（工具箱第 5 项）把某类网站指定走哪条路——直连、WARP、落地机，或直接拦掉——规则带类型、可排序，保存前能预览冲突和没覆盖到的协议；预设只动自己加的规则。核心升级会在本机留两代旧版本，升级不好用时一键离线退回并钉版，不会又被自动升级回去（菜单 14，清除钉版后恢复）。自动化可用 `deploy`/`policy`/`upgrade` 加 JSON 清单：`--plan` 只读预览、`--apply` 幂等执行、`--json` 机器输出，退出码 0/2/3/4/5；密钥放单独的 0600 文件，绝不写进清单。
+**分流编辑器、核心回退与脚本化部署。** 编辑器（工具箱第 5 项）把某类网站指定走哪条路——直连、WARP、落地机，或直接拦掉——规则带类型、可排序，保存前能预览冲突和没覆盖到的协议；预设只动自己加的规则。四核心（Xray、sing-box、Hysteria、shadowsocks-rust）升级会在本机留两代旧版本，升级不好用时一键离线退回并钉版，不会又被自动升级回去（菜单 14，清除钉版后恢复）；此回退钉版仅适用于这四核心。自动化可用 `deploy`/`policy`/`upgrade` 加 JSON 清单：`--plan` 只读预览、`--apply` 幂等执行、`--json` 机器输出，退出码 0/2/3/4/5；密钥放单独的 0600 文件，绝不写进清单。
 
 **DNS 设置。** 自动实测优选会用真实查询分别测出最快的明文 DNS、DoT 与 DoH；另有自定义填写、Cloudflare / Quad9 预置、改动前的配置快照回滚，以及三模式设置（仅 IPv4 / 仅 IPv6 / 双栈）。DoT 经 systemd-resolved 生效；DoH 经本地 dnscrypt-proxy 转发。
 
@@ -148,7 +148,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 **备份、升级与 OTA。** 配置备份/恢复使用带版本号的清单格式与恢复密钥（`--export-backup-key`）。核心升级保留现有节点参数。A-Box 自身的 OTA 更新从 `abox-ota` release 下载，安装前 fail-closed 全套校验：Ed25519 签名的 meta（`abox-ota-meta-v1` 协议）、二进制 SHA-256、架构匹配、有效期与防回滚序号，任一不过即拒绝更新。经引导脚本的首次安装走同一套校验（降级情形见快速开始的明示说明）。Xray Geo 数据可单独更新。
 
-**核心版本。** Xray、sing-box、Hysteria 与 shadowsocks-rust 均默认跟随官方最新稳定版（`auto-stable`，排除草稿／预发布标签）。不设冷却期；采用前仍须通过 SHA-256 清单校验、二进制版本探测、配置检查与健康检查关卡。上游下载失败后，自动恢复先尝试同标签版本化镜像，再尝试当前经验证的镜像版本，后者可能较旧。上游与镜像均无可用候选时，安装程序拒绝安装；不会自动回落到固定兼容钉版。显式版本可在菜单 14 或用 `core --name <core> --version X.Y.Z` 请求；没有 `pinned` 策略，也没有 `ABOX_*_VERSION` / `ABOX_*_UPDATE_POLICY` 环境覆盖。镜像恢复必须匹配所选标签。Xray >= `v26.9.8` 对 REALITY ClientHello 有 ML-KEM 要求，可能破坏客户端互通，因此采用新版 Xray 时仍须验证客户端握手。Argo 使用的 cloudflared 在 digest/checksums 交叉校验后安装最新稳定版，失败时回退到已验钉版 `2026.12.2`；Wallos 的 HTTPS 前端 Caddy 不内置——如自行安装，请使用 Caddy `2.11.9` 或更新版本。已发布签名时强制执行 Ed25519 验签（见 `docs/SIGNING.md`）。`core-binaries` 中被取代的资产会在镜像刷新时删除；历史兼容钉版映射不保证对应版本仍然可用，因此该发布不是多版本回滚库。
+**核心版本。** Xray、sing-box、Hysteria 与 shadowsocks-rust 均默认跟随官方最新稳定版（`auto-stable`，排除草稿／预发布标签）。不设冷却期；采用前仍须通过 SHA-256 清单校验、二进制版本探测、配置检查与健康检查关卡。`auto-stable` 模式下上游下载失败后，自动恢复会重新选版：先尝试同标签版本化镜像，再尝试当前经验证的镜像版本，后者可能较旧。上游与镜像均无可用候选时，安装程序拒绝安装；不会自动回落到固定兼容钉版。显式版本可在菜单 14 或用 `core --name <core> --version X.Y.Z` 请求；显式指定时镜像恢复必须与所选标签完全匹配，绝不悄悄换版。这四核心没有 `pinned` 策略，也没有 `ABOX_*_VERSION` / `ABOX_*_UPDATE_POLICY` 环境覆盖（下文 cloudflared 的兜底钉版为例外）。Xray >= `v26.9.8` 对 REALITY ClientHello 有 ML-KEM 要求，可能破坏客户端互通，因此采用新版 Xray 时仍须验证客户端握手。Argo 使用的 cloudflared 在 digest/checksums 交叉校验后安装最新稳定版，失败时回退到已验钉版 `2026.12.2`；Wallos 的 HTTPS 前端 Caddy 不内置——如自行安装，请使用 Caddy `2.11.9` 或更新版本。已发布签名时强制执行 Ed25519 验签（见 `docs/SIGNING.md`）。`core-binaries` 中被取代的资产会在镜像刷新时删除；历史兼容钉版映射不保证对应版本仍然可用，因此该发布不是多版本回滚库。
 
 **SNI 候选。** 仓库自带 4,088 条候选域名种子列表（`data/sni-candidates.txt`，已内嵌进 Rust 二进制）。工具箱可在目标 VPS 上实测优选（完整版或微型版）并保存记录。列表里的域名只是候选，不保证在你的网络可用、也不保证适合某个具体的 REALITY 部署。拿不到有效列表时该流程直接失败，不硬凑。
 
@@ -176,7 +176,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 | 项目 | 要求 |
 |---|---|
-| 初始化系统 | systemd 或 OpenRC (静态 musl 二进制，无 glibc 与运行时依赖) |
+| 初始化系统 | systemd 或 OpenRC (A-Box 二进制本身为静态 musl，无 glibc 与运行时依赖；宿主操作仍使用系统 curl、openssl 等工具) |
 | CPU | amd64 / x86_64 或 arm64 / aarch64 |
 | 权限 | root，或 sudo |
 | 网络 | 能访问系统软件源与 GitHub / 上游发布端点；部署的端口必须可达（云厂商防火墙也要放行） |

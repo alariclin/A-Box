@@ -148,13 +148,17 @@ fn sign_b64(msg: &[u8]) -> String {
 }
 
 fn acheck_fixture() -> Vec<u8> {
-    let mut s = String::from(
-        "#!/usr/bin/env python3\nVERSION = \"4.15.2\"\n# github.com/alariclin/A-Check\n",
-    );
-    while s.len() < 100_500 {
-        s.push_str("# padding padding padding padding padding padding padding\n");
+    // A-Check Rust binary shape: ELF magic + sizeable body.
+    let mut v = b"\x7fELF".to_vec();
+    v.resize(200_500, 0);
+    v
+}
+
+fn acheck_asset() -> &'static str {
+    match std::env::consts::ARCH {
+        "aarch64" => "acheck-rs-aarch64",
+        _ => "acheck-rs-x86_64",
     }
-    s.into_bytes()
 }
 
 fn sums_for(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -227,29 +231,21 @@ fn legc_valid_public_ip_parity() {
 #[test]
 fn legc_structural_gates() {
     let sha = "a".repeat(64);
-    let sums = format!("{sha}  acheck.py\n{} *bench.sh\n", "b".repeat(64));
-    assert_eq!(health::sha256sums_entry(&sums, "acheck.py").unwrap(), sha);
+    let sums = format!("{sha}  acheck-rs-x86_64\n{} *bench.sh\n", "b".repeat(64));
+    assert_eq!(
+        health::sha256sums_entry(&sums, "acheck-rs-x86_64").unwrap(),
+        sha
+    );
     assert_eq!(
         health::sha256sums_entry(&sums, "bench.sh").unwrap(),
         "b".repeat(64)
     );
     assert!(health::sha256sums_entry(&sums, "missing.sh").is_none());
-    assert!(health::sha256sums_entry("xyz  acheck.py\n", "acheck.py").is_none());
+    assert!(health::sha256sums_entry("xyz  acheck-rs-x86_64\n", "acheck-rs-x86_64").is_none());
 
-    assert_eq!(
-        health::acheck_structural_version(&acheck_fixture()).unwrap(),
-        "4.15.2"
-    );
-    assert!(health::acheck_structural_version(b"#!/usr/bin/env python3\n").is_err());
-    let mut nover = acheck_fixture();
-    nover[22] = b'X'; // corrupt VERSION line start region
-    assert!(
-        health::acheck_structural_version(&nover).is_err() || {
-            // if the byte landed elsewhere, the explicit variant must fail
-            let s = String::from_utf8_lossy(&acheck_fixture()).replace("VERSION", "VERS10N");
-            health::acheck_structural_version(s.as_bytes()).is_err()
-        }
-    );
+    assert!(health::acheck_elf_ok(&acheck_fixture()).is_ok());
+    assert!(health::acheck_elf_ok(b"#!/usr/bin/env python3\n").is_err());
+    assert!(health::acheck_elf_ok(&vec![0u8; 200_500]).is_err());
 
     let bench = format!("#!/bin/bash\n{}\n", "echo hi\n".repeat(200));
     assert!(health::test_script_structural_ok(bench.as_bytes()).is_ok());
@@ -333,7 +329,11 @@ fn legc_timezone_pure() {
 fn legc_acheck_stage_verify_and_refusals() {
     let r = root("acheck");
     let py = acheck_fixture();
-    let sums = sums_for(&[("acheck.py", &py)]);
+    let manifest = b"acheck.version=v4.17.1\n".to_vec();
+    let sums = sums_for(&[
+        (acheck_asset(), &py),
+        ("test-tools-manifest.txt", &manifest),
+    ]);
     let keys = test_keys();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
 
@@ -341,18 +341,21 @@ fn legc_acheck_stage_verify_and_refusals() {
     exec.files.insert(mirror_url("SHA256SUMS"), sums.clone());
     exec.files
         .insert(mirror_url("SHA256SUMS.sig"), sign_b64(&sums).into_bytes());
-    exec.files.insert(mirror_url("acheck.py"), py.clone());
+    exec.files.insert(mirror_url(acheck_asset()), py.clone());
+    exec.files
+        .insert(mirror_url("test-tools-manifest.txt"), manifest.clone());
     let tool = toolbox::stage_acheck_with_keys(&r, &mut exec, &key_refs).unwrap();
     assert_eq!(tool.sha256, tx::sha256_hex(&py));
-    assert_eq!(tool.argv[0], "python3");
-    assert_eq!(tool.argv[1], "-I");
+    assert!(tool.argv[0].ends_with("acheck-rs"), "{:?}", tool.argv);
+    assert_eq!(tool.argv.len(), 1);
+    assert!(tool.notes[0].contains("v4.17.1"), "{:?}", tool.notes);
     assert!(tool.source.contains("test-tools-mirror"), "{}", tool.source);
-    // Installed cache copy 0600, staged file is what runs.
-    let cache = r.join("etc/ddr/tools/acheck.py");
+    // Installed cache copy 0700, staged file is what runs.
+    let cache = r.join("etc/ddr/tools/acheck-rs");
     assert_eq!(fs::read(&cache).unwrap(), py);
     assert_eq!(
         fs::metadata(&cache).unwrap().permissions().mode() & 0o777,
-        0o600
+        0o700
     );
     tool.cleanup();
     assert!(!tool.path.exists());
@@ -365,9 +368,9 @@ fn legc_acheck_stage_verify_and_refusals() {
         mirror_url("SHA256SUMS.sig"),
         sign_b64(b"other").into_bytes(),
     );
-    exec2.files.insert(mirror_url("acheck.py"), py.clone());
+    exec2.files.insert(mirror_url(acheck_asset()), py.clone());
     assert!(toolbox::stage_acheck_with_keys(&r2, &mut exec2, &key_refs).is_err());
-    assert!(!r2.join("etc/ddr/tools/acheck.py").exists());
+    assert!(!r2.join("etc/ddr/tools/acheck-rs").exists());
 
     // Hash mismatch vs signed sums: refuse.
     let r3 = root("acheck-badhash");
@@ -378,7 +381,10 @@ fn legc_acheck_stage_verify_and_refusals() {
         .insert(mirror_url("SHA256SUMS.sig"), sign_b64(&sums).into_bytes());
     let mut tampered = py.clone();
     tampered.push(b'\n');
-    exec3.files.insert(mirror_url("acheck.py"), tampered);
+    exec3.files.insert(mirror_url(acheck_asset()), tampered);
+    exec3
+        .files
+        .insert(mirror_url("test-tools-manifest.txt"), manifest.clone());
     assert!(toolbox::stage_acheck_with_keys(&r3, &mut exec3, &key_refs).is_err());
 }
 

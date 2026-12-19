@@ -17,13 +17,9 @@ name: Update Geo data mirror
 # plus manual dispatch.
 #
 # Signing-secret scope: the private key is injected only into the Sign
-# step, never job-wide. It remains a repository-level secret shared
-# with the four pre-existing mirror workflows; binding it to a
-# protected GitHub Environment requires creating that environment and
-# moving the secret in GitHub settings for all five consumers at once
-# (backlog, not expressible in this file alone -- naming an
-# environment here without that move would create an unprotected
-# environment and protect nothing).
+# step, never job-wide, from the protected `signing` GitHub
+# Environment (job declares `environment: signing`; deployment
+# branches restricted to main).
 #
 # Run manually: Actions -> Update Geo data mirror -> Run workflow
 # (dry_run=false to publish; the default dry run only builds + signs).

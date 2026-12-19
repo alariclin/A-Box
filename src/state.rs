@@ -422,7 +422,7 @@ fn inbound_summary(v: &Value, kind: &str) -> Vec<Value> {
 /// a binary printing more than the pipe buffer -- it blocked on
 /// write, we blocked on wait, and the version was lost to the
 /// timeout kill.
-fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Option<String> {
+pub(crate) fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Option<String> {
     use std::io::Read;
     use std::os::unix::fs::PermissionsExt;
     let mut dir = fs_root.to_path_buf();

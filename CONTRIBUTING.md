@@ -1,6 +1,6 @@
 # Contributing to A-Box
 
-A-Box 0.1.201 is a Rust program. It is distributed as static musl
+A-Box is a Rust program (version in `Cargo.toml`). It is distributed as static musl
 binaries for x86_64 and aarch64 from the `abox-ota` release; the
 pinned `install.sh` in the repository root is only a thin bootstrap
 that downloads the signed binary for the detected architecture,
@@ -39,8 +39,11 @@ cargo test --locked
   cargo build --release --locked --target aarch64-unknown-linux-musl
   ```
 
-  The toolchain and targets are pinned in `rust-toolchain.toml`;
-  do not bump them in an unrelated PR.
+  The toolchain and targets are pinned in `rust-toolchain.toml`
+  (channel 1.100.1, the maintainer's verified toolchain); do not
+  bump them in an unrelated PR. That channel may not be fetchable
+  everywhere — CI itself builds with public stable
+  (`RUSTUP_TOOLCHAIN=stable`, MSRV 1.88), and so may you.
 - The built-in self-test must pass:
   `sudo bash A-Box.sh --self-test` (a compatibility alias forwarded
   to the Rust binary). A passing self-test does not replace a real

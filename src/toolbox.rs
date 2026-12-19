@@ -1032,122 +1032,118 @@ fn sha256_of_file(path: &Path) -> io::Result<String> {
     core::cert::sha256_hex_reader(f)
 }
 
-/// Toolbox 1: stage A-Check from the pinned signed mirror.
-/// Production entry (hardcoded trust root).
+/// Toolbox 1: stage A-Check (Rust binary) from the pinned signed
+/// mirror. Production entry (hardcoded trust root).
 pub fn stage_acheck(root: &Path, exec: &mut dyn Executor) -> io::Result<StagedTool> {
     stage_acheck_with_keys(root, exec, ed25519::ABOX_SIGNING_PUBKEYS)
 }
 
 /// [`stage_acheck`] with explicit trust-root entries (tests inject
 /// their own key; production must use the hardcoded table).
+/// A-Check is Rust-only since v4.17.0: the mirror carries
+/// `acheck-rs-x86_64` / `acheck-rs-aarch64` extracted from the
+/// upstream release zips; no Python is required or used.
 pub fn stage_acheck_with_keys(
     root: &Path,
     exec: &mut dyn Executor,
     keys: &[&str],
 ) -> io::Result<StagedTool> {
-    if !program_in_path("python3") {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "python3 not found: A-Check requires Python 3.8 or newer",
-        ));
-    }
-    let (rc, ver) = run_controlled(
-        &[
-            "python3".into(),
-            "-I".into(),
-            "-c".into(),
-            "import sys;print('%d.%d'%sys.version_info[:2])".into(),
-        ],
-        Duration::from_secs(10),
-        false,
-    )?;
-    let py_ok = rc == 0
-        && ver
-            .trim()
-            .split_once('.')
-            .map(|(a, b)| {
-                let major: u32 = a.parse().unwrap_or(0);
-                let minor: u32 = b.parse().unwrap_or(0);
-                major > 3 || (major == 3 && minor >= 8)
-            })
-            .unwrap_or(false);
-    if !py_ok {
-        return Err(invalid(format!(
-            "python3 {} is older than 3.8; A-Check not run",
-            ver.trim()
-        )));
-    }
+    let asset = match std::env::consts::ARCH {
+        "x86_64" => "acheck-rs-x86_64",
+        "aarch64" => "acheck-rs-aarch64",
+        other => {
+            return Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                format!("A-Check has no Linux binary for arch {other}"),
+            ));
+        }
+    };
     let stage = stage_dir(root, "acheck")?;
     let result = (|| -> io::Result<StagedTool> {
         let sums = fetch_verified_sums(exec, &stage, keys)?;
-        let expected = health::sha256sums_entry(&sums, "acheck.py").ok_or_else(|| {
+        let expected = health::sha256sums_entry(&sums, asset).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
-                "no acheck.py entry in signed SHA256SUMS",
+                format!("no {asset} entry in signed SHA256SUMS"),
             )
         })?;
-        let path = stage.join("acheck.py");
+        // Version from the signed manifest (its own sha is in the
+        // same signed sums); a mirror without it is not trusted
+        // to name what it ships.
+        let manifest_expected = health::sha256sums_entry(&sums, "test-tools-manifest.txt")
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "no test-tools-manifest.txt entry in signed SHA256SUMS",
+                )
+            })?;
+        let manifest_path = stage.join("test-tools-manifest.txt");
         curl_download(
             exec,
-            &format!("{TEST_TOOLS_MIRROR_BASE}/acheck.py"),
-            &path,
-            120,
-            16 << 20,
+            &format!("{TEST_TOOLS_MIRROR_BASE}/test-tools-manifest.txt"),
+            &manifest_path,
+            45,
+            1 << 20,
         )?;
-        let data = crate::safe_open::read_capped(&path, crate::safe_open::CAP_LARGE_BYTES)?;
+        let manifest = crate::safe_open::read_capped(&manifest_path, 1 << 20)?;
+        if tx::sha256_hex(&manifest) != manifest_expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "test-tools-manifest.txt sha256 mismatch vs signed SHA256SUMS",
+            ));
+        }
+        let manifest_text = String::from_utf8_lossy(&manifest);
+        let version = manifest_text
+            .lines()
+            .find_map(|l| l.strip_prefix("acheck.version="))
+            .map(|v| v.trim().to_string())
+            .filter(|v| {
+                !v.is_empty()
+                    && v.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
+            })
+            .unwrap_or_else(|| "unknown".to_string());
+        let path = stage.join("acheck-rs");
+        curl_download(
+            exec,
+            &format!("{TEST_TOOLS_MIRROR_BASE}/{asset}"),
+            &path,
+            180,
+            32 << 20,
+        )?;
+        let data = crate::safe_open::read_capped(&path, 32 << 20)?;
         let sha = tx::sha256_hex(&data);
         if sha != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("acheck.py sha256 mismatch: got {sha}, signed {expected}"),
+                format!("{asset} sha256 mismatch: got {sha}, signed {expected}"),
             ));
         }
-        let version = health::acheck_structural_version(&data)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        // py_compile gate (Bash _acheck_file_valid tail).
-        let (rc, _) = run_controlled(
-            &[
-                "python3".into(),
-                "-I".into(),
-                "-c".into(),
-                "import sys; compile(open(sys.argv[1], 'rb').read(), 'acheck.py', 'exec')".into(),
-                path.to_string_lossy().into_owned(),
-            ],
-            Duration::from_secs(30),
-            false,
-        )?;
-        if rc != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "acheck.py failed py_compile; not run",
-            ));
-        }
-        // Install cache copy 0600; dest must be absent or a plain
-        // regular file (R8C16-N01). Install failure refuses the run
-        // rather than falling back to a stale cache.
-        let cache = root.join("etc/ddr/tools/acheck.py");
+        health::acheck_elf_ok(&data).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        // Staged copy must be executable; cache copy 0700 (it is a
+        // binary, owner-only). Dest must be absent or a plain
+        // regular file; install failure refuses the run rather
+        // than falling back to a stale cache.
+        tx::atomic_write(&path, &data, 0o700)?;
+        let cache = root.join("etc/ddr/tools/acheck-rs");
         if let Ok(md) = fs::symlink_metadata(&cache) {
             if md.file_type().is_symlink() || !md.is_file() {
                 return Err(invalid(
-                    "etc/ddr/tools/acheck.py exists and is not a plain file; refusing",
+                    "etc/ddr/tools/acheck-rs exists and is not a plain file; refusing",
                 ));
             }
         }
-        tx::atomic_write(&cache, &data, 0o600)?;
+        tx::atomic_write(&cache, &data, 0o700)?;
         Ok(StagedTool {
             label: "A-Check IP reputation check".into(),
             source: "A-Box Release test-tools-mirror (Ed25519-signed SHA256SUMS)".into(),
             sha256: sha,
-            argv: vec![
-                "python3".into(),
-                "-I".into(),
-                path.to_string_lossy().into_owned(),
-            ],
+            argv: vec![path.to_string_lossy().into_owned()],
             path,
             stage_dir: stage.clone(),
-            requires: vec!["python3"],
+            requires: vec![],
             notes: vec![format!(
-                "A-Check version {version}; cache etc/ddr/tools/acheck.py (0600)"
+                "A-Check version {version}; cache etc/ddr/tools/acheck-rs (0700)"
             )],
         })
     })();

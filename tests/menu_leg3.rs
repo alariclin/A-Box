@@ -205,7 +205,7 @@ fn menu_deploy_ss_reprompts_and_cancel() {
         "en",
         "1\n203.0.113.9\n443\nwww.microsoft.com\nn\n0\n",
     );
-    assert!(out.contains("Deploy canceled"), "{out}");
+    assert!(out.contains("Deploy cancelled"), "{out}");
     assert!(!r2.join("usr/local/etc/xray/config.json").exists());
 }
 

@@ -66,7 +66,7 @@ curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/0355141f566c0434d05
 | 4 | Hysteria 2（官方伺服器端） | 9 | Hysteria 2（sing-box） |
 | 5 | 全協議三合一（Xray+Hy2） | 10 | 全協議三合一（sing-box） |
 
-Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與 Hysteria 2（UDP 443）。sing-box 三合一包含 Vision、Shadowsocks-2022 與 Hysteria 2，不含 XHTTP。XHTTP 已移至選單 18（更多協議）作為獨立入口。 Shadowsocks-2022 部署（選單 2/3/5/7/8/10）會詢問使用原生 shadowsocks-rust 伺服器端還是核心內建實作，預設原生；sing-box 的 Hysteria 2 部署（選單 9/10）同樣詢問官方 hysteria 伺服器端還是 sing-box 內建，預設原生。非互動部署取原生預設。
+Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與 Hysteria 2（UDP 443）。sing-box 三合一包含 Vision、Shadowsocks-2022 與 Hysteria 2，不含 XHTTP。XHTTP 已移至選單 18（更多協議）作為獨立入口。 Shadowsocks-2022 與 Hysteria 2 預設使用原生伴隨核心（shadowsocks-rust / 官方 Hysteria）；實作記錄在 `/etc/ddr/.env` 的 `SS_IMPL` / `HY2_IMPL`（`native` 或 `builtin`）。
 
 | 編號 | 工具與系統 | 編號 | 維運與策略 |
 |---:|---|---:|---|
@@ -114,7 +114,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 第 2、3 項的測試腳本預設拉取上游最新版並做結構校驗；拉取或校驗失敗時，回退到經校驗的 `test-tools-mirror` 發布中的釘版備份（Ed25519 簽名與 SHA-256 雙重校驗）；兩者都不可用時不執行任何腳本。第 1 項 A-Check 則只執行經校驗的 `test-tools-mirror` 發布中的釘版備份（Ed25519 簽名 SHA256SUMS + SHA-256 + 結構校驗）；任一校驗失敗即不執行，不即時拉取、也不回退本機快取。
 
-第 1 項 **A-Check** 是配套專案 [A-Check](https://github.com/alariclin/A-Check) 的 IP 純淨度檢測工具。腳本只執行經校驗的 `test-tools-mirror` 發布中的釘版備份：須與 Ed25519 簽名的 SHA256SUMS 條目一致並通過結構校驗（shebang、VERSION 標記、大小、py_compile）才執行，且從校驗過的暫存檔執行、而非共用快取路徑（校驗過的副本同時會安裝到 `/etc/ddr/tools`）。任一校驗失敗即不執行，不從 A-Check 倉庫即時拉取、也不回退舊快取。需要 Python 3.8 或更高版本。
+第 1 項 **A-Check** 是配套專案 [A-Check](https://github.com/alariclin/A-Check) 的 IP 純淨度檢測工具。它只執行經校驗的 `test-tools-mirror` 發布中的釘版 Rust 二進位（`acheck-rs-x86_64` / `acheck-rs-aarch64`，取自上游 A-Check 發布包）：須與 Ed25519 簽名的 SHA256SUMS 條目一致、簽名清單須標明其版本，並通過 ELF 結構校驗後才執行；從校驗過的暫存檔執行，不走共享快取路徑（校驗副本同時裝入 `/etc/ddr/tools`）。任一校驗失敗都不執行——不即時拉取 A-Check 倉庫，也不回退到舊快取。無需 Python。
 
 **多用戶管理（工具箱 14）。** 每個已部署的節點——組合與獨立協定均可，涵蓋 Xray、sing-box 與 Hy2 官方版——都能新增多個命名用戶，每人獨立憑據、獨立分享連結與 QR 碼。可按用戶設定每月流量限額 (GB)、到期天數與可用時段；背景每 5 分鐘檢查一次並自動執行：到期、超限額或時段外的用戶會被自動撤銷（Xray 家族為熱撤銷、無需重啟）。按用戶流量統計與限額執行僅 Xray 家族可用 (StatsService)；sing-box 官方版無按用戶統計，該核心上僅到期與時段規則生效；Hy2 官方版已接入按用戶流量統計做只讀對賬（工具箱 14，到 80% 提醒、不踢人），硬限額執行等數字驗準後再開。全部用戶連結可一鍵匯出為訂閱檔案。
 
@@ -130,7 +130,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 **WARP 與分流。** 一鍵把 Cloudflare WARP 作為原生 WireGuard 出站部署，帶串流、CN 直連與全域三種預設，外加自訂網域分流規則和多主機 SOCKS5 出站。匿名 WARP 註冊須顯式啟用：互動使用時先詢問確認，自動化須設定 `ABOX_WARP_ENABLE=1`（已有持久化帳號無需再次同意）。
 
-**大陸黑名單（可選，預設關閉）。** 手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。連通性檢測、推送、系統更新、憑證校驗這 大全檔放行 198 個必要域名（必需 60 + 建議 138）加可選包（Kaspersky、Lenovo、HoYoverse、Geetest、大陸 AI），另有必需檔與關閉預置極致全攔，港澳台預設不攔、需要時單獨開啟，不受影響。它覆蓋全部協議（Xray、sing-box、Hysteria 2、Shadowsocks-2022），同源 Loyalsoldier Geo 資料、每週更新；關掉後配置原樣恢復。注意 Shadowsocks-2022 弱一檔：放行名單在這個協議上做不到，推送、更新等域名走它時也可能被攔；其他協議不受影響。在工具箱第 19 項管理，或部署時回答詢問。它與 CN 直連預設互斥。 預置白名單也可以在同一選單關掉，變成極致全攔，代價是測速、推送、系統更新可能異常。
+**大陸黑名單（可選，預設關閉）。** 手機或電腦上的應用偷偷向大陸伺服器上報資訊（位置、裝置、用量）時，在伺服器這邊直接攔掉，不讓它連上。代價：大陸網站和 App 透過這個節點會打不開。大全檔放行 198 個必要網域（必需 60 + 建議 138，含連通性檢測、推送、系統更新、憑證校驗等）加可選包（Kaspersky、Lenovo、HoYoverse、Geetest、大陸 AI），另有必需檔與關閉預置極致全攔；港澳台預設不攔，需要時可單獨開啟。它覆蓋全部協議（Xray、sing-box、Hysteria 2、Shadowsocks-2022），同源 Loyalsoldier Geo 資料、每週更新；關掉後配置原樣恢復。注意 Shadowsocks-2022 弱一檔：放行名單在這個協議上做不到，推送、更新等域名走它時也可能被攔；其他協議不受影響。在工具箱第 19 項管理，或部署時回答詢問。它與 CN 直連預設互斥。預置白名單也可以在同一選單關掉，變成極致全攔，代價是測速、推送、系統更新可能異常。
 
 **指定 IP 連接（工具箱第 16 項）。** 選一個已部署的代理連接埠（VLESS、Hysteria 2、TUIC、AnyTLS、ShadowTLS、Snell、Shadowsocks、SOCKS5、Trojan 等），只讓名單裡的 IP 連這個連接埠，其他 IP 連不上；沒選的連接埠不受影響。落地機填前置節點 IP、直連填本地出口 IP，填錯會把自己鎖在外面，所以每次改動都是試運行：限時內確認才保留，沒確認自動撤銷；目前 SSH 來源 IP 可以一鍵加入。只支援原生 iptables/ip6tables 後端，UFW、firewalld、原生 nftables 會明確拒絕、不會偷偷寫入。這和上面的大陸黑名單不是一回事：那個管流量去哪裡，這個管誰能連進來。
 
@@ -138,17 +138,17 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 **DNS 設定。** 自動實測優選會用真實查詢分別測出最快的明文 DNS、DoT 與 DoH；另有自訂填寫、Cloudflare / Quad9 預置、改動前的配置快照還原，以及三模式設定（僅 IPv4 / 僅 IPv6 / 雙棧）。DoT 經 systemd-resolved 生效；DoH 經本地 dnscrypt-proxy 轉發。
 
-**Wallos。** 可選的自託管訂閱管理器（Docker）。安裝時選擇存取方式：公網 HTTPS（Caddy 終結 Let's Encrypt 的 IP 憑證，自動續期；失敗時經你確認才回退到下一種方式）、僅本機 + SSH 隧道、用自己網域的 Cloudflare 隧道，或公網明文 HTTP 容災。帶狀態頁、資料庫健康檢查與 tar 備份。
+**Wallos。** 可選的自託管訂閱管理器（Docker）。選單預設安裝 `bellamy/wallos:latest` 映像並綁定 `127.0.0.1`；資料持久化在 `/opt/wallos`，上一代會快照以便回退，狀態/備份/修復在同一工具箱頁。公網 HTTPS 前端或隧道不內建——請自行在前面加反向代理（例如 Caddy `2.11.9` 或更新版本）或隧道，切勿在明文 HTTP 上輸入個人資料。
 
 **主動防禦。** 系統沒有 Fail2ban 時自動安裝。它的 jail 除 SSH 外，還覆蓋從現行 Xray / sing-box 設定裡收割到的全部公網連接埠——不只是最近一次部署的連接埠——封禁時長遞增。Wallos 有盯住其登入入口的專屬 jail。
 
-**快速模式。** 設定 `ABOX_FAST=1` 後，部署過程中的重複確認提示會被跳過。
+**快速模式。** 在工具箱第 8 項（主機設定 → 體驗模式）開關；狀態記錄在 `/etc/ddr/.fast-mode`，開啟後部署過程中的重複確認提示會被跳過。沒有環境變數開關。
 
-**原生伴隨核心選擇。** `ABOX_SS_IMPL` 與 `ABOX_HY2_IMPL` 預選組合部署中 Shadowsocks / Hysteria 的實作：`native` 使用獨立伴隨核心（shadowsocks-rust / 官方 Hysteria），`builtin` 使用 sing-box 內建入站。留空（預設）時互動詢問，無終端時預設 `native`；非法值直接報錯。Wallos 私用部署建議在隧道域名前加 Cloudflare Access，避免登入頁公開可達。
+**原生伴隨核心選擇。** Shadowsocks / Hysteria 預設使用原生伴隨核心（shadowsocks-rust / 官方 Hysteria）；記錄的選擇是 `/etc/ddr/.env` 中的 `SS_IMPL` / `HY2_IMPL`（`native` 或 sing-box 的 `builtin`）。沒有 `ABOX_SS_IMPL` / `ABOX_HY2_IMPL` 環境預選。私有 Wallos 部署建議在隧道網域前加 Cloudflare Access，避免登入頁公開可達。
 
 **備份、升級與 OTA。** 配置備份/還原使用帶版本號的清單格式與還原金鑰（`--export-backup-key`）。核心升級保留現有節點參數。A-Box 自身的 OTA 更新從 `abox-ota` release 下載，安裝前 fail-closed 全套校驗：Ed25519 簽名的 meta（`abox-ota-meta-v1` 協議）、二進位 SHA-256、架構匹配、有效期與防回滾序號，任一不過即拒絕更新。經引導腳本的首次安裝走同一套校驗（降級情形見快速開始的明示說明）。Xray Geo 資料可單獨更新。
 
-**核心版本。** Xray、sing-box、Hysteria 與 shadowsocks-rust 均預設跟隨官方最新穩定版（`auto-stable`，排除草稿／預發佈標籤）。不設冷卻期；採用前仍須通過 SHA-256 清單校驗、二進位版本探測、設定檢查與健康檢查關卡。上游下載失敗後，自動復原先嘗試同標籤版本化鏡像，再嘗試目前經驗證的鏡像版本，後者可能較舊。上游與鏡像均無可用候選時，安裝程式拒絕安裝；不會自動回退到固定相容釘版。明確指定的 `pinned` 策略選擇 Rust 二進位中內建的預設相容版本；明確指定的版本覆寫則要求其指定標籤，並優先於更新策略。兩者透過鏡像復原時都必須符合所選標籤。Xray >= `v26.9.8` 對 REALITY ClientHello 有 ML-KEM 要求，可能破壞用戶端互通，因此採用新版 Xray 時仍須驗證用戶端握手。Argo 使用的 cloudflared 與 Wallos 的 HTTPS 前端 Caddy 均在 digest/checksums 交叉校驗後安裝最新穩定版，失敗時回退到已驗地板版 cloudflared `2026.12.0` 與 Caddy `2.11.9`。已發佈簽章時強制執行 Ed25519 驗簽（見 `docs/SIGNING.md`）。`core-binaries` 中被取代的資產會在鏡像更新時刪除；歷史相容釘版對應關係不保證對應版本仍然可用，因此該發佈不是多版本回滾庫。
+**核心版本。** Xray、sing-box、Hysteria 與 shadowsocks-rust 均預設跟隨官方最新穩定版（`auto-stable`，排除草稿／預發佈標籤）。不設冷卻期；採用前仍須通過 SHA-256 清單校驗、二進位版本探測、設定檢查與健康檢查關卡。上游下載失敗後，自動復原先嘗試同標籤版本化鏡像，再嘗試目前經驗證的鏡像版本，後者可能較舊。上游與鏡像均無可用候選時，安裝程式拒絕安裝；不會自動回退到固定相容釘版。明確版本可在選單 14 或用 `core --name <core> --version X.Y.Z` 請求；沒有 `pinned` 策略，也沒有 `ABOX_*_VERSION` / `ABOX_*_UPDATE_POLICY` 環境覆寫。鏡像復原必須符合所選標籤。Xray >= `v26.9.8` 對 REALITY ClientHello 有 ML-KEM 要求，可能破壞用戶端互通，因此採用新版 Xray 時仍須驗證用戶端握手。Argo 使用的 cloudflared 在 digest/checksums 交叉校驗後安裝最新穩定版，失敗時回退到已驗釘版 `2026.12.2`；Wallos 的 HTTPS 前端 Caddy 不內建——如自行安裝，請使用 Caddy `2.11.9` 或更新版本。已發佈簽章時強制執行 Ed25519 驗簽（見 `docs/SIGNING.md`）。`core-binaries` 中被取代的資產會在鏡像更新時刪除；歷史相容釘版對應關係不保證對應版本仍然可用，因此該發佈不是多版本回滾庫。
 
 **SNI 候選。** 倉庫自帶 4,088 條候選網域種子列表（`data/sni-candidates.txt`，已內嵌進 Rust 二進位）。工具箱可在目標 VPS 上實測優選（完整版或微型版）並保存記錄。列表裡的網域只是候選，不保證在你的網路可用、也不保證適合某個具體的 REALITY 部署。拿不到有效列表時該流程直接失敗，不硬湊。
 
@@ -184,7 +184,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 ## 注意事項
 
 - 面板的 IP 類型與位置資料來自公開 IP 情報服務，偶有誤判；多源比對只能減少、不能消除錯誤。
-- Let's Encrypt 的 IP 憑證（Wallos HTTPS 模式）有效期很短（約 160 小時），由 Caddy 自動續期；它們會出現在公開的憑證透明度日誌中，與所有公開信任的憑證一樣。
+- 如自行在 Wallos 前加 Caddy 與 Let's Encrypt 的 IP 憑證，憑證有效期很短（約 160 小時），由你的 Caddy 自動續期；它們會出現在公開的憑證透明度日誌中，與所有公開信任的憑證一樣。
 - Argo 臨時隧道位址在 cloudflared 每次重新啟動後都會變化；需要固定位址請使用自有網域的固定隧道。
 - BBR/FQ 調校、DNS 修改與 WARP 分流都只在你選用時才套用，DNS 與調校改動保留回滾路徑。
 - 備份與還原金鑰請存放在獨立且受保護的位置。

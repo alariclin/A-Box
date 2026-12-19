@@ -52,7 +52,8 @@ jobs:
     permissions:
       contents: read
     env:
-      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
+      # Signing key is step-level (build+sign step only), never
+      # job-wide: checkout/toolchain/drill steps must not see it.
       ABOX_OTA_REQUIRE_SIGN: "1"
       EXPIRES_DAYS: ${{ inputs.expires_days }}
     steps:
@@ -84,6 +85,8 @@ jobs:
         run: scripts/ota-release.sh --drill
       - name: Build both musl arches, sign and verify metas
         shell: bash
+        env:
+          ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
         run: scripts/ota-release.sh --out dist/ota --expires-days "$EXPIRES_DAYS"
       - name: Show release manifest
         shell: bash

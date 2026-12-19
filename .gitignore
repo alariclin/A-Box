@@ -3,3 +3,10 @@ mirror-staging/
 /target/
 dist/
 *.unsigned.json
+.env
+*.key
+*.pem
+*.p12
+.DS_Store
+__pycache__/
+*.pyc

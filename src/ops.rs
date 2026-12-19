@@ -1909,9 +1909,23 @@ pub fn send_email_message(msg: &NotifyMessage) -> std::io::Result<MtaKind> {
 pub fn core_version_floor(core: &str) -> Option<&'static str> {
     match core {
         "xray" => Some("26.10.31"),
-        "sing-box" | "singbox" => Some("1.12.0"),
+        // Raised 1.12.0 -> 1.13.0 (2026-12-19 exhaustive audit):
+        // 1.12.0 was two major lines stale as a security marker.
+        // The 1.13 line carries auto_redirect MPTCP refusal and
+        // (later 1.13.x) AnyTLS client-metadata clearing; the
+        // generated config is verified against current 1.14.x by
+        // the three-machine matrix and auto-stable installs the
+        // latest stable, so this floor only marks stale stock in
+        // `ops audit`, it never blocks a fresh install.
+        "sing-box" | "singbox" => Some("1.13.0"),
         "hysteria" | "hy2" => Some("2.9.2"),
         "shadowsocks" | "ssserver" | "ss" => Some("1.23.0"),
+        // Wallos 5.13.1 (2026-12-04) was a security batch (SSRF
+        // logo fetching, ownership checks, session invalidation,
+        // iCal CRLF, OIDC XSS); stock below it must be marked.
+        "wallos" => Some("5.13.1"),
+        // cloudflared floor tracks the vetted fallback pin.
+        "cloudflared" => Some(crate::bootstrap_guard::CF_PIN_VERSION),
         _ => None,
     }
 }
@@ -2146,7 +2160,8 @@ pub struct AuditFacts {
     pub sshd: Option<BTreeMap<String, String>>,
     /// fail2ban jail names; None = fail2ban absent.
     pub fail2ban_jails: Option<Vec<String>>,
-    pub listening_ports: Vec<u16>,
+    /// Listening ports; None = unreadable (unknown, not zero).
+    pub listening_ports: Option<Vec<u16>>,
     pub disk_used_pct: Option<u32>,
     pub reboot_required: bool,
     /// (core, version) for installed cores.
@@ -2236,15 +2251,18 @@ pub fn audit_evaluate(f: &AuditFacts) -> Vec<AuditFinding> {
         ),
         Some(_) => {}
     }
-    if f.listening_ports.len() > 40 {
-        push(
+    match &f.listening_ports {
+        None => push(
+            Severity::Info,
+            "ports-unknown",
+            "listening ports unreadable".into(),
+        ),
+        Some(ports) if ports.len() > 40 => push(
             Severity::Info,
             "ports-many",
-            format!(
-                "{} listening ports (summary capped at 40)",
-                f.listening_ports.len()
-            ),
-        );
+            format!("{} listening ports (summary capped at 40)", ports.len()),
+        ),
+        Some(_) => {}
     }
     match f.disk_used_pct {
         Some(p) if p >= 95 => push(
@@ -2269,6 +2287,15 @@ pub fn audit_evaluate(f: &AuditFacts) -> Vec<AuditFinding> {
             Severity::Warn,
             "reboot-pending",
             "reboot required (kernel/glibc update)".into(),
+        );
+    }
+    if f.cores.is_empty() {
+        // E2: an empty core list is unknown, never a silent pass
+        // of the core-floors check.
+        push(
+            Severity::Info,
+            "core-versions-unknown",
+            "no installed core binaries found; version floors unchecked".into(),
         );
     }
     for (core, ver) in &f.cores {
@@ -3166,7 +3193,10 @@ mod tests {
     fn audit_findings_and_floors() {
         assert_eq!(core_version_floor_rc("xray", "26.10.31"), 0);
         assert_eq!(core_version_floor_rc("xray", "v26.9.9"), 1);
-        assert_eq!(core_version_floor_rc("sing-box", "1.12.0-beta"), 0);
+        assert_eq!(core_version_floor_rc("sing-box", "1.13.0-beta"), 0);
+        assert_eq!(core_version_floor_rc("sing-box", "1.12.9"), 1);
+        assert_eq!(core_version_floor_rc("wallos", "5.13.0"), 1);
+        assert_eq!(core_version_floor_rc("wallos", "5.13.1"), 0);
         assert_eq!(core_version_floor_rc("nope", "1.0"), 2);
         assert_eq!(core_version_floor_rc("hy2", "garbage"), 2);
         assert!(audit_checklist().iter().all(|c| c.read_only));
@@ -3180,7 +3210,7 @@ mod tests {
         let facts = AuditFacts {
             sshd: Some(sshd),
             fail2ban_jails: None,
-            listening_ports: vec![22, 443],
+            listening_ports: Some(vec![22, 443]),
             disk_used_pct: Some(96),
             reboot_required: true,
             cores: vec![
@@ -3212,7 +3242,9 @@ mod tests {
         let clean = AuditFacts {
             sshd: Some(BTreeMap::new()),
             fail2ban_jails: Some(vec!["sshd".into()]),
+            listening_ports: Some(vec![22, 443]),
             disk_used_pct: Some(40),
+            cores: vec![("xray".into(), "26.11.9".into())],
             ..Default::default()
         };
         assert!(audit_evaluate(&clean).is_empty());
@@ -3220,6 +3252,11 @@ mod tests {
         assert!(unknown
             .iter()
             .all(|f| f.severity == Severity::Info || f.code == "fail2ban-absent"));
+        // E2: empty cores / unreadable ports are unknown Info
+        // findings, never a silent pass.
+        let codes: Vec<&str> = unknown.iter().map(|f| f.code).collect();
+        assert!(codes.contains(&"core-versions-unknown"), "{codes:?}");
+        assert!(codes.contains(&"ports-unknown"), "{codes:?}");
     }
 
     #[test]
@@ -3655,10 +3692,13 @@ mod v199_batch1_tests {
     #[test]
     fn n67_version_floor_vs_semver_prerelease() {
         // Floor: suffix ignored (existing sing-box gate).
-        assert_eq!(compare_versions_floor("1.12.0-beta", "1.12.0"), Some(0));
-        assert_eq!(core_version_floor_rc("sing-box", "1.12.0-beta"), 0);
+        assert_eq!(compare_versions_floor("1.13.0-beta", "1.13.0"), Some(0));
+        assert_eq!(core_version_floor_rc("sing-box", "1.13.0-beta"), 0);
+        assert_eq!(core_version_floor_rc("sing-box", "1.12.9"), 1);
+        assert_eq!(core_version_floor_rc("wallos", "5.13.0"), 1);
+        assert_eq!(core_version_floor_rc("wallos", "5.13.1"), 0);
         assert_eq!(compare_versions_floor("V1.2.3", "1.2.3"), Some(0));
-        assert_eq!(compare_versions_floor("1.11.9", "1.12.0"), Some(-1));
+        assert_eq!(compare_versions_floor("1.12.9", "1.13.0"), Some(-1));
         // Semver: prerelease below release, ordered identifiers.
         assert_eq!(compare_versions("1.2.3-beta1", "1.2.3"), Some(-1));
         assert_eq!(compare_versions("1.2.3", "1.2.3-beta1"), Some(1));

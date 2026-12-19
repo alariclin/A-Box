@@ -52,7 +52,7 @@ jobs:
     permissions:
       contents: write
     env:
-      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
+      # Signing key is step-level (Sign step only), never job-wide.
       # Must match the release-2026 entry in install.sh ABOX_SIGNING_PUBKEYS.
       ABOX_SIGNING_PUBKEY_B64: 7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ=
       # Must match install.sh ABOX_SIGNING_MIN_TIMESTAMP_UTC.
@@ -155,6 +155,8 @@ jobs:
 
       - name: Sign metadata pair (F-05 detached Ed25519)
         shell: bash
+        env:
+          ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
         run: |
           set -Eeuo pipefail
           if [[ -z "${ABOX_SIGNING_PRIVKEY_B64:-}" ]]; then

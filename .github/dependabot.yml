@@ -1,0 +1,15 @@
+# Dependency update reminders. Actions are SHA-pinned in workflows;
+# Dependabot proposes bumps as PRs (never auto-merged). Cargo deps
+# are intentionally minimal (serde_json + libc); weekly is enough.
+version: 2
+updates:
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5
+  - package-ecosystem: "cargo"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    open-pull-requests-limit: 5

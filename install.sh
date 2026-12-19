@@ -26,13 +26,13 @@
 set -u
 
 # shellcheck disable=SC2034  # compat surface: read by old client OTA + CI gates
-ABOX_BUILD='2026-12-19-rust-v203'
+ABOX_BUILD='2026-12-19-rust-v204'
 # shellcheck disable=SC2034  # compat surface: version-direction check
-ABOX_BUILD_EPOCH=20261219203
+ABOX_BUILD_EPOCH=20261219204
 # Verified fallback floor for cloudflared (read by
 # scripts/update-core-mirror.sh via sed; keep this exact format).
 # shellcheck disable=SC2034  # compat surface: sed-read by update-core-mirror.sh
-CLOUDFLARED_VERSION='2026.12.0'
+CLOUDFLARED_VERSION='2026.12.2'
 # Format per entry: "label:base64(raw 32-byte Ed25519 pubkey)".
 # Dual-key window: keep primary + next/backup during rotation.
 ABOX_SIGNING_PUBKEYS=(

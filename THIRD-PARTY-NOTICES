@@ -15,20 +15,22 @@ licenses.
 - **Copyright:** Copyright (C) 2022 by nekohasekai
   <contact-sagernet@sekai.icu>
 - **How A-Box uses it:** A-Box installs sing-box as one of its proxy
-  cores (the compatibility default built into the Rust binary is
-  currently `v1.14.8`). Binaries are fetched from the official upstream releases
-  first; the `core-binaries` Release in this repository keeps a
-  compatibility-pin copy only as a fallback for when upstream is
-  unreachable. A-Box distributes the upstream binaries unmodified and
-  does not link sing-box into A-Box itself.
+  cores, defaulting to the latest official stable release
+  (`auto-stable`). Binaries are fetched from the official upstream
+  releases first; the `core-binaries` Release in this repository
+  keeps a verified mirror copy of the current version as a fallback
+  for when upstream is unreachable (superseded assets are pruned on
+  refresh; it is not a multi-version rollback store). A-Box
+  distributes the upstream binaries unmodified and does not link
+  sing-box into A-Box itself.
 
 ### Corresponding source (GPLv3 section 6)
 
 The Corresponding Source for the exact sing-box version A-Box installs
 is the upstream source tree at the matching release tag in
-https://github.com/SagerNet/sing-box (for the compatibility pin, tag
-`v1.14.8`; for an auto-stable install, the tag of the version actually
-installed, shown by `sudo bash A-Box.sh --status`). No source package is bundled
+https://github.com/SagerNet/sing-box (the tag of the version actually
+installed, shown by `sudo bash A-Box.sh --status` and recorded in the
+`core-binaries` Release `CORE-VERSIONS` asset). No source package is bundled
 in the `core-binaries` Release.
 
 ### Written offer
@@ -46,7 +48,7 @@ received the binary.
 ## Other components
 
 Other software A-Box downloads or deploys (Xray-core, Hysteria,
-cloudflared, Caddy, Wallos and the test-tool scripts in the
+cloudflared, Wallos, the A-Check Rust binaries and the test-tool scripts in the
 `test-tools-mirror` Release) remains under its own upstream license;
 see each project's upstream repository for its license terms. Only
 sing-box among the bundled cores is GPL-licensed, which is why it is

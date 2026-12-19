@@ -87,7 +87,7 @@ fn cloudflared_from_file_digest_gated_and_register_refuses_unvetted() {
             "--from-file",
             fixture.to_str().unwrap(),
             "--version",
-            "2026.12.0",
+            "2026.12.2",
             "--sha256",
             &"0".repeat(64),
             "--arch",
@@ -106,7 +106,7 @@ fn cloudflared_from_file_digest_gated_and_register_refuses_unvetted() {
             "--from-file",
             fixture.to_str().unwrap(),
             "--version",
-            "2026.12.0",
+            "2026.12.2",
             "--sha256",
             &sha,
             "--arch",
@@ -121,7 +121,7 @@ fn cloudflared_from_file_digest_gated_and_register_refuses_unvetted() {
     );
     assert_eq!(
         fs::read_to_string(r.join("etc/ddr/.abox-cloudflared-version")).unwrap(),
-        "2026.12.0\n"
+        "2026.12.2\n"
     );
     // Register refuses bytes matching no vetted digest.
     let o = run(&r, &["argo", "register", "--arch", "amd64", "--json"]);

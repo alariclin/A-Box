@@ -9,10 +9,15 @@ on:
         required: false
         default: false
       known_good_sha256:
-        description: "Space-separated 'bench.sh=<sha256> Check.Place.sh=<sha256> acheck.py=<sha256>' after manual review"
+        description: "Space-separated 'bench.sh=<sha256> Check.Place.sh=<sha256> acheck-rs-x86_64=<sha256> acheck-rs-aarch64=<sha256>' after manual review"
         type: string
         required: false
         default: ""
+      acheck_version:
+        description: "A-Check release tag to mirror (Rust binaries), e.g. v4.17.1"
+        type: string
+        required: false
+        default: "v4.17.1"
   schedule:
     - cron: '17 5 * * 1'
   pull_request:
@@ -43,10 +48,10 @@ jobs:
     timeout-minutes: 90
     env:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-      # F-05: Ed25519 signing key for mirror metadata (base64 raw 32-byte seed).
-      # Absent in forks: Wallos and test-tools signing both fail
-      # closed (refuse to publish unsigned manifests) on every event.
-      ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
+      # F-05 signing key is injected step-level into the two
+      # prepare steps that sign (never job-level: publish/other
+      # steps must not see it). Absent in forks: signing fails
+      # closed on every event.
     steps:
       - name: Check out repository
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0, pinned Node 24 runtime
@@ -56,6 +61,8 @@ jobs:
       - name: Prepare Wallos source and multi-architecture Docker archives
         id: wallos_assets
         shell: bash
+        env:
+          ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
         run: |
           set -Eeuo pipefail
           out="$GITHUB_WORKSPACE/dist/wallos"
@@ -347,6 +354,8 @@ jobs:
         # input's $(...) / backticks execute before format validation runs.
         env:
           KNOWN_GOOD_SHA256_INPUT: ${{ inputs.known_good_sha256 }}
+          ACHECK_VERSION_INPUT: ${{ inputs.acheck_version }}
+          ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
         run: |
           set -Eeuo pipefail
           # SECURITY: These scripts are downloaded from mutable upstream URLs.
@@ -358,7 +367,7 @@ jobs:
           # before publishing. Empty value aborts the build.
           KNOWN_GOOD_SHA256="${KNOWN_GOOD_SHA256:-${KNOWN_GOOD_SHA256_INPUT:-}}"
           [[ -n "$KNOWN_GOOD_SHA256" ]] || {
-            echo "::error::KNOWN_GOOD_SHA256 is required (bench.sh=<sha256> Check.Place.sh=<sha256> acheck.py=<sha256>)"
+            echo "::error::KNOWN_GOOD_SHA256 is required (bench.sh=<sha256> Check.Place.sh=<sha256> acheck-rs-x86_64=<sha256> acheck-rs-aarch64=<sha256>)"
             exit 1
           }
           # Argon: Validate each pin format (allowed file + 64-hex SHA) and
@@ -368,7 +377,7 @@ jobs:
           for entry in "${pinned_entries[@]}"; do
             pinned_file="${entry%%=*}"
             pinned_sha="${entry#*=}"
-            case "$pinned_file" in bench.sh|Check.Place.sh|acheck.py|YABS-LICENSE|IPQuality-LICENSE) ;; *)
+            case "$pinned_file" in bench.sh|Check.Place.sh|acheck-rs-x86_64|acheck-rs-aarch64|YABS-LICENSE|IPQuality-LICENSE) ;; *)
               echo "::error::Unexpected file in KNOWN_GOOD_SHA256: $pinned_file"; exit 1 ;;
             esac
             [[ "$pinned_sha" =~ ^[A-Fa-f0-9]{64}$ ]] || {
@@ -376,8 +385,8 @@ jobs:
             }
             seen_pins["$pinned_file"]=1
           done
-          [[ -n "${seen_pins[bench.sh]:-}" && -n "${seen_pins[Check.Place.sh]:-}" && -n "${seen_pins[acheck.py]:-}" ]] || {
-            echo "::error::KNOWN_GOOD_SHA256 must pin bench.sh, Check.Place.sh and acheck.py"
+          [[ -n "${seen_pins[bench.sh]:-}" && -n "${seen_pins[Check.Place.sh]:-}" && -n "${seen_pins[acheck-rs-x86_64]:-}" && -n "${seen_pins[acheck-rs-aarch64]:-}" ]] || {
+            echo "::error::KNOWN_GOOD_SHA256 must pin bench.sh, Check.Place.sh, acheck-rs-x86_64 and acheck-rs-aarch64"
             exit 1
           }
           out="$GITHUB_WORKSPACE/dist/test-tools"
@@ -388,13 +397,36 @@ jobs:
           ipquality_url='https://Check.Place'
           yabs_license_url='https://raw.githubusercontent.com/masonr/yet-another-bench-script/master/LICENSE'
           ipquality_license_url='https://raw.githubusercontent.com/xykt/ScriptMenu/main/LICENSE'
-          acheck_url='https://raw.githubusercontent.com/alariclin/A-Check/main/acheck.py'
+          # A-Check is Rust-only since v4.17.0; mirror the release
+          # binaries (extracted from the upstream zips), never the
+          # retired acheck.py (404 upstream since 2026-12-17).
+          acheck_version="${ACHECK_VERSION_INPUT:-v4.17.1}"
+          [[ "$acheck_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
+            echo "::error::acheck_version must look like vX.Y.Z: $acheck_version"; exit 1
+          }
+          acheck_base="https://github.com/alariclin/A-Check/releases/download/${acheck_version}"
 
           curl -fL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 "$bench_url" -o bench.sh
           curl -fL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 "$ipquality_url" -o Check.Place.sh
           curl -fL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 60 "$yabs_license_url" -o YABS-LICENSE
           curl -fL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 60 "$ipquality_license_url" -o IPQuality-LICENSE
-          curl -fL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 "$acheck_url" -o acheck.py
+          curl -fL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 "$acheck_base/A-Check-${acheck_version}-linux-x64.zip" -o acheck-x64.zip
+          curl -fL --retry 3 --retry-all-errors --connect-timeout 15 --max-time 180 "$acheck_base/A-Check-${acheck_version}-linux-arm64.zip" -o acheck-arm64.zip
+          python3 - <<'PYEOF'
+          import zipfile
+          for zname, member, out in [
+              ("acheck-x64.zip", "acheck-linux-x64/acheck-rs", "acheck-rs-x86_64"),
+              ("acheck-arm64.zip", "acheck-linux-arm64/acheck-rs", "acheck-rs-aarch64"),
+          ]:
+              with zipfile.ZipFile(zname) as z:
+                  names = z.namelist()
+                  assert member in names, (zname, names)
+                  data = z.read(member)
+              assert data.startswith(b"\x7fELF") and len(data) >= 100000, (out, len(data))
+              with open(out, "wb") as f:
+                  f.write(data)
+          PYEOF
+          rm -f acheck-x64.zip acheck-arm64.zip
 
           validate_shell_script() {
             local file="$1" bytes first_line
@@ -413,11 +445,12 @@ jobs:
 
           validate_shell_script bench.sh
           validate_shell_script Check.Place.sh
-          # acheck.py is a Python tool: sizeable, python3 shebang, compiles.
-          (( $(wc -c < acheck.py) >= 100000 )) || { echo "::error::acheck.py unexpectedly small"; exit 1; }
-          grep -qx '#!/usr/bin/env python3' < <(head -n 1 acheck.py) || { echo "::error::acheck.py shebang mismatch"; exit 1; }
-          grep -Eq '^VERSION = "[0-9]+\.[0-9]+\.[0-9]+"' acheck.py || { echo "::error::acheck.py VERSION marker missing"; exit 1; }
-          python3 -m py_compile acheck.py
+          # acheck-rs binaries: ELF + sizeable (never executed in CI;
+          # the human-reviewed KNOWN_GOOD_SHA256 pin is the gate).
+          for f in acheck-rs-x86_64 acheck-rs-aarch64; do
+            (( $(wc -c < "$f") >= 100000 )) || { echo "::error::$f unexpectedly small"; exit 1; }
+            [[ "$(head -c 4 "$f" | od -An -tx1 | tr -d ' \n')" == "7f454c46" ]] || { echo "::error::$f is not ELF"; exit 1; }
+          done
           test "$(wc -c < YABS-LICENSE)" -gt 100
           grep -Fq 'DO WHAT THE FUCK YOU WANT TO PUBLIC LICENSE' YABS-LICENSE
           test "$(wc -c < IPQuality-LICENSE)" -gt 1000
@@ -445,10 +478,11 @@ jobs:
             printf 'Check.Place.sh.url=%s\n' "${ipquality_url}"
             printf 'YABS-LICENSE.url=%s\n' "${yabs_license_url}"
             printf 'IPQuality-LICENSE.url=%s\n' "${ipquality_license_url}"
-            printf 'acheck.py.url=%s\n' "${acheck_url}"
+            printf 'acheck.version=%s\n' "${acheck_version}"
+            printf 'acheck.url=%s\n' "${acheck_base}"
             printf 'validation=non-empty;size-bounds;shebang;no-html-signature;bash-n\n'
           } > test-tools-manifest.txt
-          sha256sum bench.sh Check.Place.sh acheck.py YABS-LICENSE IPQuality-LICENSE test-tools-manifest.txt > SHA256SUMS
+          sha256sum bench.sh Check.Place.sh acheck-rs-x86_64 acheck-rs-aarch64 YABS-LICENSE IPQuality-LICENSE test-tools-manifest.txt > SHA256SUMS
           sha256sum -c SHA256SUMS
           # P3-02: Sign SHA256SUMS for test-tools (Ed25519)
           if [[ -n "${ABOX_SIGNING_PRIVKEY_B64:-}" ]]; then
@@ -560,9 +594,9 @@ jobs:
           title='A-Box Test Tools Mirror'
           notes="$RUNNER_TEMP/test-tools-notes.md"
           {
-            printf 'Stable, fixed-name recovery copies of the benchmark, IP-quality and A-Check scripts used by A-Box.\n'
-            printf 'Assets are downloaded from their upstream URLs, checked for shell syntax and non-HTML content, and accompanied by upstream license texts, a manifest, and SHA256SUMS.\n'
-            printf 'The A-Box installer verifies the downloaded asset checksum and asks for explicit confirmation before executing third-party test scripts.\n'
+            printf 'Stable, fixed-name recovery copies of the benchmark and IP-quality scripts and the A-Check Rust binaries (acheck-rs-x86_64 / acheck-rs-aarch64) used by A-Box.\n'
+            printf 'Assets are pinned to human-reviewed SHA-256 hashes, accompanied by upstream license texts and a manifest, and covered by an Ed25519-signed SHA256SUMS.\n'
+            printf 'A-Box verifies the signature and checksum before running any asset; A-Check runs the pinned signed binary for the host architecture.\n'
           } > "$notes"
 
           asset_dir="$GITHUB_WORKSPACE/dist/test-tools"
@@ -595,6 +629,12 @@ jobs:
           gh release upload "$tag" "$asset_dir/SHA256SUMS" --clobber
 
           gh release edit "$tag" --draft=false --latest=false
+          # Retired Python A-Check must not linger as a stale asset.
+          published_assets="$(gh release view "$tag" --json assets --jq '.assets[].name')"
+          if grep -qx 'acheck.py' <<<"$published_assets"; then
+            gh release delete-asset "$tag" acheck.py --yes
+            echo "Pruned retired acheck.py asset."
+          fi
           echo "Published ${title}: https://github.com/${GITHUB_REPOSITORY}/releases/tag/${tag}"
 
   # P3-12 fix: give this workflow CI coverage on pull requests without

@@ -529,7 +529,7 @@ fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Option<String>
                     let _ = child.wait();
                     break None;
                 }
-                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(5)),
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
                 Err(_) => break None,
             }
         };

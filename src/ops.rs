@@ -1821,7 +1821,7 @@ fn run_mta(
                     ),
                 ));
             }
-            None => std::thread::sleep(std::time::Duration::from_millis(10)),
+            None => std::thread::sleep(std::time::Duration::from_millis(1)),
         }
     };
     let _ = writer.join();
@@ -1978,7 +1978,7 @@ pub fn compare_versions_floor(a: &str, b: &str) -> Option<i32> {
 /// ordering for "which version is newer"; the floor gate uses
 /// `compare_versions_floor` instead, whose suffix-ignoring
 /// semantics are deliberately different.
-#[allow(dead_code)] // general-ordering API; floor gate uses the floor form
+#[cfg(test)] // general-ordering API; floor gate uses the floor form (audit19)
 pub fn compare_versions(a: &str, b: &str) -> Option<i32> {
     fn parse(s: &str) -> Option<(Vec<u64>, Option<Vec<String>>)> {
         let s = strip_version_prefix(s);

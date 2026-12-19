@@ -266,7 +266,8 @@ impl Libc {
     /// Host libc. Kept for callers without a root; fail-closed
     /// internally, Gnu only as the documented last resort for the
     /// asset_spec convenience wrapper (prefer detect_at).
-    #[allow(dead_code)] // convenience wrapper; detect_at is preferred
+    #[cfg(test)] // convenience wrapper; detect_at is preferred (audit19)
+    #[allow(dead_code)] // caller is tests/core_gen.rs, not bin tests
     pub fn detect() -> Libc {
         Self::detect_at(Path::new("/")).unwrap_or(Libc::Gnu)
     }
@@ -344,7 +345,8 @@ fn normalize_version(core: CoreKind, input: &str) -> io::Result<String> {
 ///   shadowsocks-v<ver>.{x86_64,aarch64}-unknown-linux-{gnu,musl}.tar.xz
 ///   (libc chosen by Libc::detect / asset_spec_libc),
 ///   member `ssserver`.
-#[allow(dead_code)] // host-libc convenience; asset_spec_libc is preferred
+#[cfg(test)] // host-libc convenience; asset_spec_libc is preferred (audit19)
+#[allow(dead_code)] // caller is tests/core_gen.rs, not bin tests
 pub fn asset_spec(core: CoreKind, version: &str, arch: Arch) -> io::Result<AssetSpec> {
     asset_spec_libc(core, version, arch, Libc::detect())
 }

@@ -58,6 +58,9 @@ impl<'a> Bits<'a> {
 }
 
 const TABLE_BITS: u32 = 9;
+// peek9() hard-codes a 9-bit peek; changing TABLE_BITS alone
+// silently corrupts decoding (audit19 candidate B finding).
+const _: () = assert!(TABLE_BITS == 9);
 
 struct Huffman {
     counts: [u16; 16],

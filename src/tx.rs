@@ -585,17 +585,30 @@ impl Tx {
                 let mut out = unsafe { File::from_raw_fd(fd) };
                 // Bounded copy: growth between fstat and copy must
                 // not fill the disk through the journal.
-                let copied = io::copy(
+                // audit19 D6: any failure after the O_EXCL create
+                // unlinks the partial backup -- leaving it poisoned
+                // every retry with AlreadyExists.
+                let copy_res = io::copy(
                     &mut (&mut src).take(crate::safe_open::CAP_LARGE_BYTES + 1),
                     &mut out,
-                )?;
-                if copied > crate::safe_open::CAP_LARGE_BYTES {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "target grew past journal cap while backing up",
-                    ));
+                )
+                .and_then(|copied| {
+                    if copied > crate::safe_open::CAP_LARGE_BYTES {
+                        Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "target grew past journal cap while backing up",
+                        ))
+                    } else {
+                        out.sync_all()
+                    }
+                });
+                if let Err(e) = copy_res {
+                    drop(out);
+                    unsafe {
+                        libc::unlinkat(dst_dir.as_raw_fd(), dst_leaf.as_ptr(), 0);
+                    }
+                    return Err(e);
                 }
-                out.sync_all()?;
                 (true, sm.mode() & 0o777, sm.uid(), sm.gid())
             }
             Ok(m) if m.file_type().is_symlink() => {
@@ -628,6 +641,16 @@ impl Tx {
         // backup_once already recorded it.
         if let Err(e) = self.persist_ops() {
             self.ops.pop();
+            // audit19 D6: remove the just-created backup too, or
+            // the retry's O_EXCL create collides with it forever.
+            if existed {
+                let dst = self.journal.join("backup").join(rel);
+                if let Ok((dst_dir, dst_leaf)) = open_parent_dir(&dst) {
+                    unsafe {
+                        libc::unlinkat(dst_dir.as_raw_fd(), dst_leaf.as_ptr(), 0);
+                    }
+                }
+            }
             return Err(e);
         }
         Ok(())
@@ -1187,5 +1210,53 @@ mod leg2_tests {
         assert_ne!(mode("etc/sing-box") & 0o001, 0, "core dir traversable");
         assert_ne!(mode("etc/hysteria") & 0o001, 0, "core dir traversable");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+// audit19 regression fixtures (were RED on v202, must stay green)
+#[cfg(test)]
+mod audit19_tx {
+    use super::*;
+    #[test]
+    fn audit19_backup_retry_after_persist_failure() {
+        // The fault gate is process env: arming it in-process
+        // poisons every parallel test's writes with ENOSPC (CI
+        // proved it twice). Run the body in a child copy of this
+        // test binary, filtered to this one test.
+        if std::env::var_os("ABOX_AUDIT19_TX_INNER").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args([
+                    "audit19_backup_retry_after_persist_failure",
+                    "--test-threads=1",
+                ])
+                .env("ABOX_AUDIT19_TX_INNER", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "inner audit19 tx failed:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        }
+        let base = std::env::temp_dir().join(format!("abox-audit19-tx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("etc/ddr")).unwrap();
+        std::fs::write(base.join("etc/ddr/state"), b"old").unwrap();
+        let mut tx = Tx::begin(&base).unwrap();
+        std::env::set_var("ABOX_RS_ALLOW_FAULT", "1");
+        std::env::set_var("ABOX_RS_FAULT", "enospc@write");
+        let first = tx.write("etc/ddr/state", b"new", 0o600);
+        std::env::remove_var("ABOX_RS_ALLOW_FAULT");
+        std::env::remove_var("ABOX_RS_FAULT");
+        assert!(first.is_err(), "fault must fail first write");
+        let retry = tx.write("etc/ddr/state", b"new", 0o600);
+        let _ = tx.rollback();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(
+            retry.is_ok(),
+            "retry after persist failure poisoned: {retry:?}"
+        );
     }
 }

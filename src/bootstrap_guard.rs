@@ -431,6 +431,10 @@ pub struct BootstrapOpts {
 }
 
 fn stage_dir(root: &Path, name: &str) -> io::Result<PathBuf> {
+    // audit19 D3: validate etc/ddr ancestors BEFORE deleting --
+    // remove_dir_all through a symlinked etc/ddr deleted inside
+    // the link target tree.
+    crate::safe_open::ensure_state_dir(root)?;
     let dir = root.join(format!("etc/ddr/.{name}-stage"));
     if let Ok(m) = fs::symlink_metadata(&dir) {
         if !m.file_type().is_dir() {
@@ -441,7 +445,6 @@ fn stage_dir(root: &Path, name: &str) -> io::Result<PathBuf> {
         }
         let _ = fs::remove_dir_all(&dir);
     }
-    crate::safe_open::ensure_state_dir(root)?;
     crate::safe_open::ensure_private_dir(root, &format!("etc/ddr/.{name}-stage"))
 }
 
@@ -6512,5 +6515,25 @@ mod leg_g_tests {
             .to_string();
         assert!(err.contains("chmod 0600 failed"), "{err}");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+// audit19 regression fixtures (were RED on v202, must stay green)
+#[cfg(test)]
+mod audit19_bootstrap {
+    use super::*;
+    #[test]
+    fn audit19_stage_dir_symlinked_state_dir_no_delete() {
+        let base = std::env::temp_dir().join(format!("abox-audit19-bs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let victim = base.join("victim/.cloudflared-stage");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep"), b"keep").unwrap();
+        std::fs::create_dir_all(base.join("root/etc")).unwrap();
+        std::os::unix::fs::symlink(base.join("victim"), base.join("root/etc/ddr")).unwrap();
+        let _ = stage_dir(&base.join("root"), "cloudflared");
+        let kept = victim.join("keep").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(kept, "stage_dir deleted through symlinked etc/ddr");
     }
 }

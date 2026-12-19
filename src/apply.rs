@@ -1502,7 +1502,7 @@ pub fn restore_owner_user_for_core(rel: &str, core: &str) -> Option<&'static str
     }
 }
 
-#[allow(dead_code)] // core-agnostic form kept for tests/callers
+#[cfg(test)] // core-agnostic form kept for tests only (audit19)
 pub fn restore_owner_user(rel: &str) -> Option<&'static str> {
     restore_owner_user_for_core(rel, "")
 }

@@ -84,6 +84,12 @@ pub fn ota_asset_name(version: &str, arch: &str) -> io::Result<String> {
 /// symlinks and other entries are never touched. Best-effort:
 /// a cleanup failure never blocks the OTA operation itself.
 fn cleanup_stale_stages(root: &Path) {
+    // audit19 D3: refuse to delete through a symlinked etc/ddr
+    // ancestor -- validate the state dir first, delete nothing
+    // when it is untrusted.
+    if crate::safe_open::ensure_state_dir(root).is_err() {
+        return;
+    }
     let base = root.join("etc/ddr");
     let Ok(rd) = fs::read_dir(&base) else { return };
     for entry in rd.flatten() {
@@ -533,5 +539,25 @@ mod tests {
         assert!(e.to_string().contains("https://"), "{e}");
         assert!(exec.log.is_empty(), "no curl may run: {:?}", exec.log);
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+// audit19 regression fixtures (were RED on v202, must stay green)
+#[cfg(test)]
+mod audit19_ota {
+    use super::*;
+    #[test]
+    fn audit19_cleanup_stale_symlinked_state_dir_no_delete() {
+        let base = std::env::temp_dir().join(format!("abox-audit19-ota-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let victim = base.join("victim/.ota-stage-x");
+        std::fs::create_dir_all(&victim).unwrap();
+        std::fs::write(victim.join("keep"), b"keep").unwrap();
+        std::fs::create_dir_all(base.join("root/etc")).unwrap();
+        std::os::unix::fs::symlink(base.join("victim"), base.join("root/etc/ddr")).unwrap();
+        cleanup_stale_stages(&base.join("root"));
+        let kept = victim.join("keep").exists();
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(kept, "cleanup deleted through symlinked etc/ddr");
     }
 }

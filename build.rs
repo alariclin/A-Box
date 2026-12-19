@@ -87,7 +87,8 @@ fn main() {
     // does not start with '-'.
     let b = date.as_bytes();
     let digits = |r: std::ops::Range<usize>| {
-        r.clone().all(|i| b[i].is_ascii_digit())
+        r.clone()
+            .all(|i| b[i].is_ascii_digit())
             .then(|| date[r].parse::<u32>().unwrap())
     };
     let (year, month, day) = if date.len() > 11

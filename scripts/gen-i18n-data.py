@@ -22,6 +22,12 @@ import sys
 import zlib
 
 
+def check(cond, msg):
+    # Explicit check, not assert: must also fire under python -O.
+    if not cond:
+        raise SystemExit(msg)
+
+
 def section(lines, name):
     i = next(i for i, l in enumerate(lines) if l.startswith("pub static " + name))
     out = []
@@ -94,7 +100,7 @@ def value_plain(seg, offsets):
     lens = bytearray()
     for i in range(len(offsets) - 1):
         n = offsets[i + 1] - offsets[i]
-        assert 0 < n < 65536, n
+        check(0 < n < 65536, f"value entry length out of range: {n}")
         if n < 255:
             lens.append(n)
         else:
@@ -126,15 +132,25 @@ def main():
         next(l for l in lines if "TR_KEYS_PER_LANG: usize" in l)).group(1))
     kb, vb = blob(lines, "TR_KEY_BLOB"), blob(lines, "TR_VALUE_BLOB")
     ko, vo = offs(lines, "TR_KEY_OFFSETS"), offs(lines, "TR_VALUE_OFFSETS")
-    assert len(ko) == keys_per_lang + 1 and ko[-1] == len(kb)
-    assert len(vo) == keys_per_lang * len(langs) + 1 and vo[-1] == len(vb)
-    assert all(ko[i] < ko[i + 1] for i in range(len(ko) - 1))
-    assert all(vo[i] < vo[i + 1] for i in range(len(vo) - 1))
+    check(len(ko) == keys_per_lang + 1,
+          f"key offsets {len(ko)} != keys_per_lang+1 {keys_per_lang + 1}")
+    check(ko[0] == 0 and ko[-1] == len(kb),
+          f"key offsets span {ko[0]}..{ko[-1]} != 0..{len(kb)}")
+    check(len(vo) == keys_per_lang * len(langs) + 1,
+          f"value offsets {len(vo)} != keys*langs+1 "
+          f"{keys_per_lang * len(langs) + 1}")
+    check(vo[0] == 0 and vo[-1] == len(vb),
+          f"value offsets span {vo[0]}..{vo[-1]} != 0..{len(vb)}")
+    check(all(ko[i] < ko[i + 1] for i in range(len(ko) - 1)),
+          "key offsets not strictly increasing")
+    check(all(vo[i] < vo[i + 1] for i in range(len(vo) - 1)),
+          "value offsets not strictly increasing")
     keys = [kb[ko[i]:ko[i + 1]] for i in range(keys_per_lang)]
-    assert keys == sorted(keys) and len(set(keys)) == keys_per_lang
+    check(keys == sorted(keys) and len(set(keys)) == keys_per_lang,
+          "keys not sorted/unique")
 
     out = []
-    out.append("//! GENERATED: DEFLATE-compressed i18n table (2193 keys x 6")
+    out.append(f"//! GENERATED: DEFLATE-compressed i18n table ({keys_per_lang} keys x {len(langs)}")
     out.append("//! languages). Do not hand-edit. Regenerate: first regenerate")
     out.append("//! the plain blob+offsets table from every a-box-repo src/*.sh")
     out.append("//! _TR_MSG table (02-i18n.sh plus the 15-fusion/16-optbatch")

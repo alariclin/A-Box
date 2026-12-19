@@ -1,10 +1,12 @@
 # Sign-only one-off (merged to main via PR, 2026-11-10; route 1 approved).
 # Signs the CURRENT core-binaries metadata pair (CORE-VERSIONS and
 # SHA256SUMS) with the release-2026 Ed25519 key and publishes
-# CORE-VERSIONS.sig + SHA256SUMS.sig. First-sign run: refuses if a .sig
-# asset already exists (a re-sign needs a human decision, not a silent
-# overwrite). The fixed snapshot pins below must match the release bytes
-# exactly; any drift fails closed, and a new snapshot needs a new approval.
+# CORE-VERSIONS.sig + SHA256SUMS.sig. Re-runs may resume a partial
+# publish: an existing .sig byte-identical to the newly signed one is
+# kept (only the missing .sig is uploaded); a differing existing .sig
+# is refused, never silently overwritten. The fixed snapshot pins
+# below must match the release bytes exactly; any drift fails
+# closed, and a new snapshot needs a new approval.
 #
 # One-off: sign the CURRENT core-binaries metadata pair (CORE-VERSIONS and
 # SHA256SUMS) with the release-2026 Ed25519 key and publish
@@ -72,14 +74,15 @@ jobs:
           gh api "repos/${{ github.repository }}/releases/tags/core-binaries" \
             --jq '.assets[] | .name' | sort > /tmp/s1-assets-before.txt
           echo "Pre-sign assets: $(wc -l < /tmp/s1-assets-before.txt)"
-          # Fail closed if .sig assets already exist: this is a first-sign
-          # run, not a re-sign; a re-sign needs a human decision, not a
-          # silent overwrite.
-          if grep -qx 'CORE-VERSIONS.sig' /tmp/s1-assets-before.txt \
-            || grep -qx 'SHA256SUMS.sig' /tmp/s1-assets-before.txt; then
-            echo "::error::a .sig asset already exists on core-binaries; refusing to overwrite."
-            exit 1
-          fi
+          # Existing .sig assets are not refused here: the publish
+          # step compares each against the newly signed bytes --
+          # identical means resume (skip, fill only the missing
+          # one), differing means refuse, never overwrite.
+          for sig in CORE-VERSIONS.sig SHA256SUMS.sig; do
+            if grep -Fqx -- "$sig" /tmp/s1-assets-before.txt; then
+              echo "Existing $sig present; will verify byte-identity before publish."
+            fi
+          done
 
       - name: Fetch current metadata pair from core-binaries release
         shell: bash
@@ -190,17 +193,40 @@ jobs:
           echo "Self-checks passed: valid 64-byte Ed25519 signatures from release-2026 key."
           shred -u /tmp/abox-sign-priv.pem 2>/dev/null || rm -f /tmp/abox-sign-priv.pem
 
-      - name: Publish both .sig assets to core-binaries release
+      - name: Publish .sig assets to core-binaries release (resume-safe)
         shell: bash
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -Eeuo pipefail
-          gh release upload core-binaries current/CORE-VERSIONS.sig \
-            --repo "${{ github.repository }}"
-          gh release upload core-binaries current/SHA256SUMS.sig \
-            --repo "${{ github.repository }}"
-          echo "Published CORE-VERSIONS.sig + SHA256SUMS.sig to core-binaries."
+          # Resume check first, before any upload: an existing
+          # .sig must be byte-identical to this run's signature
+          # (Ed25519 is deterministic, so a genuine partial
+          # publish matches); a differing one refuses the run.
+          existing_dir="$(mktemp -d)"
+          trap 'rm -rf "$existing_dir"' EXIT
+          for sig in CORE-VERSIONS.sig SHA256SUMS.sig; do
+            if grep -Fqx -- "$sig" /tmp/s1-assets-before.txt; then
+              gh release download core-binaries --pattern "$sig" \
+                --dir "$existing_dir" --clobber \
+                --repo "${{ github.repository }}" >/dev/null
+              if ! cmp "$existing_dir/$sig" "current/$sig"; then
+                echo "::error::existing $sig differs from newly signed bytes; refusing to overwrite."
+                exit 1
+              fi
+              echo "Existing $sig is byte-identical; keeping it."
+            fi
+          done
+          # Upload only the missing .sig assets.
+          for sig in CORE-VERSIONS.sig SHA256SUMS.sig; do
+            if grep -Fqx -- "$sig" /tmp/s1-assets-before.txt; then
+              echo "Skip $sig (already published, identical)."
+            else
+              gh release upload core-binaries "current/$sig" \
+                --repo "${{ github.repository }}"
+              echo "Published $sig to core-binaries."
+            fi
+          done
 
       - name: Post-publish verification (asset set + signatures)
         shell: bash
@@ -210,15 +236,17 @@ jobs:
           set -Eeuo pipefail
           gh api "repos/${{ github.repository }}/releases/tags/core-binaries" \
             --jq '.assets[] | .name' | sort > /tmp/s1-assets-after.txt
-          # Asset set must equal pre-sign set + exactly the two .sig files.
-          if ! diff <(sort /tmp/s1-assets-before.txt) <(grep -vx -e CORE-VERSIONS.sig -e SHA256SUMS.sig /tmp/s1-assets-after.txt) > /dev/null; then
-            echo "::error::post-publish asset set differs from pre-sign set (excluding the two new .sig files)"
-            diff <(sort /tmp/s1-assets-before.txt) <(grep -vx -e CORE-VERSIONS.sig -e SHA256SUMS.sig /tmp/s1-assets-after.txt) || true
+          # Non-.sig asset set must be unchanged by this run (on a
+          # resume the pre-sign set may already hold one or both
+          # .sig files, so exclude them on both sides).
+          if ! diff <(grep -Fvx -e CORE-VERSIONS.sig -e SHA256SUMS.sig /tmp/s1-assets-before.txt) <(grep -Fvx -e CORE-VERSIONS.sig -e SHA256SUMS.sig /tmp/s1-assets-after.txt) > /dev/null; then
+            echo "::error::post-publish asset set differs from pre-sign set (excluding the .sig files)"
+            diff <(grep -Fvx -e CORE-VERSIONS.sig -e SHA256SUMS.sig /tmp/s1-assets-before.txt) <(grep -Fvx -e CORE-VERSIONS.sig -e SHA256SUMS.sig /tmp/s1-assets-after.txt) || true
             exit 1
           fi
-          grep -qx 'CORE-VERSIONS.sig' /tmp/s1-assets-after.txt || { echo "::error::CORE-VERSIONS.sig missing after publish"; exit 1; }
-          grep -qx 'SHA256SUMS.sig' /tmp/s1-assets-after.txt || { echo "::error::SHA256SUMS.sig missing after publish"; exit 1; }
-          echo "Asset set OK: $(wc -l < /tmp/s1-assets-after.txt) assets (pre-sign $(wc -l < /tmp/s1-assets-before.txt) + 2 .sig)"
+          grep -Fqx -- 'CORE-VERSIONS.sig' /tmp/s1-assets-after.txt || { echo "::error::CORE-VERSIONS.sig missing after publish"; exit 1; }
+          grep -Fqx -- 'SHA256SUMS.sig' /tmp/s1-assets-after.txt || { echo "::error::SHA256SUMS.sig missing after publish"; exit 1; }
+          echo "Asset set OK: $(wc -l < /tmp/s1-assets-after.txt) assets (pre-sign $(wc -l < /tmp/s1-assets-before.txt), .sig pair complete)"
           # Re-download and verify both signatures against the anchor key.
           verify_dir="$(mktemp -d)"; trap 'rm -rf "$verify_dir"' EXIT
           curl -fLsS --connect-timeout 10 --max-time 60 \

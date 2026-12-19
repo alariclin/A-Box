@@ -2,7 +2,8 @@
 
 ## Version single source
 
-`Cargo.toml` is the only place a release number is written:
+`Cargo.toml` is the authoritative source of the release number
+(`install.sh` carries a synced copy, see the bump procedure below):
 
 | Surface | Shape | Source |
 |---|---|---|
@@ -10,8 +11,8 @@
 | `BUILD` (`--version`, status JSON) | `<date>-rust-v<build>` | `[package.metadata.abox] build` |
 | `BUILD_EPOCH` | `<yyyymmdd><build>` | `[package.metadata.abox] build_epoch` |
 
-(Values move every release; `Cargo.toml` is the only place they are
-written — this table deliberately does not copy them.)
+(Values move every release; `Cargo.toml` is the authoritative
+source — this table deliberately does not copy them.)
 
 `build`/`build_epoch` keep the Bash `install.sh`
 `ABOX_BUILD`/`ABOX_BUILD_EPOCH` shape (unified at v194 on
@@ -22,9 +23,13 @@ gate's numeric-tuple comparison is monotonic in the build number.
 `build.rs` re-exports build/build_epoch as `ABOX_BUILD` /
 `ABOX_BUILD_EPOCH` env vars for `src/state.rs` and **fails the
 build** if version/build/epoch disagree. Bump procedure: edit the
-three lines in `Cargo.toml` together, nothing else (the test
-fixture in `tests/version_ota_pipeline.rs` and the drill example
-in `scripts/ota-meta.py` are updated to match).
+three lines in `Cargo.toml` together and sync the copy in
+`install.sh` (`ABOX_BUILD` / `ABOX_BUILD_EPOCH`) to match — the CI
+epoch gate fails on drift between the two. The golden vectors in
+`tests/version_ota_pipeline.rs` and the drill example in
+`scripts/ota-meta.py` are fixed historical samples (they pin the
+canonical signing bytes, not the current release) and are **not**
+updated per release.
 
 ## OTA meta protocol (abox-ota-meta-v1)
 
@@ -73,12 +78,18 @@ ELF arch checked against the label), `ota-meta-<arch>.json`
 (signed) + `.unsigned.json`, `SHA256SUMS`. The signer pubkey is
 pinned to `release-2026`; a different key refuses to sign.
 
-CI draft: `.github/workflows/ota-release.yml` — `workflow_dispatch`
-only, `signing` environment secret `ABOX_SIGNING_PRIVKEY_B64_ENV`
-(same as the Bash mirror workflows), drill first, artifacts only.
-The publish step itself (creating the `abox-ota` tag/release and
-uploading assets) is a maintainer action; the client contract
-below is fixed either way.
+CI: `.github/workflows/ota-release.yml` is triggered manually via
+`workflow_dispatch` only (publishing is a maintainer decision to
+dispatch; nothing publishes on push). The `build-sign` job runs
+the drill first, builds both architectures and signs with the
+`signing` environment secret `ABOX_SIGNING_PRIVKEY_B64_ENV` (same
+as the Bash mirror workflows). The `publish` job — the only job
+with write permission — then publishes automatically: it
+re-verifies the signed metas, creates the `abox-ota` release as a
+draft if absent, uploads the versioned assets (an already
+published asset with a different digest is an error; versioned
+assets are immutable), uploads `SHA256SUMS` last, and un-drafts
+the release.
 
 ## Client downloader (`ota check` / `ota update`)
 

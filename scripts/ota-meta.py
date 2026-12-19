@@ -198,8 +198,16 @@ def verify_bytes(msg, sig, pubkey_b64):
         return r.returncode == 0
 
 
+def pkg_digest_size(path):
+    h, n = hashlib.sha256(), 0
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk); n += len(chunk)
+    return h.hexdigest(), n
+
+
 def cmd_mint(a):
-    data = open(a.pkg, "rb").read()
+    digest, size = pkg_digest_size(a.pkg)
     meta = {
         "protocol": PROTOCOL,
         "version": a.version,
@@ -209,8 +217,8 @@ def cmd_mint(a):
         "seq": a.seq if a.seq is not None else a.build_epoch,
         "expires": a.expires if a.expires is not None
         else int(time.time()) + a.expires_days * 86400,
-        "sha256": hashlib.sha256(data).hexdigest(),
-        "size": len(data),
+        "sha256": digest,
+        "size": size,
     }
     validate_meta(meta, require_signature=False)
     write_meta(meta, a.out)
@@ -221,9 +229,9 @@ def cmd_mint(a):
 
 def cmd_sign(a):
     meta = load_meta(a.meta)
+    validate_meta(meta, require_signature=False)
     if meta.get("signature"):
         die("meta already carries a signature; refusing to re-sign")
-    validate_meta(meta, require_signature=False)
     if a.key_env:
         b64 = os.environ.get(a.key_env, "")
         if not b64:
@@ -252,10 +260,10 @@ def cmd_verify(a):
     if a.check_expiry and int(time.time()) > meta["expires"]:
         die("meta expired")
     if a.pkg:
-        data = open(a.pkg, "rb").read()
-        if hashlib.sha256(data).hexdigest() != meta["sha256"]:
+        digest, size = pkg_digest_size(a.pkg)
+        if digest != meta["sha256"]:
             die("package sha256 does not match meta")
-        if len(data) != meta["size"]:
+        if size != meta["size"]:
             die("package size does not match meta")
     sig = base64.b64decode(meta["signature"], validate=True)
     if not verify_bytes(canonical_bytes(meta), sig, a.pubkey_b64):
@@ -266,7 +274,6 @@ def cmd_verify(a):
 
 def cmd_canonical(a):
     sys.stdout.buffer.write(canonical_bytes(load_meta(a.meta)))
-    sys.stdout.buffer.write(b"\n")
 
 
 def cmd_drill(a):

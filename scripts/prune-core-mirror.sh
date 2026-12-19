@@ -344,20 +344,20 @@ fi
 # Delete by asset ID (not by replaceable name). Stop at the first
 # failure: the new version stays published; cleanup is incomplete and
 # a re-run continues from the current list. Never roll the manifest back.
-_failed=0
+_failed=0; _deleted=0
 for _n in "${DELETE_NAMES[@]}"; do
   _id="$(asset_field "$_n" id)"
   if [[ -z "$_id" ]]; then
     echo "NOTE: asset already gone (concurrent cleanup?): $_n" >&2
-    printf 'DELETE %s\n' "$_n"
     continue
   fi
-  printf 'DELETE %s\n' "$_n"
   if ! gh api -X DELETE "repos/$REPO/releases/assets/$_id" >/dev/null 2>&1; then
     echo "ERROR: failed to delete asset $_n (id $_id); new version published, cleanup incomplete" >&2
     _failed=1
     break
   fi
+  printf 'DELETE %s\n' "$_n"
+  _deleted=$((_deleted + 1))
   echo "Deleted: $_n (id $_id)" >&2
 done
 if (( _failed == 1 )); then
@@ -368,5 +368,5 @@ verify_final || {
   echo "ERROR: post-prune verification failed; new version published, cleanup incomplete" >&2
   exit 1
 }
-echo "Prune complete: ${#DELETE_NAMES[@]} superseded asset(s) deleted; final set verified." >&2
+echo "Prune complete: $_deleted superseded asset(s) deleted; final set verified." >&2
 exit 0

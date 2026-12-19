@@ -4,6 +4,7 @@ command -v file >/dev/null 2>&1 || { echo "::error::The file utility is required
 root="$RUNNER_TEMP/core-mirror"
 out="$root/new"
 existing="$root/existing"
+rm -rf -- "$out" "$existing"
 mkdir -p "$out" "$existing"
 
 gh release view core-binaries >/dev/null
@@ -70,13 +71,13 @@ fi
 existing_mirror_tag() {
   local key="$1" regex="$2" tag count
   if [[ "${EXISTING_UNTRUSTED:-0}" == 1 ]]; then
-    echo "::error::existing mirror metadata is untrusted; refusing to fall back to previous $key tag (repair the mirror manually)"
+    echo "::error::existing mirror metadata is untrusted; refusing to fall back to previous $key tag (repair the mirror manually)" >&2
     return 1
   fi
   count="$(grep -c "^$key=" "$existing/CORE-VERSIONS" || true)"
-  [[ "$count" == 1 ]] || { echo "::error::existing mirror tag for $key is missing or ambiguous (matches=$count)"; return 1; }
-  tag="$(grep "^$key=" "$existing/CORE-VERSIONS" | cut -d= -f2)"
-  [[ -n "$tag" && "$tag" =~ $regex ]] || { echo "::error::existing mirror tag for $key is invalid: ${tag:-<empty>}"; return 1; }
+  [[ "$count" == 1 ]] || { echo "::error::existing mirror tag for $key is missing or ambiguous (matches=$count)" >&2; return 1; }
+  tag="$(grep "^$key=" "$existing/CORE-VERSIONS" | cut -d= -f2-)"
+  [[ -n "$tag" && "$tag" =~ $regex ]] || { echo "::error::existing mirror tag for $key is invalid: ${tag:-<empty>}" >&2; return 1; }
   printf '%s\n' "$tag"
 }
 
@@ -421,7 +422,7 @@ if [[ -n "${SKIP_CORES[Shadowsocks]:-}" ]]; then
 fi
 if (( ${#_b13_names[@]} > 0 )); then
   for _b13_name in "${_b13_names[@]}"; do
-    grep -q "  $_b13_name$" "$existing/SHA256SUMS" || {
+    grep -qF "  $_b13_name" "$existing/SHA256SUMS" || {
       echo "::error::B-13: constructed asset name not in SHA256SUMS manifest: $_b13_name"
       exit 1
     }
@@ -594,7 +595,7 @@ for i in "${!mirror_names[@]}"; do
   digest="${mirror_digests[$i]}"
   prior_digest="$(release_asset_digest "$name")"
   if [[ -n "$prior_digest" ]]; then
-    [[ "${prior_digest#sha256:}" == "$digest" ]] || {
+    _pd="${prior_digest#sha256:}"; [[ "${_pd,,}" == "${digest,,}" ]] || {
       echo "::error::Refusing to overwrite an immutable versioned asset with different bytes: $name"
       exit 1
     }
@@ -670,6 +671,15 @@ fi
 for path in "${upload_paths[@]}"; do
   gh release upload core-binaries "$path"
 done
+# Re-fetch remote list and confirm every needed asset digest before
+# switching metadata pointers.
+release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/core-binaries")" || {
+  echo "::error::could not re-fetch release assets before metadata publish"; exit 1; }
+for i in "${!mirror_names[@]}"; do
+  _rd="$(release_asset_digest "${mirror_names[$i]}")"
+  _rd="${_rd#sha256:}"; [[ "${_rd,,}" == "${mirror_digests[$i],,}" ]] || {
+    echo "::error::remote asset digest mismatch before metadata publish: ${mirror_names[$i]}"; exit 1; }
+done
 # Publish metadata first and the manifest last. Until the new manifest is
 # visible, clients reject the new metadata and continue to fail closed.
 # U56: if either metadata upload fails, roll the pair back to the previous
@@ -678,20 +688,38 @@ done
 if ! gh release upload core-binaries "$out/CORE-VERSIONS" --clobber ||
    ! gh release upload core-binaries "$out/SHA256SUMS" --clobber; then
   echo "::error::metadata publish failed; rolling back to previous CORE-VERSIONS/SHA256SUMS"
-  gh release upload core-binaries "$existing/CORE-VERSIONS" --clobber || true
-  gh release upload core-binaries "$existing/SHA256SUMS" --clobber || true
+  _rb=0
+  gh release upload core-binaries "$existing/CORE-VERSIONS" --clobber || _rb=1
+  gh release upload core-binaries "$existing/SHA256SUMS" --clobber || _rb=1
+  if (( _rb == 0 )); then
+    _rb_dir="$(mktemp -d)"
+    if gh release download core-binaries --pattern CORE-VERSIONS --pattern SHA256SUMS --dir "$_rb_dir" 2>/dev/null \
+       && cmp -s "$_rb_dir/CORE-VERSIONS" "$existing/CORE-VERSIONS" \
+       && cmp -s "$_rb_dir/SHA256SUMS" "$existing/SHA256SUMS"; then
+      echo "::error::rollback verified; previous metadata restored"
+    else
+      echo "::error::ROLLBACK FAILED to restore previous metadata (readback mismatch)"
+    fi
+    rm -rf -- "$_rb_dir"
+  else
+    echo "::error::ROLLBACK FAILED: re-upload of previous metadata failed"
+  fi
   exit 1
 fi
 # U56: re-verify the published pair; a mismatch here is loud, and the next
 # run recovers through the repair path above instead of deadlocking.
 verify_dir="$(mktemp -d)"
-gh release download core-binaries --pattern CORE-VERSIONS --pattern SHA256SUMS --dir "$verify_dir" 2>/dev/null
-( cd "$verify_dir" && sha256sum -c --status --ignore-missing <(grep "CORE-VERSIONS" SHA256SUMS) ) || {
-  echo "::error::post-publish verification failed: published CORE-VERSIONS does not match published SHA256SUMS"
-  rm -rf -- "$verify_dir"
+trap 'rm -rf -- "$verify_dir"' EXIT
+gh release download core-binaries --pattern CORE-VERSIONS --pattern SHA256SUMS --dir "$verify_dir"
+cmp -s "$verify_dir/CORE-VERSIONS" "$out/CORE-VERSIONS" && cmp -s "$verify_dir/SHA256SUMS" "$out/SHA256SUMS" || {
+  echo "::error::post-publish verification failed: published metadata differs from this run's files"
   exit 1
 }
-rm -rf -- "$verify_dir"
+( cd "$verify_dir" && sha256sum -c --status --ignore-missing <(grep "CORE-VERSIONS" SHA256SUMS) ) || {
+  echo "::error::post-publish verification failed: published CORE-VERSIONS does not match published SHA256SUMS"
+  exit 1
+}
+rm -rf -- "$verify_dir"; trap - EXIT
 
 # C2 (Q6): prune superseded old-version assets AFTER the new metadata
 # pair is published and verified. A prune failure does NOT roll the

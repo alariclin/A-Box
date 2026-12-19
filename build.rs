@@ -34,7 +34,18 @@ fn main() {
     for line in text.lines() {
         let t = line.trim();
         if t.starts_with('[') {
-            in_abox = t == "[package.metadata.abox]";
+            // Strip a trailing TOML comment after the table header
+            // so `[package.metadata.abox] # release` still matches;
+            // anything else after the closing bracket is not this
+            // table.
+            in_abox = match t.find(']') {
+                Some(end) => {
+                    let rest = t[end + 1..].trim();
+                    &t[..=end] == "[package.metadata.abox]"
+                        && (rest.is_empty() || rest.starts_with('#'))
+                }
+                None => false,
+            };
             continue;
         }
         if !in_abox || t.starts_with('#') {
@@ -71,10 +82,40 @@ fn main() {
     if num.is_empty() || !num.bytes().all(|b| b.is_ascii_digit()) {
         fail(format!("build {build:?} suffix -v{num} is not numeric"));
     }
-    let date8: String = date.chars().take(10).filter(|c| *c != '-').collect();
-    if date.len() < 11 || date8.len() != 8 || !date8.bytes().all(|b| b.is_ascii_digit()) {
-        fail(format!("build {build:?} does not start with YYYY-MM-DD-"));
-    }
+    // Strict shape: YYYY-MM-DD-<slug> -- separators at fixed
+    // positions, a real calendar date, and a non-empty slug that
+    // does not start with '-'.
+    let b = date.as_bytes();
+    let digits = |r: std::ops::Range<usize>| {
+        r.clone()
+            .all(|i| b[i].is_ascii_digit())
+            .then(|| date[r].parse::<u32>().unwrap())
+    };
+    let (year, month, day) = if date.len() > 11
+        && b[4] == b'-'
+        && b[7] == b'-'
+        && b[10] == b'-'
+        && !date[11..].starts_with('-')
+    {
+        (digits(0..4), digits(5..7), digits(8..10))
+    } else {
+        (None, None, None)
+    };
+    let (year, month, day) = match (year, month, day) {
+        (Some(y), Some(m), Some(d)) if (1..=12).contains(&m) => {
+            let leap = y % 4 == 0 && (y % 100 != 0 || y % 400 == 0);
+            let dim = [31, if leap { 29 } else { 28 }, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+                [(m - 1) as usize];
+            if d == 0 || d > dim {
+                fail(format!("build {build:?} date {y:04}-{m:02}-{d:02} is not a real date"));
+            }
+            (y, m, d)
+        }
+        _ => fail(format!(
+            "build {build:?} does not match YYYY-MM-DD-<slug> (slug non-empty, not starting with '-')"
+        )),
+    };
+    let date8 = format!("{year:04}{month:02}{day:02}");
     // epoch = YYYYMMDDNNN, same date, same NNN (no zero padding).
     if epoch != format!("{date8}{num}") {
         fail(format!(
@@ -85,7 +126,7 @@ fn main() {
     // gate compares it as a numeric tuple, so it must be monotonic
     // in the build number).
     let parts: Vec<&str> = version.split('.').collect();
-    if parts.len() != 3 || parts[2] != num {
+    if parts.len() != 3 || parts[0] != "0" || parts[1] != "1" || parts[2] != num {
         fail(format!(
             "version {version} patch != build number {num} (want 0.1.{num})"
         ));

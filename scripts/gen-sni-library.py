@@ -20,6 +20,12 @@ import sys
 import zlib
 
 
+def check(cond, msg):
+    # Explicit check, not assert: must also fire under python -O.
+    if not cond:
+        raise SystemExit(msg)
+
+
 def fnv1a64(data):
     h = 0xCBF29CE484222325
     for b in data:
@@ -36,13 +42,21 @@ def main():
         text = text[blob_start:]
     blob_part, _, offsets_part = text.partition("offsets: &[")
     hosts = re.findall(r'"([a-z0-9.\-]+)"', blob_part)
-    offsets = [int(x) for x in re.findall(r"\d+", offsets_part)]
+    # Only the closed offsets array: numbers after its `];`
+    # (later code/tests/comments) are not offsets.
+    offsets_end = offsets_part.find("];")
+    check(offsets_end >= 0, "offsets array not closed with ];")
+    offsets = [int(x) for x in re.findall(r"\d+", offsets_part[:offsets_end])]
     blob = "".join(hosts).encode()
-    assert len(offsets) == len(hosts) + 1, (len(offsets), len(hosts))
-    assert offsets[0] == 0 and offsets[-1] == len(blob)
-    assert all(offsets[i] < offsets[i + 1] for i in range(len(offsets) - 1))
+    check(len(offsets) == len(hosts) + 1,
+          f"offsets {len(offsets)} != hosts+1 {len(hosts) + 1}")
+    check(offsets[0] == 0 and offsets[-1] == len(blob),
+          f"offsets span {offsets[0]}..{offsets[-1]} != 0..{len(blob)}")
+    check(all(offsets[i] < offsets[i + 1] for i in range(len(offsets) - 1)),
+          "offsets not strictly increasing")
     for i, h in enumerate(hosts):
-        assert blob[offsets[i]:offsets[i + 1]].decode() == h
+        check(blob[offsets[i]:offsets[i + 1]].decode() == h,
+              f"offset slice mismatch for host {h!r}")
     def varint(n):
         out = bytearray()
         while True:

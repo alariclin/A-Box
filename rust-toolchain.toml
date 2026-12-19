@@ -1,6 +1,8 @@
 # Pinned to the locally verified toolchain (rustc 1.100.1).
-# Local builds may use RUSTUP_TOOLCHAIN=stable (same version) to avoid a
-# duplicate download; CI installs exactly this channel.
+# CI overrides this pin: the workflows force RUSTUP_TOOLCHAIN=stable
+# (public stable; see .github/workflows/rust-ci.yml), so CI does not
+# install exactly this channel. Local builds may likewise use
+# RUSTUP_TOOLCHAIN=stable to avoid a duplicate download.
 [toolchain]
 channel = "1.100.1"
 components = ["rustfmt", "clippy"]

@@ -21,8 +21,13 @@ review, discussions and any chat or channel used for A-Box work.
 ## Enforcement
 
 Violations can be reported by opening an issue at
-https://github.com/alariclin/A-Box/issues (for conduct issues, state
-clearly that the report is about conduct so it is handled privately
-rather than as a technical thread). The maintainer reviews the report
-and may warn, hide offending content, or block the account from the
-repository. Decisions are final.
+https://github.com/alariclin/A-Box/issues, stating clearly that the
+report is about conduct. **Issues are public**: anyone can read
+them, so do not post sensitive details — no private information,
+credentials, real IPs or domains, and no security-vulnerability
+details. Hiding content afterwards cannot undo that exposure.
+(Security vulnerabilities do not belong in a public issue at all;
+report those privately as described in `SECURITY.md`.) The
+maintainer reviews the report and may warn, hide offending content,
+lock the thread, or block the account from the repository.
+Decisions are final.

@@ -213,11 +213,39 @@ jobs:
           # A missing pre-publish manifest means a first publish: the
           # prune step is then skipped (nothing superseded exists yet).
           mkdir -p old-manifest
-          if gh release download core-binaries -p SHA256SUMS -D old-manifest 2>/dev/null; then
+          if gh release download core-binaries -p SHA256SUMS -D old-manifest 2>/dev/null \
+             && [[ -f old-manifest/SHA256SUMS ]]; then
             echo "Pre-publish manifest captured for the prune step."
           else
-            echo "No pre-publish SHA256SUMS (first publish); prune step will be skipped."
-            rm -rf old-manifest
+            # A failed download is NOT proof of a first publish: a
+            # transient API/network error would otherwise silently
+            # skip pruning and leave superseded assets behind. Only
+            # a confirmed-absent Release (HTTP 404) or a confirmed
+            # asset list without SHA256SUMS counts as first publish;
+            # every other failure aborts before anything uploads.
+            rm -f old-manifest/SHA256SUMS
+            _rel_err="$(mktemp)"
+            if _rel_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/core-binaries" 2>"$_rel_err")"; then
+              _sums_count="$(jq -r '[.assets[]? | select(.name == "SHA256SUMS")] | length' <<< "$_rel_json")" || {
+                echo "ERROR: could not parse core-binaries asset list; aborting"
+                exit 1
+              }
+              if [[ "$_sums_count" == "0" ]]; then
+                echo "core-binaries Release exists but has no SHA256SUMS yet (first publish); prune step will be skipped."
+                rm -rf old-manifest
+              else
+                echo "ERROR: SHA256SUMS exists in core-binaries but its download failed; aborting instead of treating this as a first publish"
+                exit 1
+              fi
+            elif grep -qiE 'HTTP 404|Not Found' "$_rel_err"; then
+              echo "No core-binaries Release yet (first publish); prune step will be skipped."
+              rm -rf old-manifest
+            else
+              cat "$_rel_err" >&2
+              echo "ERROR: could not confirm whether a pre-publish SHA256SUMS exists; aborting"
+              exit 1
+            fi
+            rm -f "$_rel_err"
           fi
           if [[ ! -f verified/CORE-VERSIONS ]]; then
             echo "ERROR: verified/CORE-VERSIONS missing; aborting"
@@ -411,7 +439,20 @@ jobs:
           # Only fixed-name metadata and signatures use --clobber after publish gates.
           # Metadata replacement is not atomic; failures stop verification/pruning.
           # Skip-if-identical needs the current Release asset list once.
-          release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/core-binaries" 2>/dev/null || true)"
+          # Refresh it, but never let a failed refresh overwrite the
+          # earlier (F-12) asset list with an empty value: that would
+          # silently disable the byte-identical skip and the
+          # different-digest no-clobber check below. Retain the old
+          # list on refresh failure; abort if there is none.
+          if _refreshed_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/core-binaries" 2>/dev/null)" \
+             && [[ -n "$_refreshed_json" ]]; then
+            release_json="$_refreshed_json"
+          elif [[ -n "${release_json:-}" ]]; then
+            echo "WARNING: Release asset list refresh failed; retaining the earlier asset list for skip/no-clobber checks."
+          else
+            echo "ERROR: no Release asset list available for skip/no-clobber checks; aborting"
+            exit 1
+          fi
           for f in verified/*; do
             [[ -f "$f" ]] || continue
             name=$(basename "$f")

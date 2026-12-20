@@ -2083,20 +2083,6 @@ pub fn key_matches_cert(key: &Path, cert: &Path) -> bool {
 }
 
 fn key_matches_cert_prog(key: &Path, cert: &Path, prog: &str) -> bool {
-    // Transient openssl spawn failures under load must not read as
-    // a mismatched pair; retry a few times before giving up.
-    for attempt in 0..3 {
-        if key_matches_cert_once(key, cert, prog) {
-            return true;
-        }
-        if attempt < 2 {
-            std::thread::sleep(std::time::Duration::from_millis(50));
-        }
-    }
-    false
-}
-
-fn key_matches_cert_once(key: &Path, cert: &Path, prog: &str) -> bool {
     // N31: read both files ourselves through O_NOFOLLOW handles
     // and feed openssl via stdin. Passing paths (`-in <path>`)
     // let openssl follow a symlinked key/cert -- and a swap
@@ -2107,16 +2093,39 @@ fn key_matches_cert_once(key: &Path, cert: &Path, prog: &str) -> bool {
     ) else {
         return false;
     };
+    key_matches_cert_bytes_prog(&key_bytes, &cert_bytes, prog)
+}
+
+/// Match check on already-read snapshots: validity, pin and the
+/// public-key comparison in `existing_pair_pin` must all describe
+/// the same bytes, never a cert swapped in between a first read
+/// and a by-path re-read.
+fn key_matches_cert_bytes_prog(key_bytes: &[u8], cert_bytes: &[u8], prog: &str) -> bool {
+    // Transient openssl spawn failures under load must not read as
+    // a mismatched pair; retry a few times before giving up. The
+    // retries reuse the same snapshot bytes.
+    for attempt in 0..3 {
+        if key_matches_cert_once_bytes(key_bytes, cert_bytes, prog) {
+            return true;
+        }
+        if attempt < 2 {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+    }
+    false
+}
+
+fn key_matches_cert_once_bytes(key_bytes: &[u8], cert_bytes: &[u8], prog: &str) -> bool {
     let from_key = run_openssl_prog(
         prog,
         &["pkey", "-pubout", "-outform", "der"],
-        Some(&key_bytes),
+        Some(key_bytes),
     );
-    let cert_pub_pem = run_openssl_prog(prog, &["x509", "-pubkey", "-noout"], Some(&cert_bytes));
+    let cert_pub_pem = run_openssl_prog(prog, &["x509", "-pubkey", "-noout"], Some(cert_bytes));
     let (from_key, cert_pub_pem) = match (from_key, cert_pub_pem) {
         (Ok(k), Ok(c)) => (k, c),
         (Err(e), _) | (_, Err(e)) if e.kind() == io::ErrorKind::NotFound => {
-            return key_matches_cert_pure_bytes(&key_bytes, &cert_bytes);
+            return key_matches_cert_pure_bytes(key_bytes, cert_bytes);
         }
         _ => return false,
     };
@@ -2127,7 +2136,7 @@ fn key_matches_cert_once(key: &Path, cert: &Path, prog: &str) -> bool {
     ) {
         Ok(from_cert) => !from_key.is_empty() && sha256(&from_key) == sha256(&from_cert),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            key_matches_cert_pure_bytes(&key_bytes, &cert_bytes)
+            key_matches_cert_pure_bytes(key_bytes, cert_bytes)
         }
         Err(_) => false,
     }
@@ -2697,6 +2706,64 @@ fn fsync_dir(dir: &Path) -> io::Result<()> {
     fs::File::open(dir)?.sync_all()
 }
 
+/// Back up one old file with its content, owner and mode, so a
+/// rollback rename restores the pair the service could read --
+/// a plain 0600 process-owned copy would turn a root:service
+/// 0640 cert into a process-only file on restore. Metadata and
+/// content come from the same O_NOFOLLOW handle. The backup is
+/// created 0600 and only widened to the original mode after the
+/// write, inside the 0700 temp dir. Owner restoration mirrors
+/// the replacement chown above: root must succeed (failure
+/// aborts before any rename); a non-root process can only hand
+/// the group over when it belongs to it, so that part is
+/// best-effort and never blocks regeneration.
+fn backup_file(src: &Path, bak: &Path) -> io::Result<()> {
+    use io::Read as _;
+    let mut src_f = open_regular_nofollow(src)?;
+    let m = src_f.metadata()?;
+    if m.len() > 4 << 20 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} too large", src.display()),
+        ));
+    }
+    let mut data = Vec::new();
+    io::Read::by_ref(&mut src_f)
+        .take((4 << 20) + 1)
+        .read_to_end(&mut data)?;
+    if data.len() as u64 > 4 << 20 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} too large", src.display()),
+        ));
+    }
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(bak)?;
+    f.write_all(&data)?;
+    {
+        use std::os::unix::io::AsRawFd;
+        let bm = f.metadata()?;
+        if (bm.uid(), bm.gid()) != (m.uid(), m.gid()) {
+            let root = unsafe { libc::geteuid() } == 0;
+            // Non-root: uid -1 (unchanged), group only.
+            let (uid, gid) = if root {
+                (m.uid(), m.gid())
+            } else {
+                (u32::MAX, m.gid())
+            };
+            if unsafe { libc::fchown(f.as_raw_fd(), uid, gid) } != 0 && root {
+                return Err(io::Error::last_os_error());
+            }
+        }
+    }
+    // chmod after chown (chown clears setuid/setgid bits).
+    f.set_permissions(fs::Permissions::from_mode(m.mode() & 0o7777))?;
+    f.sync_all()
+}
+
 /// Restore one backed-up file (or remove the target when there was
 /// no old file). Bash `restore_file_or_remove`.
 fn restore_or_remove(backup: Option<&Path>, target: &Path) -> io::Result<()> {
@@ -2787,14 +2854,7 @@ pub fn generate_self_signed_cert_atomically(
     ] {
         if owner.is_some() {
             let bak = tmp.0.join(name);
-            let data = read_regular_nofollow_capped(src, 4 << 20)?;
-            let mut f = fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .mode(0o600)
-                .open(&bak)?;
-            f.write_all(&data)?;
-            f.sync_all()?;
+            backup_file(src, &bak)?;
             *slot = Some(bak);
         }
     }
@@ -2803,7 +2863,12 @@ pub fn generate_self_signed_cert_atomically(
     // a 0640 group-readable cert must not be tightened under the
     // service that reads it via the group). Fresh pair: 0600 both.
     let cert_mode = cert_owner.map(|(_, _, m)| m).unwrap_or(0o600);
-    let commit = (|| -> io::Result<()> {
+    // The installed-pin re-derivation is part of the commit: any
+    // failure after the first rename -- including an unreadable
+    // landed cert -- restores the old pair instead of reporting
+    // failure over a half-trusted new pair with the backups
+    // dropped by the temp-dir destructor.
+    let commit = (|| -> io::Result<String> {
         fs::rename(&key_tmp, key)?;
         fs::rename(&cert_tmp, cert)?;
         // chmod through O_NOFOLLOW handles: path chmod would
@@ -2813,7 +2878,16 @@ pub fn generate_self_signed_cert_atomically(
             f.set_permissions(fs::Permissions::from_mode(mode))?;
             f.sync_all()?;
         }
-        fsync_dir(dir)
+        fsync_dir(dir)?;
+        // Re-derive the pin from the landed cert: what clients
+        // pin must be what is on disk, not what was in the temp
+        // dir.
+        hy2_cert_pin_colon(cert).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("installed cert unreadable (temp pin was {pin})"),
+            )
+        })
     })();
     if let Err(e) = commit {
         // Every rollback step runs (N-25): a failed key restore
@@ -2849,22 +2923,20 @@ pub fn generate_self_signed_cert_atomically(
             }
         };
     }
-    // Re-derive the pin from the landed cert: what clients pin must
-    // be what is on disk, not what was in the temp dir.
-    hy2_cert_pin_colon(cert).ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("installed cert unreadable (temp pin was {pin})"),
-        )
-    })
+    commit
 }
 
 /// Pin of an existing pair worth reusing: both regular non-symlink
 /// files, cert currently valid (notBefore <= now < notAfter), and
 /// key/cert public halves match. `None` means regenerate.
 pub fn existing_pair_pin(key: &Path, cert: &Path, now_epoch: i64) -> Option<String> {
-    let km = fs::symlink_metadata(key).ok()?;
-    if !km.file_type().is_file() || km.len() == 0 {
+    // One snapshot per file: validity, key match and the returned
+    // pin all describe the same cert bytes. Re-reading the cert
+    // by path for the match check would let a concurrently
+    // swapped-in expired/not-yet-valid cert pass on the old
+    // snapshot's validity while the pin named the old cert.
+    let key_bytes = read_regular_nofollow_capped(key, 1 << 20).ok()?;
+    if key_bytes.is_empty() {
         return None;
     }
     let bytes = read_regular_nofollow_capped(cert, 1 << 20).ok()?;
@@ -2873,7 +2945,7 @@ pub fn existing_pair_pin(key: &Path, cert: &Path, now_epoch: i64) -> Option<Stri
     if now_epoch < nb || now_epoch >= na {
         return None;
     }
-    if !key_matches_cert(key, cert) {
+    if !key_matches_cert_bytes_prog(&key_bytes, &bytes, "openssl") {
         return None;
     }
     cert_pin_colon(&bytes)
@@ -3295,6 +3367,70 @@ mod tests {
             generate_self_signed_cert_atomically(&key, &root.join("x.crt"), "localhost", "")
                 .is_err()
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn backup_preserves_mode_through_rollback() {
+        // DeepSeek shard-27: a 0640 group-readable cert backed up
+        // as a 0600 process-owned copy came back unreadable to
+        // the service group after a rollback rename.
+        let root = tempdir("bakmode");
+        let cert = root.join("server.crt");
+        fs::write(&cert, b"old cert").unwrap();
+        fs::set_permissions(&cert, fs::Permissions::from_mode(0o640)).unwrap();
+        let bak = root.join("cert.old");
+        backup_file(&cert, &bak).unwrap();
+        let bm = fs::metadata(&bak).unwrap();
+        assert_eq!(bm.permissions().mode() & 0o7777, 0o640);
+        assert_eq!(
+            (bm.uid(), bm.gid()),
+            (
+                fs::metadata(&cert).unwrap().uid(),
+                fs::metadata(&cert).unwrap().gid()
+            )
+        );
+        // Simulate the landed new cert, then roll back.
+        fs::write(&cert, b"new cert").unwrap();
+        fs::set_permissions(&cert, fs::Permissions::from_mode(0o600)).unwrap();
+        restore_or_remove(Some(&bak), &cert).unwrap();
+        assert_eq!(fs::read(&cert).unwrap(), b"old cert");
+        assert_eq!(
+            fs::metadata(&cert).unwrap().permissions().mode() & 0o7777,
+            0o640
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn key_match_and_pair_pin_use_one_snapshot() {
+        // DeepSeek shard-27: match/validity/pin must describe the
+        // same bytes, not a by-path re-read.
+        let root = tempdir("snapshot");
+        let pair = generate_self_signed_pair("localhost", "", &root).unwrap();
+        let other = generate_self_signed_pair("localhost", "", &root).unwrap();
+        assert!(key_matches_cert_bytes_prog(
+            &pair.key_pem,
+            &pair.cert_pem,
+            "openssl"
+        ));
+        assert!(!key_matches_cert_bytes_prog(
+            &pair.key_pem,
+            &other.cert_pem,
+            "openssl"
+        ));
+        let key = root.join("server.key");
+        let cert = root.join("server.crt");
+        fs::write(&key, &pair.key_pem).unwrap();
+        fs::write(&cert, &pair.cert_pem).unwrap();
+        assert_eq!(
+            existing_pair_pin(&key, &cert, now()).unwrap(),
+            pair.pin_colon
+        );
+        // Swapped-in mismatched cert: no pin, even though the key
+        // file itself is untouched.
+        fs::write(&cert, &other.cert_pem).unwrap();
+        assert_eq!(existing_pair_pin(&key, &cert, now()), None);
         let _ = fs::remove_dir_all(&root);
     }
 

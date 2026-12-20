@@ -2150,10 +2150,18 @@ pub fn parse_ip_info_json(text: &str) -> Option<IpInfo> {
     }
     let conn = v.get("connection").cloned().unwrap_or(Value::Null);
     let sec = v.get("security").cloned().unwrap_or(Value::Null);
+    // Same flag at top level and under `security` merges with any
+    // true winning: a top-level false must not mask a nested true
+    // (and vice versa). Both false -> Some(false), absent -> None.
     let flag = |top: &str, nested: &Value, key: &str| -> Option<bool> {
-        v.get(top)
-            .and_then(Value::as_bool)
-            .or_else(|| nested.get(key).and_then(Value::as_bool))
+        match (
+            v.get(top).and_then(Value::as_bool),
+            nested.get(key).and_then(Value::as_bool),
+        ) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (None, None) => None,
+        }
     };
     let asn = match conn.get("asn") {
         Some(Value::Number(n)) => format!("AS{n}"),
@@ -2269,14 +2277,31 @@ pub fn ip_quality_lines(info: &IpInfo) -> Vec<String> {
         }
         None => yn(None).to_string(),
     };
+    // Provider fields are remote-controlled: replace control
+    // chars (newline/CR/tab/ESC/...) so a hostile or broken
+    // response cannot forge extra verdict lines or inject
+    // terminal escape sequences. One line per entry.
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
     vec![
-        format!("IP: {}", info.ip),
+        format!("IP: {}", clean(&info.ip)),
         format!(
             "location: {} {} {} ({})",
-            info.city, info.region, info.country, info.country_code
+            clean(&info.city),
+            clean(&info.region),
+            clean(&info.country),
+            clean(&info.country_code)
         ),
-        format!("ISP/org: {} / {} {}", info.isp, info.org, info.asn),
-        format!("timezone: {}", info.timezone),
+        format!(
+            "ISP/org: {} / {} {}",
+            clean(&info.isp),
+            clean(&info.org),
+            clean(&info.asn)
+        ),
+        format!("timezone: {}", clean(&info.timezone)),
         format!("hosting/datacenter: {hosting}"),
         format!("proxy/VPN/Tor: {}", yn(info.proxy)),
         format!("mobile: {}", yn(info.mobile)),
@@ -2914,6 +2939,53 @@ mod tests {
         assert_eq!(info.proxy, Some(false));
         let info = parse_ip_info_json(r#"{"ip":"192.0.2.1"}"#).unwrap();
         assert_eq!(info.proxy, None);
+    }
+
+    #[test]
+    fn ds41_flag_top_level_false_does_not_mask_security_true() {
+        // Same flag reported at top level and under `security`:
+        // any true wins (N-44 merge semantics), a top-level false
+        // must not short-circuit the nested true.
+        let info = parse_ip_info_json(
+            r#"{"ip":"192.0.2.1","proxy":false,"vpn":false,"tor":false,"hosting":false,"mobile":false,"security":{"proxy":true,"hosting":true,"mobile":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.proxy, Some(true));
+        assert_eq!(info.hosting, Some(true));
+        assert_eq!(info.mobile, Some(true));
+        // Reverse direction: top-level true, nested false.
+        let info = parse_ip_info_json(
+            r#"{"ip":"192.0.2.1","proxy":true,"security":{"proxy":false,"vpn":false,"tor":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.proxy, Some(true));
+        // Both false stays Some(false); absent stays None.
+        let info = parse_ip_info_json(
+            r#"{"ip":"192.0.2.1","hosting":false,"security":{"hosting":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.hosting, Some(false));
+        assert_eq!(info.mobile, None);
+    }
+
+    #[test]
+    fn ds41_ip_quality_lines_strip_remote_control_chars() {
+        // Provider fields are remote-controlled: embedded newline /
+        // CR / tab / ESC must not forge extra verdict lines or
+        // inject terminal escape sequences. One line per entry,
+        // no control chars anywhere in the output.
+        let info = parse_ip_info_json(
+            "{\"ip\":\"192.0.2.1\",\"city\":\"A\\nproxy/VPN/Tor: no\",\"region\":\"R\\rX\",\"country\":\"C\\tY\",\"country_code\":\"US\",\"isp\":\"E\\u001b[31mvil\",\"org\":\"O\\u0007rg\",\"as\":\"AS1\\n2\",\"timezone\":\"UTC\\nforged: yes\"}",
+        )
+        .unwrap();
+        let lines = ip_quality_lines(&info);
+        assert_eq!(lines.len(), 8);
+        for line in &lines {
+            assert!(
+                !line.chars().any(|c| c.is_control()),
+                "control char leaked into line: {line:?}"
+            );
+        }
     }
 
     #[test]

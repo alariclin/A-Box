@@ -1042,6 +1042,21 @@ fn deploy_atomic(g: &Global, m: &Value) -> std::io::Result<Vec<String>> {
     deploy_converge(g, m, None, false, schema::Init::detect(&g.root))
 }
 
+/// ds76-6: pre-existing core configs enter cfg_files as raw disk
+/// bytes; decoding them lossily would rewrite non-UTF8 bytes as
+/// U+FFFD inside the deploy Tx. Strict decode aborts pre-commit
+/// with the original file untouched.
+fn strict_config_text(rel: &str, data: &[u8]) -> std::io::Result<String> {
+    String::from_utf8(data.to_vec()).map_err(|e| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "existing {rel} is not valid UTF-8 ({e}); deploy aborted before commit, file left untouched"
+            ),
+        )
+    })
+}
+
 /// The one deploy path (manifest deploy and deploy-stack/menu):
 /// atomic Tx for state+configs, then units, prune of other core
 /// families, firewall openings, restart, Reality e2e verification.
@@ -1058,6 +1073,26 @@ fn deploy_converge(
     let m = &m_owned;
     let root: &std::path::Path = &g.root;
     let mut changed: Vec<String> = Vec::new();
+    // ds76-6: a pre-existing .env that is not valid UTF-8 (or is
+    // otherwise unreadable) must abort before any write. The
+    // lossless .env merge downstream reads it with
+    // unwrap_or_default() in places, which would silently drop
+    // every existing key and rewrite the file from empty.
+    match crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.env"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => {
+            return Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "etc/ddr/.env is unreadable or not valid UTF-8 ({e}); deploy aborted before any write, .env left untouched"
+                ),
+            ));
+        }
+    }
     let mut spec = core::DeploySpec::from_manifest(m)?;
     // Hy2 bandwidth/masquerade persist in .env (Bash HY2_UP /
     // HY2_DOWN / HY2_MASQ_URL); a redeploy without manifest
@@ -1369,6 +1404,22 @@ fn deploy_converge(
                     )),
                 }
             })?;
+        let cur_env = match files.iter().find(|(r, _, _)| r == "etc/ddr/.env") {
+            Some((_, d, _)) => String::from_utf8(d.clone()).map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("generated etc/ddr/.env is not valid UTF-8: {e}"),
+                )
+            })?,
+            None => match crate::safe_open::read_capped_string(
+                root.join("etc/ddr/.env"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            ) {
+                Ok(t) => t,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e),
+            },
+        };
         let mut pairs = core::secrets_env_pairs(&secrets);
         if spec.wants_hy2() {
             pairs.push(("HY2_UP".into(), spec.hy2_up_mbps.to_string()));
@@ -1424,7 +1475,7 @@ fn deploy_converge(
     for (rel, data) in cfg_files.iter_mut() {
         match rel.as_str() {
             "usr/local/etc/xray/config.json" => {
-                let text = String::from_utf8_lossy(data).into_owned();
+                let text = strict_config_text(rel, data)?;
                 let mut cfg = jsonc::parse_jsonc(&text)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                 cnblock::inject_xray(&mut cfg, cn_on, &policy)?;
@@ -1438,7 +1489,7 @@ fn deploy_converge(
                 if cn_on && !root.join("etc/ddr/cn-block/abox-cn.json").is_file() {
                     need_artifacts = true;
                 }
-                let text = String::from_utf8_lossy(data).into_owned();
+                let text = strict_config_text(rel, data)?;
                 let mut cfg = jsonc::parse_jsonc(&text)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                 cnblock::inject_singbox(&mut cfg, cn_on, &policy, "/etc/ddr/cn-block")?;
@@ -1452,7 +1503,7 @@ fn deploy_converge(
                 if cn_on {
                     cnblock::check_hy2_geo_readable(root)?;
                 }
-                let text = String::from_utf8_lossy(data).into_owned();
+                let text = strict_config_text(rel, data)?;
                 *data = cnblock::inject_hy2_yaml(&text, cn_on, &policy)?.into_bytes();
             }
             "etc/shadowsocks/config.json"
@@ -1499,24 +1550,51 @@ fn deploy_converge(
     for (rel, _, _) in &files {
         let _ = tx::chown_service_config(root, rel);
     }
-    if !renew_wanted {
-        // A previous native-ACME deploy's renew periodic/timer is
-        // stale once ACME is off (or sing-box serves it): remove
-        // only marker-carrying files, foreign same-name kept.
-        for rel in [
-            core::ACME_PERIODIC_REL,
-            "etc/systemd/system/abox-acme-renew.service",
-            "etc/systemd/system/abox-acme-renew.timer",
-        ] {
+    // ds76-2/5: post-commit steps that fail must not ride a plain
+    // success; collect them and return PARTIAL(rc5) at the end,
+    // after units/prune/firewall/restart have still run.
+    let mut partials: Vec<String> = Vec::new();
+    {
+        // ds76-3: a previous native-ACME deploy's renew file is
+        // stale when ACME is off (or sing-box serves it) AND when
+        // the host init switched (systemd timer vs OpenRC periodic:
+        // never both). Remove only marker-carrying files; foreign
+        // same-name files are kept. ds76-5: a stale path that
+        // cannot even be checked (unreadable, a directory, a
+        // symlink) or whose removal fails is a partial failure,
+        // never silently kept behind a success.
+        let stale: &[&str] = if !renew_wanted {
+            &[
+                core::ACME_PERIODIC_REL,
+                "etc/systemd/system/abox-acme-renew.service",
+                "etc/systemd/system/abox-acme-renew.timer",
+            ]
+        } else if init == schema::Init::OpenRc {
+            &[
+                "etc/systemd/system/abox-acme-renew.service",
+                "etc/systemd/system/abox-acme-renew.timer",
+            ]
+        } else {
+            &[core::ACME_PERIODIC_REL]
+        };
+        for rel in stale {
             let abs = root.join(rel);
-            let ours = crate::safe_open::read_capped_string_nofollow(
+            match crate::safe_open::read_capped_string_nofollow(
                 &abs,
                 crate::safe_open::CAP_CONFIG_BYTES,
-            )
-            .map(|t| t.contains("# Managed by A-Box"))
-            .unwrap_or(false);
-            if ours && std::fs::remove_file(&abs).is_ok() {
-                changed.push(format!("removed stale {rel} (no native ACME renewal)"));
+            ) {
+                Ok(t) if t.contains("# Managed by A-Box") => match std::fs::remove_file(&abs) {
+                    Ok(()) => changed.push(format!(
+                        "removed stale {rel} (renewal follows current init/ACME state)"
+                    )),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => partials.push(format!("removing stale {rel} failed: {e}")),
+                },
+                Ok(_) => {} // foreign same-name file: kept
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => partials.push(format!(
+                    "stale renew file {rel} could not be checked or removed: {e}"
+                )),
             }
         }
     }
@@ -1540,14 +1618,20 @@ fn deploy_converge(
     // Registry users (incl. legacy Bash tags) must have live
     // subscription links after a deploy, not only links that
     // happened to survive in the old uri-list.
-    if root.join("etc/ddr/users.d").is_dir()
-        && !users::list_registries(root)
-            .map(|r| r.is_empty())
-            .unwrap_or(false)
-    {
-        match toolbox::rebuild_subscription(root, &spec.server) {
-            Ok(notes) => changed.extend(notes),
-            Err(e) => changed.push(format!("subscription rebuild after deploy: {e}")),
+    if root.join("etc/ddr/users.d").is_dir() {
+        // ds76-2: a rebuild failure after commit leaves stale
+        // subscription links; that is PARTIAL(rc5), not a note on
+        // a success. (A corrupt registry never reaches here:
+        // preserve_existing fail-closes pre-commit.)
+        match users::list_registries(root) {
+            Ok(r) if r.is_empty() => {}
+            Ok(_) => match toolbox::rebuild_subscription(root, &spec.server) {
+                Ok(notes) => changed.extend(notes),
+                Err(e) => partials.push(format!("subscription rebuild after deploy failed: {e}")),
+            },
+            Err(e) => partials.push(format!(
+                "user registry unreadable after deploy, subscription not rebuilt: {e}"
+            )),
         }
     }
     let mut cores = vec![spec.core.name()];
@@ -1742,6 +1826,13 @@ fn deploy_converge(
     if spec.core == core::CoreKind::Xray && !autorecover::publish_desired_best_effort(root) {
         changed.push("note:desired-config publish pending (guard will retry)".into());
     }
+    if !partials.is_empty() {
+        return Err(std::io::Error::other(format!(
+            "PARTIAL(rc5): deploy committed but {} post-commit step(s) failed: {}",
+            partials.len(),
+            partials.join("; ")
+        )));
+    }
     Ok(changed)
 }
 
@@ -1750,12 +1841,32 @@ fn do_apply(cmd: &str, m: &Value, g: &Global, json_out: bool) -> i32 {
         Ok(l) => l,
         Err(e) => return emit(json_out, 4, "apply", &format!("lock: {e}")),
     };
-    // Conflict check first (rc3), same as plan.
-    let cur = manifest::PlanCurrent {
-        cn_block: false,
-        core: String::new(),
-        mode: String::new(),
-        core_versions: Vec::new(),
+    // Conflict check first (rc3), same as plan. ds76-1: feed the
+    // real current state (as plan does) so the rc3 detail names
+    // the actual current cn_block/core/mode instead of hardcoded
+    // empties; an unloadable state falls back to empty, matching
+    // plan_with_empty.
+    let cur = match g.load_state() {
+        Ok(st) => manifest::PlanCurrent {
+            cn_block: st.cn_block_enabled(),
+            core: if st.env_problems.is_empty() {
+                st.env.get("CORE").to_string()
+            } else {
+                String::new()
+            },
+            mode: if st.env_problems.is_empty() {
+                st.env.get("MODE").to_string()
+            } else {
+                String::new()
+            },
+            core_versions: Vec::new(),
+        },
+        Err(_) => manifest::PlanCurrent {
+            cn_block: false,
+            core: String::new(),
+            mode: String::new(),
+            core_versions: Vec::new(),
+        },
     };
     let (prc, pdetail) = manifest::plan(cmd, m, &cur);
     if prc == 3 {
@@ -1775,7 +1886,13 @@ fn do_apply(cmd: &str, m: &Value, g: &Global, json_out: bool) -> i32 {
         ),
         Err(e) => emit(
             json_out,
-            4,
+            // ds76-4: a committed-but-partial apply is rc5, as its
+            // PARTIAL(rc5) marker promises, not generic rc4.
+            if e.to_string().contains("PARTIAL(rc5)") {
+                5
+            } else {
+                4
+            },
             "apply",
             // Post-commit unit/restart failures must not claim a
             // rollback that never happened.

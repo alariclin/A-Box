@@ -170,25 +170,38 @@ impl Libc {
     /// says nothing about the host (N-06 -- it used to pick musl
     /// assets on every glibc host).
     fn probe_root(root: &Path) -> Option<Libc> {
-        for rel in [
-            "lib/ld-musl-x86_64.so.1",
-            "lib/ld-musl-aarch64.so.1",
-            "usr/lib/ld-musl-x86_64.so.1",
-            "usr/lib/ld-musl-aarch64.so.1",
-        ] {
+        // Only the native arch's loaders are evidence: a foreign
+        // arch compat loader (multiarch/qemu roots carry both)
+        // must not outvote the native libc (arena-c).
+        let (musl_loaders, gnu_loaders): (&[&str], &[&str]) = match Arch::detect() {
+            Ok(Arch::X86_64) => (
+                &["lib/ld-musl-x86_64.so.1", "usr/lib/ld-musl-x86_64.so.1"],
+                &[
+                    "lib64/ld-linux-x86-64.so.2",
+                    "lib/ld-linux-x86-64.so.2",
+                    "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+                    "usr/lib/ld-linux-x86-64.so.2",
+                    "usr/lib64/ld-linux-x86-64.so.2",
+                ],
+            ),
+            Ok(Arch::Aarch64) => (
+                &["lib/ld-musl-aarch64.so.1", "usr/lib/ld-musl-aarch64.so.1"],
+                &[
+                    "lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+                    "lib64/ld-linux-aarch64.so.1",
+                    "lib/ld-linux-aarch64.so.1",
+                    "usr/lib/ld-linux-aarch64.so.1",
+                    "usr/lib64/ld-linux-aarch64.so.1",
+                ],
+            ),
+            Err(_) => (&[], &[]),
+        };
+        for rel in musl_loaders {
             if root.join(rel).exists() {
                 return Some(Libc::Musl);
             }
         }
-        for rel in [
-            "lib64/ld-linux-x86-64.so.2",
-            "lib/ld-linux-x86-64.so.2",
-            "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-            "lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
-            "lib64/ld-linux-aarch64.so.1",
-            "usr/lib/ld-linux-x86-64.so.2",
-            "usr/lib64/ld-linux-x86-64.so.2",
-        ] {
+        for rel in gnu_loaders {
             if root.join(rel).exists() {
                 return Some(Libc::Gnu);
             }
@@ -210,6 +223,9 @@ impl Libc {
         if id == "alpine" || id_like.split_whitespace().any(|x| x == "alpine") {
             return Some(Libc::Musl);
         }
+        // gentoo/void/nixos ship musl variants, so their ID
+        // alone is not glibc evidence; loader evidence above or
+        // an explicit --libc decides (arena-c).
         const GLIBC_IDS: &[&str] = &[
             "debian",
             "ubuntu",
@@ -230,9 +246,6 @@ impl Libc {
             "pop",
             "elementary",
             "zorin",
-            "gentoo",
-            "void",
-            "nixos",
         ];
         if GLIBC_IDS.contains(&id)
             || id_like
@@ -1445,7 +1458,55 @@ impl Default for DeploySpec {
 
 impl DeploySpec {
     pub fn from_manifest(m: &Value) -> io::Result<DeploySpec> {
-        let dep = m.get("deploy").cloned().unwrap_or_else(|| json!({}));
+        // Present-but-wrong-typed fields are errors, never silent
+        // defaults: {"core":3} deploying the default core, or a
+        // numeric acme_token reading as absent, hides operator
+        // error behind a successful-looking deploy (arena-c).
+        let dep = match m.get("deploy") {
+            None => json!({}),
+            Some(d) if d.is_object() => d.clone(),
+            Some(_) => return Err(invalid("deploy must be an object")),
+        };
+        for k in [
+            "core",
+            "mode",
+            "sni",
+            "hy2_domain",
+            "acme_type",
+            "acme_provider",
+            "acme_token",
+            "hy2_masq_url",
+            "server",
+            "listen",
+        ] {
+            if let Some(v) = dep.get(k) {
+                if !v.is_string() {
+                    return Err(invalid(format!("deploy.{k} must be a string")));
+                }
+            }
+        }
+        if let Some(v) = dep.get("cn_block") {
+            if !v.is_boolean() {
+                return Err(invalid("deploy.cn_block must be a boolean"));
+            }
+        }
+        if let Some(v) = dep.get("ports") {
+            if !v.is_object() {
+                return Err(invalid("deploy.ports must be an object"));
+            }
+        }
+        if let Some(a) = dep.get("acme") {
+            if !a.is_object() {
+                return Err(invalid("deploy.acme must be an object"));
+            }
+            for k in ["type", "provider", "token"] {
+                if let Some(v) = a.get(k) {
+                    if !v.is_string() {
+                        return Err(invalid(format!("deploy.acme.{k} must be a string")));
+                    }
+                }
+            }
+        }
         let mut spec = DeploySpec::default();
         if let Some(c) = dep.get("core").and_then(|v| v.as_str()) {
             spec.core = CoreKind::parse(c)?;
@@ -2485,6 +2546,30 @@ pub mod subscription {
         merge(existing, strip, &[])
     }
 
+    /// Checked variant: only NotFound reads as "no links yet".
+    /// A permission/oversize/non-regular read error must not be
+    /// conflated with an empty subscription, or the next merge
+    /// overwrites every issued link (arena-c).
+    pub fn read_existing_checked(root: &Path) -> io::Result<String> {
+        match crate::safe_open::read_capped_string(
+            root.join(TXT_REL),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            Ok(t) => Ok(t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/subscription.txt"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    Ok(t) => Ok(t),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn read_existing(root: &Path) -> String {
         // Legacy Rust path etc/ddr/subscription.txt migrates on
         // first merge so an upgrade never loses issued links.
@@ -2743,6 +2828,12 @@ pub fn singbox_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value>
                 "data_directory": "/etc/sing-box/acme",
                 "alternative_http_port": 80
             });
+            if spec.acme_challenge() != "dns" {
+                // HTTP-01 on alt port 80 is the challenge; leaving
+                // TLS-ALPN enabled makes CertMagic also want
+                // 443/tcp, fighting a vless inbound there (arena-c).
+                acme["disable_tls_alpn_challenge"] = json!(true);
+            }
             if spec.acme_challenge() == "dns" {
                 // N-29: DNS-01 must not also open HTTP/TLS-ALPN
                 // challenge listeners (sing-box docs fields
@@ -3190,7 +3281,10 @@ pub fn subscription_links_with_pin(
                 pct_encode(pin)
             ));
         } else {
-            let insecure = if spec.hy2_domain.is_empty() { 1 } else { 0 };
+            // No pin and no ACME means the pair is self-signed
+            // (sing-box builtin with a domain included): claiming
+            // insecure=0 publishes a link that can never verify.
+            let insecure = 1;
             links.push(format!(
                 "hysteria2://{pass}@{host}:{}?sni={}&insecure={insecure}{obfs_q}#A-Box-Hy2",
                 spec.hy2_port,
@@ -3414,6 +3508,50 @@ fn registry_rows(root: &Path) -> io::Result<Vec<Value>> {
                 format!("user registry {name} corrupt: {e}"),
             )
         })?;
+        // Schema gate (arena-c): a non-object row, non-array
+        // users, or wrong-typed credential fields used to sync
+        // as empty-credential clients or vanish silently.
+        let bad = |what: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("user registry {name} schema: {what}"),
+            )
+        };
+        if !v.is_object() {
+            return Err(bad("top level must be an object"));
+        }
+        for k in ["core", "tag", "protocol"] {
+            if let Some(x) = v.get(k) {
+                if !x.is_string() {
+                    return Err(bad(&format!("{k} must be a string")));
+                }
+            }
+        }
+        if let Some(users) = v.get("users") {
+            let users = users
+                .as_array()
+                .ok_or_else(|| bad("users must be an array"))?;
+            for u in users {
+                if !u.is_object() {
+                    return Err(bad("user row must be an object"));
+                }
+                for k in [
+                    "name", "email", "uuid", "secret", "login", "flow", "psk", "password",
+                    "blocked",
+                ] {
+                    if let Some(x) = u.get(k) {
+                        if !x.is_string() {
+                            return Err(bad(&format!("user {k} must be a string")));
+                        }
+                    }
+                }
+                if let Some(x) = u.get("disabled") {
+                    if !x.is_boolean() {
+                        return Err(bad("user disabled must be a boolean"));
+                    }
+                }
+            }
+        }
         out.push(v);
     }
     Ok(out)
@@ -3441,11 +3579,23 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
     };
     let mut cfg: Value = serde_json::from_slice(generated)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let existing: Option<Value> =
-        crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
-            .ok()
-            .filter(|t| !t.trim().is_empty())
-            .and_then(|t| crate::jsonc::parse_jsonc(&t).ok());
+    // Only an absent (or empty placeholder) live config means
+    // "nothing to preserve": a read/parse failure conflated with
+    // absent silently deleted every add-on inbound (arena-c).
+    let existing: Option<Value> = match crate::safe_open::read_capped_string(
+        root.join(rel),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) if t.trim().is_empty() => None,
+        Ok(t) => Some(crate::jsonc::parse_jsonc(&t).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("existing {rel} unparseable, refusing to drop add-on inbounds: {e}"),
+            )
+        })?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let gen_tags: Vec<String> = cfg
         .get("inbounds")
         .and_then(|v| v.as_array())
@@ -3491,6 +3641,25 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
         }
         let get = |u: &Value, k: &str| u.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         if core_name == "xray" {
+            // The generated SS2022 inbound carries no clients
+            // array (main PSK shape); registry users still sync
+            // into it, creating the array like users::sync_users
+            // does -- skipping here silently dropped every SS
+            // registry user on redeploy (arena-c).
+            if inbound
+                .get("settings")
+                .and_then(|v| v.as_object())
+                .is_none()
+            {
+                inbound["settings"] = json!({});
+            }
+            if inbound
+                .pointer("/settings/clients")
+                .and_then(|v| v.as_array())
+                .is_none()
+            {
+                inbound["settings"]["clients"] = json!([]);
+            }
             let clients = inbound
                 .pointer_mut("/settings/clients")
                 .and_then(|v| v.as_array_mut());
@@ -3508,6 +3677,12 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
                     } else {
                         "password"
                     };
+                    if entry[key].as_str().unwrap_or("").is_empty() {
+                        return Err(invalid_data(format!(
+                            "registry user {:?} has an empty {key}; refusing to sync an empty-credential client",
+                            get(u, "name")
+                        )));
+                    }
                     if !clients
                         .iter()
                         .any(|c| c.get(key).and_then(|v| v.as_str()) == entry[key].as_str())
@@ -3522,6 +3697,9 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            if inbound.get("users").and_then(|v| v.as_array()).is_none() {
+                inbound["users"] = json!([]);
+            }
             if let Some(list) = inbound.get_mut("users").and_then(|v| v.as_array_mut()) {
                 for u in &users {
                     let entry = match itype.as_str() {
@@ -3534,6 +3712,22 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
                         "snell" => json!({"name": get(u,"name"), "psk": get(u,"secret")}),
                         _ => json!({"name": get(u,"name"), "password": get(u,"secret")}),
                     };
+                    let cred_keys: &[&str] = match itype.as_str() {
+                        "vless" => &["uuid"],
+                        "tuic" => &["uuid", "password"],
+                        "socks" | "mixed" => &["username", "password"],
+                        "snell" => &["psk"],
+                        _ => &["password"],
+                    };
+                    if cred_keys
+                        .iter()
+                        .any(|k| entry[*k].as_str().unwrap_or("").is_empty())
+                    {
+                        return Err(invalid_data(format!(
+                            "registry user {:?} has an empty credential; refusing to sync",
+                            get(u, "name")
+                        )));
+                    }
                     if !list.iter().any(|e| e == &entry) {
                         list.push(entry);
                     }
@@ -3571,69 +3765,57 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
     .into_bytes())
 }
 
-/// Does the next non-blank line after `i` still belong to an
-/// indented block? A blank line inside a YAML mapping block is
-/// legal and belongs to the block only in that case (ds33: a
-/// blank line used to truncate acme:/auth: extraction and leave
-/// orphan indented lines behind on strip).
-fn yaml_blank_inside_block(lines: &[&str], i: usize) -> bool {
-    lines[i].trim().is_empty()
-        && lines[i + 1..]
-            .iter()
-            .find(|l| !l.trim().is_empty())
-            .is_some_and(|l| l.starts_with(' ') || l.starts_with('\t'))
-}
-
 /// Top-level YAML block (`acme:` / `auth:` / `tls:`) extraction.
 pub fn yaml_top_block(text: &str, key: &str) -> Option<String> {
+    let (a, b) = yaml_top_block_range(text, key)?;
     let lines: Vec<&str> = text.lines().collect();
-    let mut out: Vec<&str> = Vec::new();
-    let mut inside = false;
-    for (i, line) in lines.iter().enumerate() {
-        if line.starts_with(&format!("{key}:")) {
-            inside = true;
-            out.push(line);
-            continue;
-        }
-        if inside
-            && (line.starts_with(' ')
-                || line.starts_with('\t')
-                || yaml_blank_inside_block(&lines, i))
-        {
-            out.push(line);
-            continue;
-        }
-        if inside {
+    Some(format!("{}\n", lines[a..b].join("\n")))
+}
+
+/// Line range [start, end) of a top-level `key:` block. Blank
+/// lines and column-0 comments inside the block do not end it
+/// when an indented line follows (both are legal YAML inside a
+/// mapping); trailing blanks/comments stay outside the block
+/// (arena-c; blank-line case was ds33).
+fn yaml_top_block_range(text: &str, key: &str) -> Option<(usize, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.starts_with(&format!("{key}:")))?;
+    let mut end = start + 1;
+    let mut i = start + 1;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with(' ') || line.starts_with('\t') {
+            i += 1;
+            end = i;
+        } else if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            // Look ahead: only part of the block if an indented
+            // line follows before the next top-level key.
+            let mut j = i;
+            while j < lines.len()
+                && (lines[j].trim().is_empty() || lines[j].trim_start().starts_with('#'))
+            {
+                j += 1;
+            }
+            if j < lines.len() && (lines[j].starts_with(' ') || lines[j].starts_with('\t')) {
+                i = j;
+            } else {
+                break;
+            }
+        } else {
             break;
         }
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(format!("{}\n", out.join("\n")))
-    }
+    Some((start, end))
 }
 
 pub fn yaml_strip_top_block(text: &str, key: &str) -> String {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out: Vec<&str> = Vec::new();
-    let mut inside = false;
-    for (i, line) in lines.iter().enumerate() {
-        if line.starts_with(&format!("{key}:")) {
-            inside = true;
-            continue;
-        }
-        if inside
-            && (line.starts_with(' ')
-                || line.starts_with('\t')
-                || yaml_blank_inside_block(&lines, i))
-        {
-            continue;
-        }
-        inside = false;
-        out.push(line);
+    let mut lines: Vec<&str> = text.lines().collect();
+    while let Some((a, b)) = yaml_top_block_range(&lines.join("\n"), key) {
+        lines.drain(a..b);
     }
-    let mut s = out.join("\n");
+    let mut s = lines.join("\n");
     if !s.is_empty() && !s.ends_with('\n') {
         s.push('\n');
     }
@@ -3732,13 +3914,18 @@ pub fn preserve_existing(
             subscription::TXT_REL => {
                 let generated = String::from_utf8_lossy(data).into_owned();
                 let new_links: Vec<String> = generated.lines().map(String::from).collect();
-                let existing = subscription::read_existing(root);
+                let existing = subscription::read_existing_checked(root)?;
                 let before = subscription::count(&existing);
                 let merged = subscription::merge(&existing, subscription::MAIN, &new_links);
                 let after = subscription::count(&merged);
                 if before > 0 {
                     notes.push(format!(
                         "subscription merged: {before} existing -> {after} link(s) (add-on/user links preserved)"
+                    ));
+                }
+                if merged.len() as u64 > crate::safe_open::CAP_CONFIG_BYTES {
+                    return Err(invalid_data(
+                        "merged subscription exceeds the read cap; refusing to write a file the next merge cannot read back",
                     ));
                 }
                 sub_b64 = Some(format!("{}\n", base64_encode(merged.as_bytes())).into_bytes());
@@ -4693,6 +4880,174 @@ with tarfile.open(out, "w:gz") as t:
             0o600
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod arena_c_tests {
+    use super::*;
+    fn tdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-arenac-core-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn secrets() -> Secrets {
+        Secrets {
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: base64_encode(&[7u8; 32]),
+            hy2_password: "hy2pass".into(),
+            hy2_obfs: String::new(),
+            reality_private_key: "A".repeat(43),
+            reality_public_key: "B".repeat(43),
+            reality_short_id: "abcd".into(),
+        }
+    }
+    #[test]
+    fn arena_c_libc_probe_ignores_foreign_arch_and_musl_distros() {
+        // Foreign-arch musl loader + native glibc evidence must not
+        // flip the verdict to musl; the native loader decides.
+        let r = tdir("libc");
+        let (foreign, native) = if Arch::detect().unwrap() == Arch::X86_64 {
+            ("lib/ld-musl-aarch64.so.1", "lib64/ld-linux-x86-64.so.2")
+        } else {
+            ("lib/ld-musl-x86_64.so.1", "lib64/ld-linux-aarch64.so.1")
+        };
+        for rel in [foreign, native] {
+            let p = r.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"x").unwrap();
+        }
+        assert_eq!(Libc::detect_at(&r).unwrap(), Libc::Gnu);
+        let _ = fs::remove_dir_all(&r);
+        // void/nixos/gentoo ship musl variants: ID alone is not
+        // glibc evidence, and no loader means fail-closed.
+        for id in ["void", "nixos", "gentoo"] {
+            let r = tdir(id);
+            fs::create_dir_all(r.join("etc")).unwrap();
+            fs::write(r.join("etc/os-release"), format!("ID={id}\n")).unwrap();
+            // detect_at falls back to host evidence for sandbox
+            // roots, so probe the root directly.
+            assert_eq!(Libc::probe_root(&r), None, "{id}");
+            let _ = fs::remove_dir_all(&r);
+        }
+    }
+    #[test]
+    fn arena_c_singbox_acme_http_disables_tls_alpn() {
+        let spec = DeploySpec {
+            core: CoreKind::SingBox,
+            hy2_domain: "hy2.example.com".into(),
+            acme_type: "http".into(),
+            ..DeploySpec::default()
+        };
+        let cfg = singbox_config(&spec, &secrets()).unwrap();
+        let acme = cfg
+            .pointer("/inbounds/2/tls/acme")
+            .unwrap_or_else(|| panic!("no acme block: {cfg}"));
+        assert_eq!(acme["alternative_http_port"], json!(80));
+        assert_eq!(
+            acme["disable_tls_alpn_challenge"],
+            json!(true),
+            "TLS-ALPN would fight the 443/tcp vless inbound: {acme}"
+        );
+    }
+    #[test]
+    fn arena_c_hy2_self_signed_link_insecure_without_pin() {
+        let spec = DeploySpec {
+            core: CoreKind::SingBox,
+            mode: "HY2".into(),
+            server: "203.0.113.9".into(),
+            hy2_domain: "hy2.example.com".into(),
+            ..DeploySpec::default()
+        };
+        // sing-box builtin hy2 without explicit acme_type is
+        // self-signed; a pin-less link must not claim insecure=0.
+        let links = subscription_links_with_pin(&spec, &secrets(), None).unwrap();
+        assert!(links[0].contains("insecure=1"), "{}", links[0]);
+    }
+    #[test]
+    fn arena_c_manifest_wrong_types_refused() {
+        for m in [
+            json!({"deploy": "xray"}),
+            json!({"deploy": {"core": 3}}),
+            json!({"deploy": {"sni": ["www.example.com"]}}),
+            json!({"deploy": {"cn_block": "yes"}}),
+            json!({"deploy": {"ports": [443]}}),
+            json!({"deploy": {"acme_token": 42}}),
+        ] {
+            assert!(DeploySpec::from_manifest(&m).is_err(), "{m}");
+        }
+    }
+    #[test]
+    fn arena_c_preserve_corrupt_existing_and_registry_schema() {
+        let r = tdir("preserve");
+        let p = r.join("usr/local/etc/xray/config.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"{corrupt addon config").unwrap();
+        let gen = br#"{"inbounds":[{"tag":"vless-in","settings":{"clients":[]}}]}"#;
+        assert!(
+            preserve_json_config(&r, "usr/local/etc/xray/config.json", gen).is_err(),
+            "corrupt live config must not silently drop add-on inbounds"
+        );
+        let _ = fs::remove_dir_all(&r);
+        // Registry schema: non-object row / users not array /
+        // enabled user with empty credential are errors, not
+        // silently synced empty clients.
+        for (tag, body) in [
+            ("row", "[1,2]"),
+            (
+                "users",
+                r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":{}}"#,
+            ),
+            (
+                "emptyuuid",
+                r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"a","uuid":"","email":"vless-in/a"}]}"#,
+            ),
+            (
+                "badtype",
+                r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"a","uuid":7,"email":"vless-in/a"}]}"#,
+            ),
+        ] {
+            let r = tdir(tag);
+            let d = r.join("etc/ddr/users.d");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("vless-in.json"), body).unwrap();
+            assert!(
+                preserve_json_config(&r, "usr/local/etc/xray/config.json", gen).is_err(),
+                "{tag}"
+            );
+            let _ = fs::remove_dir_all(&r);
+        }
+    }
+    #[test]
+    fn arena_c_yaml_block_comment_inside() {
+        let text = "listen: :443\nauth:\n  type: userpass\n# managed users\n  userpass:\n    alice: pw\nbandwidth:\n  up: 1 mbps\n";
+        let block = yaml_top_block(text, "auth").unwrap();
+        assert!(block.contains("alice"), "{block}");
+        let stripped = yaml_strip_top_block(text, "auth");
+        assert!(!stripped.contains("alice"), "{stripped}");
+        assert!(stripped.contains("bandwidth"), "{stripped}");
+    }
+    #[test]
+    fn arena_c_subscription_unreadable_existing_not_overwritten() {
+        let r = tdir("sub");
+        let p = r.join(subscription::TXT_REL);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // A directory where the file belongs: read fails with a
+        // non-NotFound error and must not read as "no links".
+        fs::create_dir_all(&p).unwrap();
+        let mut files = vec![(
+            subscription::TXT_REL.to_string(),
+            b"vless://x#new\n".to_vec(),
+        )];
+        assert!(preserve_existing(&r, &mut files).is_err());
+        let _ = fs::remove_dir_all(&r);
     }
 }
 

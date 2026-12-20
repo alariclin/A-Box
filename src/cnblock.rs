@@ -690,7 +690,17 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
                         }
                     }
                     if !val.is_empty() {
-                        domains.push((ty, val.to_ascii_lowercase()));
+                        // Regex values are case-sensitive programs:
+                        // lowercasing turned \D into \d (and \S/\W
+                        // likewise), silently inverting the block
+                        // rule. Domain-shaped and keyword values are
+                        // matched against lowercased hostnames.
+                        let val = if ty == 1 {
+                            val
+                        } else {
+                            val.to_ascii_lowercase()
+                        };
+                        domains.push((ty, val));
                     }
                 }
                 _ => {}
@@ -855,7 +865,15 @@ pub fn parse_apnic_delegated(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for line in text.lines() {
         let f: Vec<&str> = line.trim().split('|').collect();
-        if f.len() < 7 || f[1] != "CN" {
+        // Only APNIC's own allocated/assigned CN records are
+        // allocations: reserved/available space is not assigned
+        // to CN, and a foreign registry's file must not be read
+        // as APNIC truth (arena-c).
+        if f.len() < 7
+            || f[0] != "apnic"
+            || f[1] != "CN"
+            || !matches!(f[6], "allocated" | "assigned")
+        {
             continue;
         }
         match f[2] {
@@ -954,6 +972,12 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
     // switch is on and an APNIC delegated-stats file sits in
     // the geo dir, its CN allocations union into the derived
     // CIDR set; absent file is reported, not silently claimed.
+    if schema::cn_block_state(root) == "unknown" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cn-block policy exists but is unreadable/corrupt; refusing to derive from defaults",
+        ));
+    }
     let policy = schema::load_policy(root);
     let ip_merge = schema::policy_bool(&policy, "ip_merge_apnic", true);
     let mut apnic_note = "apnic=off".to_string();
@@ -984,6 +1008,12 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
     let mut hktwmo_cidrs = BTreeSet::new();
     for code in ["HK", "TW", "MO"] {
         hktwmo_cidrs.extend(parse_geoip(&geoip, code)?);
+    }
+    if schema::policy_bool(&policy, "block_hktwmo", false) && hktwmo_cidrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "geoip HK/TW/MO sets empty while block_hktwmo is on; refusing incomplete blocklist",
+        ));
     }
     let mut rule = json!({
         "domain_suffix": cn.suffix.iter().collect::<Vec<_>>(),
@@ -1355,6 +1385,15 @@ pub fn check_hy2_geo_readable(root: &Path) -> io::Result<()> {
 /// core leaves every config byte-identical -- never xray synced
 /// and hy2 not.
 pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
+    // A policy file that exists but cannot be read/parsed is
+    // "unknown", never "off": load_policy alone would strip the
+    // block from every core on a corrupt policy (arena-c).
+    if schema::cn_block_state(root) == "unknown" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cn-block policy exists but is unreadable/corrupt; refusing to sync",
+        ));
+    }
     let policy = schema::load_policy(root);
     let on = schema::policy_enabled(&policy);
     let mut notes = Vec::new();
@@ -1366,31 +1405,51 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
     let sb_rel = "etc/sing-box/config.json";
     let hy_rel = "etc/hysteria/config.yaml";
     let ss_rel = "etc/shadowsocks/config.json";
+    // Presence is strict: a broken symlink, directory, or other
+    // non-regular file at a core config path is an error, never
+    // "core absent" silently skipped while sync reports success
+    // for the remaining cores (arena-c). Only NotFound is absent.
+    let present = |rel: &str| -> io::Result<bool> {
+        match std::fs::symlink_metadata(root.join(rel)) {
+            Ok(m) if m.file_type().is_file() => Ok(true),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel} exists but is not a regular file; refusing to skip it"),
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let (xray_present, sb_present, hy_present, ss_present) = (
+        present(xray_rel)?,
+        present(sb_rel)?,
+        present(hy_rel)?,
+        present(ss_rel)?,
+    );
 
-    if on && root.join(hy_rel).is_file() {
+    if on && hy_present {
         check_hy2_geo_readable(root)?;
     }
-    if on
-        && ((root.join(sb_rel).is_file()
-            && (!root.join("etc/ddr/cn-block/abox-cn.json").is_file()
-                // N-29: block_hktwmo references abox-hktwmo.json;
-                // its absence must also trigger derivation.
-                || (schema::policy_bool(&policy, "block_hktwmo", false)
-                    && !root.join("etc/ddr/cn-block/abox-hktwmo.json").is_file())))
-            || (root.join(ss_rel).is_file() && !root.join(ss_acl_rel(&policy)).is_file()))
-    {
-        derived_needed = true;
-    }
-    if derived_needed {
+    // Derived artifacts are re-derived on every sync that needs
+    // them and rewritten only when their bytes change: deriving
+    // only when missing left a stale blocklist in force after a
+    // geo update while sync reported "on" (arena-c).
+    if on && (sb_present || ss_present) {
         let (files, summary) = derived_files(root, "usr/local/share/xray")?;
         for (rel, data) in files {
-            notes.push(format!("{rel} ({} bytes)", data.len()));
-            writes.push((rel, data, 0o644));
+            let current =
+                crate::safe_open::read_capped(root.join(&rel), crate::safe_open::CAP_LARGE_BYTES)
+                    .ok();
+            if current.as_deref() != Some(data.as_slice()) {
+                notes.push(format!("{rel} ({} bytes)", data.len()));
+                writes.push((rel, data, 0o644));
+                derived_needed = true;
+            }
         }
         notes.push(summary);
     }
 
-    if root.join(xray_rel).is_file() {
+    if xray_present {
         let mut cfg: Value = crate::jsonc::parse_jsonc(&crate::safe_open::read_capped_string(
             root.join(xray_rel),
             crate::safe_open::CAP_CONFIG_BYTES,
@@ -1411,7 +1470,7 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             if on { "on" } else { "off" }
         ));
     }
-    if root.join(sb_rel).is_file() {
+    if sb_present {
         let mut cfg: Value = crate::jsonc::parse_jsonc(&crate::safe_open::read_capped_string(
             root.join(sb_rel),
             crate::safe_open::CAP_CONFIG_BYTES,
@@ -1432,7 +1491,7 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             if on { "on" } else { "off" }
         ));
     }
-    if root.join(hy_rel).is_file() {
+    if hy_present {
         let text = crate::safe_open::read_capped_string(
             root.join(hy_rel),
             crate::safe_open::CAP_CONFIG_BYTES,
@@ -1449,7 +1508,7 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
     // shadowsocks-rust: ACL file + --acl unit wiring (the config
     // JSON cannot express it). On without a derivable ACL is an
     // error, never a silent "on" with no blocking.
-    if root.join(ss_rel).is_file() {
+    if ss_present {
         if on {
             let acl_rel = ss_acl_rel(&policy);
             let acl_present =
@@ -1507,7 +1566,7 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
         root,
         &["xray", "sing-box", "hysteria", "shadowsocks", "cn-block"],
     ));
-    if root.join(xray_rel).is_file() {
+    if xray_present {
         crate::tx::publish_xray_desired(root);
     }
     Ok(notes)
@@ -2019,5 +2078,157 @@ mod shard29_cnblock {
         .unwrap();
         assert!(res.is_err(), "parent without +x passed the gate");
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod arena_c_tests {
+    use super::*;
+    fn field(no: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![(no << 3) | 2];
+        let mut len = payload.len();
+        loop {
+            let b = (len & 0x7f) as u8;
+            len >>= 7;
+            if len == 0 {
+                v.push(b);
+                break;
+            }
+            v.push(b | 0x80);
+        }
+        v.extend_from_slice(payload);
+        v
+    }
+    fn geosite(domains: &[(u8, &str)]) -> Vec<u8> {
+        let mut entry = field(1, b"CN");
+        for (ty, val) in domains {
+            let mut dom = vec![0x08, *ty];
+            dom.extend(field(2, val.as_bytes()));
+            entry.extend(field(2, &dom));
+        }
+        field(1, &entry)
+    }
+    fn geoip(code: &str) -> Vec<u8> {
+        let mut cidr = field(1, &[203, 0, 113, 0]);
+        cidr.extend([0x10, 24]);
+        let mut entry = field(1, code.as_bytes());
+        entry.extend(field(2, &cidr));
+        field(1, &entry)
+    }
+    fn tdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-arenac-cn-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, data: &[u8]) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+    #[test]
+    fn arena_c_regex_case_preserved() {
+        let sets = parse_geosite(
+            &geosite(&[
+                (1, r"^\D+\.Example\.CN$"),
+                (2, "EXAMPLE.COM"),
+                (0, "FooBar"),
+            ]),
+            "CN",
+        )
+        .unwrap();
+        assert!(
+            sets.regex.contains(r"^\D+\.Example\.CN$"),
+            "{:?}",
+            sets.regex
+        );
+        assert!(sets.suffix.contains("example.com"));
+        assert!(sets.keyword.contains("foobar"));
+    }
+    #[test]
+    fn arena_c_apnic_registry_and_status() {
+        let text = "apnic|CN|ipv4|1.0.1.0|256|20260101|allocated\n\
+                    apnic|CN|ipv4|1.0.2.0|256|20260101|assigned\n\
+                    apnic|CN|ipv4|1.0.3.0|256|20260101|reserved\n\
+                    apnic|CN|ipv4|1.0.4.0|256|20260101|available\n\
+                    ripencc|CN|ipv4|1.0.5.0|256|20260101|allocated\n\
+                    apnic|CN|ipv6|2001:db8::|32|20260101|reserved\n";
+        let out = parse_apnic_delegated(text);
+        assert!(
+            out.contains("1.0.1.0/24") && out.contains("1.0.2.0/24"),
+            "{out:?}"
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+    }
+    #[test]
+    fn arena_c_corrupt_policy_sync_refuses_and_keeps_block() {
+        let r = tdir("policy");
+        write(&r, "etc/ddr/.cn-block-policy.json", b"{corrupt");
+        write(
+            &r,
+            "usr/local/etc/xray/config.json",
+            br#"{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],"routing":{"domainStrategy":"IPOnDemand","rules":[{"type":"field","domain":["geosite:cn"],"outboundTag":"block"}]}}"#,
+        );
+        assert!(
+            sync_configs(&r).is_err(),
+            "corrupt policy must not read as off"
+        );
+        let x = std::fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(x.contains("geosite:cn"), "block stripped: {x}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn arena_c_broken_symlink_core_config_not_skipped() {
+        let r = tdir("brokenlink");
+        write(
+            &r,
+            "etc/ddr/.cn-block-policy.json",
+            br#"{"version":1,"cn_block":true}"#,
+        );
+        std::fs::create_dir_all(r.join("usr/local/etc/xray")).unwrap();
+        std::os::unix::fs::symlink(
+            "/nonexistent/xray.json",
+            r.join("usr/local/etc/xray/config.json"),
+        )
+        .unwrap();
+        assert!(sync_configs(&r).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn arena_c_derived_artifacts_refreshed_when_geo_changes() {
+        let r = tdir("fresh");
+        write(
+            &r,
+            "etc/ddr/.cn-block-policy.json",
+            br#"{"version":1,"cn_block":true}"#,
+        );
+        write(
+            &r,
+            "usr/local/share/xray/geosite.dat",
+            &geosite(&[(2, "old.example")]),
+        );
+        write(&r, "usr/local/share/xray/geoip.dat", &geoip("CN"));
+        write(&r, "etc/sing-box/config.json", br#"{"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}"#);
+        sync_configs(&r).unwrap();
+        let a = std::fs::read_to_string(r.join("etc/ddr/cn-block/abox-cn.json")).unwrap();
+        assert!(a.contains("old.example"), "{a}");
+        write(
+            &r,
+            "usr/local/share/xray/geosite.dat",
+            &geosite(&[(2, "new.example")]),
+        );
+        sync_configs(&r).unwrap();
+        let b = std::fs::read_to_string(r.join("etc/ddr/cn-block/abox-cn.json")).unwrap();
+        assert!(
+            b.contains("new.example") && !b.contains("old.example"),
+            "stale derived: {b}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
     }
 }

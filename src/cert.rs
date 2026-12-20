@@ -346,21 +346,38 @@ fn parse_extension(d: &[u8], ext: Tlv) -> Option<(String, &[u8])> {
 }
 
 fn oid_string(content: &[u8]) -> Option<String> {
-    let first = *content.first()?;
-    let mut parts = vec![(first / 40).to_string(), (first % 40).to_string()];
+    // Every subidentifier is minimal base-128 DER: a leading 0x80
+    // group is non-minimal and rejected. The first subidentifier
+    // packs arc0*40+arc1 and is itself multi-byte when arc0=2 and
+    // arc1 >= 48 (e.g. 2.999 encodes as 0x88 0x37), so it must be
+    // decoded as a whole, not from the first byte alone (arena-c).
+    let mut subs: Vec<u64> = Vec::new();
     let mut val: u64 = 0;
     let mut open = false;
-    for &b in &content[1..] {
+    for &b in content {
+        if !open && b == 0x80 {
+            return None;
+        }
         val = val.checked_shl(7)?.checked_add((b & 0x7f) as u64)?;
         open = b & 0x80 != 0;
         if !open {
-            parts.push(val.to_string());
+            subs.push(val);
             val = 0;
         }
     }
-    if open {
+    if open || subs.is_empty() {
         return None;
     }
+    let first = subs[0];
+    let (arc0, arc1) = if first < 40 {
+        (0, first)
+    } else if first < 80 {
+        (1, first - 40)
+    } else {
+        (2, first - 80)
+    };
+    let mut parts = vec![arc0.to_string(), arc1.to_string()];
+    parts.extend(subs[1..].iter().map(|v| v.to_string()));
     Some(parts.join("."))
 }
 
@@ -1969,6 +1986,21 @@ fn valid_cert_host(v: &str) -> bool {
     })
 }
 
+/// Subject CN actually encoded: X.520 ub-common-name is 64, and
+/// openssl refuses a longer CN outright (maxsize=64), which made
+/// every >64-char hy2 domain undeployable on the openssl path
+/// while the pure path emitted a non-conforming name. The full
+/// host stays in the SAN (san_entries); the CN is informational
+/// for a pinned self-signed pair, so cap it at 64 bytes (the
+/// validated host shape is ASCII, so this is a char boundary).
+fn subject_cn(cn: &str) -> &str {
+    if cn.len() > 64 {
+        &cn[..64]
+    } else {
+        cn
+    }
+}
+
 fn is_ipv4(v: &str) -> bool {
     v.parse::<std::net::Ipv4Addr>().is_ok()
 }
@@ -2304,7 +2336,7 @@ fn generate_into_openssl(dir: &Path, cn: &str, extra_host: &str, prog: &str) -> 
             "-out",
             cert_s,
             "-subj",
-            &format!("/CN={cn}"),
+            &format!("/CN={}", subject_cn(cn)),
             "-config",
             cnf_s,
             "-extensions",
@@ -2457,7 +2489,7 @@ fn ed25519_self_signed_pems(
     let entries = san_entries(cn, extra_host)?;
     let pubkey = ed25519::public_key(seed);
     let alg_id = der_tlv(0x30, OID_ED25519);
-    let name = der_name_cn(cn);
+    let name = der_name_cn(subject_cn(cn));
     let san_seq = der_seq(
         &entries
             .iter()
@@ -2794,31 +2826,64 @@ pub fn generate_self_signed_cert_atomically(
     cn: &str,
     extra_host: &str,
 ) -> io::Result<String> {
-    let dir = key
-        .parent()
-        .ok_or_else(|| invalid("cert key has no parent dir"))?;
-    if cert.parent() != Some(dir) {
+    // A bare relative filename has parent "" -- that is ".", not
+    // a missing directory.
+    let dir_of = |p: &Path| -> PathBuf {
+        match p.parent() {
+            Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    };
+    let dir = dir_of(key);
+    if dir_of(cert) != dir {
         return Err(invalid("cert key/cert must share a directory"));
+    }
+    if key == cert {
+        return Err(invalid("cert key and cert are the same path"));
     }
     // Validate CN/extra before touching the filesystem.
     san_list(cn, extra_host)?;
-    check_dir_chain(dir)?;
-    if fs::symlink_metadata(dir).is_err() {
+    check_dir_chain(&dir)?;
+    if fs::symlink_metadata(&dir).is_err() {
         fs::DirBuilder::new()
             .recursive(true)
             .mode(0o700)
-            .create(dir)?;
+            .create(&dir)?;
         // recursive create applies the mode to every level; only
         // the leaf is ours to tighten, parents keep it too (0700
         // ancestors are the safe side for a key directory).
         // Re-validate the chain we just created (a racing symlink
         // swap must not redirect the key write).
-        check_dir_chain(dir)?;
+        check_dir_chain(&dir)?;
     }
+    // Serialize installs into this directory: two concurrent
+    // generators each rename key then cert, and an interleave
+    // lands one pair's key beside the other's cert (pin returned
+    // for a cert whose key is gone). An flock on the directory
+    // itself leaves no lock-file residue and dies with the
+    // process. Held until return via _dir_lock.
+    let _dir_lock = {
+        use std::os::unix::io::AsRawFd;
+        let f = fs::File::open(&dir)?;
+        if !f.metadata()?.is_dir() {
+            return Err(invalid("cert dir is not a directory"));
+        }
+        if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        f
+    };
     let key_owner = check_target(key)?;
     let cert_owner = check_target(cert)?;
+    if key_owner.is_some() && cert_owner.is_some() {
+        use std::os::unix::fs::MetadataExt;
+        let (km, cm) = (fs::symlink_metadata(key)?, fs::symlink_metadata(cert)?);
+        if km.dev() == cm.dev() && km.ino() == cm.ino() {
+            return Err(invalid("cert key and cert are the same file"));
+        }
+    }
 
-    let tmp = make_tmp_dir(dir)?;
+    let tmp = make_tmp_dir(&dir)?;
     let pin = generate_into(&tmp.0, cn, extra_host)?;
     let key_tmp = tmp.0.join("key.pem");
     let cert_tmp = tmp.0.join("cert.pem");
@@ -2882,12 +2947,14 @@ pub fn generate_self_signed_cert_atomically(
         // Re-derive the pin from the landed cert: what clients
         // pin must be what is on disk, not what was in the temp
         // dir.
-        hy2_cert_pin_colon(cert).ok_or_else(|| {
+        let landed = hy2_cert_pin_colon(cert).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("installed cert unreadable (temp pin was {pin})"),
             )
-        })
+        })?;
+        fsync_dir(dir)?;
+        Ok(landed)
     })();
     if let Err(e) = commit {
         // Every rollback step runs (N-25): a failed key restore
@@ -2896,7 +2963,7 @@ pub fn generate_self_signed_cert_atomically(
         for step in [
             restore_or_remove(key_bak.as_deref(), key),
             restore_or_remove(cert_bak.as_deref(), cert),
-            fsync_dir(dir),
+            fsync_dir(&dir),
         ] {
             if let Err(se) = step {
                 rb = match rb {
@@ -4180,5 +4247,101 @@ mod ds26_tests {
         ];
         let c = der_seq(&[der_seq(&fields), alg, der_tlv(0x03, &[0, 1])]);
         assert!(cert_spki_der(&c).is_none(), "childless SPKI accepted");
+    }
+}
+
+#[cfg(test)]
+mod arena_c_tests {
+    use super::*;
+    fn tdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-arenac-cert-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    #[test]
+    fn arena_c_oid_first_arc_multibyte_and_nonminimal() {
+        // 2.999.3: first subidentifier 1079 = base128 0x88 0x37.
+        assert_eq!(oid_string(&[0x88, 0x37, 0x03]).as_deref(), Some("2.999.3"));
+        // 2.48: 128 = 0x81 0x00.
+        assert_eq!(oid_string(&[0x81, 0x00]).as_deref(), Some("2.48"));
+        assert_eq!(oid_string(&[0x55, 0x04, 0x03]).as_deref(), Some("2.5.4.3"));
+        // Non-minimal base128 (leading 0x80) is not DER.
+        assert_eq!(oid_string(&[0x55, 0x80, 0x03]), None);
+        assert_eq!(oid_string(&[0x80, 0x55]), None);
+    }
+    #[test]
+    fn arena_c_long_cn_subject_capped_san_full() {
+        let cn = format!("{}.example.com", "a".repeat(63));
+        assert!(cn.len() > 64);
+        let dir = tdir("longcn");
+        let pin =
+            generate_self_signed_cert_atomically(&dir.join("k.pem"), &dir.join("c.pem"), &cn, "")
+                .unwrap();
+        assert!(!pin.is_empty());
+        let bytes = fs::read(dir.join("c.pem")).unwrap();
+        let facts = cert_name_facts(&bytes).unwrap();
+        assert!(facts.cn.len() <= 64, "cn {} chars", facts.cn.len());
+        assert!(
+            facts.san_dns.iter().any(|d| d == &cn),
+            "full host must stay in SAN: {:?}",
+            facts.san_dns
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+    #[test]
+    fn arena_c_same_path_and_empty_parent() {
+        let dir = tdir("samepath");
+        let p = dir.join("pair.pem");
+        assert!(
+            generate_self_signed_cert_atomically(&p, &p, "localhost", "").is_err(),
+            "key==cert must refuse before destroying the pair"
+        );
+        assert!(!p.exists());
+        let _ = fs::remove_dir_all(&dir);
+        // Bare relative filenames: parent is "" and must mean ".".
+        let dir2 = tdir("bare");
+        let cwd = std::env::current_dir().unwrap();
+        std::env::set_current_dir(&dir2).unwrap();
+        let r = generate_self_signed_cert_atomically(
+            Path::new("k.pem"),
+            Path::new("c.pem"),
+            "localhost",
+            "",
+        );
+        std::env::set_current_dir(cwd).unwrap();
+        assert!(r.is_ok(), "bare filenames: {r:?}");
+        assert!(dir2.join("k.pem").is_file() && dir2.join("c.pem").is_file());
+        let _ = fs::remove_dir_all(&dir2);
+    }
+    #[test]
+    fn arena_c_concurrent_install_same_pair_stays_matched() {
+        let dir = tdir("race");
+        let mut hs = Vec::new();
+        for _ in 0..4 {
+            let d = dir.clone();
+            hs.push(std::thread::spawn(move || {
+                generate_self_signed_cert_atomically(
+                    &d.join("k.pem"),
+                    &d.join("c.pem"),
+                    "localhost",
+                    "",
+                )
+            }));
+        }
+        for h in hs {
+            h.join().unwrap().unwrap();
+        }
+        assert!(
+            key_matches_cert(&dir.join("k.pem"), &dir.join("c.pem")),
+            "concurrent installs interleaved key/cert from different pairs"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

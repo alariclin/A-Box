@@ -111,7 +111,7 @@ pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
                         Some('"') => break,
                         Some('\\') => match chars.next() {
                             None => return Err("trailing backslash".into()),
-                            Some(n @ ('"' | '\\' | '$' | '`')) => cur.push(n),
+                            Some(n @ ('"' | '\\')) => cur.push(n),
                             Some(n) => {
                                 cur.push('\\');
                                 cur.push(n);
@@ -125,7 +125,8 @@ pub fn shlex_split(s: &str) -> Result<Vec<String>, String> {
                 has_cur = true;
                 match chars.next() {
                     None => return Err("trailing backslash".into()),
-                    Some('\n') => {}
+                    // python shlex escapes the newline itself
+                    // (kept); not a shell line continuation.
                     Some(ch) => cur.push(ch),
                 }
             }
@@ -525,5 +526,22 @@ mod ds39_tests {
         assert!(problems(&format!("PUBLIC_KEY={pk}\n"))
             .iter()
             .any(|s| s.contains("PUBLIC_KEY")));
+    }
+}
+
+#[cfg(test)]
+mod arena_d_tests {
+    use super::*;
+    #[test]
+    fn arena_d_shlex_python_parity() {
+        // python shlex.split (posix): inside double quotes a
+        // backslash only escapes " and \; \$ and \` keep it.
+        assert_eq!(shlex_split(r#""a\$b""#).unwrap(), vec![r"a\$b"]);
+        assert_eq!(shlex_split(r#""a\`b""#).unwrap(), vec![r"a\`b"]);
+        assert_eq!(shlex_split(r#""a\"b""#).unwrap(), vec![r#"a"b"#]);
+        assert_eq!(shlex_split(r#""a\\b""#).unwrap(), vec![r"a\b"]);
+        // Outside quotes python shlex: backslash escapes the
+        // newline itself (kept), it is not a line continuation.
+        assert_eq!(shlex_split("a\\\nb").unwrap(), vec!["a\nb"]);
     }
 }

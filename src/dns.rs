@@ -1284,15 +1284,23 @@ fn parse_dns_state(text: &str) -> Option<DnsState> {
     let t = text.trim();
     if t.starts_with('{') {
         let v: Value = serde_json::from_str(t).ok()?;
-        let join = |k: &str| {
-            v[k].as_array()
-                .map(|a| {
-                    a.iter()
-                        .filter_map(|x| x.as_str())
-                        .collect::<Vec<_>>()
-                        .join(",")
-                })
-                .unwrap_or_default()
+        // Corrupt state must not conflate with plain/empty: a
+        // non-string or unknown mode, or a non-array/non-string
+        // address list, is unparseable (None), never "plain".
+        let mode = v["mode"].as_str()?;
+        if !matches!(mode, "plain" | "dot" | "doh") {
+            return None;
+        }
+        let join = |k: &str| -> Option<String> {
+            match v.get(k) {
+                None => Some(String::new()),
+                Some(Value::Array(a)) => a
+                    .iter()
+                    .map(|x| x.as_str())
+                    .collect::<Option<Vec<_>>>()
+                    .map(|xs| xs.join(",")),
+                Some(_) => None,
+            }
         };
         return Some(DnsState {
             mode: v["mode"].as_str().unwrap_or("plain").to_string(),
@@ -1301,6 +1309,7 @@ fn parse_dns_state(text: &str) -> Option<DnsState> {
             rsha: None,
             dsha: None,
         });
+        return Some((mode.to_string(), join("v4")?, join("v6")?));
     }
     let get = |k: &str| {
         t.split(';').find_map(|part| {
@@ -1316,6 +1325,15 @@ fn parse_dns_state(text: &str) -> Option<DnsState> {
         rsha: get("rsha").filter(|h| !h.is_empty()),
         dsha: get("dsha").filter(|h| !h.is_empty()),
     })
+    let mode = get("mode")?;
+    if !matches!(mode.as_str(), "plain" | "dot" | "doh") {
+        return None;
+    }
+    Some((
+        mode,
+        get("v4").unwrap_or_default(),
+        get("v6").unwrap_or_default(),
+    ))
 }
 
 fn resolv_is_symlink(root: &Path) -> bool {
@@ -1635,11 +1653,17 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
         } else if resolv_is_symlink(root) {
             notes.push(format!("{RESOLV_REL} is a symlink; left untouched"));
         } else {
-            let existing = crate::safe_open::read_capped_string(
+            // Only NotFound means absent; any other read error
+            // (non-UTF8, too large, permission) must abort, not
+            // overwrite the file losing search/domain/options.
+            let existing = match crate::safe_open::read_capped_string(
                 root.join(RESOLV_REL),
                 crate::safe_open::CAP_CONFIG_BYTES,
-            )
-            .ok();
+            ) {
+                Ok(t) => Some(t),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e),
+            };
             let text = spec.resolv_text_preserving(existing.as_deref());
             rsha = Some(crate::tx::sha256_hex(text.as_bytes()));
             tx.write(RESOLV_REL, text.as_bytes(), 0o644)?;
@@ -2926,5 +2950,42 @@ mod ds36_tests {
         dns_off(&r).unwrap();
         assert_eq!(read(&r, DNSCRYPT_REL), "# operator\nmax_clients = 250\n");
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod arena_d_tests {
+    use super::*;
+    #[test]
+    fn arena_d_parse_dns_state_corrupt_not_plain() {
+        assert_eq!(parse_dns_state(r#"{"mode":123,"v4":"1.1.1.1"}"#), None);
+        assert_eq!(parse_dns_state(r#"{"mode":"bogus","v4":[],"v6":[]}"#), None);
+        assert_eq!(parse_dns_state("mode=bogus;v4=1.1.1.1;v6="), None);
+        assert_eq!(
+            parse_dns_state("mode=plain;v4=1.1.1.1;v6=").unwrap().0,
+            "plain"
+        );
+        assert_eq!(
+            parse_dns_state(r#"{"mode":"doh","v4":["1.1.1.1"],"v6":[]}"#)
+                .unwrap()
+                .0,
+            "doh"
+        );
+    }
+    #[test]
+    fn arena_d_apply_plain_unreadable_resolv_not_overwritten() {
+        // Non-UTF8 resolv.conf: read error must not conflate
+        // with absent and silently overwrite search/options.
+        let root = std::env::temp_dir().join(format!("abox-arena-d-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("etc")).unwrap();
+        let orig: &[u8] = b"search example.com\n\xff\xfe\n";
+        std::fs::write(root.join("etc/resolv.conf"), orig).unwrap();
+        let spec = DnsSpec::manual("1.1.1.1", "", false, "").unwrap();
+        let r = apply_dns(&root, &spec);
+        let after = std::fs::read(root.join("etc/resolv.conf")).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert!(r.is_err(), "{r:?}");
+        assert_eq!(after, orig);
     }
 }

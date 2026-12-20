@@ -5,6 +5,9 @@
 //! the precise error instead). Comments are never preserved or written back.
 
 pub fn strip_comments(input: &str) -> Result<String, String> {
+    // A UTF-8 BOM (Windows-edited config) is not JSON; strip it
+    // like envfile does for .env, else every parse fails.
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -111,5 +114,15 @@ mod tests {
         assert_eq!(strip_comments("// c\r\n{\"a\":1}").unwrap(), "\r\n{\"a\":1}");
         // LF behaviour unchanged; '//' inside a string untouched.
         assert_eq!(strip_comments("// c\n{\"a\":\"//x\"}").unwrap(), "\n{\"a\":\"//x\"}");
+    }
+}
+
+#[cfg(test)]
+mod arena_d_tests {
+    use super::*;
+    #[test]
+    fn arena_d_jsonc_bom() {
+        let v = parse_jsonc("\u{feff}{\"a\":1}").unwrap();
+        assert_eq!(v["a"], 1);
     }
 }

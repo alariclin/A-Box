@@ -266,9 +266,18 @@ pub fn normalize_lang(raw: &str) -> Option<&'static str> {
     }
     let v = v.split(['.', '@']).next().unwrap_or(v);
     let lower = v.to_ascii_lowercase().replace('_', "-");
+    // Script subtags decide zh vs zh-tw even with a trailing
+    // region (zh-Hans-CN, zh-Hant-TW); check them before the
+    // exact table and the base-tag fallback (which excludes zh).
+    if lower == "zh-hans" || lower.starts_with("zh-hans-") {
+        return Some("zh");
+    }
+    if lower == "zh-hant" || lower.starts_with("zh-hant-") {
+        return Some("zh-tw");
+    }
     match lower.as_str() {
-        "zh" | "zh-cn" | "zh-hans" | "zh-sg" => Some("zh"),
-        "zh-tw" | "zh-hant" | "zh-hk" | "zh-mo" => Some("zh-tw"),
+        "zh" | "zh-cn" | "zh-sg" => Some("zh"),
+        "zh-tw" | "zh-hk" | "zh-mo" => Some("zh-tw"),
         "en" | "ja" | "ru" | "fa" => LANGS.iter().copied().find(|l| *l == lower),
         _ => {
             let base = lower.split('-').next().unwrap_or("");
@@ -441,5 +450,17 @@ mod fixc_tests {
         assert_eq!(normalize_lang("LANGUAGE=fr:ja"), Some("ja"));
         assert_eq!(normalize_lang("LANGUAGE=ja:fr"), Some("ja"));
         assert_eq!(normalize_lang("LANGUAGE=en_US.UTF-8:zh_CN"), Some("en"));
+    }
+}
+
+#[cfg(test)]
+mod arena_d_tests {
+    use super::*;
+    #[test]
+    fn arena_d_normalize_lang_script_region() {
+        assert_eq!(normalize_lang("zh-Hans-CN"), Some("zh"));
+        assert_eq!(normalize_lang("zh_Hant_TW.UTF-8"), Some("zh-tw"));
+        assert_eq!(normalize_lang("zh-Hans"), Some("zh"));
+        assert_eq!(normalize_lang("en-GB"), Some("en"));
     }
 }

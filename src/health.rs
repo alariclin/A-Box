@@ -618,10 +618,22 @@ pub fn parse_vnstat_month(
                 names.join(", ")
             )));
         }
-        Some(name) => interfaces
-            .iter()
-            .find(|i| i.get("name").and_then(Value::as_str) == Some(name))
-            .ok_or_else(|| TrafficError::Malformed(format!("interface {name} not in document")))?,
+        Some(name) => {
+            let mut hits = interfaces
+                .iter()
+                .filter(|i| i.get("name").and_then(Value::as_str) == Some(name));
+            let first = hits.next().ok_or_else(|| {
+                TrafficError::Malformed(format!("interface {name} not in document"))
+            })?;
+            // Two entries with the selected name: which counter
+            // is the quota is ambiguous; refuse, never guess [0].
+            if hits.next().is_some() {
+                return Err(TrafficError::Malformed(format!(
+                    "vnstat document has duplicate interface {name}"
+                )));
+            }
+            first
+        }
     };
     // N-46: the selected entry must carry a real interface name;
     // a nameless entry is not a vnStat document at all.
@@ -2170,6 +2182,9 @@ pub fn parse_ip_info_json(text: &str) -> Option<IpInfo> {
     let s = |keys: &[&str]| -> String {
         for k in keys {
             if let Some(x) = v.get(k).and_then(Value::as_str) {
+                // Whitespace-only must not block the fallback key,
+                // and padded values (ip especially) are trimmed.
+                let x = x.trim();
                 if !x.is_empty() {
                     return x.to_string();
                 }
@@ -2197,7 +2212,12 @@ pub fn parse_ip_info_json(text: &str) -> Option<IpInfo> {
         }
     };
     let asn = match conn.get("asn") {
-        Some(Value::Number(n)) => format!("AS{n}"),
+        // Only a non-negative integer is an ASN; -5 / 1.5 from a
+        // drifting provider must not render as AS-5 / AS1.5.
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|a| format!("AS{a}"))
+            .unwrap_or_else(|| s(&["asn", "as"])),
         _ => s(&["asn", "as"]),
     };
     Some(IpInfo {
@@ -3221,5 +3241,31 @@ mod v199_batch1_tests {
             select_sni(&only_bare).map(|c| c.domain.as_str()),
             Some("example.com")
         );
+    }
+}
+
+#[cfg(test)]
+mod arena_d_tests {
+    use super::*;
+    #[test]
+    fn arena_d_ip_info_whitespace_fallback_and_bad_asn() {
+        let info = parse_ip_info_json(
+            r#"{"ip":" 203.0.113.7 ","country":" ","country_name":"Exampleland","connection":{"asn":-5}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.ip, "203.0.113.7");
+        assert_eq!(info.country, "Exampleland");
+        assert_eq!(info.asn, "");
+        let info2 =
+            parse_ip_info_json(r#"{"ip":"203.0.113.7","connection":{"asn":64500}}"#).unwrap();
+        assert_eq!(info2.asn, "AS64500");
+    }
+    #[test]
+    fn arena_d_vnstat_duplicate_iface_refused() {
+        let doc = r#"{"interfaces":[
+          {"name":"eth0","traffic":{"month":[{"date":{"year":2026,"month":12},"rx":1,"tx":2}]}},
+          {"name":"eth0","traffic":{"month":[{"date":{"year":2026,"month":12},"rx":100,"tx":200}]}}
+        ]}"#;
+        assert!(parse_vnstat_month(doc, Some("eth0"), 2026, 12).is_err());
     }
 }

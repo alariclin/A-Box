@@ -420,6 +420,58 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
         let mut it = argv[1..].iter().peekable();
         while let Some(a) = it.next() {
             let long = a.split('=').next().unwrap_or(a);
+            // curl accepts unambiguous long-option abbreviations
+            // (--confi, --upload-fil, --netrc-fil), which would
+            // bypass every exact-name refusal above. Refuse any
+            // proper prefix of a refused/config/data option;
+            // exact legitimate names that prefix a refused one
+            // (--output, --data, --config) stay legal.
+            if long.starts_with("--")
+                && !matches!(long, "--output" | "--data" | "--config")
+                && CURL_REFUSED
+                    .iter()
+                    .chain(
+                        [
+                            "--config",
+                            "--json",
+                            "--url-query",
+                            "--netrc",
+                            "--etag-compare",
+                            "--etag-save",
+                            "--data",
+                            "--data-ascii",
+                            "--data-binary",
+                            "--data-raw",
+                            "--data-urlencode",
+                            "--request",
+                        ]
+                        .iter(),
+                    )
+                    .any(|t| *t != long && t.starts_with(long))
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("curl abbreviated option {a} refused"),
+                ));
+            }
+            // -w/--write-out %output{file} writes a file.
+            let write_out_value: Option<&str> = if *a == "-w" || long == "--write-out" {
+                if let Some(v) = a.split_once('=').map(|(_, v)| v) {
+                    Some(v)
+                } else {
+                    it.peek().map(|v| **v)
+                }
+            } else if a.starts_with("-w") && !a.starts_with("--") {
+                Some(&a[2..])
+            } else {
+                None
+            };
+            if write_out_value.is_some_and(|v| v.contains("%output{")) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "curl write-out %output{...} refused",
+                ));
+            }
             if long == "--config" || *a == "-K" {
                 let ok = *a == "--config=-"
                     || (long == "--config" && !a.contains('=') && it.next() == Some(&"-"));
@@ -4545,5 +4597,42 @@ mod audit19_live {
         let r = validate_argv(&[&prog, "vlessenc"]);
         let _ = std::fs::remove_dir_all(&base);
         assert!(r.is_err(), "group-writable ancestor must refuse, got {r:?}");
+    }
+}
+
+#[cfg(test)]
+mod arena_d_tests {
+    use super::*;
+    #[test]
+    fn arena_d_curl_abbreviated_refused_options() {
+        // curl accepts unambiguous long-option abbreviations.
+        for bad in [
+            vec!["curl", "--confi", "/tmp/evil", "https://x.example/"],
+            vec!["curl", "--upload-fil", "/etc/passwd", "https://x.example/"],
+            vec!["curl", "--netrc-fil", "/tmp/n", "https://x.example/"],
+            vec!["curl", "--output-d", "/tmp", "https://x.example/"],
+            vec![
+                "curl",
+                "-w",
+                "%output{/tmp/evil}%{http_code}",
+                "https://x.example/",
+            ],
+        ] {
+            assert!(validate_argv(&bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            vec!["curl", "--config=-", "https://x.example/"],
+            vec![
+                "curl",
+                "--connect-timeout",
+                "5",
+                "--output",
+                "/tmp/o",
+                "https://x.example/",
+            ],
+            vec!["curl", "-w", "%{http_code}", "https://x.example/"],
+        ] {
+            assert!(validate_argv(&ok).is_ok(), "{ok:?}");
+        }
     }
 }

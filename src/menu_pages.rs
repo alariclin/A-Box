@@ -140,15 +140,31 @@ pub fn select_prompt(lang: &str, max: u32) -> String {
 /// E3/E4: the echoed input is sanitized (terminal controls
 /// stripped, so a pasted OSC/escape sequence cannot drive the
 /// terminal) and truncated, so an over-long line cannot flood
-/// the screen with its own echo.
+/// the screen with its own echo. ds93: bidi controls/marks are
+/// Cf, not Cc, so is_control() alone let them through to
+/// reorder the echo; strip them too (ZWNJ/ZWJ stay: legitimate
+/// Persian orthography). fa additionally bidi-isolates Latin/
+/// digit runs in the echo, as render() does for labels.
 pub fn invalid_line(lang: &str, theme: Theme, input: &str) -> String {
     let clean: String = input
         .chars()
-        .filter(|c| *c == '\t' || !c.is_control())
+        .filter(|c| {
+            (*c == '\t' || !c.is_control())
+                && !matches!(
+                    c,
+                    '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}'
+                        | '\u{61c}'
+                )
+        })
         .take(64)
         .collect();
     let clean = if input.chars().count() > 64 {
         format!("{clean}\u{2026}")
+    } else {
+        clean
+    };
+    let clean = if lang == "fa" {
+        crate::menu::bidi_isolate_ltr(&clean)
     } else {
         clean
     };
@@ -1188,6 +1204,42 @@ mod tests {
         assert!(!osc.contains('\u{7}'), "{osc:?}");
         let long = invalid_line("en", Theme::plain(), &"9".repeat(5000));
         assert!(long.chars().count() < 100, "{}", long.chars().count());
+    }
+
+    #[test]
+    fn ds93_invalid_line_strips_bidi_controls() {
+        // Cf bidi controls/marks are not char::is_control() (Cc),
+        // so they used to survive into the echo and reorder it.
+        for c in [
+            '\u{202a}', '\u{202b}', '\u{202c}', '\u{202d}', '\u{202e}', '\u{2066}', '\u{2067}',
+            '\u{2068}', '\u{2069}', '\u{200e}', '\u{200f}', '\u{61c}',
+        ] {
+            let out = invalid_line("en", Theme::plain(), &format!("a{c}b"));
+            assert!(!out.contains(c), "U+{:04X} survived: {out:?}", c as u32);
+            assert!(out.ends_with(": ab"), "{out:?}");
+        }
+        // ZWNJ is legitimate Persian orthography, not a bidi
+        // control: it must not be stripped with the Cf set.
+        let fa = invalid_line("fa", Theme::plain(), "می\u{200c}خواهم");
+        assert!(fa.contains('\u{200c}'), "{fa:?}");
+    }
+
+    #[test]
+    fn ds93_invalid_line_fa_isolates_ltr_echo() {
+        let fa = invalid_line("fa", Theme::plain(), "abc 123");
+        assert!(fa.contains("\u{2066}abc 123\u{2069}"), "{fa:?}");
+        // Other languages stay byte-identical (no isolates), and
+        // a Persian-only echo needs none.
+        let en = invalid_line("en", Theme::plain(), "abc 123");
+        assert!(en.ends_with(": abc 123"), "{en:?}");
+        assert!(!en.contains('\u{2066}'), "{en:?}");
+        let fa_only = invalid_line("fa", Theme::plain(), "سلام");
+        assert!(!fa_only.contains('\u{2066}'), "{fa_only:?}");
+        // A user-supplied isolate is stripped, not passed through
+        // unbalanced; only the renderer's own balanced pair stays.
+        let spoof = invalid_line("fa", Theme::plain(), "\u{2066}abc");
+        assert_eq!(spoof.matches('\u{2066}').count(), 1, "{spoof:?}");
+        assert_eq!(spoof.matches('\u{2069}').count(), 1, "{spoof:?}");
     }
 
     fn all_pages() -> Vec<Page> {

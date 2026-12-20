@@ -78,12 +78,26 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
-fn root(name: &str) -> PathBuf {
+/// Temp root cleaned on Drop (incl. panic), ds127: the bare
+/// PathBuf version leaked a directory per test run.
+struct TmpRoot(PathBuf);
+impl std::ops::Deref for TmpRoot {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TmpRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn root(name: &str) -> TmpRoot {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let r = std::env::temp_dir().join(format!("abox-phase5-{name}-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&r);
     fs::create_dir_all(r.join("etc/ddr")).unwrap();
-    r
+    TmpRoot(r)
 }
 
 fn write(root: &Path, rel: &str, data: &[u8], mode: u32) {
@@ -256,6 +270,20 @@ fn openrc_units_and_core_rollback() {
     assert!(schema::verify_family(&r, "sing-box", Init::OpenRc)
         .unwrap()
         .is_clean());
+    // Roll forward again to the retained elf9 generation and
+    // verify both retained contents (ds127).
+    let new_sha = tx::sha256_hex(&elf(9));
+    for (sha16, want) in [(&old_sha[..16], elf(3)), (&new_sha[..16], elf(9))] {
+        assert_eq!(
+            fs::read(r.join(format!("etc/ddr/core-history/sing-box/{sha16}/binary"))).unwrap(),
+            want
+        );
+    }
+    service::rollback_core(&r, "sing-box", Some(&new_sha[..16]), Init::OpenRc).unwrap();
+    assert_eq!(fs::read(r.join("usr/local/bin/sing-box")).unwrap(), elf(9));
+    assert!(schema::verify_family(&r, "sing-box", Init::OpenRc)
+        .unwrap()
+        .is_clean());
 }
 
 #[test]
@@ -299,6 +327,7 @@ fn cnblock_inject_strip_idempotent() {
             {"type":"field","domain":["geosite:google"],"outboundTag":"direct"}
         ]}
     });
+    let original = cfg.clone();
     let original_rules = cfg["routing"]["rules"].clone();
     cnblock::inject_xray(&mut cfg, true, &policy).unwrap();
     let once = cfg.clone();
@@ -311,7 +340,17 @@ fn cnblock_inject_strip_idempotent() {
     assert!(rules[2]["domain"][0].as_str().unwrap().starts_with("full:"));
     assert_eq!(cfg["routing"]["domainStrategy"], json!("IPOnDemand"));
     cnblock::inject_xray(&mut cfg, false, &policy).unwrap();
-    assert_eq!(cfg["routing"]["rules"], original_rules, "strip restores");
+    assert_eq!(
+        cfg["routing"]["rules"], original_rules,
+        "strip restores rules"
+    );
+    // Full restore incl. domainStrategy AsIs (ds127); injected
+    // direct/block outbounds may remain (direct already existed,
+    // block is added by inject and harmless when unused).
+    assert_eq!(
+        cfg["routing"], original["routing"],
+        "strip restores routing"
+    );
 
     let mut sb = json!({"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],
         "route":{"rules":[{"action":"sniff","network":["tcp"]}]}});

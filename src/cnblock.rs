@@ -175,6 +175,13 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         .collect();
     if !on {
         cfg["routing"]["rules"] = json!(rest);
+        // Inject forced IPOnDemand; strip restores the Xray
+        // default so disabling cn-block does not leave the
+        // strategy behind (ds127). A non-IPOnDemand value the
+        // operator set is left untouched.
+        if cfg["routing"]["domainStrategy"] == json!("IPOnDemand") {
+            cfg["routing"]["domainStrategy"] = json!("AsIs");
+        }
         return Ok(());
     }
     let wl = effective_whitelist(policy);

@@ -927,7 +927,11 @@ fn is_executable_file(p: &Path) -> bool {
 
 /// The one controlled runner for toolbox execution. Allowlist:
 /// python3 / bash / timedatectl (bare name or /bin,/usr/bin,
-/// /usr/local/bin). No shell, cleared env (PATH/HOME/LANG/TERM
+/// /usr/local/bin), with argv shapes constrained to script-file
+/// forms (bash [-n] SCRIPT..., python3 SCRIPT...,
+/// timedatectl set-timezone TZ): inline -c/-m code is refused
+/// even though the program name is allowlisted. Cleared env
+/// (PATH/HOME/LANG/TERM
 /// only, mirroring Bash `env -i`), hard timeout with kill.
 /// `inherit=true` gives the child the terminal (interactive
 /// scripts: A-Check, Check.Place whiptail menu) and returns empty
@@ -981,6 +985,24 @@ fn run_controlled_inner(
         .any(|a| a.bytes().any(|b| b == 0 || (b < 0x20 && b != b'\t')))
     {
         return Err(invalid("control character in argv"));
+    }
+    // Argument-shape gate: program-name allowlist alone would let
+    // bash -c / python3 -c run arbitrary inline code.
+    let args = &argv[1..];
+    let shape_ok = match base {
+        "bash" => match args.first().map(String::as_str) {
+            Some("-n") => args.len() == 2 && !args[1].starts_with('-'),
+            Some(first) => !first.starts_with('-'),
+            None => false,
+        },
+        "python3" => args.first().is_some_and(|f| !f.starts_with('-')),
+        "timedatectl" => args.len() == 2 && args[0] == "set-timezone" && !args[1].starts_with('-'),
+        _ => false,
+    };
+    if !shape_ok {
+        return Err(invalid(format!(
+            "argv shape refused for {base}: only script-file / set-timezone forms allowed"
+        )));
     }
     let mut cmd = crate::safe_open::hardened_command(prog);
     cmd.args(&argv[1..])
@@ -2511,13 +2533,19 @@ mod leg_d_tests {
     fn leg2_run_controlled_large_output_no_deadlock() {
         // >pipe-buffer stdout: old wait-then-read shape deadlocked
         // until the timeout killed a healthy child.
-        let argv = vec![
-            "python3".to_string(),
-            "-c".to_string(),
-            "import sys; sys.stdout.write('x'*300000)".to_string(),
-        ];
+        let script = std::env::temp_dir().join(format!(
+            "abox-leg2-bigout-{}-{}.py",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&script, "import sys; sys.stdout.write('x'*300000)\n").unwrap();
+        let argv = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
         let (rc, out) = super::run_controlled(&argv, std::time::Duration::from_secs(20), false)
             .expect("run_controlled");
+        let _ = std::fs::remove_file(&script);
         assert_eq!(rc, 0);
         assert_eq!(out.len(), 300000);
     }

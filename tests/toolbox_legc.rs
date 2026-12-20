@@ -381,7 +381,16 @@ fn legc_acheck_stage_verify_and_refusals() {
         sign_b64(b"other").into_bytes(),
     );
     exec2.files.insert(mirror_url(acheck_asset()), py.clone());
-    assert!(toolbox::stage_acheck_with_keys(&r2, &mut exec2, &key_refs).is_err());
+    exec2
+        .files
+        .insert(mirror_url("test-tools-manifest.txt"), manifest.clone());
+    // Manifest present, so the bad signature is the only defect:
+    // Err must name signature verification, not a missing download.
+    let err = toolbox::stage_acheck_with_keys(&r2, &mut exec2, &key_refs).unwrap_err();
+    assert!(
+        err.to_string().contains("signature verification failed"),
+        "{err}"
+    );
     assert!(!r2.join("etc/ddr/tools/acheck-rs").exists());
 
     // Hash mismatch vs signed sums: refuse.
@@ -522,13 +531,28 @@ fn legc_execute_staged_reverifies_and_runs() {
 
 #[test]
 fn legc_run_controlled_allowlist() {
-    // Shells and arbitrary programs refused; no shell interpretation.
+    // Arbitrary programs and inline-code shell/python forms
+    // refused; only script-file argv shapes are allowed.
     assert!(toolbox::run_controlled(
         &["sh".into(), "-c".into(), "echo hi".into()],
         Duration::from_secs(5),
         false,
     )
     .is_err());
+    for argv in [
+        vec!["bash", "-c", "echo hi"],
+        vec!["python3", "-c", "print(1)"],
+        vec!["python3", "-m", "http.server"],
+        vec!["bash", "--login"],
+        vec!["timedatectl", "status"],
+        vec!["timedatectl", "set-timezone"],
+    ] {
+        let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+        assert!(
+            toolbox::run_controlled(&argv, Duration::from_secs(5), false).is_err(),
+            "{argv:?} must be refused"
+        );
+    }
     assert!(
         toolbox::run_controlled(&["/tmp/evil".into()], Duration::from_secs(5), false,).is_err()
     );

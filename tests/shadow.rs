@@ -39,11 +39,26 @@ fn samples() -> PathBuf {
 }
 
 fn run(args: &[&str]) -> (i32, String, String) {
-    let out = Command::new(bin())
-        .args(args)
-        .env("ABOX_RS_ALLOW_NONROOT_STATE", "1")
-        .output()
-        .unwrap();
+    // Isolate from ambient ABOX_RS_* authorization/override vars:
+    // inherited ALLOW_PROD_APPLY etc. must not flip refusal tests.
+    let mut cmd = Command::new(bin());
+    cmd.args(args).env("ABOX_RS_ALLOW_NONROOT_STATE", "1");
+    for v in [
+        "ABOX_RS_ALLOW_PROD_APPLY",
+        "ABOX_RS_ALLOW_LIVE",
+        "ABOX_RS_ALLOW_SANDBOX_LIVE",
+        "ABOX_RS_ALLOW_FAULT",
+        "ABOX_RS_FAULT",
+        "ABOX_RS_FORCE_FALLBACK",
+        "ABOX_RS_ROOT",
+        "ABOX_RS_STATE_DIR",
+        "ABOX_RS_NOW_EPOCH",
+        "ABOX_RS_SERVER",
+        "ABOX_RS_VERBOSE",
+    ] {
+        cmd.env_remove(v);
+    }
+    let out = cmd.output().unwrap();
     (
         out.status.code().unwrap_or(-1),
         String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -51,27 +66,35 @@ fn run(args: &[&str]) -> (i32, String, String) {
     )
 }
 
-fn snapshot(dir: &Path) -> BTreeMap<String, (u64, i64, u64)> {
-    // path -> (len, mtime, simple hash)
+fn snapshot(dir: &Path) -> BTreeMap<String, (u8, u32, u64, i64, u64, String)> {
+    // path -> (kind, mode, len, mtime, hash, symlink target).
+    // Directories and modes are included: chmod-only or empty-dir
+    // writes must not slip past zero_write_snapshot. Symlinks are
+    // recorded via read_link, never followed.
     let mut map = BTreeMap::new();
-    fn walk(dir: &Path, base: &Path, map: &mut BTreeMap<String, (u64, i64, u64)>) {
+    fn walk(dir: &Path, base: &Path, map: &mut BTreeMap<String, (u8, u32, u64, i64, u64, String)>) {
         for e in fs::read_dir(dir).unwrap() {
             let e = e.unwrap();
             let p = e.path();
-            if p.is_dir() && !p.is_symlink() {
+            let meta = fs::symlink_metadata(&p).unwrap();
+            let rel = p.strip_prefix(base).unwrap().display().to_string();
+            let mode = meta.permissions().mode() & 0o7777;
+            if meta.file_type().is_symlink() {
+                let target = fs::read_link(&p)
+                    .map(|t| t.display().to_string())
+                    .unwrap_or_default();
+                map.insert(rel, (2, mode, meta.len(), meta.mtime(), 0, target));
+            } else if meta.is_dir() {
+                map.insert(rel, (1, mode, 0, meta.mtime(), 0, String::new()));
                 walk(&p, base, map);
             } else {
-                let meta = fs::symlink_metadata(&p).unwrap();
                 let bytes = fs::read(&p).unwrap_or_default();
                 let mut h: u64 = 1469598103934665603;
                 for b in &bytes {
                     h ^= *b as u64;
                     h = h.wrapping_mul(1099511628211);
                 }
-                map.insert(
-                    p.strip_prefix(base).unwrap().display().to_string(),
-                    (meta.len(), meta.mtime(), h),
-                );
+                map.insert(rel, (0, mode, meta.len(), meta.mtime(), h, String::new()));
             }
         }
     }
@@ -175,14 +198,26 @@ fn manifest_invalid_rc2_and_apply_refused() {
     assert_eq!(rc, 2);
     assert!(out.contains("ABOX_RS_ALLOW_PROD_APPLY=1"), "{out}");
     // argv errors: silent rc2 like Bash
-    let (rc, out, _) = run(&["policy", "--manifest"]);
+    let (rc, out, err) = run(&["policy", "--manifest"]);
     assert_eq!(rc, 2);
-    assert!(out.is_empty());
-    let (rc, _, _) = run(&["deploy", "--config", "x.json", "--plan"]);
+    assert!(out.is_empty(), "stdout not silent: {out}");
+    assert!(err.is_empty(), "stderr not silent: {err}");
+    // Valid manifest via --config: if --config were ever accepted
+    // as a --manifest alias this would succeed rc0, so rc2 +
+    // "invalid arguments" discriminates unknown-flag rejection
+    // from a missing-file rc2.
+    let (rc, out, _) = run(&[
+        "deploy",
+        "--config",
+        s.join("manifests/policy-on.json").to_str().unwrap(),
+        "--plan",
+        "--json",
+    ]);
     assert_eq!(
         rc, 2,
-        "--config must stay unknown (real flag is --manifest)"
+        "--config must stay unknown (real flag is --manifest): {out}"
     );
+    assert!(out.contains("invalid arguments"), "{out}");
 }
 
 #[test]
@@ -342,12 +377,24 @@ fn version_help_menu_status() {
     let cargo_toml =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml")).unwrap();
     let meta_val = |key: &str| {
-        cargo_toml
-            .lines()
-            .filter_map(|l| l.trim().split_once('='))
-            .find(|(k, _)| k.trim() == key)
-            .map(|(_, v)| v.trim().trim_matches('"').to_string())
-            .unwrap()
+        // Only inside [package.metadata.abox]: a same-named key in
+        // an earlier table must not shadow the single source.
+        let mut in_section = false;
+        for line in cargo_toml.lines() {
+            let t = line.trim();
+            if t.starts_with('[') {
+                in_section = t == "[package.metadata.abox]";
+                continue;
+            }
+            if in_section {
+                if let Some((k, v)) = t.split_once('=') {
+                    if k.trim() == key {
+                        return v.trim().trim_matches('"').to_string();
+                    }
+                }
+            }
+        }
+        panic!("{key} not in [package.metadata.abox]");
     };
     assert_eq!(
         out.trim(),

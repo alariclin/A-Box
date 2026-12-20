@@ -177,32 +177,24 @@ fn parse_time(tag: u8, s: &str) -> Option<i64> {
 pub fn validity_epochs(der: &[u8]) -> Option<(i64, i64)> {
     // Certificate ::= SEQUENCE { tbsCertificate SEQUENCE { [0] version?,
     // serial, signature, issuer, validity SEQUENCE {nb, na}, ... } }
-    let (tag, cert_start, _) = tlv(der, 0)?;
-    if tag != 0x30 {
+    // DS-26: every parent boundary is enforced (tbs_fields): the
+    // outer SEQUENCE must consume the whole DER and the two Time
+    // TLVs must tile the Validity SEQUENCE exactly -- a notAfter
+    // sitting outside Validity is not a validity window.
+    let (fields, i) = tbs_fields(der)?;
+    let validity = fields[i + 3];
+    let times = der_children(der, validity.2, validity.3)?;
+    if times.len() != 2 {
         return None;
     }
-    let (tag, tbs_start, _) = tlv(der, cert_start)?;
-    if tag != 0x30 {
-        return None;
-    }
-    let mut pos = tbs_start;
-    let (tag, _, end) = tlv(der, pos)?;
-    if tag == 0xa0 {
-        pos = end; // explicit version
-    }
-    // serial, signature, issuer: skip three TLVs.
-    for _ in 0..3 {
-        let (_, _, end) = tlv(der, pos)?;
-        pos = end;
-    }
-    let (tag, val_start, _) = tlv(der, pos)?;
-    if tag != 0x30 {
-        return None;
-    }
-    let (t1, s1, e1) = tlv(der, val_start)?;
-    let nb = parse_time(t1, std::str::from_utf8(&der[s1..e1]).ok()?)?;
-    let (t2, s2, e2) = tlv(der, e1)?;
-    let na = parse_time(t2, std::str::from_utf8(&der[s2..e2]).ok()?)?;
+    let nb = parse_time(
+        times[0].0,
+        std::str::from_utf8(&der[times[0].2..times[0].3]).ok()?,
+    )?;
+    let na = parse_time(
+        times[1].0,
+        std::str::from_utf8(&der[times[1].2..times[1].3]).ok()?,
+    )?;
     Some((nb, na))
 }
 
@@ -242,7 +234,9 @@ pub struct CertNameFacts {
     pub outside_san_dns: Vec<String>,
     /// Rendered issuer/subject names (`CN=..., O=...`), for the
     /// self-signed check. Rendering equality is the test, so two
-    /// encodings of the same name still compare equal.
+    /// encodings of the same name still compare equal; values are
+    /// RFC 4514-escaped (DS-26) so a value containing ", O=" can
+    /// never render identically to a genuinely two-RDN name.
     pub issuer: String,
     pub subject: String,
 }
@@ -272,6 +266,83 @@ fn der_children(d: &[u8], start: usize, end: usize) -> Option<Vec<Tlv>> {
         return None;
     }
     Some(out)
+}
+
+/// TBS field list of a structurally sound Certificate: outer
+/// SEQUENCE consuming the whole DER, exactly {tbs, signature
+/// AlgorithmIdentifier, signature BIT STRING}, TBS children tiling
+/// exactly, and the six core fields (serial INTEGER, signature,
+/// issuer, validity, subject, SPKI -- all SEQUENCEs after the
+/// serial) present with the right tags. Returns (fields, index of
+/// the serial, i.e. 1 when the [0] version is present).
+/// DS-26: partial parsers that discarded parent ends accepted
+/// trailing garbage and fields escaping their parent SEQUENCE.
+fn tbs_fields(d: &[u8]) -> Option<(Vec<Tlv>, usize)> {
+    let cert = tlv_full(d, 0)?;
+    if cert.0 != 0x30 || cert.3 != d.len() {
+        return None;
+    }
+    let cert_children = der_children(d, cert.2, cert.3)?;
+    if cert_children.len() != 3
+        || cert_children[0].0 != 0x30
+        || cert_children[1].0 != 0x30
+        || cert_children[2].0 != 0x03
+    {
+        return None;
+    }
+    let tbs = cert_children[0];
+    let fields = der_children(d, tbs.2, tbs.3)?;
+    let i = usize::from(fields.first().map(|f| f.0) == Some(0xa0));
+    if fields.len() < i + 6 {
+        return None;
+    }
+    // serial, signature, issuer, validity, subject, SPKI.
+    for (k, tag) in [0x02u8, 0x30, 0x30, 0x30, 0x30, 0x30].iter().enumerate() {
+        if fields[i + k].0 != *tag {
+            return None;
+        }
+    }
+    Some((fields, i))
+}
+
+/// Extensions of one [3] EXPLICIT wrapper: exactly one SEQUENCE,
+/// non-empty (Extensions ::= SEQUENCE SIZE (1..MAX) OF Extension),
+/// every entry a SEQUENCE.
+fn extension_list(d: &[u8], field: Tlv) -> Option<Vec<Tlv>> {
+    let wrapper = der_children(d, field.2, field.3)?;
+    if wrapper.len() != 1 || wrapper[0].0 != 0x30 {
+        return None;
+    }
+    let exts = der_children(d, wrapper[0].2, wrapper[0].3)?;
+    if exts.is_empty() || exts.iter().any(|e| e.0 != 0x30) {
+        return None;
+    }
+    Some(exts)
+}
+
+/// One Extension ::= SEQUENCE { extnID OID, critical BOOLEAN
+/// DEFAULT FALSE, extnValue OCTET STRING }: (OID, value bytes).
+/// DS-26: the three-element form must carry a real BOOLEAN, and in
+/// DER the only legal critical encoding is TRUE = 0xFF (explicit
+/// FALSE violates the DEFAULT rule) -- anything else is malformed,
+/// not "critical-ish".
+fn parse_extension(d: &[u8], ext: Tlv) -> Option<(String, &[u8])> {
+    let parts = der_children(d, ext.2, ext.3)?;
+    if parts.len() < 2 || parts.len() > 3 || parts[0].0 != 0x06 {
+        return None;
+    }
+    if parts.len() == 3 {
+        let b = parts[1];
+        if b.0 != 0x01 || b.3 - b.2 != 1 || d[b.2] != 0xff {
+            return None;
+        }
+    }
+    let value = parts[parts.len() - 1];
+    if value.0 != 0x04 {
+        return None;
+    }
+    let oid = oid_string(&d[parts[0].2..parts[0].3])?;
+    Some((oid, &d[value.2..value.3]))
 }
 
 fn oid_string(content: &[u8]) -> Option<String> {
@@ -319,6 +390,28 @@ fn der_string(tag: u8, content: &[u8]) -> String {
         }
         _ => content.iter().map(|&b| b as char).collect(),
     }
+}
+
+/// RFC 4514 section 2.4 escaping of one attribute value, so the
+/// rendered Name is unambiguous: separators inside a value are
+/// backslash-escaped and can never forge extra RDNs/attributes.
+fn escape_dn_value(v: &str) -> String {
+    let mut out = String::with_capacity(v.len());
+    for (idx, c) in v.char_indices() {
+        match c {
+            ',' | '+' | '"' | '\\' | '<' | '>' | ';' | '=' => {
+                out.push('\\');
+                out.push(c);
+            }
+            '#' if idx == 0 => out.push_str("\\#"),
+            ' ' if idx == 0 || idx + 1 == v.len() => out.push_str("\\ "),
+            '\0'..='\u{1f}' | '\u{7f}' => {
+                out.push_str(&format!("\\{:02X}", c as u32));
+            }
+            _ => out.push(c),
+        }
+    }
+    out
 }
 
 fn attr_short_name(oid: &str) -> &str {
@@ -369,7 +462,11 @@ fn parse_name(d: &[u8], name: Tlv) -> Option<(String, String, Vec<String>)> {
                 cn = value.clone();
             }
             values.push(value.clone());
-            parts.push(format!("{}={value}", attr_short_name(&oid)));
+            parts.push(format!(
+                "{}={}",
+                attr_short_name(&oid),
+                escape_dn_value(&value)
+            ));
         }
         rendered.push(parts.join("+"));
     }
@@ -411,24 +508,7 @@ fn dns_tokens(text: &str, out: &mut Vec<String>) {
 /// an unparseable cert never reads as "SAN absent".
 pub fn cert_name_facts(pem_or_der: &[u8]) -> Option<CertNameFacts> {
     let der = der_of(pem_or_der)?;
-    let cert = tlv_full(&der, 0)?;
-    if cert.0 != 0x30 || cert.3 != der.len() {
-        return None;
-    }
-    let cert_children = der_children(&der, cert.2, cert.3)?;
-    if cert_children.len() != 3 || cert_children[0].0 != 0x30 {
-        return None;
-    }
-    let tbs = cert_children[0];
-    let fields = der_children(&der, tbs.2, tbs.3)?;
-    let mut i = 0;
-    if fields.first().map(|f| f.0) == Some(0xa0) {
-        i += 1; // explicit version
-    }
-    // serial, signature, issuer, validity, subject, SPKI.
-    if fields.len() < i + 6 {
-        return None;
-    }
+    let (fields, i) = tbs_fields(&der)?;
     let issuer_tlv = fields[i + 2];
     let subject_tlv = fields[i + 4];
     let (issuer, _, issuer_values) = parse_name(&der, issuer_tlv)?;
@@ -439,29 +519,25 @@ pub fn cert_name_facts(pem_or_der: &[u8]) -> Option<CertNameFacts> {
     }
     let mut san_dns: Vec<String> = Vec::new();
     let mut san_present = false;
+    // DS-26: exactly one [3] Extensions wrapper, no duplicate
+    // extnID of any kind (RFC 5280: an extension type MUST NOT
+    // appear more than once).
+    let mut extensions_seen = false;
+    let mut seen_oids: Vec<String> = Vec::new();
     for field in &fields[i + 6..] {
         match field.0 {
             0x81 | 0x82 => {} // issuer/subject unique IDs
             0xa3 => {
-                // [3] EXPLICIT Extensions ::= SEQUENCE OF Extension.
-                let wrapper = der_children(&der, field.2, field.3)?;
-                if wrapper.len() != 1 || wrapper[0].0 != 0x30 {
+                if extensions_seen {
                     return None;
                 }
-                for ext in der_children(&der, wrapper[0].2, wrapper[0].3)? {
-                    if ext.0 != 0x30 {
+                extensions_seen = true;
+                for ext in extension_list(&der, *field)? {
+                    let (oid, value_bytes) = parse_extension(&der, ext)?;
+                    if seen_oids.contains(&oid) {
                         return None;
                     }
-                    let parts = der_children(&der, ext.2, ext.3)?;
-                    if parts.len() < 2 || parts.len() > 3 || parts[0].0 != 0x06 {
-                        return None;
-                    }
-                    let oid = oid_string(&der[parts[0].2..parts[0].3])?;
-                    let value = parts[parts.len() - 1];
-                    if value.0 != 0x04 {
-                        return None;
-                    }
-                    let value_bytes = &der[value.2..value.3];
+                    seen_oids.push(oid.clone());
                     if oid == "2.5.29.17" {
                         if san_present {
                             return None; // duplicate SAN extension
@@ -663,15 +739,27 @@ pub fn sha256_hex_reader<R: io::Read>(mut reader: R) -> io::Result<String> {
 /// verify regularity on the open handle (no check-then-read race:
 /// a swap between metadata check and read cannot redirect us).
 pub fn open_regular_nofollow(path: &Path) -> io::Result<fs::File> {
+    // DS-26: O_NONBLOCK so opening a FIFO (or device) cannot block
+    // forever before the regularity check below gets to refuse it;
+    // O_NOCTTY so a tty device never becomes our controlling tty.
     let f = fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK | libc::O_NOCTTY)
         .open(path)?;
     if !f.metadata()?.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("{} is not a regular file", path.display()),
         ));
+    }
+    // Proven regular: restore blocking semantics for the caller
+    // (O_NONBLOCK is a no-op for regular-file reads, but the flag
+    // must not leak into dup/exec consumers' expectations).
+    use std::os::unix::io::AsRawFd;
+    let fd = f.as_raw_fd();
+    let flags = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(fd, libc::F_SETFL, flags & !libc::O_NONBLOCK) } < 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(f)
 }
@@ -811,24 +899,7 @@ pub fn cert_cdn_facts(pem_or_der: &[u8]) -> Option<CertCdnFacts> {
     let name = cert_name_facts(pem_or_der)?;
     let der = der_of(pem_or_der)?;
     let (not_before_epoch, not_after_epoch) = validity_epochs(&der)?;
-    let cert = tlv_full(&der, 0)?;
-    if cert.0 != 0x30 || cert.3 != der.len() {
-        return None;
-    }
-    let cert_children = der_children(&der, cert.2, cert.3)?;
-    if cert_children.len() != 3 || cert_children[0].0 != 0x30 {
-        return None;
-    }
-    let tbs = cert_children[0];
-    let fields = der_children(&der, tbs.2, tbs.3)?;
-    let mut i = 0;
-    if fields.first().map(|f| f.0) == Some(0xa0) {
-        i += 1; // explicit version
-    }
-    // serial, signature, issuer, validity, subject, SPKI.
-    if fields.len() < i + 6 {
-        return None;
-    }
+    let (fields, i) = tbs_fields(&der)?;
     let spki = fields[i + 5];
     if spki.0 != 0x30 {
         return None;
@@ -850,28 +921,24 @@ pub fn cert_cdn_facts(pem_or_der: &[u8]) -> Option<CertCdnFacts> {
     let mut eku_seen = false;
     let mut is_ca = false;
     let mut bc_seen = false;
+    // DS-26: same strictness as cert_name_facts (which already ran
+    // above; kept here so this parser is sound on its own).
+    let mut extensions_seen = false;
+    let mut seen_oids: Vec<String> = Vec::new();
     for field in &fields[i + 6..] {
         match field.0 {
             0x81 | 0x82 => {} // issuer/subject unique IDs
             0xa3 => {
-                let wrapper = der_children(&der, field.2, field.3)?;
-                if wrapper.len() != 1 || wrapper[0].0 != 0x30 {
+                if extensions_seen {
                     return None;
                 }
-                for ext in der_children(&der, wrapper[0].2, wrapper[0].3)? {
-                    if ext.0 != 0x30 {
+                extensions_seen = true;
+                for ext in extension_list(&der, *field)? {
+                    let (oid, value_bytes) = parse_extension(&der, ext)?;
+                    if seen_oids.contains(&oid) {
                         return None;
                     }
-                    let parts = der_children(&der, ext.2, ext.3)?;
-                    if parts.len() < 2 || parts.len() > 3 || parts[0].0 != 0x06 {
-                        return None;
-                    }
-                    let oid = oid_string(&der[parts[0].2..parts[0].3])?;
-                    let value = parts[parts.len() - 1];
-                    if value.0 != 0x04 {
-                        return None;
-                    }
-                    let value_bytes = &der[value.2..value.3];
+                    seen_oids.push(oid.clone());
                     match oid.as_str() {
                         "2.5.29.37" => {
                             if eku_seen {
@@ -2090,29 +2157,20 @@ fn ed25519_spki_der(pubkey: &[u8; 32]) -> Vec<u8> {
 /// TBS children are [0] version?, serial, signature, issuer,
 /// validity, subject, SPKI.
 fn cert_spki_der(der: &[u8]) -> Option<&[u8]> {
-    let (tag, cert_start, _) = tlv(der, 0)?;
-    if tag != 0x30 {
+    // DS-26: full structural validation (tbs_fields) plus SPKI
+    // children -- trailing garbage or a pseudo-certificate must
+    // not yield a "matching" SPKI.
+    let (fields, i) = tbs_fields(der)?;
+    let spki = fields[i + 5];
+    let parts = der_children(der, spki.2, spki.3)?;
+    if parts.len() != 2 || parts[0].0 != 0x30 || parts[1].0 != 0x03 {
         return None;
     }
-    let (tag, tbs_start, _) = tlv(der, cert_start)?;
-    if tag != 0x30 {
+    // BIT STRING: unused-bits byte (0..=7) + key bytes.
+    if parts[1].3 - parts[1].2 < 2 || der[parts[1].2] > 7 {
         return None;
     }
-    let mut pos = tbs_start;
-    let (tag, _, end) = tlv(der, pos)?;
-    if tag == 0xa0 {
-        pos = end;
-    }
-    // serial, signature, issuer, validity, subject: skip five TLVs.
-    for _ in 0..5 {
-        let (_, _, end) = tlv(der, pos)?;
-        pos = end;
-    }
-    let (tag, _, end) = tlv(der, pos)?;
-    if tag != 0x30 {
-        return None;
-    }
-    Some(&der[pos..end])
+    Some(&der[spki.1..spki.3])
 }
 
 /// Seed out of an unencrypted Ed25519 PKCS#8 PEM key
@@ -3780,5 +3838,211 @@ mCovufgmCJP6PVQJYRhh4IoM68Q61Q/xQToZ7mZSOe81aAON8BLQKq2WvFUrPimR
             ),
             Some(true)
         );
+    }
+}
+
+#[cfg(test)]
+mod ds26_tests {
+    use super::*;
+
+    fn oid(bytes: &[u8]) -> Vec<u8> {
+        der_tlv(0x06, bytes)
+    }
+    fn atv(oid_bytes: &[u8], value: &str) -> Vec<u8> {
+        der_seq(&[oid(oid_bytes), der_tlv(0x0c, value.as_bytes())])
+    }
+    fn name(rdns: Vec<Vec<u8>>) -> Vec<u8> {
+        der_seq(
+            &rdns
+                .into_iter()
+                .map(|a| der_tlv(0x31, &a))
+                .collect::<Vec<_>>(),
+        )
+    }
+    fn cn_name(cn: &str) -> Vec<u8> {
+        name(vec![atv(&[0x55, 0x04, 0x03], cn)])
+    }
+    fn ext(oid_bytes: &[u8], middle: Option<Vec<u8>>, value: &[u8]) -> Vec<u8> {
+        let mut parts = vec![oid(oid_bytes)];
+        if let Some(m) = middle {
+            parts.push(m);
+        }
+        parts.push(der_tlv(0x04, value));
+        der_seq(&parts)
+    }
+    fn san_value() -> Vec<u8> {
+        der_seq(&[der_tlv(0x82, b"cdn.example.invalid")])
+    }
+    fn extensions(exts: Vec<Vec<u8>>) -> Vec<u8> {
+        der_tlv(0xa3, &der_seq(&exts))
+    }
+    fn cert_with(issuer: Vec<u8>, subject: Vec<u8>, tail: Vec<Vec<u8>>) -> Vec<u8> {
+        let alg = der_seq(&[oid(&[0x2b, 0x65, 0x70])]);
+        let validity = der_seq(&[der_time(1_767_225_600), der_time(1_798_761_600)]);
+        let mut fields = vec![
+            der_tlv(0xa0, &der_tlv(0x02, &[2])),
+            der_tlv(0x02, &[1]),
+            alg.clone(),
+            issuer,
+            validity,
+            subject,
+            ed25519_spki_der(&[7u8; 32]),
+        ];
+        fields.extend(tail);
+        der_seq(&[der_seq(&fields), alg, der_tlv(0x03, &[0, 1])])
+    }
+    fn plain_cert() -> Vec<u8> {
+        cert_with(cn_name("a"), cn_name("a"), vec![])
+    }
+
+    #[test]
+    fn ds26_fifo_open_does_not_block() {
+        let dir = std::env::temp_dir().join(format!("abox-ds26-fifo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let fifo = dir.join("pipe");
+        let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let p = fifo.clone();
+        std::thread::spawn(move || {
+            let _ = tx.send(open_regular_nofollow(&p).map(|_| ()));
+        });
+        let r = rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("open_regular_nofollow blocked on FIFO");
+        assert!(r.is_err(), "FIFO must be refused as non-regular");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds26_name_rendering_no_collision() {
+        // Issuer: one RDN CN="a, O=b". Subject: two RDNs CN=a, O=b.
+        let issuer = cn_name("a, O=b");
+        let subject = name(vec![
+            atv(&[0x55, 0x04, 0x03], "a"),
+            atv(&[0x55, 0x04, 0x0a], "b"),
+        ]);
+        let f = cert_name_facts(&cert_with(issuer, subject, vec![])).unwrap();
+        assert_ne!(
+            f.issuer, f.subject,
+            "distinct Names rendered equal: {}",
+            f.issuer
+        );
+        // Identical names still render equal (self-signed check).
+        let f = cert_name_facts(&plain_cert()).unwrap();
+        assert_eq!(f.issuer, f.subject);
+    }
+
+    #[test]
+    fn ds26_extension_shape_strict() {
+        let san_oid = [0x55, 0x1d, 0x11];
+        // Positive controls: no critical, and DER critical TRUE.
+        for middle in [None, Some(der_tlv(0x01, &[0xff]))] {
+            let c = cert_with(
+                cn_name("a"),
+                cn_name("a"),
+                vec![extensions(vec![ext(&san_oid, middle, &san_value())])],
+            );
+            assert!(cert_name_facts(&c).is_some(), "valid extension refused");
+        }
+        // Middle element not BOOLEAN.
+        let c = cert_with(
+            cn_name("a"),
+            cn_name("a"),
+            vec![extensions(vec![ext(
+                &san_oid,
+                Some(der_tlv(0x04, b"x")),
+                &san_value(),
+            )])],
+        );
+        assert!(
+            cert_name_facts(&c).is_none(),
+            "non-BOOLEAN critical accepted"
+        );
+        assert!(cert_cdn_facts(&c).is_none());
+        // Explicit BOOLEAN FALSE: DER DEFAULT must be omitted.
+        let c = cert_with(
+            cn_name("a"),
+            cn_name("a"),
+            vec![extensions(vec![ext(
+                &san_oid,
+                Some(der_tlv(0x01, &[0x00])),
+                &san_value(),
+            )])],
+        );
+        assert!(cert_name_facts(&c).is_none(), "explicit FALSE accepted");
+        // Two [3] Extensions wrappers.
+        let unknown = [0x55, 0x1d, 0x0e];
+        let c = cert_with(
+            cn_name("a"),
+            cn_name("a"),
+            vec![
+                extensions(vec![ext(&san_oid, None, &san_value())]),
+                extensions(vec![ext(&unknown, None, b"v")]),
+            ],
+        );
+        assert!(cert_name_facts(&c).is_none(), "duplicate [3] accepted");
+        assert!(cert_cdn_facts(&c).is_none());
+        // Duplicate non-SAN extnID in one wrapper.
+        let c = cert_with(
+            cn_name("a"),
+            cn_name("a"),
+            vec![extensions(vec![
+                ext(&unknown, None, b"v1"),
+                ext(&unknown, None, b"v2"),
+            ])],
+        );
+        assert!(cert_name_facts(&c).is_none(), "duplicate extnID accepted");
+        assert!(cert_cdn_facts(&c).is_none());
+    }
+
+    #[test]
+    fn ds26_validity_bounds() {
+        assert!(validity_epochs(&plain_cert()).is_some());
+        // Trailing garbage after the outer SEQUENCE.
+        let mut c = plain_cert();
+        c.push(0);
+        assert!(validity_epochs(&c).is_none(), "trailing garbage accepted");
+        // Validity SEQUENCE holds only notBefore; notAfter sits
+        // outside it as the next TBS field.
+        let alg = der_seq(&[oid(&[0x2b, 0x65, 0x70])]);
+        let fields = vec![
+            der_tlv(0xa0, &der_tlv(0x02, &[2])),
+            der_tlv(0x02, &[1]),
+            alg.clone(),
+            cn_name("a"),
+            der_seq(&[der_time(1_767_225_600)]),
+            der_time(1_798_761_600),
+            ed25519_spki_der(&[7u8; 32]),
+        ];
+        let c = der_seq(&[der_seq(&fields), alg, der_tlv(0x03, &[0, 1])]);
+        assert!(
+            validity_epochs(&c).is_none(),
+            "time outside Validity accepted"
+        );
+        assert!(cert_pin_colon(&c).is_none(), "pin minted for pseudo-cert");
+    }
+
+    #[test]
+    fn ds26_spki_bounds() {
+        assert!(cert_spki_der(&plain_cert()).is_some());
+        let mut c = plain_cert();
+        c.push(0);
+        assert!(cert_spki_der(&c).is_none(), "trailing garbage accepted");
+        // SPKI missing its BIT STRING child.
+        let alg = der_seq(&[oid(&[0x2b, 0x65, 0x70])]);
+        let validity = der_seq(&[der_time(1_767_225_600), der_time(1_798_761_600)]);
+        let fields = vec![
+            der_tlv(0xa0, &der_tlv(0x02, &[2])),
+            der_tlv(0x02, &[1]),
+            alg.clone(),
+            cn_name("a"),
+            validity,
+            cn_name("a"),
+            der_seq(std::slice::from_ref(&alg)),
+        ];
+        let c = der_seq(&[der_seq(&fields), alg, der_tlv(0x03, &[0, 1])]);
+        assert!(cert_spki_der(&c).is_none(), "childless SPKI accepted");
     }
 }

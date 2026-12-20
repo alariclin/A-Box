@@ -220,57 +220,90 @@ fn no_invented_state_names_in_src() {
         "etc/ddr/firewalld.richrules",
         "99-abox-tuning.conf",
     ];
-    // Cleanup-only references (remove_file targets) are fine.
-    let cleanup_ok = [
-        "etc/ddr/subscription.txt",
-        "etc/ddr/traffic-limit.json",
-        "etc/ddr/specified-ip.json",
-        "etc/ddr/ssh-trial.state",
-        "etc/ddr/dns-state.json",
+    // ds120: exact per-file allowlist of the known legacy
+    // migration/cleanup references (file, banned name, exact
+    // trimmed line). The old guard passed any banned name whose
+    // 15-line context mentioned remove_file/legacy, so a live
+    // read/write near a legacy comment slipped through. Now any
+    // other occurrence -- including a duplicate of an allowlisted
+    // line in the same file -- fails.
+    let allow: [(&str, &str, &str); 8] = [
+        // apply.rs: restore-only legacy bundle whitelist.
+        (
+            "apply.rs",
+            "etc/ddr/subscription.txt",
+            "| \"etc/ddr/subscription.txt\"",
+        ),
+        (
+            "apply.rs",
+            "etc/ddr/dns-state.json",
+            "| \"etc/ddr/dns-state.json\"",
+        ),
+        // bootstrap_guard.rs: legacy trial cleanup + expiry read.
+        (
+            "bootstrap_guard.rs",
+            "etc/ddr/ssh-trial.state",
+            "let _ = fs::remove_file(root.join(\"etc/ddr/ssh-trial.state\"));",
+        ),
+        (
+            "bootstrap_guard.rs",
+            "etc/ddr/ssh-trial.state",
+            "let legacy = root.join(\"etc/ddr/ssh-trial.state\");",
+        ),
+        // core.rs: legacy subscription migration read.
+        (
+            "core.rs",
+            "etc/ddr/subscription.txt",
+            "// Legacy Rust path etc/ddr/subscription.txt migrates on",
+        ),
+        (
+            "core.rs",
+            "etc/ddr/subscription.txt",
+            "root.join(\"etc/ddr/subscription.txt\"),",
+        ),
+        // main.rs: legacy cleanup removals.
+        (
+            "main.rs",
+            "etc/ddr/specified-ip.json",
+            "let _ = std::fs::remove_file(root.join(\"etc/ddr/specified-ip.json\"));",
+        ),
+        (
+            "main.rs",
+            "etc/ddr/traffic-limit.json",
+            "match std::fs::remove_file(self.root().join(\"etc/ddr/traffic-limit.json\")) {",
+        ),
     ];
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut seen: Vec<(&str, &str, &str)> = Vec::new();
     for entry in fs::read_dir(&src).unwrap() {
         let path = entry.unwrap().path();
         if path.extension().and_then(|e| e.to_str()) != Some("rs") {
             continue;
         }
-        if path.file_name().unwrap() == "i18n_data.rs" {
+        let fname = path.file_name().unwrap().to_string_lossy().into_owned();
+        if fname == "i18n_data.rs" {
             continue;
         }
         let text = fs::read_to_string(&path).unwrap();
         for (i, line) in text.lines().enumerate() {
             for b in banned {
-                if line.contains(b) && !cleanup_ok.contains(&b) {
-                    panic!("{}:{} invented state {b}: {line}", path.display(), i + 1);
+                if !line.contains(b) {
+                    continue;
                 }
-                if line.contains(b)
-                    && cleanup_ok.contains(&b)
-                    && !(line.contains("remove_file")
-                        || line.contains("LEGACY")
-                        || text
-                            .lines()
-                            .nth(i.saturating_sub(2))
-                            .map(|p| p.contains("remove_file"))
-                            .unwrap_or(false))
-                {
-                    // Allow if nearby context is cleanup; checked
-                    // loosely to avoid false positives on wrapping.
-                    let ctx: String = text
-                        .lines()
-                        .skip(i.saturating_sub(8))
-                        .take(15)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    assert!(
-                        ctx.contains("remove_file")
-                            || ctx.contains("LEGACY")
-                            || ctx.to_lowercase().contains("legacy"),
-                        "{}:{} invented state {b} not cleanup: {line}",
+                let hit = allow
+                    .iter()
+                    .find(|(f, name, exact)| *f == fname && *name == b && *exact == line.trim());
+                match hit {
+                    Some(entry) if !seen.contains(entry) => seen.push(*entry),
+                    _ => panic!(
+                        "{}:{} invented state {b} not exact-allowlisted: {line}",
                         path.display(),
                         i + 1
-                    );
+                    ),
                 }
             }
         }
     }
+    // Stale allowlist entries must be pruned, not left as cover.
+    assert_eq!(seen.len(), allow.len(), "stale allowlist entries: {seen:?}");
 }

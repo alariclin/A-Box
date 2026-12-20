@@ -524,6 +524,7 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
     // stay position-independent (display-only, value-protected).
     const KNOWN_BOOL_FLAGS: &[&str] = &[
         "--allow-downgrade",
+        "--allow-legacy-v3",
         "--allow-unverified-archive",
         "--apply",
         "--cap-drop",
@@ -2158,11 +2159,16 @@ fn domain_cmd_inner(cmd: &str, args: &[String], g: &Global, lock_held: bool) -> 
                 let src = PathBuf::from(d);
                 let opts = apply::BackupAuthOpts {
                     confirm_import: args.iter().any(|a| a == "--import-recovery-key"),
-                    allowlist: None,
+                    allow_legacy_v3: args.iter().any(|a| a == "--allow-legacy-v3"),
+                    ..Default::default()
                 };
                 match apply::backup_restore_with_auth(&g.root, &src, &opts) {
                     Err(e)
                         if e.kind() == std::io::ErrorKind::PermissionDenied
+                            // ds120: only the recovery-import gate
+                            // prompts; the legacy-v3 refusal is also
+                            // PermissionDenied and must not.
+                            && e.to_string().contains("recovery key import")
                             && !g.json
                             && std::io::IsTerminal::is_terminal(&std::io::stdin()) =>
                     {
@@ -2180,7 +2186,8 @@ fn domain_cmd_inner(cmd: &str, args: &[String], g: &Global, lock_held: bool) -> 
                                     &src,
                                     &apply::BackupAuthOpts {
                                         confirm_import: true,
-                                        allowlist: None,
+                                        allow_legacy_v3: opts.allow_legacy_v3,
+                                        ..Default::default()
                                     },
                                 )
                             }
@@ -15286,8 +15293,16 @@ impl MenuCtx<'_> {
                     let Some(_lock) = self.menu_write_lock() else {
                         continue;
                     };
-                    let r = apply::backup_restore(&staging, &legacy_path)
-                        .and_then(|_| backup_create_nonempty(&staging, &out_path));
+                    // Explicit legacy conversion = v3 opt-in (ds120).
+                    let r = apply::backup_restore_with_auth(
+                        &staging,
+                        &legacy_path,
+                        &apply::BackupAuthOpts {
+                            allow_legacy_v3: true,
+                            ..Default::default()
+                        },
+                    )
+                    .and_then(|_| backup_create_nonempty(&staging, &out_path));
                     let mut key_note = String::new();
                     let mut key_saved = false;
                     if r.is_ok() {
@@ -17606,8 +17621,16 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
             "existing trust key could not be copied into staging; conversion aborted",
         );
     }
-    let r = apply::backup_restore(&staging, &legacy_path)
-        .and_then(|_| backup_create_nonempty(&staging, &out_path));
+    // Explicit legacy conversion = v3 opt-in (ds120).
+    let r = apply::backup_restore_with_auth(
+        &staging,
+        &legacy_path,
+        &apply::BackupAuthOpts {
+            allow_legacy_v3: true,
+            ..Default::default()
+        },
+    )
+    .and_then(|_| backup_create_nonempty(&staging, &out_path));
     let mut key_note = String::new();
     let mut key_saved = false;
     if r.is_ok() {

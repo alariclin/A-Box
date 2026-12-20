@@ -660,7 +660,8 @@ fn backup_v4_roundtrip_verify_and_v3_compat() {
         fs::read_to_string(r2.join("usr/local/etc/xray/config.json")).unwrap(),
         "{\"inbounds\":[]}"
     );
-    // v3 bundle (state-only) still restores.
+    // v3 bundle (state-only) restores only with explicit opt-in
+    // (ds120: default restore of unauthenticated v3 is refused).
     let v3 = r.join("bundle-v3");
     write(&v3, "etc/ddr/.env", b"CORE='singbox'\n", 0o600);
     let sha = tx::sha256_hex(b"CORE='singbox'\n");
@@ -671,7 +672,17 @@ fn backup_v4_roundtrip_verify_and_v3_compat() {
         0o600,
     );
     let r3 = root("backup3");
-    apply::backup_restore(&r3, &v3).unwrap();
+    assert!(apply::backup_restore(&r3, &v3).is_err());
+    assert!(!r3.join("etc/ddr/.env").exists());
+    apply::backup_restore_with_auth(
+        &r3,
+        &v3,
+        &apply::BackupAuthOpts {
+            allow_legacy_v3: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(fs::read_to_string(r3.join("etc/ddr/.env"))
         .unwrap()
         .contains("singbox"));

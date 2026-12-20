@@ -667,10 +667,15 @@ const BACKUP_FILES: &[&str] = &[
 // inside the bundle, the key lives at <root>/etc/ddr/.backup-hmac.key
 // and the separated recovery key at
 // <root>/root/A-Box-backup-keys/<bundle-basename>.key.
-// v3 bundles are the legacy format: sha256-only, still restore
-// (Bash legacy archives go through the converter; Rust v3 is its
-// own established legacy). v4 without an HMAC sidecar is refused:
-// a stripped sidecar must not downgrade authentication.
+// v3 bundles are the legacy format: sha256-only, no key
+// authentication (Bash legacy archives go through the converter;
+// Rust v3 is its own established legacy). ds120: v3 restores only
+// under explicit operator opt-in (allow_legacy_v3 /
+// --allow-legacy-v3, or the legacy-conversion path) -- otherwise
+// relabelling a tampered v4 bundle as v3 and rehashing would
+// bypass HMAC authentication entirely. v4 without an HMAC
+// sidecar is refused: a stripped sidecar must not downgrade
+// authentication.
 
 pub const BACKUP_KEY_REL: &str = "etc/ddr/.backup-hmac.key";
 pub const RECOVERY_KEYS_REL: &str = "root/A-Box-backup-keys";
@@ -1030,6 +1035,9 @@ pub struct BackupAuthOpts {
     /// Comma/space separated fingerprint allowlist; None reads
     /// ABOX_BACKUP_KEY_SHA256_ALLOWLIST like Bash.
     pub allowlist: Option<String>,
+    /// Explicit operator opt-in to restore an unauthenticated
+    /// legacy v3 bundle (sha256-only). Default false (ds120).
+    pub allow_legacy_v3: bool,
 }
 
 fn fingerprint_allowed(fingerprint: &str, opts: &BackupAuthOpts) -> bool {
@@ -1057,7 +1065,7 @@ fn backup_authenticate(
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "backup HMAC sidecar missing (v4 bundles must be authenticated; \
-             re-create the backup or restore a legacy v3 bundle)",
+             re-create the backup; legacy v3 needs --allow-legacy-v3)",
         ));
     }
     // Checksum sidecar, when present, must also match (Bash runs
@@ -1183,8 +1191,8 @@ pub fn backup_verified_file(root: &Path, src: &Path, rel: &str) -> io::Result<Op
             src,
             &staged.manifest_bytes,
             &BackupAuthOpts {
-                confirm_import: false,
                 allowlist: Some(String::new()),
+                ..Default::default()
             },
         )?;
         return Ok(staged
@@ -1666,7 +1674,8 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
 }
 
 /// Domain 2b: restore with explicit auth options. Authentication
-/// (v4 HMAC / legacy v3 sha-only) and full staging happen before
+/// (v4 HMAC / legacy v3 sha-only under explicit opt-in) and
+/// full staging happen before
 /// any write; all files land in one tx (all-or-nothing).
 pub fn backup_restore_with_auth(
     root: &Path,
@@ -1676,6 +1685,16 @@ pub fn backup_restore_with_auth(
     let staged = stage_backup(src)?;
     if staged.version == 4 {
         backup_authenticate(root, src, &staged.manifest_bytes, opts)?;
+    } else if !opts.allow_legacy_v3 {
+        // ds120: sha256-only v3 has no key authentication; a
+        // tampered v4 bundle relabelled v3 + rehashed must not
+        // restore silently. Operator opt-in or convert first.
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "legacy v3 backup is not authenticated (sha256 only); \
+             pass --allow-legacy-v3 to restore it anyway, or convert \
+             it to manifest v4 first (--convert-legacy-backup)",
+        ));
     }
     // ds15: ownership is decided BEFORE the tx and applied by
     // write_owned (fchown on the tmp fd, pre-rename), so a chown
@@ -1725,6 +1744,8 @@ pub fn backup_restore_with_auth(
     }
 }
 
+#[cfg(test)] // default-opts form kept for tests only (ds120:
+             // production callers pass explicit BackupAuthOpts)
 pub fn backup_restore(root: &Path, src: &Path) -> io::Result<Vec<String>> {
     backup_restore_with_auth(root, src, &BackupAuthOpts::default())
 }

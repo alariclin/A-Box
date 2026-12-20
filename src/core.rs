@@ -2816,6 +2816,29 @@ fn valid_hy2_stats_secret(s: &str) -> bool {
     s.len() >= 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Blocking flock serializing stats-secret check/create/adopt
+/// across processes (ds33: deploy vs quota-consumer first-create
+/// race -- two creators each returned their own secret while the
+/// last rename won the file, so the first caller's yaml and the
+/// persisted secret disagreed). The lock file lives in the
+/// already-validated 0700 optbatch dir and is opened O_NOFOLLOW,
+/// so a planted symlink refuses instead of redirecting the lock.
+fn hy2_stats_secret_lock(root: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let path = root.join("etc/ddr/optbatch/.hy2-stats-secret.lock");
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(f)
+}
+
 /// Persisted hy2 stats secret, created 0600 (dir 0700) on first
 /// use; malformed content is regenerated (Bash semantics).
 /// Symlinked dir/file is refused, never followed.
@@ -2823,11 +2846,22 @@ pub fn hy2_stats_secret(root: &Path) -> io::Result<String> {
     // H-15: state dir 0711 + optbatch 0700, symlinks refused.
     crate::safe_open::ensure_state_dir(root)?;
     crate::safe_open::ensure_private_dir(root, "etc/ddr/optbatch")?;
+    let _lock = hy2_stats_secret_lock(root)?;
+    hy2_stats_secret_locked(root)
+}
+
+/// `hy2_stats_secret` body; caller holds `hy2_stats_secret_lock`
+/// and has validated the ancestor dirs.
+fn hy2_stats_secret_locked(root: &Path) -> io::Result<String> {
     let path = root.join(HY2_STATS_SECRET_REL);
     match fs::symlink_metadata(&path) {
         Ok(m) if m.file_type().is_file() => {
-            let text =
-                crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)?;
+            // O_NOFOLLOW handle: a leaf swapped for a symlink
+            // after the lstat above refuses here, never follows.
+            let text = crate::safe_open::read_capped_string_nofollow(
+                &path,
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )?;
             let text = text.trim();
             if valid_hy2_stats_secret(text) {
                 return Ok(text.to_string());
@@ -2853,12 +2887,22 @@ pub fn hy2_stats_secret(root: &Path) -> io::Result<String> {
 /// becomes the single source from then on. Returns the secret to
 /// emit. A valid persisted secret always wins over the live yaml.
 fn hy2_stats_secret_preserving(root: &Path, live_yaml: Option<&str>) -> io::Result<String> {
+    // Validate every ancestor BEFORE any read (ds33: this path
+    // used to read first, so a symlinked etc/ddr/optbatch
+    // ancestor was followed and only the leaf was checked).
+    crate::safe_open::ensure_state_dir(root)?;
+    crate::safe_open::ensure_private_dir(root, "etc/ddr/optbatch")?;
+    let _lock = hy2_stats_secret_lock(root)?;
     let path = root.join(HY2_STATS_SECRET_REL);
     if let Ok(m) = fs::symlink_metadata(&path) {
         if m.file_type().is_file() {
-            if let Ok(text) =
-                crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
-            {
+            // O_NOFOLLOW: a leaf swapped for a symlink after the
+            // lstat fails this read and the atomic_write below
+            // refuses a symlink target -- fail closed either way.
+            if let Ok(text) = crate::safe_open::read_capped_string_nofollow(
+                &path,
+                crate::safe_open::CAP_CONFIG_BYTES,
+            ) {
                 let text = text.trim();
                 if valid_hy2_stats_secret(text) {
                     return Ok(text.to_string());
@@ -2877,10 +2921,9 @@ fn hy2_stats_secret_preserving(root: &Path, live_yaml: Option<&str>) -> io::Resu
                 if let Some(rest) = line.trim().strip_prefix("secret:") {
                     let v = rest.trim().trim_matches(['"', '\'']);
                     if valid_hy2_stats_secret(v) {
-                        // Persist the adopted secret (0600) via the
-                        // same creation path, then return it.
-                        crate::safe_open::ensure_state_dir(root)?;
-                        crate::safe_open::ensure_private_dir(root, "etc/ddr/optbatch")?;
+                        // Persist the adopted secret (0600), then
+                        // return it. Ancestors validated and the
+                        // lock held above.
                         tx::atomic_write(&path, format!("{v}\n").as_bytes(), 0o600)?;
                         return Ok(v.to_string());
                     }
@@ -2888,7 +2931,7 @@ fn hy2_stats_secret_preserving(root: &Path, live_yaml: Option<&str>) -> io::Resu
             }
         }
     }
-    hy2_stats_secret(root)
+    hy2_stats_secret_locked(root)
 }
 
 /// Canonical trafficStats yaml block (Bash hy2_stats_yaml_block).
@@ -2960,7 +3003,16 @@ pub fn hysteria_yaml_with_stats_secret(
     // Bash build_hysteria_config order: listen, tls/acme, obfs,
     // auth, bandwidth, masquerade, trafficStats. Bandwidth up is
     // server->client (HY2_DOWN), down is client->server (HY2_UP).
-    let mut out = format!("listen: {listen}\n{tls_block}");
+    // A bracketed IPv6 listen must be quoted: unquoted
+    // `listen: [2001:db8::1]:443` is a YAML flow sequence and
+    // the config fails to parse (ds33). `:443` / IPv4 forms stay
+    // byte-identical to Bash.
+    let listen_yaml = if listen.starts_with('[') {
+        serde_json::to_string(&listen).map_err(io::Error::other)?
+    } else {
+        listen
+    };
+    let mut out = format!("listen: {listen_yaml}\n{tls_block}");
     let obfs = secrets.hy2_obfs()?;
     if !obfs.is_empty() {
         out.push_str(&format!(
@@ -3496,17 +3548,35 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
     .into_bytes())
 }
 
+/// Does the next non-blank line after `i` still belong to an
+/// indented block? A blank line inside a YAML mapping block is
+/// legal and belongs to the block only in that case (ds33: a
+/// blank line used to truncate acme:/auth: extraction and leave
+/// orphan indented lines behind on strip).
+fn yaml_blank_inside_block(lines: &[&str], i: usize) -> bool {
+    lines[i].trim().is_empty()
+        && lines[i + 1..]
+            .iter()
+            .find(|l| !l.trim().is_empty())
+            .is_some_and(|l| l.starts_with(' ') || l.starts_with('\t'))
+}
+
 /// Top-level YAML block (`acme:` / `auth:` / `tls:`) extraction.
 pub fn yaml_top_block(text: &str, key: &str) -> Option<String> {
+    let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<&str> = Vec::new();
     let mut inside = false;
-    for line in text.lines() {
+    for (i, line) in lines.iter().enumerate() {
         if line.starts_with(&format!("{key}:")) {
             inside = true;
             out.push(line);
             continue;
         }
-        if inside && (line.starts_with(' ') || line.starts_with('\t')) {
+        if inside
+            && (line.starts_with(' ')
+                || line.starts_with('\t')
+                || yaml_blank_inside_block(&lines, i))
+        {
             out.push(line);
             continue;
         }
@@ -3522,14 +3592,19 @@ pub fn yaml_top_block(text: &str, key: &str) -> Option<String> {
 }
 
 pub fn yaml_strip_top_block(text: &str, key: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
     let mut out: Vec<&str> = Vec::new();
     let mut inside = false;
-    for line in text.lines() {
+    for (i, line) in lines.iter().enumerate() {
         if line.starts_with(&format!("{key}:")) {
             inside = true;
             continue;
         }
-        if inside && (line.starts_with(' ') || line.starts_with('\t')) {
+        if inside
+            && (line.starts_with(' ')
+                || line.starts_with('\t')
+                || yaml_blank_inside_block(&lines, i))
+        {
             continue;
         }
         inside = false;
@@ -3540,6 +3615,17 @@ pub fn yaml_strip_top_block(text: &str, key: &str) -> String {
         s.push('\n');
     }
     s
+}
+
+/// True when an extracted `auth:` block declares
+/// `type: userpass` (quoted spellings included).
+fn yaml_auth_type_is_userpass(block: &str) -> bool {
+    block.lines().any(|l| {
+        matches!(
+            l.trim(),
+            "type: userpass" | "type: \"userpass\"" | "type: 'userpass'"
+        )
+    })
 }
 
 /// Hysteria yaml preservation: a live acme: block (set by
@@ -3573,12 +3659,23 @@ fn preserve_hy2_yaml(root: &Path, generated: &[u8]) -> io::Result<Vec<u8>> {
                 out.push_str(&acme);
             }
         }
+        // Judge userpass by the auth block's own `type:` line,
+        // never by document substring (ds33: a generated password
+        // / masquerade URL containing "userpass" used to drop the
+        // live managed block, and a live simple password
+        // containing it was misread as a managed block).
         let cur_auth = yaml_top_block(cur, "auth").unwrap_or_default();
-        if cur_auth.contains("userpass") && !out.contains("userpass") {
+        let out_auth = yaml_top_block(&out, "auth").unwrap_or_default();
+        if yaml_auth_type_is_userpass(&cur_auth) && !yaml_auth_type_is_userpass(&out_auth) {
             out = yaml_strip_top_block(&out, "auth");
             // Managed markers ride along so users::sync_hy2_yaml can
-            // find/replace the block later.
-            if cur.contains("# A-Box users begin (managed)") {
+            // find/replace the block later. The marker counts only
+            // directly above the live auth block, not anywhere in
+            // the document.
+            let managed = cur.lines().zip(cur.lines().skip(1)).any(|(prev, line)| {
+                prev == "# A-Box users begin (managed)" && line.starts_with("auth:")
+            });
+            if managed {
                 out.push_str("# A-Box users begin (managed)\n");
                 out.push_str(&cur_auth);
                 out.push_str("# A-Box users end\n");
@@ -4500,6 +4597,212 @@ with tarfile.open(out, "w:gz") as t:
             0o600
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ds33_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-core-ds33-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn spec() -> DeploySpec {
+        DeploySpec {
+            core: CoreKind::Xray,
+            mode: "ALL".into(),
+            server: "203.0.113.7".into(),
+            ..Default::default()
+        }
+    }
+    fn secrets() -> Secrets {
+        Secrets {
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            hy2_password: "mainpass123".into(),
+            hy2_obfs: String::new(),
+            reality_private_key: "a".repeat(43),
+            reality_public_key: "b".repeat(43),
+            reality_short_id: "0123abcd".into(),
+        }
+    }
+
+    #[test]
+    fn ds33_hy2_ipv6_listen_is_yaml_quoted() {
+        let mut s = spec();
+        s.listen = "2001:db8::1".into();
+        let yaml = hysteria_yaml(&s, &secrets()).unwrap();
+        assert!(
+            yaml.starts_with("listen: \"[2001:db8::1]:443\"\n"),
+            "unquoted [..] is a YAML flow sequence: {yaml}"
+        );
+        // Byte-stable legacy forms stay unquoted.
+        let yaml = hysteria_yaml(&spec(), &secrets()).unwrap();
+        assert!(yaml.starts_with("listen: :443\n"), "{yaml}");
+        let mut s4 = spec();
+        s4.listen = "0.0.0.0".into();
+        let yaml = hysteria_yaml(&s4, &secrets()).unwrap();
+        assert!(yaml.starts_with("listen: 0.0.0.0:443\n"), "{yaml}");
+    }
+
+    #[test]
+    fn ds33_stats_secret_symlinked_ancestor_refused_both_paths() {
+        let outside = tempdir("outside");
+        let planted = "cd".repeat(32);
+        fs::write(outside.join("hy2-stats-secret"), format!("{planted}\n")).unwrap();
+        for preserving in [false, true] {
+            let root = tempdir(if preserving { "pres" } else { "plain" });
+            fs::create_dir_all(root.join("etc/ddr")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("etc/ddr/optbatch")).unwrap();
+            let got = if preserving {
+                hy2_stats_secret_preserving(&root, None)
+            } else {
+                hy2_stats_secret(&root)
+            };
+            assert!(
+                got.is_err(),
+                "preserving={preserving}: symlinked ancestor must refuse, got {got:?}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        // Final-component symlink refused on both paths too.
+        for preserving in [false, true] {
+            let root = tempdir(if preserving { "presleaf" } else { "plainleaf" });
+            fs::create_dir_all(root.join("etc/ddr/optbatch")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("hy2-stats-secret"),
+                root.join("etc/ddr/optbatch/hy2-stats-secret"),
+            )
+            .unwrap();
+            let got = if preserving {
+                hy2_stats_secret_preserving(&root, None)
+            } else {
+                hy2_stats_secret(&root)
+            };
+            assert!(
+                got.is_err(),
+                "preserving={preserving}: leaf symlink: {got:?}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ds33_userpass_preserve_not_fooled_by_substring() {
+        // Managed userpass live; generated password contains the
+        // substring "userpass" -- the managed block must survive.
+        let root = tempdir("upkeep");
+        fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+        fs::write(
+            root.join("etc/hysteria/config.yaml"),
+            "listen: :443\n# A-Box users begin (managed)\nauth:\n  type: userpass\n  userpass:\n    alice: \"alice-secret\"\n# A-Box users end\n",
+        )
+        .unwrap();
+        let mut sec = secrets();
+        sec.hy2_password = "my-userpass-pw".into();
+        let yaml = hysteria_yaml(&spec(), &sec).unwrap();
+        assert!(yaml.contains("userpass"), "fixture premise: {yaml}");
+        let mut files = vec![("etc/hysteria/config.yaml".to_string(), yaml.into_bytes())];
+        preserve_existing(&root, &mut files).unwrap();
+        let out = String::from_utf8(files[0].1.clone()).unwrap();
+        assert!(out.contains("alice-secret"), "managed userpass lost: {out}");
+        assert!(out.contains("# A-Box users begin (managed)"), "{out}");
+        let _ = fs::remove_dir_all(&root);
+
+        // Live simple password containing "userpass" is NOT a
+        // managed block: the generated password must win.
+        let root = tempdir("upclobber");
+        fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+        fs::write(
+            root.join("etc/hysteria/config.yaml"),
+            "listen: :443\nauth:\n  type: password\n  password: 'old-userpass-pw'\n",
+        )
+        .unwrap();
+        let yaml = hysteria_yaml(&spec(), &secrets()).unwrap();
+        let mut files = vec![("etc/hysteria/config.yaml".to_string(), yaml.into_bytes())];
+        preserve_existing(&root, &mut files).unwrap();
+        let out = String::from_utf8(files[0].1.clone()).unwrap();
+        assert!(out.contains("mainpass123"), "generated auth lost: {out}");
+        assert!(!out.contains("old-userpass-pw"), "stale auth kept: {out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds33_yaml_top_block_blank_line_inside_block() {
+        let text = "listen: :443\nauth:\n  type: userpass\n\n  userpass:\n    alice: \"s\"\nbandwidth:\n  up: 1 mbps\n";
+        let block = yaml_top_block(text, "auth").unwrap();
+        assert!(
+            block.contains("alice"),
+            "block truncated at blank: {block:?}"
+        );
+        let stripped = yaml_strip_top_block(text, "auth");
+        assert!(
+            !stripped.contains("alice"),
+            "strip left orphan: {stripped:?}"
+        );
+        assert!(stripped.contains("bandwidth:"), "{stripped:?}");
+        // Trailing blank before the next top-level key is not
+        // swallowed into the block / not eaten by strip.
+        let text2 = "auth:\n  type: password\n\nlisten: :443\n";
+        let block = yaml_top_block(text2, "auth").unwrap();
+        assert_eq!(block, "auth:\n  type: password\n");
+        let stripped = yaml_strip_top_block(text2, "auth");
+        assert!(stripped.contains("listen: :443"), "{stripped:?}");
+        assert!(!stripped.contains("type: password"), "{stripped:?}");
+    }
+
+    #[test]
+    fn ds33_stats_secret_concurrent_first_create_agrees() {
+        for round in 0..30 {
+            let root = tempdir(&format!("race{round}"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let r = root.clone();
+                let b = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    hy2_stats_secret(&r)
+                }));
+            }
+            let mut vals: Vec<String> = handles
+                .into_iter()
+                .map(|h| h.join().unwrap().unwrap())
+                .collect();
+            vals.sort();
+            vals.dedup();
+            assert_eq!(vals.len(), 1, "round {round}: callers diverged: {vals:?}");
+            let persisted = fs::read_to_string(root.join(HY2_STATS_SECRET_REL)).unwrap();
+            assert_eq!(persisted.trim(), vals[0], "round {round}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn ds33_xray_ss2022_method_is_inbound_level() {
+        // Premise of the falsification: generated ss-in always
+        // carries an SS2022 settings.method, which Xray unifies
+        // for all clients (per-user method unsupported there).
+        let cfg = xray_config(&spec(), &secrets()).unwrap();
+        let ss = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "ss-in")
+            .unwrap();
+        assert_eq!(ss["settings"]["method"], "2022-blake3-aes-128-gcm", "{ss}");
     }
 }
 

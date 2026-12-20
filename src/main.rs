@@ -84,6 +84,16 @@ struct Global {
 }
 
 impl Global {
+    /// The state dir load_state actually reads: explicit sandbox
+    /// root implies <root>/etc/ddr unless --state-dir overrides.
+    fn effective_state_dir(&self) -> PathBuf {
+        if self.root_explicit && !self.state_explicit {
+            self.root.join("etc/ddr")
+        } else {
+            self.state_dir.clone()
+        }
+    }
+
     fn load_state(&self) -> Result<state::State, String> {
         // --root mapping: an explicit sandbox root implies state at
         // <root>/etc/ddr (unless --state-dir overrides) and core
@@ -91,11 +101,7 @@ impl Global {
         // <root>/etc/sing-box, ... Without --root, /etc/ddr maps to
         // fs root / (production paths); any other --state-dir is a
         // shadow sample root mapped onto itself.
-        let state_dir = if self.root_explicit && !self.state_explicit {
-            self.root.join("etc/ddr")
-        } else {
-            self.state_dir.clone()
-        };
+        let state_dir = self.effective_state_dir();
         let fs_root = if self.root_explicit {
             self.root.clone()
         } else if state_dir.ends_with("etc/ddr") {
@@ -270,6 +276,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--concurrency",
     "--config-ok",
     "--congestion",
+    "--convert-legacy-backup",
     "--core",
     "--cores",
     "--country",
@@ -280,6 +287,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--email",
     "--encryption",
     "--exact-release-json",
+    "--export-backup-key",
     "--family",
     "--file",
     "--from-dir",
@@ -439,7 +447,21 @@ fn normalize_root_path(path: &std::path::Path) -> PathBuf {
                 tail.push(name.to_os_string());
                 prefix.pop();
             }
-            None => return abs,
+            // Trailing `..`/`.` has no file_name: keep walking
+            // up lexically instead of returning the raw spelling
+            // (`/tmp/missing/../../..` IS `/` for the prod gate
+            // even before `missing` exists -- ds75).
+            None => match prefix.components().next_back() {
+                Some(std::path::Component::ParentDir) => {
+                    tail.push(std::ffi::OsString::from(".."));
+                    prefix.pop();
+                }
+                Some(std::path::Component::CurDir) => {
+                    tail.push(std::ffi::OsString::from("."));
+                    prefix.pop();
+                }
+                _ => return abs,
+            },
         }
     }
 }
@@ -526,6 +548,7 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
         "--remove",
         "--restart",
         "--security-opt",
+        "--self-test",
         "--skip-tls",
         "--sni-test",
         "--start",
@@ -553,7 +576,20 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
                 || (positionals == 3
                     && (words.first().map(|s| s.as_str()) == Some("ops")
                         || (words.first().map(|s| s.as_str()) == Some("guard")
-                            && words.get(1).map(|s| s.as_str()) == Some("autoupdate")))))
+                            && words.get(1).map(|s| s.as_str()) == Some("autoupdate"))
+                        // Documented three-word forms (ds75):
+                        // `dns auto plain`, `warp preset NAME`,
+                        // `warp split NAME`, `lang set L` take
+                        // trailing globals like ops/guard forms.
+                        || (words.first().map(|s| s.as_str()) == Some("dns")
+                            && words.get(1).map(|s| s.as_str()) == Some("auto"))
+                        || (words.first().map(|s| s.as_str()) == Some("warp")
+                            && matches!(
+                                words.get(1).map(|s| s.as_str()),
+                                Some("preset") | Some("split")
+                            ))
+                        || (words.first().map(|s| s.as_str()) == Some("lang")
+                            && words.get(1).map(|s| s.as_str()) == Some("set")))))
     };
     while i < args.len() {
         if positional_only {
@@ -668,7 +704,7 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
     while i < args.len() {
         match args[i].as_str() {
             "--manifest" => {
-                if i + 1 >= args.len() {
+                if i + 1 >= args.len() || manifest_path.is_some() {
                     return argv_err(json_out);
                 }
                 manifest_path = Some(args[i + 1].clone());
@@ -754,8 +790,17 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
     let st = match g.load_state() {
         Ok(s) => s,
         Err(e) => {
-            // Missing state dir = nothing deployed (Bash plan reads
-            // defaults). Other errors surface in detail via verbose.
+            // Only a genuinely missing state dir = nothing
+            // deployed (Bash plan reads defaults). Permission,
+            // ENOTDIR, symlink-loop etc. must not silently plan
+            // against empty state (ds75) -- JSON included.
+            let missing = matches!(
+                std::fs::symlink_metadata(g.effective_state_dir()),
+                Err(ref me) if me.kind() == std::io::ErrorKind::NotFound
+            );
+            if !missing {
+                return emit(json_out, 2, &mode, &format!("state load failed: {e}"));
+            }
             if !json_out && std::env::var("ABOX_RS_VERBOSE").is_ok_and(|v| v == "1") {
                 eprintln!("state: {e}");
             }
@@ -958,13 +1003,17 @@ fn gen_reality_keys(secrets: &mut core::Secrets) -> std::io::Result<()> {
 /// computed in memory first, then written in ONE Tx. Any failure
 /// before commit leaves the tree untouched (the old flow committed
 /// .env/policy, then configs, then sync — a late failure left a
-/// half-applied deploy while claiming "rolled back"). Sole
-/// exception, same as core::apply_configs: the hy2 self-signed
-/// pair is ensured (its own atomic pair-write) after a pure
-/// generation preflight and before the Tx, so the subscription
-/// link can embed pinSHA256; a reused pair is untouched and a
-/// regenerated one only replaces a missing/expired/mismatched
-/// pair whose pin was already unusable.
+/// half-applied deploy while claiming "rolled back"). Two
+/// pre-Tx exceptions, both after the full pure-generation
+/// preflight: the hy2 self-signed pair is ensured (its own
+/// atomic pair-write, same as core::apply_configs) so the
+/// subscription link can embed pinSHA256 -- a reused pair is
+/// untouched and a regenerated one only replaces a
+/// missing/expired/mismatched pair whose pin was already
+/// unusable; and a missing geo pair is auto-installed on live
+/// deploys (signed-mirror verified prerequisite data, like a
+/// core binary -- a later Tx failure leaves valid geo data
+/// the next deploy reuses, never a half-written config).
 /// Ownership recording and SS unit --acl wiring run after commit
 /// and are reported as notes, never as rollback.
 /// Bash .env CORE vocabulary: singbox, never sing-box (the unit /
@@ -1015,13 +1064,25 @@ fn deploy_converge(
     // overrides must keep the operator's values, not defaults.
     {
         let dep = m.get("deploy");
-        let env = crate::envfile::parse_env(
-            &crate::safe_open::read_capped_string(
-                root.join("etc/ddr/.env"),
-                crate::safe_open::CAP_CONFIG_BYTES,
-            )
-            .unwrap_or_default(),
-        );
+        // Only a missing .env means defaults; an unreadable /
+        // oversize one must abort instead of silently resetting
+        // HY2_UP/HY2_DOWN/HY2_MASQ_URL (ds75). Deploy state
+        // always lives at <root>/etc/ddr; --state-dir is the
+        // plan/status shadow override and does not relocate it.
+        let env_text = match crate::safe_open::read_capped_string(
+            root.join("etc/ddr/.env"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!("existing etc/ddr/.env unreadable ({e}); deploy aborted before any write so HY2 settings are not silently reset"),
+                ))
+            }
+        };
+        let env = crate::envfile::parse_env(&env_text);
         if dep.and_then(|d| d.get("hy2_up_mbps")).is_none() {
             if let Ok(n) = env.get("HY2_UP").parse::<u32>() {
                 if n > 0 {
@@ -1142,11 +1203,14 @@ fn deploy_converge(
     // config always references geosite:/geoip: routing rules --
     // committing configs + Restart=always units without them
     // crash-loops on first start. Live: a missing core binary
-    // refuses BEFORE any write with the exact install step;
-    // missing geo data is fetched through the signed-mirror
-    // geo update first (failure also refuses before any write).
+    // refuses BEFORE any write with the exact install step.
+    // Missing geo data is only NOTED here; the signed-mirror
+    // geo install itself runs after the whole pure-generation
+    // preflight, just before cn-block injection/Tx (ds75), so
+    // a generation failure never leaves geo files modified.
     // Offline/sandbox generation stays allowed but names both
     // gaps instead of claiming a runnable stack.
+    let mut geo_install_needed = false;
     {
         let mut deploy_cores = vec![spec.core];
         if spec.core == core::CoreKind::Xray && matches!(spec.mode.as_str(), "ALL" | "HY2") {
@@ -1188,22 +1252,7 @@ fn deploy_converge(
                 || !root.join("usr/local/share/xray/geoip.dat").is_file())
         {
             if live_allowed(g) {
-                let mut exec = make_executor(g);
-                match toolbox::geo_update(root, &mut *exec) {
-                    Ok(notes) => changed.extend(
-                        notes
-                            .into_iter()
-                            .map(|n| format!("geo auto-installed before deploy: {n}")),
-                    ),
-                    Err(e) => {
-                        return Err(std::io::Error::new(
-                            e.kind(),
-                            format!(
-                                "deploy refused before any write: geo data missing and auto geo update failed ({e}); run `abox-rs guard geo --live` (signed mirror) and re-run deploy -- starting xray without geosite.dat/geoip.dat crash-loops"
-                            ),
-                        ));
-                    }
-                }
+                geo_install_needed = true;
             } else {
                 changed.push(
                     "note: geo data missing (usr/local/share/xray/geosite.dat+geoip.dat); xray routing references geosite:/geoip: and will not start without it -- run `abox-rs guard geo --live` before starting"
@@ -1304,13 +1353,22 @@ fn deploy_converge(
             .iter()
             .find(|(r, _, _)| r == "etc/ddr/.env")
             .map(|(_, d, _)| String::from_utf8_lossy(d).into_owned())
+            .map(Ok)
             .unwrap_or_else(|| {
-                crate::safe_open::read_capped_string(
+                match crate::safe_open::read_capped_string(
                     root.join("etc/ddr/.env"),
                     crate::safe_open::CAP_CONFIG_BYTES,
-                )
-                .unwrap_or_default()
-            });
+                ) {
+                    Ok(t) => Ok(t),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+                    Err(e) => Err(std::io::Error::new(
+                        e.kind(),
+                        format!(
+                            "existing etc/ddr/.env unreadable ({e}); deploy aborted before commit"
+                        ),
+                    )),
+                }
+            })?;
         let mut pairs = core::secrets_env_pairs(&secrets);
         if spec.wants_hy2() {
             pairs.push(("HY2_UP".into(), spec.hy2_up_mbps.to_string()));
@@ -1335,6 +1393,30 @@ fn deploy_converge(
                 rel.to_string(),
                 crate::safe_open::read_capped(root.join(rel), crate::safe_open::CAP_LARGE_BYTES)?,
             ));
+        }
+    }
+    // Geo prerequisite install (ds75): after every pure
+    // generation/preservation step above, before cn-block
+    // injection (which may read the geo pair) and the Tx.
+    // Failure refuses before commit; success leaves verified
+    // geo data even if the Tx later fails (see deploy_atomic
+    // doc -- prerequisite data, not config state).
+    if geo_install_needed {
+        let mut exec = make_executor(g);
+        match toolbox::geo_update(root, &mut *exec) {
+            Ok(notes) => changed.extend(
+                notes
+                    .into_iter()
+                    .map(|n| format!("geo auto-installed before deploy: {n}")),
+            ),
+            Err(e) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "deploy refused before commit: geo data missing and auto geo update failed ({e}); run `abox-rs guard geo --live` (signed mirror) and re-run deploy -- starting xray without geosite.dat/geoip.dat crash-loops"
+                    ),
+                ));
+            }
         }
     }
     // cn-block injection in memory.
@@ -16250,6 +16332,171 @@ mod neon_v198_fix2_tests {
             core::CoreKind::SingBox,
         );
         assert_eq!(input.ports_listening, Some(false), "{input:?}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod ds75_tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-ds75-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(&r).unwrap();
+        r
+    }
+    fn argv(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn ds75_normalize_missing_tail_parent_dirs() {
+        // Nonexistent segment + trailing .. must still resolve
+        // lexically to / (prod gate), not return the raw spelling.
+        for spelling in [
+            "/tmp/abox-ds75-missing-xyz/../../..",
+            "/tmp/abox-ds75-missing-xyz/../..",
+            "/abox-ds75-missing-xyz/..",
+        ] {
+            assert_eq!(
+                normalize_root_path(std::path::Path::new(spelling)),
+                PathBuf::from("/"),
+                "{spelling}"
+            );
+        }
+        assert_eq!(
+            normalize_root_path(std::path::Path::new(
+                "/tmp/abox-ds75-missing-xyz/../sibling"
+            )),
+            PathBuf::from("/tmp/sibling")
+        );
+    }
+
+    #[test]
+    fn ds75_three_word_commands_trailing_globals() {
+        for cmd in [
+            vec!["dns", "auto", "plain"],
+            vec!["warp", "preset", "streaming"],
+            vec!["warp", "split", "example"],
+            vec!["lang", "set", "en"],
+        ] {
+            let mut a = argv(&cmd);
+            a.extend(argv(&["--root", "/tmp/abox-ds75-root", "--live"]));
+            let (g, rest) = extract_globals(&a);
+            assert_eq!(
+                g.root,
+                PathBuf::from("/tmp/abox-ds75-root"),
+                "{cmd:?} {rest:?}"
+            );
+            assert!(g.live, "{cmd:?} {rest:?}");
+        }
+    }
+
+    #[test]
+    fn ds75_top_level_flags_keep_trailing_globals() {
+        for cmd in [
+            vec!["--self-test"],
+            vec!["--export-backup-key", "/tmp/k"],
+            vec!["--convert-legacy-backup", "/tmp/old"],
+            vec!["--convert-legacy-backup", "/tmp/old", "/tmp/out"],
+        ] {
+            let mut a = argv(&cmd);
+            a.extend(argv(&["--root", "/tmp/abox-ds75-root"]));
+            let (g, rest) = extract_globals(&a);
+            assert_eq!(
+                g.root,
+                PathBuf::from("/tmp/abox-ds75-root"),
+                "{cmd:?} {rest:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ds75_duplicate_manifest_rejected() {
+        let r = tmp("dup");
+        let m = r.join("m.json");
+        std::fs::write(&m, r#"{"version":1,"policy":{"cn_block":true}}"#).unwrap();
+        let (mut g, _rest) = extract_globals(&argv(&[
+            "--root",
+            r.to_str().unwrap(),
+            "--state-dir",
+            r.join("state").to_str().unwrap(),
+        ]));
+        let rc = fusion(
+            "policy",
+            &argv(&[
+                "--manifest",
+                m.to_str().unwrap(),
+                "--manifest",
+                m.to_str().unwrap(),
+                "--plan",
+            ]),
+            &mut g,
+        );
+        assert_eq!(rc, 2);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds75_plan_state_error_not_empty_plan() {
+        let r = tmp("state");
+        let m = r.join("m.json");
+        std::fs::write(&m, r#"{"version":1,"policy":{"cn_block":true}}"#).unwrap();
+        // State dir path is a regular file: ENOTDIR, not missing.
+        let notdir = r.join("state-file");
+        std::fs::write(&notdir, "x").unwrap();
+        let (mut g, _rest) = extract_globals(&argv(&[
+            "--root",
+            r.to_str().unwrap(),
+            "--state-dir",
+            notdir.to_str().unwrap(),
+        ]));
+        let rc = fusion(
+            "policy",
+            &argv(&["--manifest", m.to_str().unwrap(), "--plan"]),
+            &mut g,
+        );
+        assert_eq!(rc, 2, "non-NotFound state error must fail the plan");
+        // Genuinely missing state dir still plans against empty.
+        let (mut g, _rest) = extract_globals(&argv(&[
+            "--root",
+            r.to_str().unwrap(),
+            "--state-dir",
+            r.join("absent").to_str().unwrap(),
+        ]));
+        let rc = fusion(
+            "policy",
+            &argv(&["--manifest", m.to_str().unwrap(), "--plan"]),
+            &mut g,
+        );
+        assert_eq!(rc, 0);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds75_deploy_env_read_error_aborts() {
+        let r = tmp("env");
+        // .env as a directory: read fails EISDIR, must not be
+        // treated as empty (HY2 values silently reset).
+        std::fs::create_dir_all(r.join("etc/ddr/.env")).unwrap();
+        let (g, _rest) = extract_globals(&argv(&["--root", r.to_str().unwrap()]));
+        let m: Value = serde_json::from_str(
+            r#"{"version":1,"deploy":{"core":"xray","mode":"ALL","cn_block":true,"ports":{"vless":443,"ss":8443}}}"#,
+        )
+        .unwrap();
+        let err = deploy_atomic(&g, &m).unwrap_err();
+        assert!(
+            err.to_string().contains(".env"),
+            "error should name .env: {err}"
+        );
         let _ = std::fs::remove_dir_all(&r);
     }
 }

@@ -45,8 +45,44 @@ fn cstring(s: &str) -> io::Result<CString> {
     CString::new(s).map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in path"))
 }
 
+/// Strip trailing `/` and `/.` segments so a final symlink is
+/// really the final component: `open("link/", O_NOFOLLOW)` and
+/// `open("link/.", O_NOFOLLOW)` follow the link on Linux (the
+/// slash/dot makes it an intermediate component), silently
+/// defeating every nofollow guarantee below (DeepSeek shard-105).
+/// `real/` still opens `real`; `/` stays `/`. A final `..` is
+/// refused outright: `link/..` resolves through the link.
+fn normalize_final(path: &Path) -> io::Result<std::path::PathBuf> {
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.is_empty() {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty path"));
+    }
+    let mut end = bytes.len();
+    loop {
+        while end > 1 && bytes[end - 1] == b'/' {
+            end -= 1;
+        }
+        if end >= 2 && &bytes[end - 2..end] == b"/." {
+            end -= 2;
+            continue;
+        }
+        break;
+    }
+    let trimmed = &bytes[..end];
+    if trimmed == b".." || trimmed.ends_with(b"/..") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing final .. component",
+        ));
+    }
+    Ok(std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+        trimmed,
+    )))
+}
+
 /// Open the root directory itself read-only, refusing a symlink root.
 pub fn open_root(root: &Path) -> io::Result<File> {
+    let root = normalize_final(root)?;
     let c = CString::new(root.as_os_str().as_bytes())
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "NUL in root"))?;
     let fd = unsafe {
@@ -122,11 +158,45 @@ fn openat2(root_fd: i32, rel: &str) -> io::Result<File> {
     Ok(unsafe { File::from_raw_fd(fd as i32) })
 }
 
-/// Component-wise fallback. `force` is only for tests of the fallback path.
+/// Mount ID of an open fd via /proc/self/fdinfo (present since
+/// kernel 3.17, inside the 4.18+ support matrix). `st_dev` alone
+/// cannot see a same-filesystem bind mount; mount ID can, which
+/// is what openat2's RESOLVE_NO_XDEV refuses (DeepSeek shard-105).
+fn mount_id(fd: i32) -> Option<u64> {
+    let text = std::fs::read_to_string(format!("/proc/self/fdinfo/{fd}")).ok()?;
+    text.lines()
+        .find_map(|l| l.strip_prefix("mnt_id:"))
+        .and_then(|v| v.trim().parse().ok())
+}
+
+/// Component-wise fallback. `parts` must be check_rel output;
+/// validated again here so a direct caller cannot escape the
+/// root with an absolute/`..`/multi-component part (openat
+/// ignores the dirfd for absolute paths).
 pub fn open_fallback(root: &File, parts: &[String]) -> io::Result<File> {
     use std::os::unix::io::AsRawFd;
+    if parts.is_empty()
+        || parts
+            .iter()
+            .any(|p| p.is_empty() || p == "." || p == ".." || p.contains('/'))
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "unsafe component in fallback path",
+        ));
+    }
     let root_dev = fstat(root.as_raw_fd())?.st_dev;
-    let mut cur_fd = unsafe { libc::dup(root.as_raw_fd()) };
+    // Fail closed when the mount boundary cannot be proven:
+    // silently degrading to st_dev reopens the bind-mount escape.
+    let root_mnt = mount_id(root.as_raw_fd()).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::Unsupported,
+            "cannot determine root mount id; refusing fallback open",
+        )
+    })?;
+    // F_DUPFD_CLOEXEC, not dup: plain dup leaks the root fd into
+    // exec'd children (same defect as N-31 in list_under).
+    let mut cur_fd = unsafe { libc::fcntl(root.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 0) };
     if cur_fd < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -149,7 +219,7 @@ pub fn open_fallback(root: &File, parts: &[String]) -> io::Result<File> {
             return Err(io::Error::last_os_error());
         }
         match fstat(fd) {
-            Ok(st) if st.st_dev == root_dev => {}
+            Ok(st) if st.st_dev == root_dev && mount_id(fd) == Some(root_mnt) => {}
             Ok(_) => {
                 unsafe { libc::close(fd) };
                 return Err(io::Error::from_raw_os_error(libc::EXDEV));
@@ -382,10 +452,12 @@ pub fn read_capped_string_nofollow(path: impl AsRef<Path>, max: u64) -> io::Resu
 pub fn chown_nofollow(path: &Path, uid: u32, gid: u32, mode: Option<u32>) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     use std::os::unix::io::AsRawFd;
+    // `link/` would follow the symlink despite O_NOFOLLOW.
+    let path = normalize_final(path)?;
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(&path)?;
     let md = f.metadata()?;
     if !md.is_file() && !md.is_dir() {
         return Err(io::Error::new(
@@ -571,6 +643,12 @@ pub fn ensure_dir_mode(base: &Path, rel: &str, opts: &EnsureDir) -> io::Result<s
                 ))
             }
         };
+        if created {
+            // Persist the new directory entry itself, not just
+            // its mode: without a parent fsync a power loss can
+            // drop the dir while later fsynced files survive.
+            dir.sync_all()?;
+        }
         if i == last {
             if (created || opts.chmod_existing)
                 && unsafe { libc::fchmod(next.as_raw_fd(), (opts.mode & 0o777) as libc::mode_t) }
@@ -618,7 +696,10 @@ pub fn ensure_state_dir(root: &Path) -> io::Result<std::path::PathBuf> {
 /// Unmanaged ancestors (core config dirs, system dirs) are left
 /// to creation-time 0755 in tx::open_parent_dir.
 pub fn ensure_managed_ancestors(root: &Path, rel: &str) -> io::Result<()> {
-    let parts: Vec<&str> = rel.trim_matches('/').split('/').collect();
+    // Normalize through check_rel: a raw split('/') keeps empty
+    // segments from `//`, so managed_dir_mode("etc/ddr//users.d")
+    // missed and the private dir mode was never enforced.
+    let parts = check_rel(rel.trim_matches('/'))?;
     for i in 1..parts.len() {
         let dir_rel = parts[..i].join("/");
         if let Some(mode) = managed_dir_mode(&dir_rel) {
@@ -779,10 +860,16 @@ pub fn finish_download_tmp(tmp: &Path, dest: &Path) -> io::Result<()> {
     // H-04: open O_NOFOLLOW and fsync the tmp itself before the
     // rename, so a swapped-in symlink is refused by the open and
     // a crash cannot leave a renamed-but-empty dest.
-    use std::os::unix::fs::OpenOptionsExt;
+    // DeepSeek shard-105: O_NONBLOCK so a FIFO swapped in during
+    // the transfer cannot hang the open; sync errors propagate
+    // (a swallowed EIO voided the durability guarantee); the
+    // checked fd stays open across the rename and dest must
+    // still be that inode afterwards, so a swap between check
+    // and rename is detected and removed instead of installed.
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
     let f = std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(tmp)
         .and_then(|f| {
             if f.metadata()?.is_file() {
@@ -791,10 +878,8 @@ pub fn finish_download_tmp(tmp: &Path, dest: &Path) -> io::Result<()> {
                 Err(io::Error::new(io::ErrorKind::InvalidData, "not regular"))
             }
         });
-    match f {
-        Ok(f) => {
-            let _ = f.sync_all();
-        }
+    let f = match f {
+        Ok(f) => f,
         Err(_) => {
             let _ = std::fs::remove_file(tmp);
             return Err(io::Error::new(
@@ -802,11 +887,34 @@ pub fn finish_download_tmp(tmp: &Path, dest: &Path) -> io::Result<()> {
                 "download tmp is not a regular file; refusing to install",
             ));
         }
+    };
+    let checked = f.metadata()?;
+    if let Err(e) = f.sync_all() {
+        drop(f);
+        let _ = std::fs::remove_file(tmp);
+        return Err(e);
     }
     std::fs::rename(tmp, dest)?;
+    // Verify dest is the inode we checked and fsynced.
+    let installed = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(dest)
+        .and_then(|d| d.metadata());
+    match installed {
+        Ok(md) if md.is_file() && md.dev() == checked.dev() && md.ino() == checked.ino() => {}
+        _ => {
+            let _ = std::fs::remove_file(dest);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "download tmp was swapped before install; refusing dest",
+            ));
+        }
+    }
+    drop(f);
     if let Some(parent) = dest.parent() {
-        if let Ok(d) = std::fs::File::open(parent) {
-            let _ = d.sync_all();
+        if !parent.as_os_str().is_empty() {
+            std::fs::File::open(parent)?.sync_all()?;
         }
     }
     Ok(())
@@ -953,34 +1061,65 @@ pub fn run_bounded_env(
         }
     };
     // Bounded drain grace: a grandchild holding a pipe must not
-    // hang us after the child itself exited.
+    // hang us after the child itself exited. Every grace failure
+    // kills the residual process group first (DeepSeek shard-105:
+    // returning without killpg left the grandchild and the drain
+    // threads alive past the timeout boundary, repeatable into
+    // resource exhaustion).
     let grace_end = std::time::Instant::now() + std::time::Duration::from_millis(500);
     let wait = |end: std::time::Instant| end.saturating_duration_since(std::time::Instant::now());
+    let kill_group = || unsafe {
+        libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
+    };
     match wrx.recv_timeout(wait(grace_end)) {
         Ok(Ok(())) => {}
         // Broken pipe: child exited without reading all stdin;
         // its exit code below is the verdict.
         Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
-        Ok(Err(e)) => return Err(e),
+        Ok(Err(e)) => {
+            kill_group();
+            return Err(e);
+        }
         Err(_) => {
+            kill_group();
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("{prog} stdin pipe held open after exit"),
-            ))
+            ));
         }
     }
-    let (out, out_over) = orx.recv_timeout(wait(grace_end)).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("{prog} stdout pipe held open after exit"),
-        )
-    })??;
-    let (err, err_over) = erx.recv_timeout(wait(grace_end)).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            format!("{prog} stderr pipe held open after exit"),
-        )
-    })??;
+    let (out, out_over) = match orx.recv_timeout(wait(grace_end)) {
+        Ok(r) => match r {
+            Ok(v) => v,
+            Err(e) => {
+                kill_group();
+                return Err(e);
+            }
+        },
+        Err(_) => {
+            kill_group();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{prog} stdout pipe held open after exit"),
+            ));
+        }
+    };
+    let (err, err_over) = match erx.recv_timeout(wait(grace_end)) {
+        Ok(r) => match r {
+            Ok(v) => v,
+            Err(e) => {
+                kill_group();
+                return Err(e);
+            }
+        },
+        Err(_) => {
+            kill_group();
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("{prog} stderr pipe held open after exit"),
+            ));
+        }
+    };
     if out_over || err_over {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -991,6 +1130,71 @@ pub fn run_bounded_env(
         ));
     }
     Ok((status.code().unwrap_or(-1), out, err))
+}
+
+/// Group-write by group 0 is root-write, not an untrusted
+/// writer; any other group/other write is.
+fn untrusted_writable(mode: u32, gid: u32) -> bool {
+    mode & 0o002 != 0 || (mode & 0o020 != 0 && gid != 0)
+}
+
+/// Inherited HOME is kept only when it is a real directory owned
+/// by this euid and not group/other writable: a root child with
+/// HOME=/tmp/attacker or a sudo-preserved user home would read
+/// attacker .curlrc/.gitconfig as root (DeepSeek shard-105).
+/// Dropping HOME is the safe failure; callers that need one set
+/// it explicitly after hardened_command.
+fn valid_home(home: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !home.starts_with('/') || home.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let euid = unsafe { libc::geteuid() };
+    std::fs::symlink_metadata(home)
+        .map(|m| {
+            m.file_type().is_dir() && m.uid() == euid && !untrusted_writable(m.mode(), m.gid())
+        })
+        .unwrap_or(false)
+}
+
+fn valid_ca_bundle(v: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    if !v.starts_with('/') || v.chars().any(|c| c.is_control()) {
+        return false;
+    }
+    let euid = unsafe { libc::geteuid() };
+    let trusted_owner = |uid: u32| uid == 0 || uid == euid;
+    let path = Path::new(v);
+    let file_ok = std::fs::symlink_metadata(path)
+        .map(|m| {
+            m.file_type().is_file()
+                && trusted_owner(m.uid())
+                && !untrusted_writable(m.mode(), m.gid())
+        })
+        .unwrap_or(false);
+    if !file_ok {
+        return false;
+    }
+    // Every ancestor must be root/euid-owned and either not
+    // group/other writable or sticky (in a sticky dir like /tmp
+    // only the file owner can unlink/replace the bundle, so a
+    // test/operator bundle there cannot be swapped by others;
+    // a non-sticky writable ancestor would allow exactly that).
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        let ok = std::fs::metadata(d)
+            .map(|m| {
+                m.is_dir()
+                    && trusted_owner(m.uid())
+                    && (!untrusted_writable(m.mode(), m.gid()) || m.mode() & 0o1000 != 0)
+            })
+            .unwrap_or(false);
+        if !ok {
+            return false;
+        }
+        dir = d.parent();
+    }
+    true
 }
 
 /// Command with PATH-hijack surface closed: bare names resolve to
@@ -1015,21 +1219,20 @@ pub fn hardened_command(prog: impl AsRef<std::ffi::OsStr>) -> std::process::Comm
     cmd.env("PATH", TRUSTED_PATH);
     cmd.env("LANG", "C.UTF-8");
     if let Ok(home) = std::env::var("HOME") {
-        if home.starts_with('/') && !home.chars().any(|c| c.is_control()) {
+        if valid_home(&home) {
             cmd.env("HOME", home);
         }
     }
     // CA bundle overrides are honoured only as an absolute,
-    // regular, non-other-writable file (a world-writable bundle
-    // path would let a planted CA MITM every curl child).
+    // regular file owned by root or this euid, not group/other
+    // writable, under ancestors with the same ownership/write
+    // properties (DeepSeek shard-105: the old check accepted an
+    // attacker-owned 0644 bundle, and a writable parent lets
+    // the path be swapped before the child opens it). Anything
+    // else is dropped and the child uses its default CA store.
     for k in ["CURL_CA_BUNDLE", "SSL_CERT_FILE"] {
         if let Ok(v) = std::env::var(k) {
-            use std::os::unix::fs::MetadataExt;
-            let ok = v.starts_with('/')
-                && std::fs::symlink_metadata(&v)
-                    .map(|m| m.file_type().is_file() && m.mode() & 0o002 == 0)
-                    .unwrap_or(false);
-            if ok {
+            if valid_ca_bundle(&v) {
                 cmd.env(k, v);
             }
         }
@@ -1272,5 +1475,233 @@ mod legf_tests {
         }
         let _ = std::fs::remove_dir_all(&base);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+}
+
+// DeepSeek shard-105 regression fixtures (RED on v205 main 84061e1).
+#[cfg(test)]
+mod deepseek105_safe_open {
+    use super::*;
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-ds105-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    #[test]
+    fn ds_open_root_and_chown_trailing_slash_symlink_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("slash");
+        let real = base.join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let link = base.join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        assert!(open_root(&link).is_err());
+        assert!(
+            open_root(&std::path::PathBuf::from(format!("{}/", link.display()))).is_err(),
+            "link/ followed"
+        );
+        assert!(open_root(&link.join(".")).is_err(), "link/. followed");
+        assert!(
+            open_root(&std::path::PathBuf::from(format!("{}/", real.display()))).is_ok(),
+            "real/ must open"
+        );
+        assert!(open_root(Path::new("/")).is_ok());
+        let uid = unsafe { libc::getuid() };
+        let gid = unsafe { libc::getgid() };
+        let r = chown_nofollow(
+            &std::path::PathBuf::from(format!("{}/", link.display())),
+            uid,
+            gid,
+            Some(0o777),
+        );
+        assert!(r.is_err(), "chown link/ followed symlink");
+        assert_eq!(
+            std::fs::metadata(&real).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn ds_finish_download_tmp_fifo_does_not_hang() {
+        let base = tmp("fifo");
+        let fifo = base.join("tmpfifo");
+        let c = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        let dest = base.join("dest");
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(finish_download_tmp(&fifo, &dest).is_err());
+        });
+        let r = rx.recv_timeout(std::time::Duration::from_secs(3));
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(r, Ok(true), "finish on FIFO hung or succeeded");
+    }
+    #[test]
+    fn ds_finish_download_tmp_installs_same_inode() {
+        use std::os::unix::fs::MetadataExt;
+        let base = tmp("finish");
+        let dest = base.join("dest");
+        let tmpf = create_download_tmp(&dest).unwrap();
+        std::fs::write(&tmpf, b"payload").unwrap();
+        let ino = std::fs::metadata(&tmpf).unwrap().ino();
+        finish_download_tmp(&tmpf, &dest).unwrap();
+        assert_eq!(std::fs::read(&dest).unwrap(), b"payload");
+        assert_eq!(std::fs::metadata(&dest).unwrap().ino(), ino);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn ds_run_bounded_grace_kills_grandchild() {
+        let base = tmp("grace");
+        let pidfile = base.join("pid");
+        let script = format!("sleep 30 & echo $! > {}; exit 0", pidfile.display());
+        let r = run_bounded(
+            "sh",
+            &["-c", &script],
+            None,
+            std::time::Duration::from_secs(10),
+            1024,
+            1024,
+        );
+        assert!(r.is_err(), "pipe held by grandchild must error: {r:?}");
+        let pid: i32 = std::fs::read_to_string(&pidfile)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        let mut alive = true;
+        for _ in 0..40 {
+            if unsafe { libc::kill(pid, 0) } != 0 {
+                alive = false;
+                break;
+            }
+            // A zombie reparented to a non-reaping init is dead.
+            if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+                if stat.rsplit(") ").next().is_some_and(|s| s.starts_with('Z')) {
+                    alive = false;
+                    break;
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        if alive {
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(!alive, "grandchild {pid} survived grace timeout");
+    }
+    #[test]
+    fn ds_open_fallback_rejects_escape_parts() {
+        let base = tmp("fallback");
+        std::fs::write(base.join("f"), b"x").unwrap();
+        let root = open_root(&base).unwrap();
+        for parts in [
+            vec!["/etc/passwd".to_string()],
+            vec!["..".to_string()],
+            vec![".".to_string()],
+            vec!["a/b".to_string()],
+            vec![String::new()],
+            vec![],
+        ] {
+            assert!(
+                open_fallback(&root, &parts).is_err(),
+                "parts {parts:?} accepted"
+            );
+        }
+        assert!(open_fallback(&root, &["f".to_string()]).is_ok());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn ds_fallback_bind_mount_refused() {
+        let base = tmp("bindmount");
+        let target = tmp("bindmount-target");
+        std::fs::write(target.join("f"), b"secret").unwrap();
+        std::fs::create_dir_all(base.join("sub")).unwrap();
+        let src = CString::new(target.as_os_str().as_bytes()).unwrap();
+        let dst = CString::new(base.join("sub").as_os_str().as_bytes()).unwrap();
+        let rc = unsafe {
+            libc::mount(
+                src.as_ptr(),
+                dst.as_ptr(),
+                std::ptr::null(),
+                libc::MS_BIND,
+                std::ptr::null(),
+            )
+        };
+        if rc != 0 {
+            // No mount privilege in this environment: cannot
+            // exercise the fixture here.
+            let _ = std::fs::remove_dir_all(&base);
+            let _ = std::fs::remove_dir_all(&target);
+            return;
+        }
+        let root = open_root(&base).unwrap();
+        let r = read_under(&root, "sub/f", 1024, true);
+        unsafe { libc::umount2(dst.as_ptr(), libc::MNT_DETACH) };
+        let _ = std::fs::remove_dir_all(&base);
+        let _ = std::fs::remove_dir_all(&target);
+        assert!(r.is_err(), "fallback crossed bind mount: {r:?}");
+    }
+    #[test]
+    fn ds_ensure_managed_ancestors_double_slash() {
+        use std::os::unix::fs::PermissionsExt;
+        let base = tmp("dblslash");
+        ensure_managed_ancestors(&base, "etc/ddr//users.d/file").unwrap();
+        let mode = |rel: &str| {
+            std::fs::metadata(base.join(rel))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777
+        };
+        assert_eq!(mode("etc/ddr"), 0o711);
+        assert_eq!(mode("etc/ddr/users.d"), 0o700);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+    #[test]
+    fn ds_hardened_env_home_and_ca_validated() {
+        if std::env::var_os("ABOX_DS105_INNER").is_none() {
+            let base = tmp("env");
+            // Bundle under a world-writable non-sticky ancestor:
+            // anyone could swap it after validation.
+            let ca_dir = base.join("ca-dir");
+            std::fs::create_dir_all(&ca_dir).unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&ca_dir, std::fs::Permissions::from_mode(0o777)).unwrap();
+            let ca = ca_dir.join("ca.pem");
+            std::fs::write(&ca, b"-----BEGIN CERTIFICATE-----\n").unwrap();
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args(["ds_hardened_env_home_and_ca_validated", "--test-threads=1"])
+                .env("ABOX_DS105_INNER", "1")
+                .env("HOME", "/tmp")
+                .env("CURL_CA_BUNDLE", &ca)
+                .env("SSL_CERT_FILE", "/etc/ssl/certs/ca-certificates.crt")
+                .output()
+                .unwrap();
+            let _ = std::fs::remove_dir_all(&base);
+            assert!(
+                out.status.success(),
+                "inner ds105 env failed:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        }
+        let out = hardened_command("sh")
+            .args([
+                "-c",
+                "echo \"HOME=${HOME-unset} CA=${CURL_CA_BUNDLE-unset} SSL=${SSL_CERT_FILE-unset}\"",
+            ])
+            .output()
+            .unwrap();
+        let s = String::from_utf8_lossy(&out.stdout).to_string();
+        // HOME=/tmp (other-writable, not euid-owned in general)
+        // and a CA bundle under a world-writable non-sticky ancestor must be
+        // dropped; a root-owned system file with root-owned
+        // non-writable ancestors is kept.
+        assert!(s.contains("HOME=unset"), "{s}");
+        assert!(s.contains("CA=unset"), "{s}");
+        assert!(s.contains("SSL=/etc/ssl/certs/ca-certificates.crt"), "{s}");
     }
 }

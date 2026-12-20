@@ -150,6 +150,13 @@ fn open_dir_at(dir_fd: i32, name: &[u8]) -> io::Result<File> {
 /// redirect a write outside the intended tree (Neon Q4). `..`
 /// components are refused for the same reason.
 fn open_parent_dir(path: &Path) -> io::Result<(File, CString)> {
+    open_parent_dir_create(path, true)
+}
+
+/// With `create=false` a missing parent component is NotFound
+/// and nothing is created: delete/rollback must not manufacture
+/// directories while removing files (DeepSeek shard-112).
+fn open_parent_dir_create(path: &Path, create: bool) -> io::Result<(File, CString)> {
     let leaf = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
@@ -180,6 +187,9 @@ fn open_parent_dir(path: &Path) -> io::Result<(File, CString)> {
                 match open_dir_at(dir.as_raw_fd(), bytes) {
                     Ok(next) => dir = next,
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                        if !create {
+                            return Err(e);
+                        }
                         let c = cstr(bytes)?;
                         let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o755) };
                         let created = rc == 0;
@@ -188,6 +198,16 @@ fn open_parent_dir(path: &Path) -> io::Result<(File, CString)> {
                             if e.kind() != io::ErrorKind::AlreadyExists {
                                 return Err(e);
                             }
+                        }
+                        if created {
+                            // Persist the new directory entry in
+                            // its parent (`dir` here): without
+                            // this, power loss can drop the dir
+                            // (and a journal/backup under it)
+                            // while a later target rename
+                            // survives its own dir fsync
+                            // (DeepSeek shard-112).
+                            dir.sync_all()?;
                         }
                         dir = open_dir_at(dir.as_raw_fd(), bytes).map_err(|e| {
                             io::Error::new(
@@ -251,6 +271,10 @@ fn private_subdir(dir: &File, name: &str) -> io::Result<File> {
     if unsafe { libc::fchmod(sub.as_raw_fd(), 0o700) } != 0 {
         return Err(io::Error::last_os_error());
     }
+    // Persist the subdir entry in its parent (journal/backup
+    // dirs must survive the same power loss the target rename
+    // is fsynced against).
+    dir.sync_all()?;
     Ok(sub)
 }
 
@@ -505,6 +529,9 @@ impl Tx {
             let c = cstr(id.as_bytes())?;
             let rc = unsafe { libc::mkdirat(base.as_raw_fd(), c.as_ptr(), 0o700) };
             if rc == 0 {
+                // Persist the journal entry in .tx before any
+                // target mutation can be fsynced durable.
+                base.sync_all()?;
                 let jdir = open_dir_at(base.as_raw_fd(), id.as_bytes())?;
                 private_subdir(&jdir, "backup")?;
                 journal = Some(root.join("etc/ddr/.tx").join(id));
@@ -602,6 +629,12 @@ impl Tx {
                         out.sync_all()
                     }
                 });
+                // Persist the backup's directory entry too:
+                // out.sync_all() alone does not guarantee the
+                // name survives power loss, and the target
+                // rename that follows is dir-fsynced durable
+                // (DeepSeek shard-112).
+                let copy_res = copy_res.and_then(|()| dst_dir.sync_all());
                 if let Err(e) = copy_res {
                     drop(out);
                     unsafe {
@@ -638,8 +671,36 @@ impl Tx {
         });
         // If persisting the journal fails, unregister the op: a
         // retry must re-journal, never write unjournaled believing
-        // backup_once already recorded it.
+        // backup_once already recorded it. BUT atomic_write can
+        // fail AFTER its rename (post-rename dir fsync), in which
+        // case ops.tsv on disk already contains this op: popping
+        // it and deleting the backup would leave recover() a
+        // journaled op with no backup (DeepSeek shard-112).
+        // Reconcile against the on-disk journal: if it already
+        // records this rel, keep op + backup and just report the
+        // error (the target write has not happened yet; retry
+        // sees the op registered, rollback restores the backup).
+        // An unreadable regular-file journal also keeps them.
         if let Err(e) = self.persist_ops() {
+            let on_disk = crate::safe_open::read_capped_string(
+                self.journal.join("ops.tsv"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            );
+            let recorded = match &on_disk {
+                Ok(text) => text.lines().any(|l| l.split('\t').next() == Some(rel)),
+                Err(re) if re.kind() == io::ErrorKind::NotFound => false,
+                // Unreadable but a regular file: the rename may
+                // have landed, keep op + backup. A non-regular
+                // ops.tsv (e.g. a directory) means the rename
+                // itself failed, so nothing was recorded and a
+                // retry must re-journal from scratch.
+                Err(_) => fs::symlink_metadata(self.journal.join("ops.tsv"))
+                    .map(|m| m.file_type().is_file())
+                    .unwrap_or(false),
+            };
+            if recorded {
+                return Err(e);
+            }
             self.ops.pop();
             // audit19 D6: remove the just-created backup too, or
             // the retry's O_EXCL create collides with it forever.
@@ -746,14 +807,24 @@ fn validate_rel(rel: &str) -> io::Result<()> {
 /// symlinked ancestor cannot redirect the delete) and fsync the
 /// parent dir so the deletion is durable. Missing = Ok.
 pub(crate) fn unlink_rel(root: &Path, rel: &str) -> io::Result<()> {
-    let (dir, leaf) = open_parent_dir(&root.join(rel))?;
+    // No-create parent walk: deleting a/b where a is missing is
+    // already-done, not a reason to create a (DeepSeek shard-112;
+    // rollback of existed=0 must not manufacture directories).
+    let (dir, leaf) = match open_parent_dir_create(&root.join(rel), false) {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    };
     let rc = unsafe { libc::unlinkat(dir.as_raw_fd(), leaf.as_ptr(), 0) };
     if rc != 0 {
         let e = io::Error::last_os_error();
-        if e.kind() == io::ErrorKind::NotFound {
-            return Ok(());
+        if e.kind() != io::ErrorKind::NotFound {
+            return Err(e);
         }
-        return Err(e);
+        // Already gone: still fsync the parent. A previous
+        // attempt may have unlinked and then failed its dir
+        // fsync; returning Ok here without syncing would let
+        // commit drop the journal over a non-durable deletion.
     }
     dir.sync_all()
 }
@@ -1071,8 +1142,15 @@ pub fn publish_xray_desired(root: &Path) -> bool {
     let result = (|| -> io::Result<()> {
         match fs::symlink_metadata(&cfg) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                let _ = fs::remove_file(&desired);
-                let _ = fs::remove_file(&pending);
+                // Through the O_NOFOLLOW parent walk, never
+                // remove_file on the joined path: a symlinked
+                // etc/ddr must not redirect these deletes
+                // outside the root. Errors propagate (a stale
+                // desired config surviving a "successful"
+                // publish is exactly the inconsistency the
+                // pending marker exists to report).
+                unlink_rel(root, "etc/ddr/.xray-desired-config.json")?;
+                unlink_rel(root, "etc/ddr/.xray-desired-publish-pending")?;
                 Ok(())
             }
             Err(e) => Err(e),
@@ -1088,7 +1166,7 @@ pub fn publish_xray_desired(root: &Path) -> bool {
                 let bytes = crate::safe_open::read_capped_nofollow(&cfg, 1024 * 1024)?;
                 crate::safe_open::ensure_state_dir(root)?;
                 atomic_write(&desired, &bytes, 0o600)?;
-                let _ = fs::remove_file(&pending);
+                unlink_rel(root, "etc/ddr/.xray-desired-publish-pending")?;
                 Ok(())
             }
         }
@@ -1258,5 +1336,102 @@ mod audit19_tx {
             retry.is_ok(),
             "retry after persist failure poisoned: {retry:?}"
         );
+    }
+}
+
+// DeepSeek shard-112 regression fixtures (RED on v205 main 84061e1).
+#[cfg(test)]
+mod deepseek112_tx {
+    use super::*;
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-ds112-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    #[test]
+    fn ds_delete_missing_parent_creates_nothing() {
+        let root = tmp("delparent");
+        let mut tx = Tx::begin(&root).unwrap();
+        tx.delete("a/b").unwrap();
+        assert!(!root.join("a").exists(), "delete created parent dir a");
+        tx.rollback().unwrap();
+        assert!(!root.join("a").exists(), "rollback created parent dir a");
+        unlink_rel(&root, "x/y").unwrap();
+        assert!(!root.join("x").exists(), "unlink_rel created parent dir x");
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn ds_publish_symlinked_state_dir_deletes_nothing_outside() {
+        let root = tmp("pubsymlink");
+        let outside = tmp("pubsymlink-out");
+        fs::write(outside.join(".xray-desired-config.json"), b"keep").unwrap();
+        fs::write(outside.join(".xray-desired-publish-pending"), b"keep").unwrap();
+        fs::create_dir_all(root.join("etc")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("etc/ddr")).unwrap();
+        // Live xray config absent: the NotFound branch must not
+        // follow the symlinked etc/ddr and delete outside files.
+        assert!(!publish_xray_desired(&root));
+        assert!(outside.join(".xray-desired-config.json").exists());
+        assert!(outside.join(".xray-desired-publish-pending").exists());
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside);
+    }
+    #[test]
+    fn ds_publish_desired_removal_failure_is_reported() {
+        let root = tmp("pubfail");
+        // desired as a directory: removal must fail, publish must
+        // report false and leave the pending marker.
+        fs::create_dir_all(root.join("etc/ddr/.xray-desired-config.json")).unwrap();
+        assert!(!publish_xray_desired(&root));
+        assert!(root.join("etc/ddr/.xray-desired-publish-pending").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn ds_persist_post_rename_failure_keeps_backup() {
+        // Fault env is process-global: run body in a child copy of
+        // this test binary (same shape as audit19 fixture).
+        if std::env::var_os("ABOX_DS112_INNER").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args([
+                    "ds_persist_post_rename_failure_keeps_backup",
+                    "--test-threads=1",
+                ])
+                .env("ABOX_DS112_INNER", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "inner ds112 failed:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        }
+        let root = tmp("persistpost");
+        fs::create_dir_all(root.join("etc/ddr")).unwrap();
+        fs::write(root.join("etc/ddr/state"), b"old").unwrap();
+        let mut tx = Tx::begin(&root).unwrap();
+        let journal = tx.journal.clone();
+        // after-rename fault = rename landed, then Err (the same
+        // shape as a post-rename dir fsync failure): ops.tsv on
+        // disk already contains the op.
+        std::env::set_var("ABOX_RS_ALLOW_FAULT", "1");
+        std::env::set_var("ABOX_RS_FAULT", "enospc@after-rename");
+        let first = tx.write("etc/ddr/state", b"new", 0o600);
+        std::env::remove_var("ABOX_RS_ALLOW_FAULT");
+        std::env::remove_var("ABOX_RS_FAULT");
+        assert!(first.is_err());
+        let backup = journal.join("backup/etc/ddr/state");
+        let backup_kept = backup.exists();
+        // Simulate crash: forget the Tx, recover() must roll back
+        // from the kept backup, not fail on a missing one.
+        std::mem::forget(tx);
+        let recovered = recover(&root);
+        let content = fs::read(root.join("etc/ddr/state")).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(backup_kept, "backup deleted although ops.tsv persisted");
+        assert!(recovered.is_ok(), "recover failed: {recovered:?}");
+        assert_eq!(content, b"old");
     }
 }

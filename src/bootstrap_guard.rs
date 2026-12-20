@@ -4069,6 +4069,8 @@ pub fn autoupdate_set(
             // an already-missing file counts as removed. Both
             // files are attempted; any failure is reported.
             let mut failures = Vec::new();
+            // shard-23: a failed removal means auto-updates may
+            // still be ON; never claim OFF (NotFound = already off).
             for rel in [AUTOUPDATE_APT_REL, AUTOUPDATE_APT_NOREBOOT_REL] {
                 match fs::remove_file(root.join(rel)) {
                     Ok(()) => {}
@@ -4136,8 +4138,13 @@ pub fn autoupdate_set(
                             "automatic security updates NOT turned off; dnf-automatic.timer disable failed: {e}"
                         ))
                     })?;
+                notes.push("automatic security updates OFF".into());
+            } else {
+                notes.push(
+                    "timer disable skipped offline; automatic security updates NOT confirmed OFF"
+                        .into(),
+                );
             }
-            notes.push("automatic security updates OFF".into());
         }
         (Distro::Alpine, true) => {
             let periodic = root.join(AUTOUPDATE_PERIODIC_REL);
@@ -4163,10 +4170,20 @@ pub fn autoupdate_set(
                         .map(|(ok, _)| ok)
                         .unwrap_or(false);
                 if !cron_ok {
-                    let _ = fs::remove_file(&periodic);
-                    return Err(invalid_data(
-                        "no cron daemon could be enabled/verified; periodic script rolled back",
-                    ));
+                    // shard-23: claim rollback only when the
+                    // script is actually gone.
+                    return Err(match fs::remove_file(&periodic) {
+                        Ok(()) => invalid_data(
+                            "no cron daemon could be enabled/verified; periodic script rolled back",
+                        ),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => invalid_data(
+                            "no cron daemon could be enabled/verified; periodic script rolled back",
+                        ),
+                        Err(e) => invalid_data(format!(
+                            "no cron daemon could be enabled/verified; periodic script rollback FAILED ({e}); script NOT rolled back, remove {} manually",
+                            periodic.display()
+                        )),
+                    });
                 }
                 notes.push("crond enabled and running".into());
             } else {
@@ -4253,6 +4270,14 @@ pub fn hy2_stats_snapshot(
         .ok_or_else(|| invalid_data("hy2 stats not an object"))?;
     let mut out = BTreeMap::new();
     for (user, counters) in obj {
+        // shard-23: non-object counters (string/array/number)
+        // made Value::get return None and defaulted to (0,0),
+        // which fold reads as a core-restart baseline. Refuse.
+        if !counters.is_object() {
+            return Err(invalid_data(format!(
+                "hy2 stats counters for {user} are not an object"
+            )));
+        }
         // N-52: a present counter must be a non-negative integer;
         // negative/float/oversize values are refused here instead
         // of deducting from (or zeroing) the cumulative in fold.
@@ -4317,6 +4342,23 @@ pub fn hy2_cumulative_fold(
     };
     let mut state: Value = read_hy2_traffic_state(&path)?;
     let mut out = BTreeMap::new();
+    // shard-23: seed out with persisted cumulative so a user
+    // absent from this snapshot (core restarted, API reports
+    // only active users) still reports/warns on the persisted
+    // total instead of 0. Prior-period entries read as 0; absent
+    // entries are not rewritten in state.
+    if let Some(obj) = state.as_object() {
+        for (user, entry) in obj {
+            let month = entry.get("month").and_then(|v| v.as_str()).unwrap_or("");
+            let g = |k: &str| entry.get(k).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+            let v = if !month.is_empty() && month != period {
+                (0, 0)
+            } else {
+                (g("up"), g("down"))
+            };
+            out.insert(user.clone(), v);
+        }
+    }
     for (user, (raw_up, raw_down)) in snapshot {
         // N-52: clamp at the fold too (callers may bypass the
         // snapshot entry point); a negative raw counter must
@@ -4513,9 +4555,14 @@ pub fn window_contains(window: &str, hhmm: &str) -> bool {
     let (Some(start), Some(end), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
+    // shard-23: u32::parse accepts a leading '+', so "+9:00"
+    // passed as valid and lexicographic compare then put
+    // "08:00" inside "+9:00-17:00". Require ASCII digits.
     let valid = |s: &str| {
+        let b = s.as_bytes();
         s.len() == 5
-            && s.as_bytes()[2] == b':'
+            && b[2] == b':'
+            && [b[0], b[1], b[3], b[4]].iter().all(|c| c.is_ascii_digit())
             && s[..2].parse::<u32>().map(|h| h < 24).unwrap_or(false)
             && s[3..].parse::<u32>().map(|m| m < 60).unwrap_or(false)
     };
@@ -4712,10 +4759,35 @@ pub fn hot_remove_user(
 }
 
 /// Fold xray stats + evaluate blocked state for every registry.
-/// Returns (notes, changed_cores, newly_blocked (core,tag,email)).
-/// Malformed registries are reported and make the tick fail,
-/// others still processed.
-pub type UserGuardEval = (Vec<String>, Vec<CoreTag>, Vec<(String, String, String)>);
+/// Returns (notes, changed_cores, newly_blocked (core,tag,email),
+/// sync-pending marker path per blocked-changed core,
+/// malformed-registry failure). Malformed registries are
+/// reported in the failure slot and make the tick fail, but
+/// (shard-23) they must not discard the valid registries'
+/// already-committed blocked changes: the caller still
+/// hot-removes/syncs/restarts those, then fails the tick.
+pub type UserGuardEval = (
+    Vec<String>,
+    Vec<CoreTag>,
+    Vec<(String, String, String)>,
+    Vec<(CoreTag, PathBuf)>,
+    Option<String>,
+);
+
+/// shard-23: a stats counter must be a non-negative integer
+/// (xray api may render int64 as a decimal string; accept that
+/// exact shape too). Negative/float/other = malformed snapshot.
+fn stats_counter(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return (n >= 0).then_some(n);
+    }
+    let t = v.as_str()?;
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+        t.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
 
 fn user_guard_eval(
     root: &Path,
@@ -4731,8 +4803,15 @@ fn user_guard_eval(
     let mut failures: Vec<String> = Vec::new();
     let mut changed: Vec<CoreTag> = Vec::new();
     let mut newly_blocked: Vec<(String, String, String)> = Vec::new();
+    let mut marker_paths: Vec<(CoreTag, PathBuf)> = Vec::new();
     if !dir.is_dir() {
-        return Ok((vec!["user guard: no users".into()], changed, newly_blocked));
+        return Ok((
+            vec!["user guard: no users".into()],
+            changed,
+            newly_blocked,
+            marker_paths,
+            None,
+        ));
     }
     // Stats: fixture file {email:{up,down}} or live xray api.
     let mut stats: BTreeMap<String, (i64, i64)> = BTreeMap::new();
@@ -4741,18 +4820,41 @@ fn user_guard_eval(
         let text = crate::safe_open::read_capped_string(f, crate::safe_open::CAP_CONFIG_BYTES)?;
         let v: Value =
             serde_json::from_str(&text).map_err(|e| invalid_data(format!("stats fixture: {e}")))?;
-        if let Some(obj) = v.as_object() {
-            for (email, c) in obj {
-                stats.insert(
-                    email.clone(),
-                    (
-                        c.get("up").and_then(|x| x.as_i64()).unwrap_or(0),
-                        c.get("down").and_then(|x| x.as_i64()).unwrap_or(0),
-                    ),
-                );
+        // shard-23: malformed fixture shape / negative counters
+        // discard the whole snapshot (reported), never deduct.
+        let mut invalid_reason: Option<String> = None;
+        match v.as_object() {
+            Some(obj) => {
+                for (email, c) in obj {
+                    if !c.is_object() {
+                        invalid_reason = Some(format!("counters for {email} not an object"));
+                        break;
+                    }
+                    let up = c.get("up").map(stats_counter).unwrap_or(Some(0));
+                    let down = c.get("down").map(stats_counter).unwrap_or(Some(0));
+                    match (up, down) {
+                        (Some(up), Some(down)) => {
+                            stats.insert(email.clone(), (up, down));
+                        }
+                        _ => {
+                            invalid_reason =
+                                Some(format!("counter for {email} not a non-negative integer"));
+                            break;
+                        }
+                    }
+                }
             }
+            None => invalid_reason = Some("fixture not an object".into()),
         }
-        have_stats = true;
+        match invalid_reason {
+            Some(reason) => {
+                stats.clear();
+                notes.push(format!(
+                    "xray stats invalid ({reason}); snapshot discarded, expiry/window still enforced"
+                ));
+            }
+            None => have_stats = true,
+        }
     } else if live {
         let api_server = format!("127.0.0.1:{}", crate::core::xray_api_port(root));
         match exec.run_stdin(
@@ -4768,24 +4870,55 @@ fn user_guard_eval(
             b"",
         ) {
             Ok(out) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&out) {
-                    if let Some(arr) = v.get("stat").and_then(|s| s.as_array()) {
-                        for item in arr {
-                            let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                            let value = item.get("value").and_then(|n| n.as_i64()).unwrap_or(0);
-                            let parts: Vec<&str> = name.split(">>>").collect();
-                            if parts.len() == 4 && parts[0] == "user" {
-                                let entry = stats.entry(parts[1].to_string()).or_insert((0, 0));
-                                match parts[3] {
-                                    "uplink" => entry.0 = value,
-                                    "downlink" => entry.1 = value,
-                                    _ => {}
+                // shard-23: only a successfully parsed `stat`
+                // array counts as stats. Garbage / missing stat /
+                // negative or non-integer user counters discard
+                // the snapshot (reported) instead of silently
+                // reading as empty stats or deducting usage.
+                let mut invalid_reason: Option<String> = None;
+                match serde_json::from_str::<Value>(&out) {
+                    Ok(v) => match v.get("stat").and_then(|s| s.as_array()) {
+                        Some(arr) => {
+                            for item in arr {
+                                let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                                let parts: Vec<&str> = name.split(">>>").collect();
+                                if parts.len() == 4
+                                    && parts[0] == "user"
+                                    && matches!(parts[3], "uplink" | "downlink")
+                                {
+                                    match item.get("value").and_then(stats_counter) {
+                                        Some(value) => {
+                                            let entry =
+                                                stats.entry(parts[1].to_string()).or_insert((0, 0));
+                                            if parts[3] == "uplink" {
+                                                entry.0 = value;
+                                            } else {
+                                                entry.1 = value;
+                                            }
+                                        }
+                                        None => {
+                                            invalid_reason = Some(format!(
+                                                "counter {name} not a non-negative integer"
+                                            ));
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
+                        None => invalid_reason = Some("missing stat array".into()),
+                    },
+                    Err(e) => invalid_reason = Some(format!("unparseable JSON: {e}")),
                 }
-                have_stats = true;
+                match invalid_reason {
+                    Some(reason) => {
+                        stats.clear();
+                        notes.push(format!(
+                            "xray stats invalid ({reason}); snapshot discarded, expiry/window still enforced"
+                        ));
+                    }
+                    None => have_stats = true,
+                }
             }
             Err(e) => notes.push(format!(
                 "xray stats unavailable ({e}); expiry/window still enforced"
@@ -4915,14 +5048,15 @@ fn user_guard_eval(
                 old_blocked.clone()
             } else if expire_at > 0 && now >= expire_at {
                 "expired".to_string()
-            } else if (quota_gb > 0.0 && (used_up + used_down) as f64 >= quota_gb * 1073741824.0)
-                // Same-period no-stats keeps a quota block (the user
-                // was hot-removed, stats legitimately absent); a
-                // PERIOD ROLL always clears it (N-07: used reset to
-                // 0 above, and have=false is permanent for a
-                // hot-removed user, so the old shape deadlocked).
-                || (!have && !period_changed && old_blocked == "quota")
-            {
+            } else if quota_gb > 0.0 && (used_up + used_down) as f64 >= quota_gb * 1073741824.0 {
+                // shard-23: no unconditional no-stats retention
+                // branch. Persisted used_* is unchanged when stats
+                // are absent, so a genuinely over-quota user stays
+                // blocked by the condition above; the old branch
+                // only fired when the admin raised/removed the
+                // quota (or usage was reset) -- exactly when the
+                // block must clear. Period roll resets used_* to
+                // 0 above (N-07), so it clears too.
                 "quota".to_string()
             } else if !window.is_empty() && !window_contains(&window, &hhmm) {
                 "window".to_string()
@@ -4968,6 +5102,14 @@ fn user_guard_eval(
             // the tick notes instead of swallowed.
             if blocked_changed {
                 let pending = dir.join(format!("{name}.sync-pending"));
+                // shard-23: hand the marker path to the tick even
+                // when planting fails, so a later sync/restart
+                // failure can re-plant it instead of leaving the
+                // committed change with no retry record.
+                let pair = (core.clone(), tag.clone());
+                if !marker_paths.iter().any(|(p, _)| *p == pair) {
+                    marker_paths.push((pair, pending.clone()));
+                }
                 if let Err(e) = write_state(&pending, b"", 0o600) {
                     notes.push(format!(
                         "user guard: sync-pending marker for {name} FAILED ({e}); registry committed without crash marker"
@@ -4985,13 +5127,15 @@ fn user_guard_eval(
             )?;
         }
     }
-    if !failures.is_empty() {
-        return Err(invalid_data(format!(
+    let failure = if failures.is_empty() {
+        None
+    } else {
+        Some(format!(
             "user guard: malformed registry file(s): {}",
             failures.join(", ")
-        )));
-    }
-    Ok((notes, changed, newly_blocked))
+        ))
+    };
+    Ok((notes, changed, newly_blocked, marker_paths, failure))
 }
 
 // ---------- periodic checks + ticks ----------
@@ -5197,8 +5341,13 @@ pub fn guard_tick(
     let mut notes = Vec::new();
     let mut eval_err: Option<io::Error> = None;
     match eval {
-        Ok((n, mut changed, newly_blocked)) => {
+        Ok((n, mut changed, newly_blocked, eval_markers, eval_failure)) => {
             notes.extend(n);
+            // shard-23: malformed registries fail the tick, but
+            // only after the valid cores below are synced.
+            if let Some(failure) = eval_failure {
+                eval_err = Some(invalid_data(failure));
+            }
             // N-35: retry leftover sync-pending markers from a
             // crashed tick even when this eval changed nothing.
             let (markers, marker_problems) = pending_sync_markers(root);
@@ -5288,6 +5437,60 @@ pub fn guard_tick(
                         continue;
                     }
                     let _ = fs::remove_file(marker);
+                }
+                // shard-23: a pair whose sync or restart failed
+                // must leave a retry marker behind. The eval-time
+                // plant may have failed (or the marker vanished);
+                // re-plant now, and report loudly if even that
+                // fails, instead of losing the retry record while
+                // the registry already shows the new blocked state.
+                let mut marker_map: Vec<(CoreTag, PathBuf)> = markers.clone();
+                for entry in &eval_markers {
+                    if !marker_map.iter().any(|(pair, _)| pair == &entry.0) {
+                        marker_map.push(entry.clone());
+                    }
+                }
+                for pair in &changed {
+                    let unit = crate::service::unit_name(&pair.0);
+                    let failed = !synced.contains(pair)
+                        || (live && unit.is_some_and(|u| restart_failed_units.contains(&u)));
+                    if !failed {
+                        continue;
+                    }
+                    let Some((_, marker)) = marker_map.iter().find(|(p, _)| p == pair) else {
+                        notes.push(format!(
+                            "user guard: sync-pending marker for {}/{} unknown; retry record missing",
+                            pair.0, pair.1
+                        ));
+                        if sync_err.is_none() {
+                            sync_err = Some(invalid_data(
+                                "user guard: sync-pending retry record missing",
+                            ));
+                        }
+                        continue;
+                    };
+                    let present = fs::symlink_metadata(marker)
+                        .map(|m| m.file_type().is_file())
+                        .unwrap_or(false);
+                    if !present {
+                        match write_state(marker, b"", 0o600) {
+                            Ok(()) => notes.push(format!(
+                                "user guard: sync-pending marker re-planted for {}/{} after sync/restart failure",
+                                pair.0, pair.1
+                            )),
+                            Err(e) => {
+                                notes.push(format!(
+                                    "user guard: sync-pending marker re-plant for {}/{} FAILED ({e}); committed change has no retry record",
+                                    pair.0, pair.1
+                                ));
+                                if sync_err.is_none() {
+                                    sync_err = Some(invalid_data(
+                                        "user guard: sync-pending marker re-plant FAILED",
+                                    ));
+                                }
+                            }
+                        }
+                    }
                 }
                 if !restart_failed_units.is_empty() && sync_err.is_none() {
                     sync_err = Some(invalid_data(format!(
@@ -6513,7 +6716,7 @@ mod leg_g_tests {
         let marker = root.join("etc/ddr/users.d/xray-vless-in.json.sync-pending");
         std::os::unix::fs::symlink("/etc/hostname", &marker).unwrap();
         let mut exec = crate::apply::RecordExecutor::new();
-        let (notes, _changed, _newly) = user_guard_eval(
+        let (notes, _changed, _newly, _markers, _failure) = user_guard_eval(
             &root,
             &mut exec,
             false,
@@ -7300,8 +7503,443 @@ mod ds20_tests {
     }
 }
 
-// DeepSeek shard-21 (bootstrap_guard second slice) regressions:
-// each test was RED on main 84061e1 before the fix in this branch.
+#[cfg(test)]
+mod ds23_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds23-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn read(root: &Path, rel: &str) -> String {
+        fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    // 1: one malformed registry must not discard a valid
+    // registry's committed blocked change: tick still syncs the
+    // valid core (and retries pending markers), then fails.
+    #[test]
+    fn ds23_malformed_registry_does_not_block_valid_sync() {
+        let root = tempdir("malformed-sync");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"guest"}]}}],"outbounds":[]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json",
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"","expire_at":1,"period":"2026-12"}]}"#,
+        );
+        write(&root, "etc/ddr/users.d/broken.json", "{not json");
+        let mut exec = crate::apply::RecordExecutor::new();
+        let err = guard_tick(
+            &root,
+            &mut exec,
+            false,
+            1_700_000_000,
+            true,
+            Some("2026-12"),
+            Some("12:00"),
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("malformed"), "{err}");
+        // Valid core was synced despite the malformed sibling:
+        // the expired guest is gone from the live config.
+        let cfg = read(&root, "usr/local/etc/xray/config.json");
+        assert!(!cfg.contains("guest"), "valid sync discarded: {cfg}");
+        assert!(err.contains("synced xray/vless-in"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds23_malformed_registry_does_not_block_pending_retry() {
+        let root = tempdir("malformed-pending");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"guest"}]}}],"outbounds":[]}"#,
+        );
+        // Already blocked (no eval change); leftover marker only.
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json",
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"expired","expire_at":1,"period":"2026-12"}]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json.sync-pending",
+            "",
+        );
+        write(&root, "etc/ddr/users.d/broken.json", "{not json");
+        let mut exec = crate::apply::RecordExecutor::new();
+        let err = guard_tick(
+            &root,
+            &mut exec,
+            false,
+            1_700_000_000,
+            true,
+            Some("2026-12"),
+            Some("12:00"),
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("malformed"), "{err}");
+        let cfg = read(&root, "usr/local/etc/xray/config.json");
+        assert!(!cfg.contains("guest"), "pending retry discarded: {cfg}");
+        assert!(
+            !root
+                .join("etc/ddr/users.d/xray__vless-in.json.sync-pending")
+                .exists(),
+            "marker not cleared after successful retry sync"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 2: marker plant fails (symlink sabotage) and restart then
+    // fails: tick must re-plant the retry marker instead of
+    // leaving the committed blocked change with no retry record.
+    struct UnlinkMarkerFailRestart {
+        marker: PathBuf,
+        log: Vec<String>,
+    }
+    impl Executor for UnlinkMarkerFailRestart {
+        fn run_stdin(&mut self, argv: &[&str], _stdin: &[u8]) -> io::Result<String> {
+            self.log.push(argv.join(" "));
+            if argv == ["systemctl", "restart", "xray"] {
+                // Sabotage gone by restart time; restart fails.
+                let _ = fs::remove_file(&self.marker);
+                return Err(invalid_data("boom"));
+            }
+            Ok(String::new())
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+    }
+
+    #[test]
+    fn ds23_marker_replanted_when_restart_fails() {
+        let root = tempdir("marker-replant");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"guest"}]}}],"outbounds":[]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json",
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"","expire_at":1,"period":"2026-12"}]}"#,
+        );
+        let marker = root.join("etc/ddr/users.d/xray__vless-in.json.sync-pending");
+        std::os::unix::fs::symlink("/etc/hostname", &marker).unwrap();
+        let mut exec = UnlinkMarkerFailRestart {
+            marker: marker.clone(),
+            log: Vec::new(),
+        };
+        let err = guard_tick(
+            &root,
+            &mut exec,
+            true,
+            1_700_000_000,
+            true,
+            Some("2026-12"),
+            Some("12:00"),
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("restart FAILED"), "{err}");
+        assert!(
+            marker.is_file() && !marker.is_symlink(),
+            "no retry marker re-planted after restart failure"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 3: quota block must clear when the admin raises/removes the
+    // quota, even with no stats (hot-removed user); a still-over
+    // quota keeps the block.
+    #[test]
+    fn ds23_quota_block_clears_when_quota_raised_or_removed() {
+        for (quota, want_blocked) in [(0.0, ""), (10.0, ""), (1.0, "quota")] {
+            let root = tempdir("quota-unlock");
+            write(
+                &root,
+                "etc/ddr/users.d/xray__vless-in.json",
+                &format!(
+                    r#"{{"core":"xray","tag":"vless-in","protocol":"vless","users":[{{"name":"guest","email":"guest","blocked":"quota","quota_gb":{quota},"used_up":2147483648,"used_down":0,"last_up":0,"last_down":0,"period":"2026-12"}}]}}"#
+                ),
+            );
+            let mut exec = crate::apply::RecordExecutor::new();
+            let _ = user_guard_eval(
+                &root,
+                &mut exec,
+                false,
+                1_700_000_000,
+                Some("2026-12"),
+                Some("12:00"),
+                None,
+            )
+            .unwrap();
+            let reg: Value =
+                serde_json::from_str(&read(&root, "etc/ddr/users.d/xray__vless-in.json")).unwrap();
+            assert_eq!(
+                reg["users"][0]["blocked"].as_str().unwrap_or("?"),
+                want_blocked,
+                "quota_gb={quota}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    // 4: malformed live stats / negative counters must not be
+    // silently treated as empty stats or deduct from usage.
+    #[test]
+    fn ds23_malformed_or_negative_xray_stats_rejected() {
+        for (tag, stdout) in [
+            ("garbage", "not json at all"),
+            ("nostat", r#"{"other":[]}"#),
+            (
+                "negative",
+                r#"{"stat":[{"name":"user>>>guest>>>traffic>>>uplink","value":-500}]}"#,
+            ),
+            (
+                "float",
+                r#"{"stat":[{"name":"user>>>guest>>>traffic>>>uplink","value":1.5}]}"#,
+            ),
+        ] {
+            let root = tempdir(tag);
+            write(
+                &root,
+                "etc/ddr/users.d/xray__vless-in.json",
+                r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"","quota_gb":1,"used_up":1000,"used_down":0,"last_up":1000,"last_down":0,"period":"2026-12"}]}"#,
+            );
+            let mut exec =
+                crate::apply::RecordExecutor::new().respond("xray api statsquery", stdout);
+            let (notes, _, _, _, _) = user_guard_eval(
+                &root,
+                &mut exec,
+                true,
+                1_700_000_000,
+                Some("2026-12"),
+                Some("12:00"),
+                None,
+            )
+            .unwrap();
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("stats") && n.contains("invalid")),
+                "{tag}: malformed stats not reported: {notes:?}"
+            );
+            let reg: Value =
+                serde_json::from_str(&read(&root, "etc/ddr/users.d/xray__vless-in.json")).unwrap();
+            assert_eq!(
+                reg["users"][0]["used_up"].as_i64(),
+                Some(1000),
+                "{tag}: usage deducted/changed by malformed stats"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        // Fixture path: negative counter likewise rejected.
+        let root = tempdir("fixture-negative");
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json",
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"","quota_gb":1,"used_up":1000,"used_down":0,"last_up":1000,"last_down":0,"period":"2026-12"}]}"#,
+        );
+        let fixture = root.join("stats.json");
+        fs::write(&fixture, r#"{"guest":{"up":-500,"down":0}}"#).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let (notes, _, _, _, _) = user_guard_eval(
+            &root,
+            &mut exec,
+            false,
+            1_700_000_000,
+            Some("2026-12"),
+            Some("12:00"),
+            Some(&fixture),
+        )
+        .unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("stats") && n.contains("invalid")),
+            "fixture: {notes:?}"
+        );
+        let reg: Value =
+            serde_json::from_str(&read(&root, "etc/ddr/users.d/xray__vless-in.json")).unwrap();
+        assert_eq!(reg["users"][0]["used_up"].as_i64(), Some(1000));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 5: fold must surface persisted cumulative for users absent
+    // from the snapshot (same period), not 0.
+    #[test]
+    fn ds23_hy2_fold_surfaces_absent_persisted_user() {
+        let root = tempdir("hy2-absent");
+        let dir = root.join(OPT_STATE_REL);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("hy2-traffic.json"),
+            r#"{"alice":{"up":900,"down":100,"last_up":900,"last_down":100,"month":"2026-12"}}"#,
+        )
+        .unwrap();
+        let snap: BTreeMap<String, (i64, i64)> =
+            [("bob".to_string(), (10, 20))].into_iter().collect();
+        let out = hy2_cumulative_fold(&root, &snap, "2026-12").unwrap();
+        assert_eq!(out.get("alice"), Some(&(900, 100)), "{out:?}");
+        assert_eq!(out.get("bob"), Some(&(10, 20)), "{out:?}");
+        // Prior-period persisted entry reads as 0 this period.
+        let out = hy2_cumulative_fold(&root, &snap, "2027-01").unwrap();
+        assert_eq!(out.get("alice"), Some(&(0, 0)), "{out:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 6: non-object per-user counters are malformed, not (0,0).
+    #[test]
+    fn ds23_hy2_non_object_counters_rejected() {
+        let root = tempdir("hy2-nonobject");
+        let mut exec = crate::apply::RecordExecutor::new();
+        for body in [
+            r#"{"alice":"x"}"#,
+            r#"{"alice":[1,2]}"#,
+            r#"{"alice":5}"#,
+            r#"{"alice":null}"#,
+        ] {
+            let fixture = root.join("stats.json");
+            fs::write(&fixture, body).unwrap();
+            assert!(
+                hy2_stats_snapshot(&root, &mut exec, false, Some(&fixture)).is_err(),
+                "non-object counters accepted: {body}"
+            );
+        }
+        // Missing rx/tx keys keep the existing default-0 semantics.
+        let fixture = root.join("stats.json");
+        fs::write(&fixture, r#"{"alice":{"rx":7}}"#).unwrap();
+        let out = hy2_stats_snapshot(&root, &mut exec, false, Some(&fixture)).unwrap();
+        assert_eq!(out.get("alice"), Some(&(7, 0)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 7: autoupdate OFF / rollback failures are reported, never
+    // claimed as OFF / rolled back.
+    struct AlpineSabotageExec {
+        periodic: PathBuf,
+        log: Vec<String>,
+    }
+    impl Executor for AlpineSabotageExec {
+        fn run_stdin(&mut self, argv: &[&str], _stdin: &[u8]) -> io::Result<String> {
+            self.log.push(argv.join(" "));
+            if argv.first() == Some(&"rc-update") {
+                // Replace the periodic script with a directory so
+                // the rollback remove_file fails; cron unverifiable.
+                let _ = fs::remove_file(&self.periodic);
+                fs::create_dir_all(&self.periodic).unwrap();
+                return Err(invalid_data("no crond"));
+            }
+            Ok(String::new())
+        }
+        fn run_status(&mut self, argv: &[&str], _stdin: &[u8]) -> io::Result<(bool, String)> {
+            self.log.push(argv.join(" "));
+            Ok((false, String::new()))
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+    }
+
+    #[test]
+    fn ds23_autoupdate_off_failures_not_claimed_off() {
+        // RHEL live: systemctl disable fails.
+        let root = tempdir("au-rhel-off");
+        let mut exec = crate::apply::RecordExecutor::new()
+            .fail_on("systemctl disable --now dnf-automatic.timer", "boom");
+        let err = autoupdate_set(&root, &mut exec, true, Distro::Rhel, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("FAILED"), "{err}");
+        assert!(!err.contains("updates OFF"), "{err}");
+        // RHEL offline: cannot confirm OFF.
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes = autoupdate_set(&root, &mut exec, false, Distro::Rhel, false).unwrap();
+        assert!(
+            !notes.join(" ").contains("security updates OFF"),
+            "{notes:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // Debian OFF: config path is a directory, removal fails.
+        let root = tempdir("au-debian-off");
+        fs::create_dir_all(root.join(AUTOUPDATE_APT_REL)).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let err = autoupdate_set(&root, &mut exec, false, Distro::Debian, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("FAILED"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+
+        // Alpine OFF: periodic path is a directory.
+        let root = tempdir("au-alpine-off");
+        fs::create_dir_all(root.join(AUTOUPDATE_PERIODIC_REL)).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let err = autoupdate_set(&root, &mut exec, false, Distro::Alpine, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("FAILED"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+
+        // Alpine ON rollback: cron unverifiable and rollback
+        // removal fails -> must say rollback FAILED / not rolled back.
+        let root = tempdir("au-alpine-rollback");
+        let mut exec = AlpineSabotageExec {
+            periodic: root.join(AUTOUPDATE_PERIODIC_REL),
+            log: Vec::new(),
+        };
+        let err = autoupdate_set(&root, &mut exec, true, Distro::Alpine, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("rollback FAILED") || err.contains("NOT rolled back"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 8: malformed window (leading +) is never inside.
+    #[test]
+    fn ds23_window_plus_sign_malformed() {
+        assert!(!window_contains("+9:00-17:00", "08:00"));
+        assert!(!window_contains("09:00-17:00", "+8:00"));
+        assert!(!window_contains("09:00-+7:00", "10:00"));
+        assert!(window_contains("09:00-17:00", "10:00"));
+        assert!(!window_contains("09:00-17:00", "08:00"));
+        assert!(window_contains("22:00-06:00", "23:30"));
+    }
+}
+
 #[cfg(test)]
 mod ds21_tests {
     use super::*;

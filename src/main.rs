@@ -2093,6 +2093,13 @@ fn discover_ssh_ports(
 }
 
 fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
+    domain_cmd_inner(cmd, args, g, false)
+}
+/// `lock_held`: caller already holds the root flock
+/// (specip_commit spans env+firewall under one lock; the
+/// flock is non-blocking and per-open-file, so re-acquiring
+/// here would fail against our own hold).
+fn domain_cmd_inner(cmd: &str, args: &[String], g: &Global, lock_held: bool) -> i32 {
     if !prod_apply_allowed(g) {
         return emit(
             g.json,
@@ -2101,9 +2108,13 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
             "writing to the live host root (/) requires ABOX_RS_ALLOW_PROD_APPLY=1 (or use --root DIR for a staging root)",
         );
     }
-    let _lock = match tx::acquire_lock(&g.root) {
-        Ok(l) => l,
-        Err(e) => return emit(g.json, 4, cmd, &format!("lock: {e}")),
+    let _lock = if lock_held {
+        None
+    } else {
+        match tx::acquire_lock(&g.root) {
+            Ok(l) => Some(l),
+            Err(e) => return emit(g.json, 4, cmd, &format!("lock: {e}")),
+        }
     };
     let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
     let mut exec = make_executor(g);
@@ -2595,6 +2606,12 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
 fn werr(msg: impl Into<String>) -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidInput, msg.into())
 }
+/// Operational failure (restart/health/firewall/sysctl/...):
+/// NOT InvalidInput, so dispatch maps it to rc4, not rc2
+/// (N-27: rc2 = argv/input only).
+fn wop(msg: impl Into<String>) -> std::io::Error {
+    std::io::Error::other(msg.into())
+}
 fn wwrite(
     root: &std::path::Path,
     files: &[(String, Vec<u8>, u32)],
@@ -2671,7 +2688,17 @@ fn collect_diag_snis(v: &Value, out: &mut Vec<String>) {
 }
 fn wcfg(root: &std::path::Path, rel: &str, singbox: bool) -> std::io::Result<Value> {
     match crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES) {
-        Ok(t) if !t.trim().is_empty() => {
+        // Only a genuinely absent config gets the default object.
+        // An existing-but-empty or unreadable config is an error:
+        // treating it as absent let health report config_ok=true
+        // for a broken file and let editors overwrite it from a
+        // blank slate.
+        Ok(t) if t.trim().is_empty() => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{rel}: config file is empty"),
+        )),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+        Ok(t) => {
             let cfg = jsonc::parse_jsonc(&t).map_err(|e| {
                 std::io::Error::new(std::io::ErrorKind::InvalidData, format!("{rel}: {e}"))
             })?;
@@ -2687,12 +2714,12 @@ fn wcfg(root: &std::path::Path, rel: &str, singbox: bool) -> std::io::Result<Val
                 ))
             }
         }
-        _ if singbox => Ok(
+        Err(_) if singbox => Ok(
             json!({"log":{"level":"warn","timestamp":true},"inbounds":[],
             "outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
             "route":{"final":"direct","auto_detect_interface":true,"rules":[]}}),
         ),
-        _ => Ok(json!({"log":{"loglevel":"warning"},"inbounds":[],
+        Err(_) => Ok(json!({"log":{"loglevel":"warning"},"inbounds":[],
             "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],
             "routing":{"domainStrategy":"AsIs","rules":[]}})),
     }
@@ -2710,7 +2737,16 @@ fn wlive(
     what: &str,
     notes: &mut Vec<String>,
 ) -> std::io::Result<()> {
-    if live_allowed(g) {
+    wlive_live(live_allowed(g), exec, argv, what, notes)
+}
+fn wlive_live(
+    live: bool,
+    exec: &mut dyn apply::Executor,
+    argv: &[&str],
+    what: &str,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    if live {
         exec.run(argv)?;
         notes.push(format!("live: {what} done"));
     } else {
@@ -2769,6 +2805,16 @@ fn wsvc(
     unit: &str,
     notes: &mut Vec<String>,
 ) -> std::io::Result<()> {
+    wsvc_live(live_allowed(g), exec, init, action, unit, notes)
+}
+fn wsvc_live(
+    live: bool,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    action: &str,
+    unit: &str,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
     if init == schema::Init::OpenRc && unit.ends_with(".timer") {
         // systemd timers have no OpenRC equivalent in the rendered
         // file set (core::acme_timer_files is systemd-only): say so,
@@ -2776,8 +2822,8 @@ fn wsvc(
         notes.push(format!(
             "{unit} is a systemd timer; OpenRC renewal runs via etc/periodic/daily/abox-acme-renew (installed by acme apply/deploy)"
         ));
-        if live_allowed(g) {
-            return Err(werr(format!(
+        if live {
+            return Err(wop(format!(
                 "{unit}: systemd timer cannot be enabled on OpenRC; renewal not armed"
             )));
         }
@@ -2822,9 +2868,55 @@ fn wsvc(
         ],
         _ => return Err(werr(format!("bad service action {action}"))),
     };
+    // OpenRC two-step actions must not leave partial state:
+    // enable-now start failure undoes the rc-update add;
+    // disable-now stop failure still removes autostart, then
+    // the stop failure is reported.
+    if init == schema::Init::OpenRc && argvs.len() == 2 {
+        let run = |exec: &mut dyn apply::Executor,
+                   argv: &[String],
+                   notes: &mut Vec<String>|
+         -> std::io::Result<()> {
+            let refs: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
+            wlive_live(live, exec, &refs, &format!("{action} {unit}"), notes)
+        };
+        match action {
+            "enable-now" => {
+                run(exec, &argvs[0], notes)?;
+                if let Err(e) = run(exec, &argvs[1], notes) {
+                    let undo = vec![
+                        "rc-update".to_string(),
+                        "del".to_string(),
+                        unit.to_string(),
+                        "default".to_string(),
+                    ];
+                    return Err(match run(exec, &undo, notes) {
+                        Ok(()) => e,
+                        Err(ue) => wop(format!(
+                            "{e}; undoing rc-update add also failed: {ue} ({unit} may still be enabled)"
+                        )),
+                    });
+                }
+                return Ok(());
+            }
+            "disable-now" => {
+                let stop = run(exec, &argvs[0], notes);
+                let del = run(exec, &argvs[1], notes);
+                return match (stop, del) {
+                    (Ok(()), Ok(())) => Ok(()),
+                    (Err(e), Ok(())) => Err(e),
+                    (Ok(()), Err(e)) => Err(e),
+                    (Err(e), Err(de)) => Err(wop(format!(
+                        "{e}; rc-update del also failed: {de} ({unit} may still be enabled)"
+                    ))),
+                };
+            }
+            _ => {}
+        }
+    }
     for argv in &argvs {
         let refs: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
-        wlive(g, exec, &refs, &format!("{action} {unit}"), notes)?;
+        wlive_live(live, exec, &refs, &format!("{action} {unit}"), notes)?;
     }
     Ok(())
 }
@@ -2864,7 +2956,7 @@ fn restart_cores_present(
         match core_unit_config_rel(unit) {
             Some(rel) if g.root.join(rel).is_file() => {
                 wsvc(g, exec, init, "restart", unit, notes).map_err(|e| {
-                    werr(format!(
+                    wop(format!(
                         "config written but restarting {unit} failed (running core still uses the old config): {e}"
                     ))
                 })?;
@@ -2943,7 +3035,7 @@ fn core_restart_argv(init: schema::Init, unit: &str) -> Vec<String> {
 /// either socket proves the core bound the port, and demanding
 /// a specific one false-reds the upgrade health gate into
 /// rolling back a good binary.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum PortProto {
     Tcp,
     Udp,
@@ -2966,10 +3058,12 @@ fn core_config_ports(
         return Vec::new();
     };
     let mut ports: Vec<(u16, PortProto, Option<std::net::IpAddr>)> = Vec::new();
+    let mut seen: std::collections::HashSet<(u16, PortProto, Option<std::net::IpAddr>)> =
+        std::collections::HashSet::new();
     let mut push = |p: u64, proto: PortProto, listen: Option<std::net::IpAddr>| {
         if (1..=65535).contains(&p) {
             let e = (p as u16, proto, listen);
-            if !ports.contains(&e) {
+            if seen.insert(e) {
                 ports.push(e);
             }
         }
@@ -3058,8 +3152,17 @@ fn core_config_ports(
                                         if let (Ok(a), Ok(b)) =
                                             (a.trim().parse::<u64>(), b.trim().parse::<u64>())
                                         {
-                                            for p in a..=b.min(a + 1024) {
-                                                push(p, proto, listen);
+                                            // Full declared range,
+                                            // clamped to the legal
+                                            // port domain (no
+                                            // silent 1025 cap, no
+                                            // a+1024 overflow).
+                                            let lo = a.max(1);
+                                            let hi = b.min(65535);
+                                            if lo <= hi {
+                                                for p in lo..=hi {
+                                                    push(p, proto, listen);
+                                                }
                                             }
                                         }
                                     } else if let Ok(p) = part.parse::<u64>() {
@@ -3094,8 +3197,11 @@ fn core_health_input(
     let rel = kind.config_rel();
     let config_ok = Some(match kind {
         core::CoreKind::Hysteria => {
+            // Non-empty is not "parses": require the shared
+            // top-level listen parser to find a real inbound
+            // port (garbage YAML has none).
             crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
-                .map(|t| !t.trim().is_empty())
+                .map(|t| !health::hy2_listen_ports(&t).is_empty())
                 .unwrap_or(false)
         }
         _ => wcfg(root, rel, kind == core::CoreKind::SingBox).is_ok() && root.join(rel).is_file(),
@@ -3223,7 +3329,7 @@ fn restart_core_after_swap(
     let argv = core_restart_argv(init, unit);
     let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     exec.run(&refs).map_err(|e| {
-        werr(format!(
+        wop(format!(
             "restart {unit} after binary swap failed: {e}; running process may still be the old binary"
         ))
     })?;
@@ -3232,7 +3338,7 @@ fn restart_core_after_swap(
         health::HealthVerdict::Green => Ok(vec![format!(
             "restarted {unit}; health gate green (config/service/ports)"
         )]),
-        health::HealthVerdict::Red { failed, unknown } => Err(werr(format!(
+        health::HealthVerdict::Red { failed, unknown } => Err(wop(format!(
             "health gate {unit} red after restart failed={failed:?} unknown={unknown:?}"
         ))),
     }
@@ -3294,7 +3400,7 @@ fn core_upgrade_guarded(
     // generation and restart it; report both legs honestly.
     let rollback = |exec: &mut dyn apply::Executor, why: String| -> std::io::Error {
         if rep.unchanged {
-            return werr(format!(
+            return wop(format!(
                 "{why}; binary unchanged (identical to previous), nothing to roll back"
             ));
         }
@@ -3309,13 +3415,13 @@ fn core_upgrade_guarded(
                     .run(&restart_refs)
                     .map(|_| "restarted".to_string())
                     .unwrap_or_else(|e| format!("restart of rolled-back core FAILED: {e}"));
-                werr(format!(
+                wop(format!(
                     "{why}; rolled back {} ({}) and {re}",
                     kind.name(),
                     notes.join("; ")
                 ))
             }
-            Err(e) => werr(format!(
+            Err(e) => wop(format!(
                 "{why}; ROLLBACK FAILED ({e}) -- new {} binary is still installed, manual recovery required",
                 kind.name()
             )),
@@ -3396,6 +3502,10 @@ fn specip_commit(
         }
         valid
     };
+    // One lock across read-old -> write-env -> firewall ->
+    // rollback: concurrent commits must not interleave and
+    // roll back each other's enforced state.
+    let _lock = tx::acquire_lock(root)?;
     let env_path = root.join("etc/ddr/.env");
     let env_existed = std::fs::symlink_metadata(&env_path).is_ok();
     // N-57: only NotFound means an empty .env; any other read
@@ -3406,7 +3516,7 @@ fn specip_commit(
             Ok(t) => t,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
             Err(e) => {
-                return Err(werr(i18n::trf(
+                return Err(wop(i18n::trf(
                     lang,
                     "v202_specip_env_read",
                     &[&(e).to_string()],
@@ -3420,10 +3530,7 @@ fn specip_commit(
     };
     let out_env =
         apply::env_lossless_edit_checked(&cur_env, &[("SS_WHITELIST_IP".to_string(), whitelist)])?;
-    {
-        let _lock = tx::acquire_lock(root)?;
-        tx::atomic_write(&env_path, out_env.as_bytes(), 0o600)?;
-    }
+    tx::atomic_write(&env_path, out_env.as_bytes(), 0o600)?;
     let port_s = port.to_string();
     let (argv, ok_note, offline_note): (Option<Vec<String>>, &str, &str) = if enabled {
         (
@@ -3465,7 +3572,7 @@ fn specip_commit(
             } else {
                 std::fs::remove_file(&env_path)
             };
-            return Err(werr(match rb {
+            return Err(wop(match rb {
                 Ok(()) => i18n::trf(lang, "v202_specip_fw_fail_rollback", &[&(rc).to_string()]),
                 Err(e) => i18n::trf(
                     lang,
@@ -3509,9 +3616,16 @@ fn optimize_apply(
     live: bool,
 ) -> std::io::Result<Vec<String>> {
     let path = root.join(TUNE_REL);
-    let prev_existed = path.exists();
-    let prev = crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
-        .unwrap_or_default();
+    // Only NotFound means "no previous file". Any other read
+    // error (non-UTF8, oversize, IO) must abort before the
+    // snapshot/overwrite, or the original is destroyed and
+    // an empty snapshot makes the loss permanent.
+    let (prev_existed, prev) =
+        match crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES) {
+            Ok(t) => (true, t),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => (false, String::new()),
+            Err(e) => return Err(e),
+        };
     let snap_path = root.join(TUNE_SNAP_REL);
     if !snap_path.exists() {
         // If the current file already IS our tuning (snapshot
@@ -3528,7 +3642,7 @@ fn optimize_apply(
             } else {
                 std::fs::remove_file(&path)
             };
-            return Err(werr(match rb {
+            return Err(wop(match rb {
                 Ok(()) => i18n::trf(lang, "v202_tune_sysctl_fail", &[&(e).to_string()]),
                 Err(re) => i18n::trf(
                     lang,
@@ -3559,7 +3673,7 @@ fn optimize_restore(
 ) -> std::io::Result<Vec<String>> {
     let snap_path = root.join(TUNE_SNAP_REL);
     let prev = crate::safe_open::read_capped_string(&snap_path, crate::safe_open::CAP_CONFIG_BYTES)
-        .map_err(|_| werr(i18n::tr(lang, "v202_tune_no_snapshot")))?;
+        .map_err(|_| wop(i18n::tr(lang, "v202_tune_no_snapshot")))?;
     let path = root.join(TUNE_REL);
     if prev.is_empty() {
         match std::fs::remove_file(&path) {
@@ -3572,7 +3686,7 @@ fn optimize_restore(
     }
     if live {
         exec.run(&["sysctl", "--system"]).map_err(|e| {
-            werr(i18n::trf(
+            wop(i18n::trf(
                 lang,
                 "v202_tune_restored_sysctl_fail",
                 &[&(e).to_string()],
@@ -3601,15 +3715,25 @@ fn swap_delete(
     let existed = f.exists();
     if live && existed {
         exec.run(&["swapoff", "/swapfile"])
-            .map_err(|e| werr(i18n::trf(lang, "v202_swapoff_fail", &[&(e).to_string()])))?;
+            .map_err(|e| wop(i18n::trf(lang, "v202_swapoff_fail", &[&(e).to_string()])))?;
     }
     let fstab_path = root.join("etc/fstab");
     if fstab_path.exists() {
         let fstab =
             crate::safe_open::read_capped_string(&fstab_path, crate::safe_open::CAP_CONFIG_BYTES)?;
+        // Exact match only: first fstab field == /swapfile
+        // (not /swapfile2 or /swapfile.backup), or our exact
+        // BEGIN/END marker lines. Unrelated lines merely
+        // mentioning A-Box swap survive; leading-whitespace
+        // entries are still recognised.
         let kept: Vec<&str> = fstab
             .lines()
-            .filter(|l| !l.starts_with("/swapfile") && !l.contains("A-Box swap"))
+            .filter(|l| {
+                let t = l.trim();
+                t != "# A-Box swap BEGIN"
+                    && t != "# A-Box swap END"
+                    && !(t.split_whitespace().next() == Some("/swapfile") && !t.starts_with('#'))
+            })
             .collect();
         let body = if kept.is_empty() {
             String::new()
@@ -3627,7 +3751,7 @@ fn swap_delete(
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => {
-            return Err(werr(i18n::trf(
+            return Err(wop(i18n::trf(
                 lang,
                 "v202_swap_marker_fail",
                 &[&(e).to_string()],
@@ -3705,15 +3829,36 @@ fn parse_user_window(lang: &str, value: &str) -> std::io::Result<String> {
     if v.is_empty() {
         return Ok(String::new());
     }
-    let valid_hhmm = |s: &str| {
-        s.len() == 5
-            && s.as_bytes()[2] == b':'
-            && s[..2].parse::<u32>().map(|h| h < 24).unwrap_or(false)
-            && s[3..].parse::<u32>().map(|m| m < 60).unwrap_or(false)
+    // Digits only: parse::<u32> accepts a leading '+', so
+    // "+1:00-01:00" slipped past both the format check and
+    // the string-inequality start!=end check while being
+    // semantically equal (never-inside window). Compare
+    // parsed minutes, not strings.
+    let parse_hhmm = |s: &str| -> Option<u32> {
+        let b = s.as_bytes();
+        if s.len() != 5
+            || b[2] != b':'
+            || !b
+                .iter()
+                .enumerate()
+                .all(|(i, c)| i == 2 || c.is_ascii_digit())
+        {
+            return None;
+        }
+        let h: u32 = s[..2].parse().ok()?;
+        let m: u32 = s[3..].parse().ok()?;
+        if h < 24 && m < 60 {
+            Some(h * 60 + m)
+        } else {
+            None
+        }
     };
     let mut parts = v.split('-');
     let ok = match (parts.next(), parts.next(), parts.next()) {
-        (Some(a), Some(b), None) => valid_hhmm(a) && valid_hhmm(b) && a != b,
+        (Some(a), Some(b), None) => match (parse_hhmm(a), parse_hhmm(b)) {
+            (Some(x), Some(y)) => x != y,
+            _ => false,
+        },
         _ => false,
     };
     if !ok {
@@ -14156,7 +14301,7 @@ impl MenuCtx<'_> {
                     let root = self.root().to_path_buf();
                     let g = self.g;
                     let live = live_allowed(g);
-                    let mut run_fw = |argv: &[String]| domain_cmd("firewall", argv, g);
+                    let mut run_fw = |argv: &[String]| domain_cmd_inner("firewall", argv, g, true);
                     let r = specip_commit(
                         &self.lang,
                         &root,
@@ -16304,6 +16449,239 @@ mod wcfg_tests {
         // Missing file still yields the default object config.
         assert!(wcfg(&root, "absent.json", true).unwrap().is_object());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod ds77_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn root(name: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let r = std::env::temp_dir().join(format!("abox-ds77-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        r
+    }
+    fn write(r: &std::path::Path, rel: &str, data: &[u8]) {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+    struct FailExec {
+        log: Vec<String>,
+        fail_substr: String,
+    }
+    impl apply::Executor for FailExec {
+        fn run_stdin(&mut self, argv: &[&str], _stdin: &[u8]) -> std::io::Result<String> {
+            let joined = argv.join(" ");
+            self.log.push(joined.clone());
+            if joined.contains(&self.fail_substr) {
+                Err(std::io::Error::other("forced fail"))
+            } else {
+                Ok(String::new())
+            }
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+    }
+
+    #[test]
+    fn ds77_wcfg_empty_or_unreadable_is_error_not_default() {
+        let r = root("wcfg");
+        write(&r, "config.json", b"  \n");
+        assert!(wcfg(&r, "config.json", false).is_err(), "empty file");
+        std::fs::create_dir_all(r.join("dir.json")).unwrap();
+        assert!(wcfg(&r, "dir.json", true).is_err(), "directory read error");
+        assert!(wcfg(&r, "absent.json", false).unwrap().is_object());
+        // Health: empty xray config present on disk is not config_ok.
+        write(&r, "usr/local/etc/xray/config.json", b"");
+        let mut exec = apply::RecordExecutor::new();
+        let input = core_health_input(&r, &mut exec, schema::Init::Systemd, core::CoreKind::Xray);
+        assert_eq!(input.config_ok, Some(false), "{input:?}");
+    }
+
+    #[test]
+    fn ds77_hysteria_garbage_config_not_config_ok() {
+        let r = root("hy2cfg");
+        write(&r, "etc/hysteria/config.yaml", b"::: not yaml at all {{{");
+        let mut exec = apply::RecordExecutor::new();
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::Hysteria,
+        );
+        assert_eq!(input.config_ok, Some(false), "{input:?}");
+        write(&r, "etc/hysteria/config.yaml", b"listen: :18443\n");
+        let mut exec = apply::RecordExecutor::new();
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::Hysteria,
+        );
+        assert_eq!(input.config_ok, Some(true), "{input:?}");
+    }
+
+    #[test]
+    fn ds77_port_range_not_truncated_no_overflow() {
+        let r = root("range");
+        write(
+            &r,
+            "usr/local/etc/xray/config.json",
+            br#"{"inbounds":[{"protocol":"vless","port":"1000-4000"}]}"#,
+        );
+        let ports = core_config_ports(&r, core::CoreKind::Xray);
+        assert_eq!(ports.len(), 3001, "full range");
+        assert!(ports.iter().any(|(p, _, _)| *p == 4000));
+        write(
+            &r,
+            "usr/local/etc/xray/config.json",
+            br#"{"inbounds":[{"protocol":"vless","port":"18446744073709551615-18446744073709551615"},{"protocol":"vless","port":"0-2"}]}"#,
+        );
+        let ports = core_config_ports(&r, core::CoreKind::Xray);
+        assert_eq!(ports.len(), 2, "{ports:?}");
+    }
+
+    #[test]
+    fn ds77_operational_failures_are_not_invalid_input() {
+        let r = root("operr");
+        write(&r, TUNE_REL, b"orig=1\n");
+        let mut exec = FailExec {
+            log: vec![],
+            fail_substr: "sysctl".into(),
+        };
+        let err = optimize_apply("zh", &r, &mut exec, true).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        // Input errors stay InvalidInput (rc2).
+        assert_eq!(
+            parse_user_window("zh", "bad").unwrap_err().kind(),
+            std::io::ErrorKind::InvalidInput
+        );
+    }
+
+    #[test]
+    fn ds77_openrc_enable_disable_compensate_partial() {
+        let mut notes = Vec::new();
+        let mut exec = FailExec {
+            log: vec![],
+            fail_substr: "rc-service xray start".into(),
+        };
+        assert!(wsvc_live(
+            true,
+            &mut exec,
+            schema::Init::OpenRc,
+            "enable-now",
+            "xray",
+            &mut notes
+        )
+        .is_err());
+        assert_eq!(
+            exec.log,
+            vec![
+                "rc-update add xray default",
+                "rc-service xray start",
+                "rc-update del xray default"
+            ],
+            "failed start must undo the enable"
+        );
+        let mut exec = FailExec {
+            log: vec![],
+            fail_substr: "rc-service xray stop".into(),
+        };
+        assert!(wsvc_live(
+            true,
+            &mut exec,
+            schema::Init::OpenRc,
+            "disable-now",
+            "xray",
+            &mut notes
+        )
+        .is_err());
+        assert_eq!(
+            exec.log,
+            vec!["rc-service xray stop", "rc-update del xray default"],
+            "failed stop must still disable autostart"
+        );
+    }
+
+    #[test]
+    fn ds77_specip_lock_held_across_firewall() {
+        let r = root("specip");
+        write(&r, "etc/ddr/.env", b"OTHER=1\n");
+        let mut lock_was_held = false;
+        let notes = specip_commit(
+            "zh",
+            &r,
+            443,
+            &[],
+            &["203.0.113.7/32".into()],
+            true,
+            true,
+            &mut |_| {
+                lock_was_held = tx::acquire_lock(&r).is_err();
+                0
+            },
+        )
+        .unwrap();
+        assert!(!notes.is_empty());
+        assert!(lock_was_held, "root lock must span env write + firewall");
+    }
+
+    #[test]
+    fn ds77_optimize_unreadable_prev_not_overwritten() {
+        let r = root("opt");
+        // Non-UTF8 existing tune file: read_capped_string errors.
+        write(&r, TUNE_REL, &[0xff, 0xfe, 0x00, 0x01]);
+        let mut exec = FailExec {
+            log: vec![],
+            fail_substr: "never".into(),
+        };
+        assert!(optimize_apply("zh", &r, &mut exec, false).is_err());
+        assert_eq!(
+            std::fs::read(r.join(TUNE_REL)).unwrap(),
+            vec![0xff, 0xfe, 0x00, 0x01],
+            "original must survive"
+        );
+        assert!(!r.join(TUNE_SNAP_REL).exists(), "no empty snapshot");
+    }
+
+    #[test]
+    fn ds77_swap_delete_fstab_exact_match_only() {
+        let r = root("swap");
+        write(&r, "swapfile", b"x");
+        write(
+            &r,
+            "etc/fstab",
+            b"/dev/sda1 / ext4 defaults 0 1\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n/swapfile2 none swap sw 0 0\n/swapfile.backup none swap sw 0 0\n  /swapfile none swap sw 0 0\n# note about A-Box swap tuning\n",
+        );
+        let mut exec = FailExec {
+            log: vec![],
+            fail_substr: "never".into(),
+        };
+        swap_delete("zh", &r, &mut exec, false).unwrap();
+        let fstab = std::fs::read_to_string(r.join("etc/fstab")).unwrap();
+        assert!(fstab.contains("/swapfile2"), "{fstab}");
+        assert!(fstab.contains("/swapfile.backup"), "{fstab}");
+        assert!(fstab.contains("# note about A-Box swap tuning"), "{fstab}");
+        assert!(!fstab.contains("BEGIN"), "{fstab}");
+        assert!(
+            !fstab
+                .lines()
+                .any(|l| l.split_whitespace().next() == Some("/swapfile")),
+            "{fstab}"
+        );
+    }
+
+    #[test]
+    fn ds77_window_rejects_plus_and_semantic_equal() {
+        for bad in ["+1:00-01:00", "00:+1-00:01", "+1:00-02:00"] {
+            assert!(parse_user_window("zh", bad).is_err(), "{bad}");
+        }
+        assert!(parse_user_window("zh", "01:00-02:00").is_ok());
     }
 }
 

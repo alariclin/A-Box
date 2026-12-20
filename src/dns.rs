@@ -1103,20 +1103,29 @@ pub fn merge_dnscrypt_config(existing: Option<&str>, server: &str) -> io::Result
 
 /// Bash .dns-backup layout for the files this module covers:
 /// (live rel, snapshot rel, absent-marker rel or state file).
-/// Absence of the drop-in copy itself means absent (Bash writes
-/// no marker for it); resolv.conf/dns-state use `.absent`
-/// markers; dnscrypt pair use present/absent state files.
-const SNAPSHOT_RELS: [&str; 4] = [
+/// Absence of the 99- drop-in copy itself means absent (Bash
+/// writes no marker for it; the COMPLETE marker gates that
+/// reading); resolv.conf/dns-state use `.absent` markers;
+/// dnscrypt pair and the legacy 60- drop-in use present/absent
+/// state files (the legacy state file also distinguishes a
+/// captured-absent legacy drop-in from an old snapshot that
+/// never captured it).
+const SNAPSHOT_RELS: [&str; 5] = [
     DROPIN_REL,
+    LEGACY_DROPIN_REL,
     RESOLV_REL,
     DNSCRYPT_REL,
     DNSCRYPT_SOCKET_DROPIN_REL,
 ];
 
-const SNAPSHOT_MAP: [(&str, &str); 4] = [
+const SNAPSHOT_MAP: [(&str, &str); 5] = [
     (
         DROPIN_REL,
         "etc/ddr/.dns-backup/resolved.conf.d/99-abox-dns.conf",
+    ),
+    (
+        LEGACY_DROPIN_REL,
+        "etc/ddr/.dns-backup/resolved.conf.d/60-abox-dns.conf",
     ),
     (RESOLV_REL, "etc/ddr/.dns-backup/resolv.conf"),
     (
@@ -1133,10 +1142,18 @@ fn snapshot_complete(root: &Path) -> bool {
     root.join(SNAPSHOT_REL).join("COMPLETE").is_file() || root.join(LEGACY_SNAPSHOT_REL).is_file()
 }
 
-/// Write the Bash-layout snapshot entries for `rels` into the Tx,
-/// plus backend/dns-state records and the COMPLETE marker last
-/// in the same Tx (Bash snapshot_dns_state + install gate).
-fn write_snapshot_entries(tx: &mut Tx, root: &Path, rels: &[&str]) -> io::Result<()> {
+/// Write the Bash-layout snapshot entries for `rels` into the Tx.
+/// With `include_meta` (first snapshot only) also the
+/// backend/dns-state records and the COMPLETE marker last in
+/// the same Tx (Bash snapshot_dns_state + install gate); an
+/// augment of an existing snapshot must not overwrite the
+/// captured dns-state baseline with the current managed state.
+fn write_snapshot_entries(
+    tx: &mut Tx,
+    root: &Path,
+    rels: &[&str],
+    include_meta: bool,
+) -> io::Result<()> {
     for (rel, snap_rel) in SNAPSHOT_MAP {
         if !rels.contains(&rel) {
             continue;
@@ -1162,9 +1179,29 @@ fn write_snapshot_entries(tx: &mut Tx, root: &Path, rels: &[&str]) -> io::Result
                         b"present",
                         0o600,
                     )?,
+                    LEGACY_DROPIN_REL => {
+                        tx.write("etc/ddr/.dns-backup/legacy-dropin-state", b"present", 0o600)?
+                    }
                     _ => {}
                 }
             }
+            // Only a genuinely absent file (or the legitimate
+            // resolv.conf stub symlink, which apply/rollback
+            // never touch) may be recorded absent. Any other
+            // metadata error, a symlink, or a non-regular object
+            // fails closed: recording it absent would make
+            // rollback delete or lose a file we never captured.
+            Ok(m) if !(m.file_type().is_symlink() && rel == RESOLV_REL) => {
+                return Err(invalid(format!(
+                    "{rel} is {}; DNS snapshot refused",
+                    if m.file_type().is_symlink() {
+                        "a symlink"
+                    } else {
+                        "not a regular file"
+                    }
+                )));
+            }
+            Err(e) if e.kind() != io::ErrorKind::NotFound => return Err(e),
             _ => match rel {
                 RESOLV_REL => {
                     tx.delete(snap_rel)?;
@@ -1186,22 +1223,30 @@ fn write_snapshot_entries(tx: &mut Tx, root: &Path, rels: &[&str]) -> io::Result
                         0o600,
                     )?;
                 }
+                LEGACY_DROPIN_REL => {
+                    tx.delete(snap_rel)?;
+                    tx.write("etc/ddr/.dns-backup/legacy-dropin-state", b"absent", 0o600)?;
+                }
                 _ => tx.delete(snap_rel)?,
             },
         }
     }
-    tx.write("etc/ddr/.dns-backup/backend", b"resolved\n", 0o600)?;
-    match crate::safe_open::read_capped(root.join(STATE_REL), crate::safe_open::CAP_LARGE_BYTES) {
-        Ok(bytes) => {
-            tx.write("etc/ddr/.dns-backup/dns-state", &bytes, 0o600)?;
-            tx.delete("etc/ddr/.dns-backup/dns-state.absent")?;
+    if include_meta {
+        tx.write("etc/ddr/.dns-backup/backend", b"resolved\n", 0o600)?;
+        match crate::safe_open::read_capped(root.join(STATE_REL), crate::safe_open::CAP_LARGE_BYTES)
+        {
+            Ok(bytes) => {
+                tx.write("etc/ddr/.dns-backup/dns-state", &bytes, 0o600)?;
+                tx.delete("etc/ddr/.dns-backup/dns-state.absent")?;
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                tx.delete("etc/ddr/.dns-backup/dns-state")?;
+                tx.write("etc/ddr/.dns-backup/dns-state.absent", b"absent", 0o600)?;
+            }
+            Err(e) => return Err(e),
         }
-        Err(_) => {
-            tx.delete("etc/ddr/.dns-backup/dns-state")?;
-            tx.write("etc/ddr/.dns-backup/dns-state.absent", b"absent", 0o600)?;
-        }
+        tx.write("etc/ddr/.dns-backup/COMPLETE", b"", 0o600)?;
     }
-    tx.write("etc/ddr/.dns-backup/COMPLETE", b"", 0o600)?;
     Ok(())
 }
 
@@ -1264,10 +1309,11 @@ fn socket_dropin_is_ours(root: &Path) -> bool {
         .unwrap_or(false)
 }
 
-/// Restore one snapshot entry (resolv.conf / dnscrypt config)
-/// inside an open Tx. Returns false when the entry was never
-/// captured (leave the live file alone) or the live path is a
-/// symlink (never replace it).
+/// Restore one snapshot entry inside an open Tx. Returns false
+/// when the entry was never captured (leave the live file
+/// alone) or the live path is a symlink (never replace it).
+/// Captured-absent entries delete the live file again, matching
+/// dns_rollback's own loop.
 fn restore_snapshot_entry(tx: &mut Tx, root: &Path, rel: &str) -> io::Result<bool> {
     let Some((_, snap_rel)) = SNAPSHOT_MAP.iter().find(|(r, _)| *r == rel) else {
         return Ok(false);
@@ -1280,6 +1326,15 @@ fn restore_snapshot_entry(tx: &mut Tx, root: &Path, rel: &str) -> io::Result<boo
         DNSCRYPT_REL => root
             .join("etc/ddr/.dns-backup/dnscrypt-config-state")
             .exists(),
+        DNSCRYPT_SOCKET_DROPIN_REL => root
+            .join("etc/ddr/.dns-backup/dnscrypt-socket-state")
+            .exists(),
+        LEGACY_DROPIN_REL => root
+            .join("etc/ddr/.dns-backup/legacy-dropin-state")
+            .exists(),
+        // 99- drop-in: no marker of its own, so only a COMPLETE
+        // Bash-layout snapshot proves absence was captured.
+        DROPIN_REL => root.join(SNAPSHOT_REL).join("COMPLETE").is_file(),
         _ => snap_path.is_file(),
     };
     if !captured || is_symlink(root, rel) {
@@ -1367,28 +1422,39 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
     let r = (|| -> io::Result<Vec<String>> {
         let mut notes = Vec::new();
         if !snapshot_complete(root) {
-            write_snapshot_entries(&mut tx, root, &SNAPSHOT_RELS)?;
+            write_snapshot_entries(&mut tx, root, &SNAPSHOT_RELS, true)?;
             notes.push(format!("snapshot saved to {SNAPSHOT_REL}/"));
-        } else if !root
-            .join(SNAPSHOT_REL)
-            .join("dnscrypt-config-state")
-            .exists()
-            && !root.join(LEGACY_SNAPSHOT_REL).exists()
-        {
-            // Augment a snapshot lacking the dnscrypt pair with
-            // their current (still pre-this-apply) state, unless
-            // DoH is already managed -- then current files are
-            // ours and must not become the rollback baseline.
-            let already_doh = crate::safe_open::read_capped_string(
-                root.join(STATE_REL),
-                crate::safe_open::CAP_CONFIG_BYTES,
-            )
-            .ok()
-            .and_then(|t| parse_dns_state(&t))
-            .map(|(mode, _, _)| mode == "doh")
-            .unwrap_or(false);
-            if !already_doh {
-                write_snapshot_entries(&mut tx, root, &[DNSCRYPT_REL, DNSCRYPT_SOCKET_DROPIN_REL])?;
+        } else if root.join(SNAPSHOT_REL).join("COMPLETE").is_file() {
+            // Augment an older snapshot lacking the dnscrypt pair
+            // and/or the legacy 60- drop-in capture with their
+            // current (still pre-this-apply) state, so apply
+            // deleting the legacy drop-in stays rollback-able.
+            // The dnscrypt pair is skipped when DoH is already
+            // managed -- then current files are ours and must not
+            // become the rollback baseline.
+            let mut augment: Vec<&str> = Vec::new();
+            if !root
+                .join(SNAPSHOT_REL)
+                .join("dnscrypt-config-state")
+                .exists()
+            {
+                let already_doh = crate::safe_open::read_capped_string(
+                    root.join(STATE_REL),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .ok()
+                .and_then(|t| parse_dns_state(&t))
+                .map(|(mode, _, _)| mode == "doh")
+                .unwrap_or(false);
+                if !already_doh {
+                    augment.extend([DNSCRYPT_REL, DNSCRYPT_SOCKET_DROPIN_REL]);
+                }
+            }
+            if !root.join(SNAPSHOT_REL).join("legacy-dropin-state").exists() {
+                augment.push(LEGACY_DROPIN_REL);
+            }
+            if !augment.is_empty() {
+                write_snapshot_entries(&mut tx, root, &augment, false)?;
             }
         }
         if let Some((merged, mode)) = &doh_files {
@@ -1611,6 +1677,9 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
                     DNSCRYPT_SOCKET_DROPIN_REL => root
                         .join("etc/ddr/.dns-backup/dnscrypt-socket-state")
                         .exists(),
+                    LEGACY_DROPIN_REL => root
+                        .join("etc/ddr/.dns-backup/legacy-dropin-state")
+                        .exists(),
                     _ => true,
                 };
                 if !captured {
@@ -1654,7 +1723,19 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
                 tx.delete(STATE_REL)?;
             }
         }
-        tx.delete(LEGACY_DROPIN_REL)?;
+        // Legacy 60- drop-in: the Bash-layout loop above already
+        // restored/deleted it when captured. Only an uncaptured
+        // one (legacy JSON snapshot, or a Bash snapshot predating
+        // the capture that apply never augmented) is deleted
+        // outright, as before, so our stale drop-in never
+        // survives a rollback.
+        if legacy.is_some()
+            || !root
+                .join("etc/ddr/.dns-backup/legacy-dropin-state")
+                .exists()
+        {
+            tx.delete(LEGACY_DROPIN_REL)?;
+        }
         if legacy.is_some() {
             tx.delete(STATE_REL)?;
         }
@@ -2411,5 +2492,163 @@ mod fixc_tests {
         let status = dns_status(&d);
         assert!(status.iter().any(|l| l.contains("foreign")), "{status:?}");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod ds35_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn root(tag: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let r = std::env::temp_dir().join(format!("abox-dns35-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&r);
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        r
+    }
+    fn seed(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn ds35_restore_entry_deletes_absent_dropin_and_socket() {
+        // Snapshot captured both as absent; live files created by
+        // apply must be deleted by restore_snapshot_entry too
+        // (dns_rollback has its own loop and already does this).
+        let r = root("restore-absent");
+        apply_dns(&r, &DnsSpec::from_provider_doh("cloudflare").unwrap()).unwrap();
+        assert!(r.join(DROPIN_REL).exists() && r.join(DNSCRYPT_SOCKET_DROPIN_REL).exists());
+        let mut tx = Tx::begin(&r).unwrap();
+        assert!(restore_snapshot_entry(&mut tx, &r, DROPIN_REL).unwrap());
+        assert!(restore_snapshot_entry(&mut tx, &r, DNSCRYPT_SOCKET_DROPIN_REL).unwrap());
+        tx.commit().unwrap();
+        assert!(!r.join(DROPIN_REL).exists(), "99- drop-in deleted again");
+        assert!(
+            !r.join(DNSCRYPT_SOCKET_DROPIN_REL).exists(),
+            "socket drop-in deleted again"
+        );
+        let _ = fs::remove_dir_all(&r);
+        // No snapshot at all: never captured, live file untouched.
+        let r = root("restore-none");
+        seed(&r, DROPIN_REL, "foreign\n");
+        let mut tx = Tx::begin(&r).unwrap();
+        assert!(!restore_snapshot_entry(&mut tx, &r, DROPIN_REL).unwrap());
+        tx.commit().unwrap();
+        assert_eq!(fs::read_to_string(r.join(DROPIN_REL)).unwrap(), "foreign\n");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds35_rollback_restores_legacy_dropin() {
+        let r = root("legacy");
+        seed(
+            &r,
+            LEGACY_DROPIN_REL,
+            "# Managed by A-Box\n[Resolve]\nDNS=8.8.8.8\n",
+        );
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\n");
+        apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).unwrap();
+        assert!(!r.join(LEGACY_DROPIN_REL).exists());
+        assert!(r.join(DROPIN_REL).exists());
+        dns_rollback(&r).unwrap();
+        assert_eq!(
+            fs::read_to_string(r.join(LEGACY_DROPIN_REL)).unwrap(),
+            "# Managed by A-Box\n[Resolve]\nDNS=8.8.8.8\n",
+            "pre-apply legacy 60- drop-in restored byte-exact"
+        );
+        assert!(!r.join(DROPIN_REL).exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds35_old_snapshot_legacy_captured_before_delete() {
+        // Snapshot from an older version (COMPLETE, no legacy
+        // capture) + legacy drop-in still live: apply must capture
+        // it before deleting, and must not overwrite the captured
+        // dns-state baseline while augmenting.
+        let r = root("legacy-augment");
+        seed(&r, "etc/ddr/.dns-backup/COMPLETE", "");
+        seed(&r, "etc/ddr/.dns-backup/dnscrypt-config-state", "absent");
+        seed(&r, "etc/ddr/.dns-backup/dnscrypt-socket-state", "absent");
+        seed(
+            &r,
+            "etc/ddr/.dns-backup/resolv.conf",
+            "nameserver 192.0.2.1\n",
+        );
+        seed(&r, "etc/ddr/.dns-backup/dns-state.absent", "absent");
+        seed(&r, LEGACY_DROPIN_REL, "legacy-bytes\n");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\n");
+        apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).unwrap();
+        assert!(!r.join(LEGACY_DROPIN_REL).exists());
+        dns_rollback(&r).unwrap();
+        assert_eq!(
+            fs::read_to_string(r.join(LEGACY_DROPIN_REL)).unwrap(),
+            "legacy-bytes\n"
+        );
+        assert!(
+            !r.join(STATE_REL).exists(),
+            "dns-state baseline not overwritten by augment"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds35_snapshot_nonregular_fails_closed() {
+        // A directory where dnscrypt config belongs is not
+        // "absent": snapshot must refuse, apply writes nothing.
+        let r = root("nonregular");
+        fs::create_dir_all(r.join(DNSCRYPT_REL)).unwrap();
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\n");
+        assert!(apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).is_err());
+        assert!(!r.join(DROPIN_REL).exists(), "nothing applied");
+        assert!(!r.join(STATE_REL).exists());
+        assert!(
+            !r.join(SNAPSHOT_REL).join("COMPLETE").exists(),
+            "no bogus absent snapshot"
+        );
+        assert!(r.join(DNSCRYPT_REL).is_dir(), "foreign object preserved");
+        let _ = fs::remove_dir_all(&r);
+        // Symlinked dnscrypt config likewise refused at snapshot
+        // time even for plain apply (never recorded absent).
+        let r = root("symlink-cfg");
+        seed(&r, "etc/operator.toml", "x=1\n");
+        fs::create_dir_all(r.join(DNSCRYPT_REL).parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(r.join("etc/operator.toml"), r.join(DNSCRYPT_REL)).unwrap();
+        assert!(apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).is_err());
+        assert!(!r.join(DROPIN_REL).exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds35_symlinked_resolv_still_applies_and_rolls_back() {
+        // The one legitimate symlink: resolv.conf -> stub. Snapshot
+        // records it absent, apply leaves it, rollback keeps it.
+        let r = root("resolv-symlink");
+        seed(
+            &r,
+            "run/systemd/resolve/stub-resolv.conf",
+            "nameserver 127.0.0.53\n",
+        );
+        fs::create_dir_all(r.join("etc")).unwrap();
+        std::os::unix::fs::symlink(
+            r.join("run/systemd/resolve/stub-resolv.conf"),
+            r.join(RESOLV_REL),
+        )
+        .unwrap();
+        apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).unwrap();
+        assert!(fs::symlink_metadata(r.join(RESOLV_REL))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        dns_rollback(&r).unwrap();
+        assert!(fs::symlink_metadata(r.join(RESOLV_REL))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        assert!(!r.join(DROPIN_REL).exists());
+        let _ = fs::remove_dir_all(&r);
     }
 }

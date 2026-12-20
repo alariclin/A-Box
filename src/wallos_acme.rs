@@ -31,7 +31,7 @@
 //!   runtime); the duplicate pure layer that used to sit here was
 //!   deleted in the leg-C unwired-items cleanup.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::IpAddr;
 
@@ -405,13 +405,17 @@ pub fn wallos_state_text(spec: &WallosSpec) -> PResult<String> {
 
 /// Parse `.abox-state` text with `wallos_state_value` semantics:
 /// first `KEY=` line wins, value is everything after the first
-/// `=`, and an empty value counts as missing.
+/// `=`, and an empty value counts as missing. The first
+/// occurrence wins even when empty (ds116): a later duplicate
+/// must not resurrect a key the first line left unset, or two
+/// readers of the same state file can disagree on the value.
 pub fn wallos_parse_state(text: &str) -> BTreeMap<String, String> {
     let mut map = BTreeMap::new();
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
     for line in text.lines() {
         if let Some((k, v)) = line.split_once('=') {
-            if !v.is_empty() {
-                map.entry(k.to_string()).or_insert_with(|| v.to_string());
+            if seen.insert(k) && !v.is_empty() {
+                map.insert(k.to_string(), v.to_string());
             }
         }
     }
@@ -422,6 +426,28 @@ pub fn wallos_parse_state(text: &str) -> BTreeMap<String, String> {
 /// (TZ=UTC, BIND=127.0.0.1) only where Bash callers do.
 pub fn wallos_spec_from_state(state: &BTreeMap<String, String>) -> PResult<WallosSpec> {
     let get = |k: &str| state.get(k).map(|s| s.as_str());
+    // ds116: a present-but-unparseable MODE is corrupt state, not
+    // an unset mode; silently dropping it would reclassify the
+    // deployment (e.g. https -> modeless) on the next repair.
+    let mode = match get("MODE") {
+        None => None,
+        Some(s) => Some(
+            WallosMode::parse(s).ok_or_else(|| Invalid(format!("state MODE invalid: {s:?}")))?,
+        ),
+    };
+    // Same for PUBPORT where it is meaningful (https): a corrupt
+    // value must not be silently discarded. In other modes a
+    // stale PUBPORT is dropped by design, parseable or not.
+    let pubport = match get("PUBPORT") {
+        None => None,
+        Some(p) => match p.parse::<u16>() {
+            Ok(n) => Some(n),
+            Err(_) if mode == Some(WallosMode::Https) => {
+                return invalid(format!("state PUBPORT invalid: {p:?}"));
+            }
+            Err(_) => None,
+        },
+    };
     let mut spec = WallosSpec {
         image: get("IMAGE").unwrap_or_default().to_string(),
         port: get("PORT")
@@ -429,8 +455,8 @@ pub fn wallos_spec_from_state(state: &BTreeMap<String, String>) -> PResult<Wallo
             .ok_or_else(|| Invalid("state PORT missing/invalid".into()))?,
         tz: get("TZ").unwrap_or("UTC").to_string(),
         bind: get("BIND").unwrap_or("127.0.0.1").to_string(),
-        mode: get("MODE").and_then(WallosMode::parse),
-        pubport: get("PUBPORT").and_then(|p| p.parse::<u16>().ok()),
+        mode,
+        pubport,
         cfhost: get("CFHOST").map(|s| s.to_string()),
         version: get("VERSION").map(|s| s.to_string()),
         ..WallosSpec::default()
@@ -527,6 +553,15 @@ pub struct BackupSummary {
 /// directories (no links/specials); per-file <= 512 MiB; total
 /// <= 1 GiB. All violations are collected (Bash fails fast on
 /// the first).
+/// `logos`, `logos/...`, `.abox-state` only; no duplicate member
+/// path (ds116: a later duplicate must not mask an earlier
+/// member of a different kind -- e.g. `db/wallos.db` as dir then
+/// file -- since tar extraction of same-name entries is
+/// order-dependent; `db` and `db/` count as the same path);
+/// exactly one `.abox-state`;
+/// only regular files and directories (no links/specials);
+/// per-file <= 512 MiB; total <= 1 GiB. All violations are
+/// collected (Bash fails fast on the first).
 pub fn wallos_validate_backup_manifest(
     members: &[BackupMember],
     state_text: Option<&str>,
@@ -547,8 +582,12 @@ pub fn wallos_validate_backup_manifest(
     let mut compose_count = 0usize;
     let mut db_file: Option<&BackupMember> = None;
     let mut total: u64 = 0;
+    let mut seen_paths: BTreeSet<&str> = BTreeSet::new();
     for m in members {
         let p = m.path.as_str();
+        if !seen_paths.insert(p.trim_end_matches('/')) {
+            errs.push(format!("duplicate member path: {p:?}"));
+        }
         if p.starts_with('/') {
             errs.push(format!("absolute member path: {p:?}"));
         }
@@ -1112,13 +1151,32 @@ pub fn acme_renew_files(binary: &str, openrc: bool) -> Vec<(String, String, u32)
 pub fn acme_renew_timer_units(binary: &str) -> Vec<(String, String, u32)> {
     // N-65: quote the binary path for systemd when it contains
     // whitespace/quotes (ExecStart word-splitting).
-    let binary = if binary
+    // ds116: quoting does not stop systemd specifier (`%a`) or
+    // environment (`${HOME}`) expansion, so `%`/`$` are doubled
+    // (the documented literal escapes) before quoting; control
+    // characters (a newline would inject a new unit directive)
+    // are written as `\xNN` inside the quoted word, which at
+    // worst makes ExecStart fail visibly instead of splitting.
+    let escaped = binary.replace('%', "%%").replace('$', "$$");
+    let binary = if escaped
         .chars()
-        .any(|c| c.is_whitespace() || c == '"' || c == '\\')
+        .any(|c| c.is_whitespace() || c == '"' || c == '\\' || c.is_control())
     {
-        format!("\"{}\"", binary.replace('\\', "\\\\").replace('"', "\\\""))
+        let mut quoted = String::from("\"");
+        for c in escaped.chars() {
+            match c {
+                '\\' => quoted.push_str("\\\\"),
+                '"' => quoted.push_str("\\\""),
+                c if c.is_control() => {
+                    quoted.push_str(&format!("\\x{:02x}", c as u32));
+                }
+                c => quoted.push(c),
+            }
+        }
+        quoted.push('"');
+        quoted
     } else {
-        binary.to_string()
+        escaped
     };
     vec![
         (
@@ -1575,5 +1633,70 @@ mod tests {
         assert!(!valid_domain("example.c"));
         assert!(!valid_domain("example.123"));
         assert!(!valid_domain("a..example.com"));
+    }
+
+    #[test]
+    fn ds116_backup_manifest_rejects_duplicate_members() {
+        // Same path declared dir first, then file: the later file
+        // must not mask the earlier directory member.
+        let mut m = good_manifest();
+        m.insert(1, BackupMember::dir("db/wallos.db"));
+        assert!(wallos_validate_backup_manifest(&m, None).is_err());
+        // Any duplicate path is refused, incl. db vs db/ spelling.
+        let mut m = good_manifest();
+        m.push(BackupMember::dir("db"));
+        assert!(wallos_validate_backup_manifest(&m, None).is_err());
+        let mut m = good_manifest();
+        m.push(BackupMember::file("logos/a.png", 64));
+        assert!(wallos_validate_backup_manifest(&m, None).is_err());
+    }
+
+    #[test]
+    fn ds116_state_present_but_invalid_mode_pubport() {
+        let base = "IMAGE=bellamy/wallos:v4.9.0\nPORT=8282\n";
+        // Present-but-unparseable MODE is corrupt state, not unset.
+        let map = wallos_parse_state(&format!("{base}MODE=bogus\n"));
+        assert!(wallos_spec_from_state(&map).is_err());
+        // https + unparseable PUBPORT must not silently drop it.
+        let map = wallos_parse_state(&format!("{base}MODE=https\nPUBPORT=65536\n"));
+        assert!(wallos_spec_from_state(&map).is_err());
+        // Absent MODE/PUBPORT still fine; stale PUBPORT in a
+        // non-https mode is still dropped (existing design).
+        let map = wallos_parse_state(base);
+        assert_eq!(wallos_spec_from_state(&map).unwrap().mode, None);
+        let map = wallos_parse_state(&format!("{base}MODE=local\nPUBPORT=65536\n"));
+        assert_eq!(wallos_spec_from_state(&map).unwrap().pubport, None);
+    }
+
+    #[test]
+    fn ds116_state_first_occurrence_wins_even_if_empty() {
+        let map = wallos_parse_state("IMAGE=\nIMAGE=bellamy/wallos:v4.9.0\nPORT=8282\n");
+        assert!(!map.contains_key("IMAGE"));
+    }
+
+    #[test]
+    fn ds116_systemd_unit_escapes_specifiers_and_controls() {
+        let units = acme_renew_timer_units("/opt/%a/${HOME}/abox-rs");
+        assert!(
+            units[0]
+                .1
+                .contains("ExecStart=/opt/%%a/$${HOME}/abox-rs acme renew"),
+            "{}",
+            units[0].1
+        );
+        // A newline in the path must not break the unit line.
+        let units = acme_renew_timer_units("/opt/abox\nExecStart=/bin/evil");
+        let exec_lines: Vec<&str> = units[0]
+            .1
+            .lines()
+            .filter(|l| l.starts_with("ExecStart="))
+            .collect();
+        assert_eq!(exec_lines.len(), 1, "{}", units[0].1);
+        assert!(!units[0].1.contains("\nExecStart=/bin/evil"));
+        // Plain production path unchanged.
+        let units = acme_renew_timer_units("/usr/local/bin/abox-rs");
+        assert!(units[0]
+            .1
+            .contains("ExecStart=/usr/local/bin/abox-rs acme renew --root / --live\n"));
     }
 }

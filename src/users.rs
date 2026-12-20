@@ -50,6 +50,39 @@ pub fn valid_name(name: &str) -> bool {
     name.len() <= 24 && chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Structural validation (DeepSeek shard-115): a parseable but
+/// shapeless registry (`[]`, `null`, `{}`, `"users": {}`) is
+/// corrupt, not an empty user set -- treating it as empty lets a
+/// sync wipe live users or an add overwrite the whole registry.
+fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
+    let bad = |why: &str| invalid(format!("user registry {what} corrupt: {why}"));
+    let obj = v.as_object().ok_or_else(|| bad("not a JSON object"))?;
+    match obj.get("core").and_then(|x| x.as_str()) {
+        Some(c) if USER_CORES.contains(&c) => {}
+        _ => return Err(bad("missing/unknown core")),
+    }
+    match obj.get("tag").and_then(|x| x.as_str()) {
+        Some(t) if !t.is_empty() && !t.contains(['\t', '\n', '\0']) => {}
+        _ => return Err(bad("missing/bad tag")),
+    }
+    match obj.get("users") {
+        Some(Value::Array(rows)) if rows.iter().all(|r| r.is_object()) => {}
+        _ => return Err(bad("users is not an array of objects")),
+    }
+    if let Some(r) = obj.get("revoked") {
+        match r {
+            Value::Array(rows) if rows.iter().all(|x| x.is_object()) => {}
+            _ => return Err(bad("revoked is not an array of objects")),
+        }
+    }
+    if let Some(pr) = obj.get("protocol") {
+        if !pr.is_string() {
+            return Err(bad("protocol is not a string"));
+        }
+    }
+    Ok(())
+}
+
 pub fn load_registry(root: &Path, core_name: &str, tag: &str) -> io::Result<Option<Value>> {
     let rel = registry_rel(core_name, tag)?;
     let path = root.join(&rel);
@@ -65,6 +98,7 @@ pub fn load_registry(root: &Path, core_name: &str, tag: &str) -> io::Result<Opti
                 crate::safe_open::CAP_CONFIG_BYTES,
             )?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            validate_registry_shape(&v, &rel)?;
             // Identity by content, never filename (Bash users_reg_write).
             if v.get("core").and_then(|x| x.as_str()) != Some(core_name)
                 || v.get("tag").and_then(|x| x.as_str()) != Some(tag)
@@ -84,20 +118,30 @@ pub fn write_registry(root: &Path, reg: &Value) -> io::Result<String> {
     let rel = registry_rel(core_name, tag)?;
     // Refuse to overwrite a file belonging to another identity.
     let path: PathBuf = root.join(&rel);
-    if let Ok(text) =
-        crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
-    {
-        if let Ok(existing) = serde_json::from_str::<Value>(&text) {
-            let ec = existing.get("core").and_then(|v| v.as_str()).unwrap_or("");
-            let et = existing.get("tag").and_then(|v| v.as_str()).unwrap_or("");
-            if !(ec == core_name && et == tag) {
+    // Only NotFound means "new registry". Any other read failure
+    // (permission, oversize, invalid UTF-8) leaves the existing
+    // identity unknown: fail closed instead of overwriting a
+    // file that may belong to another identity (shard-115).
+    match crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES) {
+        Ok(text) => {
+            if let Ok(existing) = serde_json::from_str::<Value>(&text) {
+                let ec = existing.get("core").and_then(|v| v.as_str()).unwrap_or("");
+                let et = existing.get("tag").and_then(|v| v.as_str()).unwrap_or("");
+                if !(ec == core_name && et == tag) {
+                    return Err(invalid(format!(
+                        "registry {rel} belongs to {ec}/{et}; refusing overwrite"
+                    )));
+                }
+            } else {
                 return Err(invalid(format!(
-                    "registry {rel} belongs to {ec}/{et}; refusing overwrite"
+                    "registry {rel} unreadable; refusing overwrite"
                 )));
             }
-        } else {
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
             return Err(invalid(format!(
-                "registry {rel} unreadable; refusing overwrite"
+                "registry {rel} unreadable ({e}); refusing overwrite"
             )));
         }
     }
@@ -159,6 +203,7 @@ pub fn list_registries(root: &Path) -> io::Result<Vec<Value>> {
                 format!("user registry {name} corrupt: {e}"),
             )
         })?;
+        validate_registry_shape(&v, &name)?;
         out.push(v);
     }
     Ok(out)
@@ -595,7 +640,16 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                     })
                 }));
                 inbound["settings"]["clients"] = json!(clients);
-            } else {
+            } else if protocol.contains("vmess") {
+                let mut clients = kept_clients;
+                clients.extend(enabled.iter().map(|u| {
+                    json!({
+                        "id": u.get("uuid").cloned().unwrap_or(json!("")),
+                        "email": u.get("email").cloned().unwrap_or(json!("")),
+                    })
+                }));
+                inbound["settings"]["clients"] = json!(clients);
+            } else if protocol.contains("vless") {
                 let mut clients = kept_clients;
                 clients.extend(enabled.iter().map(|u| {
                     json!({
@@ -605,6 +659,13 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                     })
                 }));
                 inbound["settings"]["clients"] = json!(clients);
+            } else {
+                // Never guess a VLESS shape for an unimplemented
+                // live protocol (socks/http/...): refuse the sync
+                // with the live config untouched (shard-115).
+                return Err(invalid(format!(
+                    "xray inbound {tag} protocol {protocol} has no per-user                      client shape; refusing sync"
+                )));
             }
             tx::atomic_write(
                 &root.join(rel),
@@ -680,6 +741,17 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                 .and_then(|v| v.as_array())
                 .map(|a| a.iter().filter(|c| !owned(c)).cloned().collect())
                 .unwrap_or_default();
+            // Explicit whitelist (shard-115 class): an unknown
+            // inbound type must refuse, not guess name/password.
+            match itype.as_str() {
+                "vless" | "vmess" | "tuic" | "socks" | "mixed" | "http" | "snell" | "trojan"
+                | "shadowsocks" | "hysteria" | "hysteria2" | "anytls" | "shadowtls" => {}
+                other => {
+                    return Err(invalid(format!(
+                        "sing-box inbound {tag} type {other} has no per-user                          shape; refusing sync"
+                    )));
+                }
+            }
             list.extend(enabled.iter().map(|u| {
                 let name = u.get("name").cloned().unwrap_or(json!(""));
                 let secret = u.get("secret").cloned().unwrap_or(json!(""));
@@ -687,10 +759,12 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                     "vless" => json!({"name": name,
                         "uuid": u.get("uuid").cloned().unwrap_or(json!("")),
                         "flow": u.get("flow").cloned().unwrap_or(json!("xtls-rprx-vision"))}),
+                    "vmess" => json!({"name": name,
+                        "uuid": u.get("uuid").cloned().unwrap_or(json!(""))}),
                     "tuic" => json!({"name": name,
                         "uuid": u.get("uuid").cloned().unwrap_or(json!("")),
                         "password": secret}),
-                    "socks" | "mixed" => json!({
+                    "socks" | "mixed" | "http" => json!({
                         "username": u.get("login").cloned().unwrap_or(name),
                         "password": secret}),
                     "snell" => json!({"name": name, "psk": secret}),
@@ -717,22 +791,70 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                 crate::safe_open::CAP_CONFIG_BYTES,
             )?;
             let main_pw = core::load_secrets(root).hy2_password;
-            // A registry main row (enabled or disabled) owns the
-            // main login: injecting the main credential beside a
-            // disabled main row would silently un-revoke it.
-            let main_owned = reg["users"]
-                .as_array()
-                .map(|a| {
-                    a.iter().any(|u| {
-                        u.get("name").and_then(|v| v.as_str()) == Some("main")
-                            || u.get("login").and_then(|v| v.as_str()) == Some("main")
-                    })
+            // The hysteria auth block is global, but registries
+            // are per-tag: syncing one tag from its own rows
+            // alone silently wiped every other hy2 tag's users
+            // (shard-115). Union all hy2 registries; a corrupt
+            // sibling registry fails the sync closed.
+            let all_regs = list_registries(root)?;
+            let mut hy2_regs: Vec<&Value> = all_regs
+                .iter()
+                .filter(|r| r.get("core").and_then(|v| v.as_str()) == Some("hy2"))
+                .collect();
+            if !hy2_regs
+                .iter()
+                .any(|r| r.get("tag").and_then(|v| v.as_str()) == Some(tag))
+            {
+                hy2_regs.push(&reg);
+            }
+            // A registry main row owns the main login -- enabled,
+            // disabled, or revoked tombstone: injecting the main
+            // credential beside any of them would silently
+            // un-revoke a removed/disabled main (shard-115).
+            let main_owned = hy2_regs.iter().any(|r| {
+                owned_rows(r).iter().any(|u| {
+                    u.get("name").and_then(|v| v.as_str()) == Some("main")
+                        || u.get("login").and_then(|v| v.as_str()) == Some("main")
                 })
-                .unwrap_or(false);
-            let out = sync_hy2_yaml(&text, &enabled, &main_pw, !main_owned)?;
+            });
+            let mut union_enabled: Vec<Value> = Vec::new();
+            let mut seen_login: Vec<(String, String)> = Vec::new();
+            for r in &hy2_regs {
+                if let Some(rows) = r["users"].as_array() {
+                    for u in rows.iter().filter(|u| user_enabled(u)) {
+                        let login = u
+                            .get("login")
+                            .and_then(|v| v.as_str())
+                            .or_else(|| u.get("name").and_then(|v| v.as_str()))
+                            .unwrap_or("")
+                            .to_string();
+                        let secret = u
+                            .get("secret")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        match seen_login.iter().find(|(l, _)| *l == login) {
+                            Some((_, s)) if *s != secret => {
+                                return Err(invalid(format!(
+                                    "hy2 login {login:?} has conflicting secrets                                      across registries; refusing sync"
+                                )));
+                            }
+                            Some(_) => {}
+                            None => {
+                                seen_login.push((login, secret));
+                                union_enabled.push(u.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            let out = sync_hy2_yaml(&text, &union_enabled, &main_pw, !main_owned)?;
             tx::atomic_write(&root.join(rel), out.as_bytes(), 0o600)?;
             tx::chown_service_config(root, rel)?;
-            notes.push(format!("{rel}: {} enabled user(s) synced", enabled.len()));
+            notes.push(format!(
+                "{rel}: {} enabled user(s) synced",
+                union_enabled.len()
+            ));
         }
         "shadowsocks" => {
             return Err(invalid(
@@ -744,10 +866,26 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
     }
     // Live config rewritten without the revoked identities:
     // tombstones have done their job.
-    if reg["revoked"].as_array().is_some_and(|a| !a.is_empty()) {
-        let mut reg = reg.clone();
-        reg["revoked"] = json!([]);
-        write_registry(root, &reg)?;
+    if let Some(revoked) = reg["revoked"].as_array() {
+        if !revoked.is_empty() {
+            // The main tombstone is permanent: clearing it would
+            // let the next hy2 sync re-inject the global main
+            // credential that was deliberately removed
+            // (shard-115). Re-adding a main row supersedes it.
+            let kept: Vec<Value> = revoked
+                .iter()
+                .filter(|u| {
+                    u.get("name").and_then(|v| v.as_str()) == Some("main")
+                        || u.get("login").and_then(|v| v.as_str()) == Some("main")
+                })
+                .cloned()
+                .collect();
+            if kept.len() != revoked.len() {
+                let mut reg = reg.clone();
+                reg["revoked"] = json!(kept);
+                write_registry(root, &reg)?;
+            }
+        }
     }
     let fam = if core_name == "hy2" {
         "hysteria"
@@ -1012,6 +1150,26 @@ pub fn user_links_filtered(
     // extra query parameters into subscription links.
     let pbk = &core::pct_encode(pbk);
     let sid = &core::pct_encode(sid);
+    // Validate the protocol before filtering users: an unknown
+    // protocol is an error even when no enabled/filtered user
+    // would reach the dispatch below (shard-115).
+    let supported = (protocol.contains("vless") && !protocol.contains("enc"))
+        || protocol.contains("hysteria")
+        || protocol.contains("hy2")
+        || protocol.contains("shadowsocks")
+        || protocol == "ss"
+        || protocol.contains("trojan")
+        || protocol.contains("anytls")
+        || protocol.contains("tuic")
+        || protocol.contains("socks")
+        || protocol.contains("mixed")
+        || protocol.contains("snell")
+        || protocol.contains("shadowtls");
+    if !supported {
+        return Err(invalid(format!(
+            "no subscription link builder for protocol {protocol:?} ({core_name}/{tag})"
+        )));
+    }
     let mut links = Vec::new();
     for u in reg["users"].as_array().cloned().unwrap_or_default() {
         if !user_enabled(&u) {
@@ -1042,8 +1200,24 @@ pub fn user_links_filtered(
                     core::pct_encode(path)
                 )
             } else {
+                // Link flow mirrors the synced row flow: absent
+                // defaults to vision (as sync does), empty omits
+                // the parameter, a custom value rides verbatim
+                // (shard-115; hardcoding vision desynced links
+                // from live config).
+                let flow_q = match u.get("flow") {
+                    None => "&flow=xtls-rprx-vision".to_string(),
+                    Some(v) => {
+                        let f = v.as_str().unwrap_or("");
+                        if f.is_empty() {
+                            String::new()
+                        } else {
+                            format!("&flow={}", core::pct_encode(f))
+                        }
+                    }
+                };
                 format!(
-                    "vless://{uuid}@{host}:{port}?encryption=none&flow=xtls-rprx-vision&security=reality&sni={}&fp=chrome&pbk={pbk}&sid={sid}&type=tcp&headerType=none#A-Box-{frag}",
+                    "vless://{uuid}@{host}:{port}?encryption=none{flow_q}&security=reality&sni={}&fp=chrome&pbk={pbk}&sid={sid}&type=tcp&headerType=none#A-Box-{frag}",
                     core::pct_encode(sni)
                 )
             }
@@ -1095,11 +1269,15 @@ pub fn user_links_filtered(
                         core::pct_encode(&link_sni),
                         core::pct_encode(&pin)
                     ),
-                    None => format!(
-                        "hysteria2://{}@{host}:{port}?sni={}&insecure=1{obfs_q}#A-Box-{frag}",
-                        core::pct_encode(&format!("{login}:{secret}")),
-                        core::pct_encode(&link_sni)
-                    ),
+                    // Fail closed: insecure=1 without pinSHA256
+                    // is MITM-able and rejected by clients; a
+                    // cert we cannot fingerprint must not mint
+                    // an unverifiable link (shard-115).
+                    None => {
+                        return Err(invalid(
+                            "hy2 certificate pin unavailable (etc/hysteria/server.crt);                              refusing to issue a pin-less insecure link",
+                        ));
+                    }
                 }
             }
         } else if protocol.contains("shadowsocks") || protocol == "ss" {
@@ -1255,5 +1433,222 @@ mod audit19_users {
             Err(_) => {}
             Ok(out) => assert!(!out.contains("\ninjected:"), "YAML injection:\n{out}"),
         }
+    }
+}
+
+// DeepSeek shard-115 regression fixtures (RED before fix).
+#[cfg(test)]
+mod ds115_users {
+    use super::*;
+
+    fn tmp_root(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("abox-ds115-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    fn hy2_root(name: &str) -> PathBuf {
+        let root = tmp_root(name);
+        fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+        fs::create_dir_all(root.join("etc/ddr")).unwrap();
+        fs::write(root.join("etc/hysteria/config.yaml"), "listen: :443\n").unwrap();
+        fs::write(root.join("etc/ddr/.env"), "HY2_PASS=mainpw\n").unwrap();
+        root
+    }
+
+    fn row(name: &str, secret: &str) -> Value {
+        json!({"name": name, "login": name, "secret": secret,
+               "uuid": "11111111-1111-4111-8111-111111111111",
+               "flow": "", "email": format!("t/{name}"),
+               "disabled": false, "blocked": ""})
+    }
+
+    #[test]
+    fn ds115_removed_main_not_reinjected() {
+        let root = hy2_root("main");
+        let reg = json!({"core":"hy2","tag":"tag1","protocol":"hysteria2",
+            "users":[row("main","mainpw"), row("alice","alicepw")]});
+        write_registry(&root, &reg).unwrap();
+        sync_users(&root, "hy2", "tag1").unwrap();
+        assert!(remove_user(&root, "hy2", "tag1", "main").unwrap());
+        let yaml = fs::read_to_string(root.join("etc/hysteria/config.yaml")).unwrap();
+        assert!(
+            !yaml.contains("mainpw"),
+            "removed main re-injected:\n{yaml}"
+        );
+        assert!(yaml.contains("alice"), "{yaml}");
+        // Tombstone must survive clearing: a later sync still
+        // must not resurrect the main credential.
+        sync_users(&root, "hy2", "tag1").unwrap();
+        let yaml = fs::read_to_string(root.join("etc/hysteria/config.yaml")).unwrap();
+        assert!(
+            !yaml.contains("mainpw"),
+            "main resurrected on 2nd sync:\n{yaml}"
+        );
+    }
+
+    #[test]
+    fn ds115_hy2_sync_unions_all_tags() {
+        let root = hy2_root("union");
+        write_registry(
+            &root,
+            &json!({"core":"hy2","tag":"tagA","protocol":"hysteria2",
+            "users":[row("alice","alicepw")]}),
+        )
+        .unwrap();
+        write_registry(
+            &root,
+            &json!({"core":"hy2","tag":"tagB","protocol":"hysteria2",
+            "users":[row("bob","bobpw")]}),
+        )
+        .unwrap();
+        sync_users(&root, "hy2", "tagB").unwrap();
+        let yaml = fs::read_to_string(root.join("etc/hysteria/config.yaml")).unwrap();
+        assert!(yaml.contains("alice"), "other tag user wiped:\n{yaml}");
+        assert!(yaml.contains("bob"), "{yaml}");
+        assert!(yaml.contains("mainpw"), "main ride-along lost:\n{yaml}");
+    }
+
+    #[test]
+    fn ds115_hy2_link_without_pin_refused() {
+        let root = tmp_root("pin");
+        write_registry(
+            &root,
+            &json!({"core":"hy2","tag":"tag1","protocol":"hysteria2",
+            "users":[row("alice","alicepw")]}),
+        )
+        .unwrap();
+        let r = user_links(&root, "hy2", "tag1", "203.0.113.7", 443, "", "", "");
+        assert!(r.is_err(), "pin-less insecure link issued: {r:?}");
+    }
+
+    #[test]
+    fn ds115_list_registries_rejects_bad_shapes() {
+        for (name, body) in [
+            ("arr", "[]"),
+            ("null", "null"),
+            ("empty", "{}"),
+            ("badusers", r#"{"core":"hy2","tag":"t","users":{}}"#),
+            ("badcore", r#"{"core":"nope","tag":"t","users":[]}"#),
+            ("nousers", r#"{"core":"hy2","tag":"t"}"#),
+        ] {
+            let root = tmp_root(name);
+            let dir = root.join("etc/ddr/users.d");
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("hy2__t.json"), body).unwrap();
+            assert!(list_registries(&root).is_err(), "shape {body} accepted");
+        }
+        let root = tmp_root("goodshape");
+        write_registry(
+            &root,
+            &json!({"core":"hy2","tag":"t","protocol":"hysteria2","users":[]}),
+        )
+        .unwrap();
+        assert_eq!(list_registries(&root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn ds115_xray_unknown_live_protocol_refused() {
+        let root = tmp_root("socks");
+        let cfg_rel = "usr/local/etc/xray/config.json";
+        fs::create_dir_all(root.join("usr/local/etc/xray")).unwrap();
+        let cfg = r#"{"inbounds":[{"tag":"t","protocol":"socks","settings":{"clients":[]}}]}"#;
+        fs::write(root.join(cfg_rel), cfg).unwrap();
+        write_registry(
+            &root,
+            &json!({"core":"xray","tag":"t","protocol":"socks",
+            "users":[row("alice","alicepw")]}),
+        )
+        .unwrap();
+        assert!(sync_users(&root, "xray", "t").is_err());
+        assert_eq!(fs::read_to_string(root.join(cfg_rel)).unwrap(), cfg);
+    }
+
+    #[test]
+    fn ds115_vless_link_uses_row_flow() {
+        let root = tmp_root("flow");
+        let mut a = row("alice", "s");
+        a["flow"] = json!("");
+        let mut b = row("bob", "s");
+        b["flow"] = json!("xtls-rprx-vision");
+        let mut c = row("carol", "s");
+        c.as_object_mut().unwrap().remove("flow");
+        write_registry(
+            &root,
+            &json!({"core":"xray","tag":"vless-in","protocol":"vless",
+            "users":[a, b, c]}),
+        )
+        .unwrap();
+        let link = |n: &str| {
+            user_links_filtered(
+                &root,
+                "xray",
+                "vless-in",
+                "203.0.113.7",
+                443,
+                "sni.example",
+                "pbk",
+                "sid",
+                n,
+            )
+            .unwrap()
+            .pop()
+            .unwrap()
+        };
+        assert!(!link("alice").contains("flow="), "{}", link("alice"));
+        assert!(
+            link("bob").contains("flow=xtls-rprx-vision"),
+            "{}",
+            link("bob")
+        );
+        // Absent flow: sync defaults to vision, link must match.
+        assert!(
+            link("carol").contains("flow=xtls-rprx-vision"),
+            "{}",
+            link("carol")
+        );
+    }
+
+    #[test]
+    fn ds115_write_registry_unreadable_existing_refused() {
+        let root = tmp_root("unreadable");
+        let dir = root.join("etc/ddr/users.d");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("hy2__t.json");
+        fs::write(&path, [0xff, 0xfe, 0xfd]).unwrap();
+        let reg = json!({"core":"hy2","tag":"t","protocol":"hysteria2","users":[]});
+        assert!(write_registry(&root, &reg).is_err());
+        assert_eq!(fs::read(&path).unwrap(), vec![0xff, 0xfe, 0xfd]);
+    }
+
+    #[test]
+    fn ds115_unknown_protocol_errors_even_without_users() {
+        let root = tmp_root("unkproto");
+        write_registry(
+            &root,
+            &json!({"core":"xray","tag":"t","protocol":"wireguard",
+            "users":[]}),
+        )
+        .unwrap();
+        assert!(user_links(&root, "xray", "t", "203.0.113.7", 443, "", "", "").is_err());
+        write_registry(
+            &root,
+            &json!({"core":"xray","tag":"t2","protocol":"wireguard",
+            "users":[row("alice","s")]}),
+        )
+        .unwrap();
+        assert!(user_links_filtered(
+            &root,
+            "xray",
+            "t2",
+            "203.0.113.7",
+            443,
+            "",
+            "",
+            "",
+            "nobody"
+        )
+        .is_err());
     }
 }

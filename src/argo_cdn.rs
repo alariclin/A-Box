@@ -198,11 +198,18 @@ pub struct ArgoConfig {
 pub fn valid_trycloudflare_domain(d: &str) -> bool {
     match d.strip_suffix(".trycloudflare.com") {
         Some(sub) => {
-            !sub.is_empty()
+            // DS17: a single DNS label: 1..=63 chars, alnum at both
+            // ends (no leading/trailing hyphen, no embedded dot --
+            // '.' is outside the charset below). The full name is
+            // then at most 63 + ".trycloudflare.com".len() = 81.
+            let b = sub.as_bytes();
+            !b.is_empty()
+                && b.len() <= 63
                 && sub != "api"
-                && sub
-                    .bytes()
-                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && b.iter()
+                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'-')
+                && b.first().is_some_and(|c| c.is_ascii_alphanumeric())
+                && b.last().is_some_and(|c| c.is_ascii_alphanumeric())
         }
         None => false,
     }
@@ -525,7 +532,10 @@ pub fn log_line_epoch(line: &str) -> Option<i64> {
             // offset is a malformed line, and accepting e.g.
             // +23:59 would shift a stale line's epoch by a day
             // into the fresh window.
-            if oh > 14 || om > 59 || (oh == 14 && om != 0) {
+            // DS17: the bound is asymmetric (-12:00..=+14:00);
+            // -13:00/-14:00 are as malformed as +15:00.
+            let max_h = if *sign == b'-' { 12 } else { 14 };
+            if oh > max_h || om > 59 || (oh == max_h && om != 0) {
                 return None;
             }
             let v = oh * 3600 + om * 60;
@@ -563,8 +573,36 @@ pub fn capture_trycloudflare_domain(log: &str, fresh_since: i64) -> Option<Strin
             let after = tail
                 .get(sub_len + ".trycloudflare.com".len()..)
                 .and_then(|t| t.chars().next());
-            let tail_ok =
-                after.is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '.' || c == '-'));
+            // DS17: allowlist the boundary. A denylist accepted
+            // '@' (userinfo: the real host is what follows it),
+            // '%', '_' and non-ASCII host extensions. Only an
+            // explicit URL/log delimiter proves the host ended.
+            let tail_ok = after.is_none_or(|c| {
+                matches!(
+                    c,
+                    ' ' | '\t'
+                        | '\r'
+                        | ':'
+                        | '/'
+                        | '?'
+                        | '#'
+                        | '"'
+                        | '\''
+                        | '`'
+                        | '<'
+                        | '>'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '|'
+                        | ','
+                        | ';'
+                        | '\\'
+                )
+            });
             if sub_len > 0 && tail[sub_len..].starts_with(".trycloudflare.com") && tail_ok {
                 let domain = &tail[..sub_len + ".trycloudflare.com".len()];
                 if valid_trycloudflare_domain(domain) && line_fresh(line, fresh_since) {
@@ -655,24 +693,49 @@ pub fn truncate_log_to_tail(
     path: &std::path::Path,
     tail_bytes: u64,
 ) -> std::io::Result<Option<u64>> {
-    use std::io::{Seek as _, SeekFrom, Write as _};
+    use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
     use std::os::unix::fs::OpenOptionsExt as _;
-    let Some((tail, total)) = read_log_tail(path, tail_bytes)? else {
-        return Ok(None);
-    };
-    if total <= tail_bytes {
-        return Ok(Some(total));
-    }
-    let mut f = std::fs::OpenOptions::new()
+    // DS17: one O_NOFOLLOW read+write handle for both the tail
+    // read and the in-place rewrite. The old read-then-reopen by
+    // path let a swapped-in regular file receive the old log's
+    // tail and be truncated (O_NOFOLLOW only stops a final
+    // symlink, not a regular-file replacement).
+    let mut f = match std::fs::OpenOptions::new()
+        .read(true)
         .write(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-        .open(path)?;
+        .open(path)
+    {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Preserve the old no-op for a small read-only log:
+            // if it needs no truncation, that is not an error.
+            // Nothing is written on this path, so the re-read
+            // cannot redirect a write.
+            return match read_log_tail(path, tail_bytes)? {
+                Some((_, total)) if total <= tail_bytes => Ok(Some(total)),
+                Some(_) => Err(e),
+                None => Ok(None),
+            };
+        }
+        Err(e) => return Err(e),
+    };
     if !f.metadata()?.is_file() {
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!("{} is not a regular file", path.display()),
         ));
     }
+    let total = f.metadata()?.len();
+    if total <= tail_bytes {
+        return Ok(Some(total));
+    }
+    f.seek(SeekFrom::Start(total - tail_bytes))?;
+    let mut tail = Vec::new();
+    std::io::Read::by_ref(&mut f)
+        .take(tail_bytes)
+        .read_to_end(&mut tail)?;
     f.seek(SeekFrom::Start(0))?;
     f.write_all(&tail)?;
     f.set_len(tail.len() as u64)?;
@@ -1009,6 +1072,12 @@ pub struct CdnCertFacts {
     pub is_ca: bool,
     pub issuer: String,
     pub subject: String,
+    /// DS17: does the certificate signature verify under the
+    /// certificate's own subject public key (`cert::
+    /// cert_cdn_facts`)? `Some(true)` is a self-signed signature
+    /// whatever the issuer DN claims; `None` = signature
+    /// algorithm not verifiable here, which fails closed.
+    pub signature_self_signed: Option<bool>,
     /// SHA-256 hex of the extracted public keys; must be 64-hex
     /// (a failed extraction hashing empty input must never compare
     /// equal, R4-08) and identical.
@@ -1032,7 +1101,16 @@ pub fn validate_cdn_cert_coverage(
     outside_san_dns: &[String],
 ) -> Result<()> {
     for tok in outside_san_dns {
-        if !tok.is_empty() && !san_dns.iter().any(|e| e == tok) {
+        // DS17: DNS names are case-insensitive (cert_host_covered
+        // already normalizes); an OUTSAN token differing only in
+        // case/whitespace from a SAN entry is that entry, not
+        // mimicking evidence.
+        let tok_norm = tok.trim().to_ascii_lowercase();
+        if !tok_norm.is_empty()
+            && !san_dns
+                .iter()
+                .any(|e| e.trim().eq_ignore_ascii_case(&tok_norm))
+        {
             return err("xhttp-cdn: DNS name outside the SAN extension (mimicking evidence)");
         }
     }
@@ -1065,6 +1143,17 @@ pub fn validate_cdn_cert_facts(f: &CdnCertFacts) -> Result<()> {
     }
     if f.issuer == f.subject {
         return err("xhttp-cdn: self-signed certificate is not trusted");
+    }
+    // DS17: DN equality alone is bypassable -- a self-signed cert
+    // can carry any issuer DN. The signature itself decides.
+    match f.signature_self_signed {
+        Some(true) => {
+            return err("xhttp-cdn: self-signed certificate is not trusted");
+        }
+        Some(false) => {}
+        None => {
+            return err("xhttp-cdn: cannot verify certificate signature (unsupported algorithm)");
+        }
     }
     validate_cdn_cert_coverage(
         &f.domain,
@@ -1968,6 +2057,7 @@ mod tests {
             is_ca: false,
             issuer: "CN=Origin CA".into(),
             subject: "CN=cdn.example.invalid".into(),
+            signature_self_signed: Some(false),
             cert_pubkey_sha256: "a".repeat(64),
             key_pubkey_sha256: "a".repeat(64),
         }
@@ -1987,7 +2077,13 @@ mod tests {
         assert!(validate_cdn_cert_facts(&f).is_err());
         let mut f = good_facts();
         f.issuer = f.subject.clone();
-        assert!(validate_cdn_cert_facts(&f).is_err()); // self-signed
+        assert!(validate_cdn_cert_facts(&f).is_err()); // self-signed DN
+        let mut f = good_facts();
+        f.signature_self_signed = Some(true);
+        assert!(validate_cdn_cert_facts(&f).is_err()); // fake-issuer self-signed
+        let mut f = good_facts();
+        f.signature_self_signed = None;
+        assert!(validate_cdn_cert_facts(&f).is_err()); // unverifiable signature
         let mut f = good_facts();
         f.outside_san_dns = vec!["evil.example.invalid".into()];
         assert!(validate_cdn_cert_facts(&f).is_err()); // OUTSAN
@@ -2350,5 +2446,99 @@ mod fixc_tests {
             "-----BEGIN PRIVATE KEY-----\nx\n-----END PRIVATE KEY-----\n"
         )
         .is_ok());
+    }
+
+    #[test]
+    fn ds17_capture_boundary_rejects_userinfo_and_host_chars() {
+        for bad in [
+            "2026-12-16T00:00:00Z https://foo.trycloudflare.com@evil.example\n",
+            "2026-12-16T00:00:00Z https://foo.trycloudflare.com%2eevil.example\n",
+            "2026-12-16T00:00:00Z https://foo.trycloudflare.com_evil\n",
+            "2026-12-16T00:00:00Z https://foo.trycloudflare.com\u{00e9}vil\n",
+        ] {
+            assert_eq!(capture_trycloudflare_domain(bad, 0), None, "{bad:?}");
+        }
+        for good in [
+            "2026-12-16T00:00:00Z https://foo.trycloudflare.com\n",
+            "2026-12-16T00:00:00Z | https://foo.trycloudflare.com |\n",
+            "2026-12-16T00:00:00Z \"https://foo.trycloudflare.com\"\n",
+            "2026-12-16T00:00:00Z https://foo.trycloudflare.com:443/x\n",
+            "2026-12-16T00:00:00Z https://foo.trycloudflare.com?x=1\n",
+            "2026-12-16T00:00:00Z https://foo.trycloudflare.com#x\n",
+            "2026-12-16T00:00:00Z (https://foo.trycloudflare.com)\n",
+        ] {
+            assert_eq!(
+                capture_trycloudflare_domain(good, 0).as_deref(),
+                Some("foo.trycloudflare.com"),
+                "{good:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ds17_outsan_case_insensitive() {
+        let san = vec!["example.com".to_string()];
+        assert!(validate_cdn_cert_coverage(
+            "example.com",
+            &san,
+            "",
+            true,
+            &[" Example.COM ".to_string()]
+        )
+        .is_ok());
+        assert!(validate_cdn_cert_coverage(
+            "example.com",
+            &san,
+            "",
+            true,
+            &["evil.example.com".to_string()]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn ds17_log_epoch_negative_offset_bound() {
+        assert!(log_line_epoch("2026-12-16T00:00:00-12:00 x").is_some());
+        assert_eq!(log_line_epoch("2026-12-16T00:00:00-12:01 x"), None);
+        assert_eq!(log_line_epoch("2026-12-16T00:00:00-13:00 x"), None);
+        assert_eq!(log_line_epoch("2026-12-16T00:00:00-14:00 x"), None);
+        assert!(log_line_epoch("2026-12-16T00:00:00+14:00 x").is_some());
+        assert_eq!(log_line_epoch("2026-12-16T00:00:00+14:01 x"), None);
+    }
+
+    #[test]
+    fn ds17_trycloudflare_label_shape() {
+        assert!(valid_trycloudflare_domain("foo-bar1.trycloudflare.com"));
+        assert!(!valid_trycloudflare_domain("-foo.trycloudflare.com"));
+        assert!(!valid_trycloudflare_domain("foo-.trycloudflare.com"));
+        assert!(!valid_trycloudflare_domain("-.trycloudflare.com"));
+        assert!(!valid_trycloudflare_domain(&format!(
+            "{}.trycloudflare.com",
+            "a".repeat(64)
+        )));
+        assert!(valid_trycloudflare_domain(&format!(
+            "{}.trycloudflare.com",
+            "a".repeat(63)
+        )));
+        // Multi-label subdomains are not a single allocation label.
+        assert!(!valid_trycloudflare_domain("a.b.trycloudflare.com"));
+    }
+
+    #[test]
+    fn ds17_truncate_log_tail_basic_and_symlink() {
+        let dir = std::env::temp_dir().join(format!("abox-ds17-log-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("a.log");
+        std::fs::write(&log, b"0123456789ABCDEF").unwrap();
+        assert_eq!(truncate_log_to_tail(&log, 4).unwrap(), Some(4));
+        assert_eq!(std::fs::read(&log).unwrap(), b"CDEF");
+        let target = dir.join("target.log");
+        std::fs::write(&target, b"0123456789ABCDEF").unwrap();
+        let link = dir.join("link.log");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(truncate_log_to_tail(&link, 4).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"0123456789ABCDEF");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

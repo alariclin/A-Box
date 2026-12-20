@@ -782,6 +782,10 @@ pub struct CertCdnFacts {
     pub outside_san_dns: Vec<String>,
     pub issuer: String,
     pub subject: String,
+    /// DS17: signature verifies under the subject public key
+    /// (self-signed signature, whatever the issuer DN claims);
+    /// `None` = unsupported signature algorithm, fail closed.
+    pub signature_self_signed: Option<bool>,
     pub not_before_epoch: i64,
     pub not_after_epoch: i64,
     /// EKU extension OIDs in order (empty = extension absent).
@@ -939,6 +943,7 @@ pub fn cert_cdn_facts(pem_or_der: &[u8]) -> Option<CertCdnFacts> {
         outside_san_dns: name.outside_san_dns,
         issuer: name.issuer,
         subject: name.subject,
+        signature_self_signed: cert_signature_self_signed(&der),
         not_before_epoch,
         not_after_epoch,
         eku_oids,
@@ -946,6 +951,927 @@ pub fn cert_cdn_facts(pem_or_der: &[u8]) -> Option<CertCdnFacts> {
         is_ca,
         cert_pubkey_sha256,
     })
+}
+
+// ------------------------------------------------- DS17 self-signature check
+//
+// The XHTTP-CDN gate rejects self-signed origin certificates, but
+// issuer/subject DN equality does not prove a certificate is not
+// self-signed: the issuer DN is attacker-chosen text inside the
+// TBS, and a self-signed cert can claim any issuer. This section
+// verifies the certificate signature under the certificate's own
+// subject public key, pure Rust (the frozen dep set has no crypto
+// crate and no P-256/ECDSA/RSA verifier existed in-tree).
+//
+// Supported signature algorithms: RSA PKCS#1 v1.5 and RSASSA-PSS
+// with SHA-256/384/512, ECDSA with SHA-256/384/512 on
+// P-256/P-384/P-521, and Ed25519. Anything else (SHA-1/MD5
+// signatures, Ed448, DSA, unknown curves) returns `None` and the
+// caller fails closed. This is NOT chain-of-trust validation: a
+// cert signed by a *different* key the presenter controls still
+// passes, exactly the pre-existing boundary documented on
+// `argo_cdn::CdnCertFacts`; it only makes the self-signed
+// rejection itself sound.
+//
+// All inputs are public (certificate bytes), so variable-time
+// arithmetic is acceptable here; never reuse this for secrets.
+
+/// Little-endian base-2^32 limbs, normalized (no trailing zero
+/// limbs; zero is the empty vec).
+type Big = Vec<u32>;
+
+fn big_norm(mut v: Big) -> Big {
+    while v.last() == Some(&0) {
+        v.pop();
+    }
+    v
+}
+
+fn big_from_be(bytes: &[u8]) -> Big {
+    let mut out = vec![0u32; bytes.len().div_ceil(4)];
+    for (i, &b) in bytes.iter().rev().enumerate() {
+        out[i / 4] |= u32::from(b) << (8 * (i % 4));
+    }
+    big_norm(out)
+}
+
+fn big_from_hex(s: &str) -> Big {
+    let bytes: Vec<u8> = (0..s.len() / 2)
+        .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).expect("curve constant hex"))
+        .collect();
+    big_from_be(&bytes)
+}
+
+fn big_to_be_padded(a: &Big, len: usize) -> Option<Vec<u8>> {
+    let need = a.len() * 4;
+    if need > len && a.iter().skip(len / 4).any(|&l| l != 0) {
+        return None;
+    }
+    let mut out = vec![0u8; len];
+    for (i, byte) in out.iter_mut().rev().enumerate() {
+        if i / 4 < a.len() {
+            *byte = (a[i / 4] >> (8 * (i % 4))) as u8;
+        }
+    }
+    // Reject values that do not fit (nonzero bits above len).
+    if big_from_be(&out) != *a {
+        return None;
+    }
+    Some(out)
+}
+
+fn big_bit_len(a: &Big) -> usize {
+    match a.last() {
+        None => 0,
+        Some(&top) => (a.len() - 1) * 32 + (32 - top.leading_zeros() as usize),
+    }
+}
+
+fn big_bit(a: &Big, i: usize) -> bool {
+    a.get(i / 32).is_some_and(|l| (l >> (i % 32)) & 1 == 1)
+}
+
+fn big_cmp(a: &Big, b: &Big) -> std::cmp::Ordering {
+    a.len()
+        .cmp(&b.len())
+        .then_with(|| a.iter().rev().cmp(b.iter().rev()))
+}
+
+fn big_add(a: &Big, b: &Big) -> Big {
+    let mut out = Vec::with_capacity(a.len().max(b.len()) + 1);
+    let mut carry = 0u64;
+    for i in 0..a.len().max(b.len()) {
+        let s = u64::from(*a.get(i).unwrap_or(&0)) + u64::from(*b.get(i).unwrap_or(&0)) + carry;
+        out.push(s as u32);
+        carry = s >> 32;
+    }
+    if carry != 0 {
+        out.push(carry as u32);
+    }
+    big_norm(out)
+}
+
+/// `a - b`; caller guarantees `a >= b`.
+fn big_sub(a: &Big, b: &Big) -> Big {
+    let mut out = Vec::with_capacity(a.len());
+    let mut borrow = 0i64;
+    for (i, &ai) in a.iter().enumerate() {
+        let d = i64::from(ai) - i64::from(*b.get(i).unwrap_or(&0)) - borrow;
+        if d < 0 {
+            out.push((d + (1i64 << 32)) as u32);
+            borrow = 1;
+        } else {
+            out.push(d as u32);
+            borrow = 0;
+        }
+    }
+    debug_assert_eq!(borrow, 0);
+    big_norm(out)
+}
+
+fn big_mul(a: &Big, b: &Big) -> Big {
+    if a.is_empty() || b.is_empty() {
+        return Vec::new();
+    }
+    let mut out = vec![0u32; a.len() + b.len()];
+    for (i, &x) in a.iter().enumerate() {
+        let mut carry = 0u64;
+        for (j, &y) in b.iter().enumerate() {
+            let s = u64::from(out[i + j]) + u64::from(x) * u64::from(y) + carry;
+            out[i + j] = s as u32;
+            carry = s >> 32;
+        }
+        let mut k = i + b.len();
+        while carry != 0 {
+            let s = u64::from(out[k]) + carry;
+            out[k] = s as u32;
+            carry = s >> 32;
+            k += 1;
+        }
+    }
+    big_norm(out)
+}
+
+fn big_shl_bits(a: &Big, shift: usize) -> Big {
+    if a.is_empty() {
+        return Vec::new();
+    }
+    let (limbs, bits) = (shift / 32, shift % 32);
+    let mut out = vec![0u32; limbs];
+    if bits == 0 {
+        out.extend_from_slice(a);
+    } else {
+        let mut carry = 0u32;
+        for &l in a {
+            out.push((l << bits) | carry);
+            carry = l >> (32 - bits);
+        }
+        if carry != 0 {
+            out.push(carry);
+        }
+    }
+    big_norm(out)
+}
+
+fn big_shr_bits(a: &Big, shift: usize) -> Big {
+    let (limbs, bits) = (shift / 32, shift % 32);
+    if limbs >= a.len() {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(a.len() - limbs);
+    for i in limbs..a.len() {
+        let lo = a[i] >> bits;
+        let hi = if bits == 0 {
+            0
+        } else {
+            a.get(i + 1).map_or(0, |l| l << (32 - bits))
+        };
+        out.push(lo | hi);
+    }
+    big_norm(out)
+}
+
+/// Quotient and remainder (Knuth TAOCP 4.3.1 Algorithm D).
+/// `den` must be nonzero.
+fn big_divmod(num: &Big, den: &Big) -> (Big, Big) {
+    use std::cmp::Ordering;
+    debug_assert!(!den.is_empty());
+    if big_cmp(num, den) == Ordering::Less {
+        return (Vec::new(), num.clone());
+    }
+    if den.len() == 1 {
+        let d = u64::from(den[0]);
+        let mut rem = 0u64;
+        let mut q = vec![0u32; num.len()];
+        for i in (0..num.len()).rev() {
+            let cur = (rem << 32) | u64::from(num[i]);
+            q[i] = (cur / d) as u32;
+            rem = cur % d;
+        }
+        return (big_norm(q), big_norm(vec![rem as u32]));
+    }
+    let shift = den.last().unwrap().leading_zeros() as usize;
+    let v = big_shl_bits(den, shift);
+    let mut u = big_shl_bits(num, shift);
+    let n = v.len();
+    // u needs one extra limb above the quotient range.
+    while u.len() < num.len() + 1 {
+        u.push(0);
+    }
+    let m = u.len() - 1 - n;
+    let mut q = vec![0u32; m + 1];
+    let v_top = u64::from(v[n - 1]);
+    let v_next = u64::from(v[n - 2]);
+    for j in (0..=m).rev() {
+        let num2 = (u64::from(u[j + n]) << 32) | u64::from(u[j + n - 1]);
+        let mut qhat = num2 / v_top;
+        let mut rhat = num2 % v_top;
+        loop {
+            if qhat >= (1u64 << 32) || qhat * v_next > ((rhat << 32) | u64::from(u[j + n - 2])) {
+                qhat -= 1;
+                rhat += v_top;
+                if rhat < (1u64 << 32) {
+                    continue;
+                }
+            }
+            break;
+        }
+        // u[j..=j+n] -= qhat * v
+        let mut borrow = 0i64;
+        let mut carry = 0u64;
+        for i in 0..n {
+            let p = qhat * u64::from(v[i]) + carry;
+            carry = p >> 32;
+            let d = i64::from(u[j + i]) - (p as u32 as i64) - borrow;
+            if d < 0 {
+                u[j + i] = (d + (1i64 << 32)) as u32;
+                borrow = 1;
+            } else {
+                u[j + i] = d as u32;
+                borrow = 0;
+            }
+        }
+        let d = i64::from(u[j + n]) - carry as i64 - borrow;
+        if d < 0 {
+            // qhat was one too large: add v back.
+            u[j + n] = (d + (1i64 << 32)) as u32;
+            qhat -= 1;
+            let mut carry = 0u64;
+            for i in 0..n {
+                let s = u64::from(u[j + i]) + u64::from(v[i]) + carry;
+                u[j + i] = s as u32;
+                carry = s >> 32;
+            }
+            u[j + n] = (u64::from(u[j + n]) + carry) as u32;
+        } else {
+            u[j + n] = d as u32;
+        }
+        q[j] = qhat as u32;
+    }
+    let rem = big_shr_bits(&big_norm(u[..n].to_vec()), shift);
+    (big_norm(q), rem)
+}
+
+fn big_mod(a: &Big, m: &Big) -> Big {
+    big_divmod(a, m).1
+}
+
+fn big_addmod(a: &Big, b: &Big, m: &Big) -> Big {
+    let s = big_add(a, b);
+    if big_cmp(&s, m) != std::cmp::Ordering::Less {
+        big_sub(&s, m)
+    } else {
+        s
+    }
+}
+
+fn big_submod(a: &Big, b: &Big, m: &Big) -> Big {
+    if big_cmp(a, b) == std::cmp::Ordering::Less {
+        big_sub(&big_add(a, m), b)
+    } else {
+        big_sub(a, b)
+    }
+}
+
+fn big_mulmod(a: &Big, b: &Big, m: &Big) -> Big {
+    big_mod(&big_mul(a, b), m)
+}
+
+fn big_powmod(base: &Big, exp: &Big, m: &Big) -> Big {
+    let mut result = vec![1u32];
+    let mut b = big_mod(base, m);
+    for i in 0..big_bit_len(exp) {
+        if big_bit(exp, i) {
+            result = big_mulmod(&result, &b, m);
+        }
+        if i + 1 < big_bit_len(exp) {
+            b = big_mulmod(&b, &b, m);
+        }
+    }
+    result
+}
+
+/// Inverse modulo a prime `p` (Fermat). `a` must be in `1..p`.
+fn big_inv_mod_prime(a: &Big, p: &Big) -> Big {
+    let exp = big_sub(p, &vec![2]);
+    big_powmod(a, &exp, p)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HashAlg {
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl HashAlg {
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            HashAlg::Sha256 => sha256(data).to_vec(),
+            HashAlg::Sha384 => ed25519::sha384(data).to_vec(),
+            HashAlg::Sha512 => ed25519::sha512(data).to_vec(),
+        }
+    }
+    fn from_oid(oid: &str) -> Option<Self> {
+        match oid {
+            "2.16.840.1.101.3.4.2.1" => Some(HashAlg::Sha256),
+            "2.16.840.1.101.3.4.2.2" => Some(HashAlg::Sha384),
+            "2.16.840.1.101.3.4.2.3" => Some(HashAlg::Sha512),
+            _ => None,
+        }
+    }
+    /// DigestInfo prefix (RFC 8017) for RSA PKCS#1 v1.5.
+    fn digest_info_prefix(self) -> &'static [u8] {
+        match self {
+            HashAlg::Sha256 => &[
+                0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x01, 0x05, 0x00, 0x04, 0x20,
+            ],
+            HashAlg::Sha384 => &[
+                0x30, 0x41, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x02, 0x05, 0x00, 0x04, 0x30,
+            ],
+            HashAlg::Sha512 => &[
+                0x30, 0x51, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02,
+                0x03, 0x05, 0x00, 0x04, 0x40,
+            ],
+        }
+    }
+}
+
+/// AlgorithmIdentifier: OID plus optional parameters TLV.
+fn alg_id(d: &[u8], t: Tlv) -> Option<(String, Option<Tlv>)> {
+    if t.0 != 0x30 {
+        return None;
+    }
+    let parts = der_children(d, t.2, t.3)?;
+    if parts.is_empty() || parts.len() > 2 || parts[0].0 != 0x06 {
+        return None;
+    }
+    let oid = oid_string(&d[parts[0].2..parts[0].3])?;
+    Some((oid, parts.get(1).copied()))
+}
+
+fn params_absent_or_null(d: &[u8], params: Option<Tlv>) -> bool {
+    match params {
+        None => true,
+        Some(t) => t.0 == 0x05 && t.2 == t.3 && d[t.1..t.3] == [0x05, 0x00],
+    }
+}
+
+/// Non-negative DER INTEGER content as a Big; rejects negative and
+/// non-minimal encodings.
+fn der_uint(content: &[u8]) -> Option<Big> {
+    if content.is_empty() || content[0] & 0x80 != 0 {
+        return None;
+    }
+    if content.len() > 1 && content[0] == 0 && content[1] & 0x80 == 0 {
+        return None;
+    }
+    Some(big_from_be(content))
+}
+
+fn rsa_public_key(spki_bits: &[u8]) -> Option<(Big, Big)> {
+    let seq = tlv_full(spki_bits, 0)?;
+    if seq.0 != 0x30 || seq.3 != spki_bits.len() {
+        return None;
+    }
+    let parts = der_children(spki_bits, seq.2, seq.3)?;
+    if parts.len() != 2 || parts.iter().any(|p| p.0 != 0x02) {
+        return None;
+    }
+    let n = der_uint(&spki_bits[parts[0].2..parts[0].3])?;
+    let e = der_uint(&spki_bits[parts[1].2..parts[1].3])?;
+    // Sanity bounds only (self-signature detection, not key
+    // strength policy): odd modulus, odd exponent >= 3, e < n,
+    // and a modulus size cap so a hostile cert cannot make the
+    // modexp unbounded (certs are already size-capped on read).
+    if n.is_empty()
+        || n[0] & 1 == 0
+        || big_bit_len(&n) > 16384
+        || big_cmp(&e, &vec![3]) == std::cmp::Ordering::Less
+        || e[0] & 1 == 0
+        || big_cmp(&e, &n) != std::cmp::Ordering::Less
+    {
+        return None;
+    }
+    Some((n, e))
+}
+
+fn rsa_pkcs1_verify(n: &Big, e: &Big, hash: HashAlg, tbs: &[u8], sig: &[u8]) -> Option<bool> {
+    let k = big_bit_len(n).div_ceil(8);
+    if sig.len() != k {
+        return Some(false);
+    }
+    let s = big_from_be(sig);
+    if big_cmp(&s, n) != std::cmp::Ordering::Less {
+        return Some(false);
+    }
+    let em = big_to_be_padded(&big_powmod(&s, e, n), k)?;
+    let digest = hash.digest(tbs);
+    let prefix = hash.digest_info_prefix();
+    let t_len = prefix.len() + digest.len();
+    if k < t_len + 11 {
+        return Some(false);
+    }
+    let mut expected = vec![0x00, 0x01];
+    expected.resize(k - t_len - 1, 0xff);
+    expected.push(0x00);
+    expected.extend_from_slice(prefix);
+    expected.extend_from_slice(&digest);
+    Some(em == expected)
+}
+
+fn mgf1(hash: HashAlg, seed: &[u8], len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(len);
+    let mut counter = 0u32;
+    while out.len() < len {
+        let mut input = seed.to_vec();
+        input.extend_from_slice(&counter.to_be_bytes());
+        out.extend_from_slice(&hash.digest(&input));
+        counter += 1;
+    }
+    out.truncate(len);
+    out
+}
+
+fn rsa_pss_verify(
+    n: &Big,
+    e: &Big,
+    hash: HashAlg,
+    mgf_hash: HashAlg,
+    salt_len: usize,
+    tbs: &[u8],
+    sig: &[u8],
+) -> Option<bool> {
+    let mod_bits = big_bit_len(n);
+    let k = mod_bits.div_ceil(8);
+    if sig.len() != k {
+        return Some(false);
+    }
+    let s = big_from_be(sig);
+    if big_cmp(&s, n) != std::cmp::Ordering::Less {
+        return Some(false);
+    }
+    let em_bits = mod_bits - 1;
+    let em_len = em_bits.div_ceil(8);
+    let em = big_to_be_padded(&big_powmod(&s, e, n), em_len)?;
+    let m_hash = hash.digest(tbs);
+    let h_len = m_hash.len();
+    if em_len < h_len + salt_len + 2 || em[em_len - 1] != 0xbc {
+        return Some(false);
+    }
+    let (masked_db, rest) = em.split_at(em_len - h_len - 1);
+    let h = &rest[..h_len];
+    let top_bits = 8 * em_len - em_bits;
+    if top_bits > 0 && masked_db[0] >> (8 - top_bits) != 0 {
+        return Some(false);
+    }
+    let mask = mgf1(mgf_hash, h, masked_db.len());
+    let mut db: Vec<u8> = masked_db.iter().zip(&mask).map(|(a, b)| a ^ b).collect();
+    if top_bits > 0 {
+        db[0] &= 0xff >> top_bits;
+    }
+    let ps_len = em_len - h_len - salt_len - 2;
+    if db[..ps_len].iter().any(|&b| b != 0) || db[ps_len] != 0x01 {
+        return Some(false);
+    }
+    let salt = &db[ps_len + 1..];
+    let mut m_prime = vec![0u8; 8];
+    m_prime.extend_from_slice(&m_hash);
+    m_prime.extend_from_slice(salt);
+    Some(hash.digest(&m_prime).as_slice() == h)
+}
+
+/// RSASSA-PSS-params (RFC 8017): all fields optional with SHA-1
+/// defaults, which this verifier does not support (fail closed).
+fn pss_params(d: &[u8], params: Option<Tlv>) -> Option<(HashAlg, HashAlg, usize)> {
+    let t = params?;
+    if t.0 != 0x30 {
+        return None;
+    }
+    let (mut hash, mut mgf_hash, mut salt_len) = (None, None, None);
+    for field in der_children(d, t.2, t.3)? {
+        let inner = der_children(d, field.2, field.3)?;
+        if inner.len() != 1 {
+            return None;
+        }
+        let v = inner[0];
+        match field.0 {
+            0xa0 => {
+                let (oid, p) = alg_id(d, v)?;
+                if !params_absent_or_null(d, p) {
+                    return None;
+                }
+                hash = Some(HashAlg::from_oid(&oid)?);
+            }
+            0xa1 => {
+                let (oid, p) = alg_id(d, v)?;
+                if oid != "1.2.840.113549.1.1.8" {
+                    return None; // not MGF1
+                }
+                let (h_oid, hp) = alg_id(d, p?)?;
+                if !params_absent_or_null(d, hp) {
+                    return None;
+                }
+                mgf_hash = Some(HashAlg::from_oid(&h_oid)?);
+            }
+            0xa2 => {
+                if v.0 != 0x02 {
+                    return None;
+                }
+                let v = der_uint(&d[v.2..v.3])?;
+                if v.len() > 1 {
+                    return None;
+                }
+                salt_len = Some(v.first().copied().unwrap_or(0) as usize);
+            }
+            0xa3 => {
+                // trailerField must be 1 (0xbc).
+                if v.0 != 0x02 || der_uint(&d[v.2..v.3])? != vec![1] {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    // Absent hash/mgf fields default to SHA-1: unsupported.
+    Some((hash?, mgf_hash?, salt_len.unwrap_or(20)))
+}
+
+struct Curve {
+    p: Big,
+    b: Big,
+    gx: Big,
+    gy: Big,
+    n: Big,
+    coord_len: usize,
+}
+
+fn curve_by_oid(oid: &str) -> Option<Curve> {
+    // SEC 2 parameters; a = p - 3 for all three curves.
+    let (p, b, gx, gy, n, coord_len) = match oid {
+        "1.2.840.10045.3.1.7" => (
+            "ffffffff00000001000000000000000000000000ffffffffffffffffffffffff",
+            "5ac635d8aa3a93e7b3ebbd55769886bc651d06b0cc53b0f63bce3c3e27d2604b",
+            "6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296",
+            "4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5",
+            "ffffffff00000000ffffffffffffffffbce6faada7179e84f3b9cac2fc632551",
+            32,
+        ),
+        "1.3.132.0.34" => (
+            "fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffeffffffff0000000000000000ffffffff",
+            "b3312fa7e23ee7e4988e056be3f82d19181d9c6efe8141120314088f5013875ac656398d8a2ed19d2a85c8edd3ec2aef",
+            "aa87ca22be8b05378eb1c71ef320ad746e1d3b628ba79b9859f741e082542a385502f25dbf55296c3a545e3872760ab7",
+            "3617de4a96262c6f5d9e98bf9292dc29f8f41dbd289a147ce9da3113b5f0b8c00a60b1ce1d7e819d7a431d7c90ea0e5f",
+            "ffffffffffffffffffffffffffffffffffffffffffffffffc7634d81f4372ddf581a0db248b0a77aecec196accc52973",
+            48,
+        ),
+        "1.3.132.0.35" => (
+            "01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff",
+            "0051953eb9618e1c9a1f929a21a0b68540eea2da725b99b315f3b8b489918ef109e156193951ec7e937b1652c0bd3bb1bf073573df883d2c34f1ef451fd46b503f00",
+            "00c6858e06b70404e9cd9e3ecb662395b4429c648139053fb521f828af606b4d3dbaa14b5e77efe75928fe1dc127a2ffa8de3348b3c1856a429bf97e7e31c2e5bd66",
+            "011839296a789a3bc0045c8a5fb42c7d1bd998f54449579b446817afbd17273e662c97ee72995ef42640c550b9013fad0761353c7086a272c24088be94769fd16650",
+            "01fffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffa51868783bf2f966b7fcc0148f709a5d03bb5c9b8899c47aebb6fb71e91386409",
+            66,
+        ),
+        _ => return None,
+    };
+    Some(Curve {
+        p: big_from_hex(p),
+        b: big_from_hex(b),
+        gx: big_from_hex(gx),
+        gy: big_from_hex(gy),
+        n: big_from_hex(n),
+        coord_len,
+    })
+}
+
+/// Jacobian point (X, Y, Z); Z = 0 is infinity.
+type Jac = (Big, Big, Big);
+
+fn jac_double(c: &Curve, pt: &Jac) -> Jac {
+    let (x, y, z) = pt;
+    if z.is_empty() || y.is_empty() {
+        return (vec![1], vec![1], Vec::new());
+    }
+    let p = &c.p;
+    // a = -3: alpha = 3 (X - Z^2)(X + Z^2)
+    let z2 = big_mulmod(z, z, p);
+    let alpha = {
+        let t = big_mulmod(&big_submod(x, &z2, p), &big_addmod(x, &z2, p), p);
+        big_addmod(&big_addmod(&t, &t, p), &t, p)
+    };
+    let beta = big_mulmod(x, &big_mulmod(y, y, p), p);
+    let beta4 = {
+        let b2 = big_addmod(&beta, &beta, p);
+        big_addmod(&b2, &b2, p)
+    };
+    let x3 = big_submod(
+        &big_mulmod(&alpha, &alpha, p),
+        &big_addmod(&beta4, &beta4, p),
+        p,
+    );
+    let y4 = big_mulmod(&big_mulmod(y, y, p), &big_mulmod(y, y, p), p);
+    let y4_8 = {
+        let t = big_addmod(&y4, &y4, p);
+        let t = big_addmod(&t, &t, p);
+        big_addmod(&t, &t, p)
+    };
+    let y3 = big_submod(
+        &big_mulmod(&alpha, &big_submod(&beta4, &x3, p), p),
+        &y4_8,
+        p,
+    );
+    let z3 = {
+        let yz = big_mulmod(y, z, p);
+        big_addmod(&yz, &yz, p)
+    };
+    (x3, y3, z3)
+}
+
+fn jac_add(c: &Curve, p1: &Jac, p2: &Jac) -> Jac {
+    let p = &c.p;
+    if p1.2.is_empty() {
+        return p2.clone();
+    }
+    if p2.2.is_empty() {
+        return p1.clone();
+    }
+    let z1z1 = big_mulmod(&p1.2, &p1.2, p);
+    let z2z2 = big_mulmod(&p2.2, &p2.2, p);
+    let u1 = big_mulmod(&p1.0, &z2z2, p);
+    let u2 = big_mulmod(&p2.0, &z1z1, p);
+    let s1 = big_mulmod(&p1.1, &big_mulmod(&p2.2, &z2z2, p), p);
+    let s2 = big_mulmod(&p2.1, &big_mulmod(&p1.2, &z1z1, p), p);
+    if u1 == u2 {
+        if s1 != s2 {
+            return (vec![1], vec![1], Vec::new());
+        }
+        return jac_double(c, p1);
+    }
+    let h = big_submod(&u2, &u1, p);
+    let h2 = big_addmod(&h, &h, p);
+    let i = big_mulmod(&h2, &h2, p);
+    let j = big_mulmod(&h, &i, p);
+    let r = {
+        let t = big_submod(&s2, &s1, p);
+        big_addmod(&t, &t, p)
+    };
+    let v = big_mulmod(&u1, &i, p);
+    let x3 = big_submod(
+        &big_submod(&big_mulmod(&r, &r, p), &j, p),
+        &big_addmod(&v, &v, p),
+        p,
+    );
+    let y3 = big_submod(
+        &big_mulmod(&r, &big_submod(&v, &x3, p), p),
+        &{
+            let t = big_mulmod(&s1, &j, p);
+            big_addmod(&t, &t, p)
+        },
+        p,
+    );
+    let z3 = {
+        let t = big_addmod(&p1.2, &p2.2, p);
+        let t = big_submod(&big_mulmod(&t, &t, p), &big_addmod(&z1z1, &z2z2, p), p);
+        big_mulmod(&t, &h, p)
+    };
+    (x3, y3, z3)
+}
+
+fn jac_mul(c: &Curve, k: &Big, pt: &Jac) -> Jac {
+    let mut result: Jac = (vec![1], vec![1], Vec::new());
+    for i in (0..big_bit_len(k)).rev() {
+        result = jac_double(c, &result);
+        if big_bit(k, i) {
+            result = jac_add(c, &result, pt);
+        }
+    }
+    result
+}
+
+fn ecdsa_verify(
+    curve: &Curve,
+    spki_bits: &[u8],
+    hash: HashAlg,
+    tbs: &[u8],
+    sig: &[u8],
+) -> Option<bool> {
+    let p = &curve.p;
+    // Subject point: uncompressed or compressed SEC 1 form.
+    let (qx, qy) = match spki_bits.first() {
+        Some(0x04) if spki_bits.len() == 1 + 2 * curve.coord_len => (
+            big_from_be(&spki_bits[1..1 + curve.coord_len]),
+            big_from_be(&spki_bits[1 + curve.coord_len..]),
+        ),
+        Some(tag @ (0x02 | 0x03)) if spki_bits.len() == 1 + curve.coord_len => {
+            let x = big_from_be(&spki_bits[1..]);
+            if big_cmp(&x, p) != std::cmp::Ordering::Less {
+                return Some(false);
+            }
+            // y^2 = x^3 - 3x + b; p % 4 == 3 on all three curves.
+            let rhs = big_addmod(
+                &big_submod(
+                    &big_mulmod(&big_mulmod(&x, &x, p), &x, p),
+                    &big_addmod(&big_addmod(&x, &x, p), &x, p),
+                    p,
+                ),
+                &curve.b,
+                p,
+            );
+            let exp = big_shr_bits(&big_add(p, &vec![1]), 2);
+            let mut y = big_powmod(&rhs, &exp, p);
+            if big_mulmod(&y, &y, p) != rhs {
+                return Some(false);
+            }
+            if (y.first().copied().unwrap_or(0) & 1 == 1) != (*tag == 0x03) {
+                y = big_submod(&Vec::new(), &y, p);
+            }
+            (x, y)
+        }
+        _ => return Some(false),
+    };
+    if big_cmp(&qx, p) != std::cmp::Ordering::Less || big_cmp(&qy, p) != std::cmp::Ordering::Less {
+        return Some(false);
+    }
+    // Q on curve: y^2 == x^3 - 3x + b (mod p).
+    let lhs = big_mulmod(&qy, &qy, p);
+    let rhs = big_addmod(
+        &big_submod(
+            &big_mulmod(&big_mulmod(&qx, &qx, p), &qx, p),
+            &big_addmod(&big_addmod(&qx, &qx, p), &qx, p),
+            p,
+        ),
+        &curve.b,
+        p,
+    );
+    if lhs != rhs {
+        return Some(false);
+    }
+    // Signature: SEQUENCE { r, s }.
+    let seq = tlv_full(sig, 0)?;
+    if seq.0 != 0x30 || seq.3 != sig.len() {
+        return Some(false);
+    }
+    let parts = der_children(sig, seq.2, seq.3)?;
+    if parts.len() != 2 || parts.iter().any(|t| t.0 != 0x02) {
+        return Some(false);
+    }
+    let (Some(r), Some(s)) = (
+        der_uint(&sig[parts[0].2..parts[0].3]),
+        der_uint(&sig[parts[1].2..parts[1].3]),
+    ) else {
+        return Some(false);
+    };
+    let n = &curve.n;
+    if r.is_empty()
+        || s.is_empty()
+        || big_cmp(&r, n) != std::cmp::Ordering::Less
+        || big_cmp(&s, n) != std::cmp::Ordering::Less
+    {
+        return Some(false);
+    }
+    // e = leftmost bitlen(n) bits of the digest.
+    let digest = hash.digest(tbs);
+    let mut e = big_from_be(&digest);
+    let excess = (digest.len() * 8).saturating_sub(big_bit_len(n));
+    if excess > 0 {
+        e = big_shr_bits(&e, excess);
+    }
+    let w = big_inv_mod_prime(&s, n);
+    let u1 = big_mulmod(&e, &w, n);
+    let u2 = big_mulmod(&r, &w, n);
+    let g: Jac = (curve.gx.clone(), curve.gy.clone(), vec![1]);
+    let q: Jac = (qx, qy, vec![1]);
+    let pt = jac_add(curve, &jac_mul(curve, &u1, &g), &jac_mul(curve, &u2, &q));
+    if pt.2.is_empty() {
+        return Some(false);
+    }
+    let z_inv = big_inv_mod_prime(&pt.2, p);
+    let x_affine = big_mulmod(&pt.0, &big_mulmod(&z_inv, &z_inv, p), p);
+    Some(big_mod(&x_affine, n) == r)
+}
+
+/// Does the certificate signature verify under the certificate's
+/// own subject public key? `Some(true)` = self-signed signature
+/// (whatever the issuer DN claims), `Some(false)` = signature
+/// does not verify under the subject key, `None` = malformed or
+/// unsupported signature algorithm (caller fails closed).
+fn cert_signature_self_signed(der: &[u8]) -> Option<bool> {
+    let cert = tlv_full(der, 0)?;
+    if cert.0 != 0x30 || cert.3 != der.len() {
+        return None;
+    }
+    let children = der_children(der, cert.2, cert.3)?;
+    if children.len() != 3 || children[0].0 != 0x30 || children[2].0 != 0x03 {
+        return None;
+    }
+    let (tbs, outer_alg, sig_tlv) = (children[0], children[1], children[2]);
+    // Signature BIT STRING: unused-bits byte must be 0.
+    if sig_tlv.3 - sig_tlv.2 < 1 || der[sig_tlv.2] != 0 {
+        return None;
+    }
+    let sig = &der[sig_tlv.2 + 1..sig_tlv.3];
+    let fields = der_children(der, tbs.2, tbs.3)?;
+    let mut i = 0;
+    if fields.first().map(|f| f.0) == Some(0xa0) {
+        i += 1;
+    }
+    // serial, signature, issuer, validity, subject, SPKI.
+    if fields.len() < i + 6 {
+        return None;
+    }
+    // RFC 5280: TBS signature algorithm must equal the outer one.
+    if der[fields[i + 1].1..fields[i + 1].3] != der[outer_alg.1..outer_alg.3] {
+        return None;
+    }
+    let (sig_oid, sig_params) = alg_id(der, outer_alg)?;
+    let spki = fields[i + 5];
+    if spki.0 != 0x30 {
+        return None;
+    }
+    let spki_parts = der_children(der, spki.2, spki.3)?;
+    if spki_parts.len() != 2 || spki_parts[1].0 != 0x03 {
+        return None;
+    }
+    let (spki_oid, spki_params) = alg_id(der, spki_parts[0])?;
+    let bits_tlv = spki_parts[1];
+    if bits_tlv.3 - bits_tlv.2 < 1 || der[bits_tlv.2] != 0 {
+        return None;
+    }
+    let spki_bits = &der[bits_tlv.2 + 1..bits_tlv.3];
+    let tbs_bytes = &der[tbs.1..tbs.3];
+
+    let rsa_hash = match sig_oid.as_str() {
+        "1.2.840.113549.1.1.11" => Some(HashAlg::Sha256),
+        "1.2.840.113549.1.1.12" => Some(HashAlg::Sha384),
+        "1.2.840.113549.1.1.13" => Some(HashAlg::Sha512),
+        _ => None,
+    };
+    if let Some(hash) = rsa_hash {
+        if !params_absent_or_null(der, sig_params) {
+            return None;
+        }
+        if spki_oid != "1.2.840.113549.1.1.1" {
+            return Some(false);
+        }
+        if !params_absent_or_null(der, spki_params) {
+            return None;
+        }
+        let (n, e) = rsa_public_key(spki_bits)?;
+        return rsa_pkcs1_verify(&n, &e, hash, tbs_bytes, sig);
+    }
+    if sig_oid == "1.2.840.113549.1.1.10" {
+        // RSASSA-PSS. SPKI may be rsaEncryption or the restricted
+        // RSASSA-PSS key type (its parameters, if present, must
+        // not contradict; the signature parameters govern here).
+        let (hash, mgf_hash, salt_len) = pss_params(der, sig_params)?;
+        if spki_oid != "1.2.840.113549.1.1.1" && spki_oid != "1.2.840.113549.1.1.10" {
+            return Some(false);
+        }
+        let (n, e) = rsa_public_key(spki_bits)?;
+        return rsa_pss_verify(&n, &e, hash, mgf_hash, salt_len, tbs_bytes, sig);
+    }
+    let ecdsa_hash = match sig_oid.as_str() {
+        "1.2.840.10045.4.3.2" => Some(HashAlg::Sha256),
+        "1.2.840.10045.4.3.3" => Some(HashAlg::Sha384),
+        "1.2.840.10045.4.3.4" => Some(HashAlg::Sha512),
+        _ => None,
+    };
+    if let Some(hash) = ecdsa_hash {
+        if sig_params.is_some() {
+            return None;
+        }
+        if spki_oid != "1.2.840.10045.2.1" {
+            return Some(false);
+        }
+        // Curve parameters must be a namedCurve OID we support;
+        // explicit parameters / implicitCA fail closed.
+        let curve_tlv = spki_params?;
+        if curve_tlv.0 != 0x06 {
+            return None;
+        }
+        let curve_oid = oid_string(&der[curve_tlv.2..curve_tlv.3])?;
+        let curve = curve_by_oid(&curve_oid)?;
+        return ecdsa_verify(&curve, spki_bits, hash, tbs_bytes, sig);
+    }
+    if sig_oid == "1.3.101.112" {
+        // Ed25519 (RFC 8410): parameters must be absent.
+        if sig_params.is_some() {
+            return None;
+        }
+        if spki_oid != "1.3.101.112" {
+            return Some(false);
+        }
+        if spki_params.is_some() {
+            return None;
+        }
+        let pubkey: &[u8; 32] = spki_bits.try_into().ok()?;
+        let signature: &[u8; 64] = sig.try_into().ok()?;
+        return Some(ed25519::verify(pubkey, tbs_bytes, signature));
+    }
+    None
 }
 
 // ------------------------------------------------- self-signed generation
@@ -2556,5 +3482,303 @@ mod fixc_tests {
         assert_eq!(normalize_pin(&trailing), None);
         let short_group = format!("A:{}", "AB:".repeat(30));
         assert_eq!(normalize_pin(&short_group), None);
+    }
+    const DS17_RSA_FAKE: &str = "-----BEGIN CERTIFICATE-----
+MIIDKTCCAhGgAwIBAgIUHYGDj9qt3dKaUc7Kr/K6dh/MOsEwDQYJKoZIhvcNAQELBQAwGTEXMBUG
+A1UEAwwORmFrZSBPcmlnaW4gQ0EwHhcNMjYxMjIwMDQ0NTAzWhcNMzYxMjE3MDQ0NTAzWjAeMRww
+GgYDVQQDDBNjZG4uZXhhbXBsZS5pbnZhbGlkMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKC
+AQEAwrmlpJhOIVsk1UjAyX4KO18GQvn9qwFlRoYyb+kyR1YREMMKttt50I4TND5091z+y/Z5S722
+Pbsw+N9BuQ6LbUHtj8bp7q6Onu+xUwdo8bbIMu+HMV3ZVN8V+5kw7kHNKw8U4niYEj2PZNYqh2mi
+nw8eLgHinn6jl3pdvqvoMMSdPMKVU+D2sdNjELTVIHP+H3Dg0bRAgGRed9h++TJl5+NQ1PWSm84D
+9sa89nltNpo5dh8v9mia/aGLCOcPNC+ui11Llw6cyj4t5Ii34e5uJbJ6S0IarNjV8QMFW3SJ7FLc
+fR/hzdak2tiTkNzwbKMFkQ55/2Q86HTFD9NZjmys1QIDAQABo2QwYjAeBgNVHREEFzAVghNjZG4u
+ZXhhbXBsZS5pbnZhbGlkMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAwGA1UdEwEB/wQCMAAwHQYDVR0O
+BBYEFNttqPwHomgig7pjaHdVwRrWrqi2MA0GCSqGSIb3DQEBCwUAA4IBAQBvICbn4Dnw8HEifeJm
+FB9Bbpr16c9CSTneM4n9mALkBYeFfzPliST9mQQpy/+F9NYaXMOEKSXK4Xvu9MtmIBNA75ix7uAc
+u++yEP6beKvR/icx+mJbQ0ub33GSo30+bxtTZlNhhXcNkNWojXgEY7wbha7w7ItCc2EMMnlqZz6y
+aZjPI2YberaYC4x6evB25g0Zs6xTfw+qN0stAXmRVXs94gdbBIi/fQcErjNJKQZ+4xDjOrXU+Mdw
+Q+i3i2GNTANndqdfhTwZhl/XxOSBV0DLp0pdqsqq/e67OHtxsV7Kb5rHSrLGgBgBrMFWsmhyCLYS
+RzuF+yeBQYGmiAIF2yNZ
+-----END CERTIFICATE-----
+";
+    const DS17_PSS_FAKE: &str = "-----BEGIN CERTIFICATE-----
+MIIDkTCCAkWgAwIBAgIUejzs8zULcUzt9vZk6/CpV7CCZgUwQQYJKoZIhvcNAQEKMDSgDzANBglg
+hkgBZQMEAgEFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgEFAKIDAgEgMBkxFzAVBgNVBAMM
+DkZha2UgT3JpZ2luIENBMB4XDTI2MTIyMDA0NDUwNVoXDTM2MTIxNzA0NDUwNVowHjEcMBoGA1UE
+AwwTY2RuLmV4YW1wbGUuaW52YWxpZDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAIpn
+jP7hHuNZQIObopdq2a75+rZxZNFTrF/PQxFUpFyESyimfb7q4ysXvgAmq9aHho+X1v2fR8m/x5c8
+4pywBAtNJHl9U+uDfp0PCkSEaHXqDHcDxfKqItetp0tjcJ5wcp2MP/6fFW0FIsjHDHq8xNEb/Z77
++Rk1M3PLH2eEZFQfbZ2iLuAT4YBZcxuCWe8kpC+EuGkYrsfgJgZQFzsOxDLOQKhd8WMS0234gHzC
+UzliP8vaAJ1rXhrq6Zj5W7q1wQjy85JTLdIjI7rihpPrYDMNw9GkCqH+I5nRtvbh10pnISNKM6bD
+tyz9qPpKLk0Yufk3zreXctubr5BYHyOsgaUCAwEAAaNkMGIwHgYDVR0RBBcwFYITY2RuLmV4YW1w
+bGUuaW52YWxpZDATBgNVHSUEDDAKBggrBgEFBQcDATAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBQZ
+bHTwLLu5xUaDFxoLuSK6fuxdbjBBBgkqhkiG9w0BAQowNKAPMA0GCWCGSAFlAwQCAQUAoRwwGgYJ
+KoZIhvcNAQEIMA0GCWCGSAFlAwQCAQUAogMCASADggEBAFRq4TbwUKgn1Wvyt8GZ+n1NA5vUp45z
+LggcS6uRMajUKbMCnCwzl9W+K48D3R1ZQ6YJdZfsj+ejRqYxpfXoIVcguz8330tbaxeJ01JrCsBk
+81ys/RpCmQ87eyUQiEs2Xo9QNh6SkTZhCFJuuXlRUMgjdNDKEP+HxDrzcUuGnaO1f7oIEQFNi3OX
+7rlJkSWVzqfzxCNSa9zPQ83AWmJ6rFbm40cDcFPzO5SozFJVxvF3bfy88vbaWGMVq+1xkLXOGaC/
+fZwFuIAyOqiFVOjJAzAZxMhXi+u+f1j5FHgKGJFMfWYT/WHVH8KS1Unh2uinwEGOfLl3f7f/seYi
+JpRdIIk=
+-----END CERTIFICATE-----
+";
+    const DS17_P256_FAKE: &str = "-----BEGIN CERTIFICATE-----
+MIIBnTCCAUOgAwIBAgIUK7VdflU2OhVLxcIhQDub7ZqInbwwCgYIKoZIzj0EAwIwGTEXMBUGA1UE
+AwwORmFrZSBPcmlnaW4gQ0EwHhcNMjYxMjIwMDQ0NTA2WhcNMzYxMjE3MDQ0NTA2WjAeMRwwGgYD
+VQQDDBNjZG4uZXhhbXBsZS5pbnZhbGlkMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEYmyVkizM
+/+nJw/PqLLhiUx9nJNPZqH9Yk5tAn/XnTZuP1iPKQCbB8zaAFCkHely2iw8kfQGSq5vrBGkr60Gi
+OqNkMGIwHgYDVR0RBBcwFYITY2RuLmV4YW1wbGUuaW52YWxpZDATBgNVHSUEDDAKBggrBgEFBQcD
+ATAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBTt/wpjR3ENTRERlywcRBpv1Vm8jDAKBggqhkjOPQQD
+AgNIADBFAiBjtxT+0maS3yjAxd5QMIn/mAgMxoO+dHIeBbl7StybvwIhAMka4ZjlKjp8Y8kVHfaE
+WpiauRg/8pI0Mk2uE8Bn/VRu
+-----END CERTIFICATE-----
+";
+    const DS17_P384_FAKE: &str = "-----BEGIN CERTIFICATE-----
+MIIB2zCCAWCgAwIBAgIUM5agNApKUsrppObmL+xZjb1mt/cwCgYIKoZIzj0EAwMwGTEXMBUGA1UE
+AwwORmFrZSBPcmlnaW4gQ0EwHhcNMjYxMjIwMDQ0NTA2WhcNMzYxMjE3MDQ0NTA2WjAeMRwwGgYD
+VQQDDBNjZG4uZXhhbXBsZS5pbnZhbGlkMHYwEAYHKoZIzj0CAQYFK4EEACIDYgAE+JSrvy3O/AE9
+/iGZREyMB9hzoPc+snWNWwwLCQw5nLZBbXD4HMl7AVRTqgb5PtSPd2Dz6KNq6KSCyNehDLq7mO/c
+OHJrfi3lw2J82NDfw+5cXCPnWzjBkbYLciqs/Uofo2QwYjAeBgNVHREEFzAVghNjZG4uZXhhbXBs
+ZS5pbnZhbGlkMBMGA1UdJQQMMAoGCCsGAQUFBwMBMAwGA1UdEwEB/wQCMAAwHQYDVR0OBBYEFGpH
+1cEEucg1S2+uq/rk4eUjI6KrMAoGCCqGSM49BAMDA2kAMGYCMQDkAkf5Ccul75sP2N2H5ysM5ni+
+QxinoFA0n1mjsVn5V36TDvHepDGOtXvy9f/n5mgCMQDRnH++Oh3L9DKU/yAbRCaLkO2RNCRQmn+R
+r3iWpClq2Zd2JOjodgZjIhIl7R3m1QU=
+-----END CERTIFICATE-----
+";
+    const DS17_P521_FAKE: &str = "-----BEGIN CERTIFICATE-----
+MIICJDCCAYagAwIBAgIUYvnDvsqf9oCwSK99U4HpZAIhxlowCgYIKoZIzj0EAwQwGTEXMBUGA1UE
+AwwORmFrZSBPcmlnaW4gQ0EwHhcNMjYxMjIwMDQ0NTA3WhcNMzYxMjE3MDQ0NTA3WjAeMRwwGgYD
+VQQDDBNjZG4uZXhhbXBsZS5pbnZhbGlkMIGbMBAGByqGSM49AgEGBSuBBAAjA4GGAAQASSjmT2a5
+seiew1XHmRepL6X4hS110q1UXsb488PxatDXtv+D5//S94P0V7LX6LCNcMDi33EOohO/N7o5BOPO
+MTUB3kPBhBUGJ1BQA9WyhgdQJ0lDc8xhr5p+ZiJHhbeqzgyMjSFg7lHg4xpe6GMYjRX2laNzIEfg
+TBhHGUQb/rBah+ajZDBiMB4GA1UdEQQXMBWCE2Nkbi5leGFtcGxlLmludmFsaWQwEwYDVR0lBAww
+CgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIwADAdBgNVHQ4EFgQU4m+jyRQWLEonLvz7/dmGHz/wNyQw
+CgYIKoZIzj0EAwQDgYsAMIGHAkFmsaEze8emXviRC4XrzpgmrmOc47yu2hZSn+CxDCpHluhiRsaY
+BuSFH0nd2z9Q3rqrqx2os6z7x7iOcW0qeVz3agJCARwnODYD14AeRUe/MAxVRW2fVQ6A72lBpLMx
+znMAXWiPnOiJRIuFJktFuLVBo14066EE0XM47TOScHZSzYzG5fJn
+-----END CERTIFICATE-----
+";
+    const DS17_ED_FAKE: &str = "-----BEGIN CERTIFICATE-----
+MIIBXTCCAQ+gAwIBAgIUCeWWdxG1Z5qpRrXft4rYa3eEdv8wBQYDK2VwMBkxFzAVBgNVBAMMDkZh
+a2UgT3JpZ2luIENBMB4XDTI2MTIyMDA0NDUwN1oXDTM2MTIxNzA0NDUwN1owHjEcMBoGA1UEAwwT
+Y2RuLmV4YW1wbGUuaW52YWxpZDAqMAUGAytlcAMhAEUVaKfZwG4REpV1yHRW3IE/pO9o2aZCS17k
+T+i+2Mswo2QwYjAeBgNVHREEFzAVghNjZG4uZXhhbXBsZS5pbnZhbGlkMBMGA1UdJQQMMAoGCCsG
+AQUFBwMBMAwGA1UdEwEB/wQCMAAwHQYDVR0OBBYEFGPrjR87oElqNIMEZEtYVclmhW+cMAUGAytl
+cANBAOSw4zhJKPMCoqPmyWYeymYjDBga0+F6hO7J62ECf6sDoVUUwFCo8Z3z8z1bRNBZshYP2lQf
+wYsBKqXHaHohvA8=
+-----END CERTIFICATE-----
+";
+    const DS17_RSA_LEAF: &str = "-----BEGIN CERTIFICATE-----
+MIIDTDCCAjSgAwIBAgIUEVmTIXKyfwykDGFUjE8Gwhoufv4wDQYJKoZIhvcNAQEL
+BQAwGTEXMBUGA1UEAwwOUmVhbCBPcmlnaW4gQ0EwHhcNMjYxMjIwMDQ0NTExWhcN
+MzYxMjE3MDQ0NTExWjAeMRwwGgYDVQQDDBNjZG4uZXhhbXBsZS5pbnZhbGlkMIIB
+IjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAx5pC9IscWpgcJ+VRfOxiyso9
+3/iaCDBuatw9/2TF5aBvZ91OWG69Ap88pybG9XL1WQ2rMN5XzVJZSCP7UrMBfyzn
+Q2xFhixClqsBEYYSYg8O9LQXbb337qIhQqIhmnblUkuZCUBp5JE4JX2KCUcKhHhX
+kACTSs/sab+V4IXkfRC2IEZ6zuwpm48VtcmkQx+ok9Gz5GBYmc6GylKnCCKDH33l
+PzymD7QFfmbxT1PC07LJ5bKmOy4DayIWZ0UgT4fZ7HK/aVImhvWHDnlEI6UP4vzl
+ZlKOZy+SipRTSD+ua/aQAibpAdx8h8TCo18jZY81UWPHaRaQCIWWbZyaX1WS5QID
+AQABo4GGMIGDMB4GA1UdEQQXMBWCE2Nkbi5leGFtcGxlLmludmFsaWQwEwYDVR0l
+BAwwCgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIwADAdBgNVHQ4EFgQUZvx50d1AIP9q
+CE3vXJNWRgJMXvowHwYDVR0jBBgwFoAUXTs50WyOMncjveNMw31Dx0lOdvEwDQYJ
+KoZIhvcNAQELBQADggEBANQ4xNzW0ukAePdox4cnBenOaPADaibGNTNdfYcqd5me
++5ZlBTTUc7amEHf+NPrDhWRODrkbzNcUvH2ECCT0wxB5zmEe77aSCnImTIAiK/x6
+G2G/wpoT0Umw7sqbX+h+axJjuaYKra7H6KnEe7skJ6p1Fjmyt6mydqgctyikczfn
+v31RccHfnKaW75hcmYxMFLAo0HQUhCybJ/AD/JXHp1DMEQebSQh8h9MjhLQ8qmXF
+uVgzCXLVsCO9G9lxGLaQOEClR9oGfWRy2Xm4fJxGdoWgctnqu4DhHcqz2jKU8GIt
+7kP6t2Sn1qz+h2FGlK9FLQjTrZq3TXaYj3LvMQ/YjCw=
+-----END CERTIFICATE-----
+";
+    const DS17_P256_LEAF: &str = "-----BEGIN CERTIFICATE-----
+MIIBwDCCAWagAwIBAgIUPTBWBAnYqJiNsgc4S8/0nywP/kUwCgYIKoZIzj0EAwIw
+GTEXMBUGA1UEAwwOUmVhbCBPcmlnaW4gQ0EwHhcNMjYxMjIwMDQ0NTEyWhcNMzYx
+MjE3MDQ0NTEyWjAeMRwwGgYDVQQDDBNjZG4uZXhhbXBsZS5pbnZhbGlkMFkwEwYH
+KoZIzj0CAQYIKoZIzj0DAQcDQgAE/uqmOWXIQeeT+4A0xfla/eL1IwvaXEOeHV65
+wujEzS1VpuJTPHk27dgbkX7Ys4XPIyCv/Rmh+5SPfJlkHUvLQ6OBhjCBgzAeBgNV
+HREEFzAVghNjZG4uZXhhbXBsZS5pbnZhbGlkMBMGA1UdJQQMMAoGCCsGAQUFBwMB
+MAwGA1UdEwEB/wQCMAAwHQYDVR0OBBYEFCQe/3OqU/JxwEjAAV3FkXcoTF6bMB8G
+A1UdIwQYMBaAFO7Gl5o0YeER0yoeVRj2R9RQ+jWBMAoGCCqGSM49BAMCA0gAMEUC
+IQDF3JePNxwaHnV66LmrBEz0eNpA0DhJTNKi1800ip9XNgIgCh0BECsWNEYEF62q
+K6KYOTPJ1IzULsC4b2NkY5KDq9s=
+-----END CERTIFICATE-----
+";
+
+    #[test]
+    fn ds17_big_divmod_property() {
+        // Deterministic LCG limbs; q*d + r == n and r < d.
+        let mut state = 0x1234_5678_9abc_def0u64;
+        let mut next = move || {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 32) as u32
+        };
+        for case in 0..200 {
+            let n_len = 1 + (next() as usize % 20);
+            let d_len = 1 + (next() as usize % 12);
+            let num = big_norm((0..n_len).map(|_| next()).collect());
+            let mut den = big_norm((0..d_len).map(|_| next()).collect());
+            if den.is_empty() {
+                den = vec![1];
+            }
+            let (q, r) = big_divmod(&num, &den);
+            assert_eq!(
+                big_add(&big_mul(&q, &den), &r),
+                num,
+                "case {case} reconstruction"
+            );
+            assert_eq!(
+                big_cmp(&r, &den),
+                std::cmp::Ordering::Less,
+                "case {case} remainder bound"
+            );
+        }
+        // SHA-384 FIPS vector (DS17 hash addition).
+        let hex: String = ed25519::sha384(b"abc")
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(
+            hex,
+            "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7"
+        );
+    }
+
+    const DS17_RSA512_FAKE: &str = "-----BEGIN CERTIFICATE-----
+MIIDKDCCAhCgAwIBAgITY4nap/AJ+gIGpDRwlcggzijJZzANBgkqhkiG9w0BAQ0FADAZMRcwFQYD
+VQQDDA5GYWtlIE9yaWdpbiBDQTAeFw0yNjEyMjAwNDU0NTZaFw0zNjEyMTcwNDU0NTZaMB4xHDAa
+BgNVBAMME2Nkbi5leGFtcGxlLmludmFsaWQwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIB
+AQD8Czb6iIz2bb1gO/er1tUaB6qpM2IxBNhd2XZbtculO+l1/lPC8Rw3w1Q0Wejjhx3EKCnWbZuC
+j+zye5mDKwWcsDdP8M2YzQvgz6h8kMAMmzdub/Gb4uOrO2fFNHjle/veTPmSo+mmvi+SqjIhf/lo
++wTVFa639bPKqc6qR3dDTMw3lLPjsnidPOVCohIiJYkQYPeMD3hW+kXQrYgvhvASjNojeTXjhGoO
+I7sJUL6OAM+LXGzh2caoFBPKZv5N9rj5rl/4PvTLkrDnF9vgbdkyXEMNif+bAQ2io+jdYdYipQfg
+W6PrsgLtXB7Z4D8VVHxJCV8KE5DhptEYvNJhJjkTAgMBAAGjZDBiMB4GA1UdEQQXMBWCE2Nkbi5l
+eGFtcGxlLmludmFsaWQwEwYDVR0lBAwwCgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIwADAdBgNVHQ4E
+FgQUn3/Jk8EWT5eBu2krhCAevbBKJgMwDQYJKoZIhvcNAQENBQADggEBAAPxgCguY8hvfVVfi+BT
+kpYMH+Bs1UcyuPthm6TfHOrM4HO+dPc7C8XK7hYCqe/Rkp15CDETxeJ3uQz+fi+uoE5Uhl5oJjO0
+iVA3LMLSprvOOe0SA/wTcPuwJB/jgC6yNgwvwhRefRIIUAYFmE2olwkokedBkHIJFBphjAL0a3OU
+o0XqB0OW/W4b25G4VX+yJ7ySRnyRhlzP/eRsUVEGmK+qALq+U8t+kK/pxehcHYUtmkxHs4RW1Mub
+/czz7nwve7dtL552yPD9nbHXinLoqSoeTKtSwzee8QbBiILyqsb9uQLwuYOpVXBwDY0LwNNDJxwm
+zAimW/6wSNZ0RZbHUSo=
+-----END CERTIFICATE-----
+";
+    const DS17_PSS384_FAKE: &str = "-----BEGIN CERTIFICATE-----
+MIIDkTCCAkWgAwIBAgIUbE1XwzqdgzV39hy8dEdyqrFsoaMwQQYJKoZIhvcNAQEKMDSgDzANBglg
+hkgBZQMEAgIFAKEcMBoGCSqGSIb3DQEBCDANBglghkgBZQMEAgIFAKIDAgEwMBkxFzAVBgNVBAMM
+DkZha2UgT3JpZ2luIENBMB4XDTI2MTIyMDA0NTQ1OVoXDTM2MTIxNzA0NTQ1OVowHjEcMBoGA1UE
+AwwTY2RuLmV4YW1wbGUuaW52YWxpZDCCASIwDQYJKoZIhvcNAQEBBQADggEPADCCAQoCggEBAL7F
+FAPstQiYpv9pIbJZVqiYvRhyvy6C/VJItHaTjXdzHM+FvNkiEl2SZ9vooDNhqUceUZlTUnMGSMDT
+NRblStm0O2ArFKD+ZHG3HqmylL9o5bIDseZLTZOgsT//ZYcRIKgWF9/6gaHaKh7j0infs7mt98mT
+gzH9lm8ZFGtSFzlK2kyW33axT4uEjVzuWSIvQJ6sLAjDQMjBXPbZ/FswcI8X0lEXU+vwsjS1PhgC
+J9YhqNOqEexP1cM9/DMnJ74cJ2zU8tcHR2zDsymlevkhIhanhSHT/LcBJoLYR7WDzHMk52qIuVLP
++T9sMizteTQOE/tiYJDUh9TvCh658gvm5r8CAwEAAaNkMGIwHgYDVR0RBBcwFYITY2RuLmV4YW1w
+bGUuaW52YWxpZDATBgNVHSUEDDAKBggrBgEFBQcDATAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBQT
+mcAD8RH+ey3j6X/4+qvBRVtIOjBBBgkqhkiG9w0BAQowNKAPMA0GCWCGSAFlAwQCAgUAoRwwGgYJ
+KoZIhvcNAQEIMA0GCWCGSAFlAwQCAgUAogMCATADggEBAAicWawBekEW0VKKQN+FKPQ95L3VNr2n
+ha270dn0dNwKOg/JN4BRL6I4g3IAMxZCj3GHMAXxsz8Wijjh/WGH3AK2FdOytG2celWuq2GhtqMc
+5swJ+KyJxn8MzPpGZzv3OTm2vXUCSNKlA+vcbGl/DbIkQLMoWyZUogJu5drQ2UtqsVCWyIEaa42k
+TTHPooYNpNUbnkPW6Z/hIHHovfR58hWgrWVaANRQCcJb3xEYJH8urndGRYPHHRpLwNPSE/11TNJU
+2dSJSvb9QW+Dv71SH5M14DFrXpY22EG0FkAC9yw3CQl0dn0GX/cz53Mo0t4gCFjNs4CypPZ+ahF7
+6Nlm6CU=
+-----END CERTIFICATE-----
+";
+    const DS17_P256_512_FAKE: &str = "-----BEGIN CERTIFICATE-----
+MIIBnDCCAUOgAwIBAgIUAX9I/uwkF8u9yhIvw1HMQmQZy7kwCgYIKoZIzj0EAwQwGTEXMBUGA1UE
+AwwORmFrZSBPcmlnaW4gQ0EwHhcNMjYxMjIwMDQ1NTAwWhcNMzYxMjE3MDQ1NTAwWjAeMRwwGgYD
+VQQDDBNjZG4uZXhhbXBsZS5pbnZhbGlkMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAErGOwoksX
+FboutEIN1KYtrZgFBgTPXe29b6YOWbkQn7O9h2U5/nGbwb0Qury85k45lUDDN7mHyCka1+V/xGWs
+saNkMGIwHgYDVR0RBBcwFYITY2RuLmV4YW1wbGUuaW52YWxpZDATBgNVHSUEDDAKBggrBgEFBQcD
+ATAMBgNVHRMBAf8EAjAAMB0GA1UdDgQWBBQG3OjbkJuIMWi5nSHAE84SlWMYtjAKBggqhkjOPQQD
+BANHADBEAiBw8c4cpH2uihpvb4jatpdhdJR7VMqlgWx48I6PvOIWDwIgEBJnaZDobQTRuSLTrESX
+X6CIQbL1SLOU/eolyXSA/pI=
+-----END CERTIFICATE-----
+";
+    const DS17_SHA1_SELF: &str = "-----BEGIN CERTIFICATE-----
+MIIDLjCCAhagAwIBAgIUH/PdYJxtg6JNmkON7xnPvHlX7xEwDQYJKoZIhvcNAQEF
+BQAwHjEcMBoGA1UEAwwTY2RuLmV4YW1wbGUuaW52YWxpZDAeFw0yNjEyMjAwNDU1
+MDJaFw0zNjEyMTcwNDU1MDJaMB4xHDAaBgNVBAMME2Nkbi5leGFtcGxlLmludmFs
+aWQwggEiMA0GCSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCtJypDl3vACG/2pL01
+FZg4DSgFeSBk5+/79Yjx1ETHJRz5GdynIGxXN0osB+eCyo46QcjXP6FalfQHUGqv
+zrMHllgZr8qZeEel0I5XiL0pxVrFqrwano0LIr8Nu1LME7844CVZsREZEo+eLF+j
+pCImFJZ53cvrxuT7j7+YsCCtHLELWbRmd8LzFFUc+vBIArpNK7OQGTHlYl7uG84f
+GUbaUr0+imI1xdwKP1Y7UdtUvMTV269aMwagEFEpHTvqqLKlb/Oc4dUcyYlw9qVm
+1MyQ1964mqD/HFBjH7QVMvZxOOQagqbW66c/z8yhWbknoUzVl/NQiDORWE/Gisv0
+POH/AgMBAAGjZDBiMB4GA1UdEQQXMBWCE2Nkbi5leGFtcGxlLmludmFsaWQwEwYD
+VR0lBAwwCgYIKwYBBQUHAwEwDAYDVR0TAQH/BAIwADAdBgNVHQ4EFgQUyF6Nw7nd
+6MoOTXyVCu9DuxlkUSAwDQYJKoZIhvcNAQEFBQADggEBAIO4IwC8NtjapwP1Rfy+
+NebkkRGgxquGooz1+1v5pznZ+FDENtB5BqsHby6JddUOBiA3gZJlnzcOXBbAkrTl
+yIKMMyKnM924UQKURIu7/EORquym2XgIvxeWAiJkOwZ5NXXVIlI9+kdZs1KDFhMa
+99bfh2KowAO+0RUcMv7UVLDjvK4yVXyv6eEYEMXpjVSxk4pr8lHA2puD2fYzgbve
+/W7LOScjzZ3qiy0GjK21yAzjHZAUNwOti+c1A2nL6Fy34pI9ovJb3j+ZTUoDRmuX
+mCovufgmCJP6PVQJYRhh4IoM68Q61Q/xQToZ7mZSOe81aAON8BLQKq2WvFUrPimR
+75M=
+-----END CERTIFICATE-----
+";
+    #[test]
+    fn ds17_fake_issuer_self_signed_detected() {
+        // Fixtures: subject CN=cdn.example.invalid, SAN same,
+        // issuer CN=Fake Origin CA, but signed with the subject
+        // key itself (openssl-generated, issuer DN rewritten and
+        // TBS re-signed). DN comparison passes these; the
+        // signature check must not.
+        for (name, pem) in [
+            ("rsa", DS17_RSA_FAKE),
+            ("pss", DS17_PSS_FAKE),
+            ("p256", DS17_P256_FAKE),
+            ("p384", DS17_P384_FAKE),
+            ("p521", DS17_P521_FAKE),
+            ("ed25519", DS17_ED_FAKE),
+            ("rsa-sha512", DS17_RSA512_FAKE),
+            ("pss-sha384", DS17_PSS384_FAKE),
+            ("p256-sha512", DS17_P256_512_FAKE),
+        ] {
+            let f = cert_cdn_facts(pem.as_bytes()).unwrap_or_else(|| panic!("{name} parse"));
+            assert_ne!(f.issuer, f.subject, "{name} fixture issuer");
+            assert_eq!(f.signature_self_signed, Some(true), "{name}");
+            assert_eq!(f.san_dns, ["cdn.example.invalid"], "{name}");
+            assert!(!f.is_ca && f.ssl_server_yes, "{name}");
+        }
+        // Genuine CA-issued leaves: signature does not verify
+        // under the leaf key.
+        for (name, pem) in [("rsa-leaf", DS17_RSA_LEAF), ("p256-leaf", DS17_P256_LEAF)] {
+            let f = cert_cdn_facts(pem.as_bytes()).unwrap_or_else(|| panic!("{name} parse"));
+            assert_eq!(f.signature_self_signed, Some(false), "{name}");
+        }
+        // Tampered signature byte: no longer verifies.
+        let der = pem_to_der(DS17_RSA_FAKE).unwrap();
+        let mut bad = der.clone();
+        let last = bad.len() - 1;
+        bad[last] ^= 1;
+        assert_eq!(cert_signature_self_signed(&bad), Some(false));
+        // Truncated / garbage fails closed as None.
+        assert_eq!(cert_signature_self_signed(&der[..der.len() - 4]), None);
+        assert_eq!(cert_signature_self_signed(b"junk"), None);
+        // SHA-1 signature algorithm: unsupported, fail closed.
+        let f = cert_cdn_facts(DS17_SHA1_SELF.as_bytes()).unwrap();
+        assert_eq!(f.signature_self_signed, None);
+        // Compressed SEC 1 subject point verifies too: rebuild
+        // the P-256 fixture's SPKI bits in compressed form and
+        // check the same TBS/signature against it directly.
+        let der = pem_to_der(DS17_P256_FAKE).unwrap();
+        let cert = tlv_full(&der, 0).unwrap();
+        let children = der_children(&der, cert.2, cert.3).unwrap();
+        let tbs = children[0];
+        let sig = &der[children[2].2 + 1..children[2].3];
+        let fields = der_children(&der, tbs.2, tbs.3).unwrap();
+        let spki = der_children(&der, fields[6].2, fields[6].3).unwrap();
+        let bits = &der[spki[1].2 + 1..spki[1].3];
+        assert_eq!(bits[0], 0x04);
+        let mut compressed = vec![if bits[64] & 1 == 1 { 0x03 } else { 0x02 }];
+        compressed.extend_from_slice(&bits[1..33]);
+        let curve = curve_by_oid("1.2.840.10045.3.1.7").unwrap();
+        assert_eq!(
+            ecdsa_verify(
+                &curve,
+                &compressed,
+                HashAlg::Sha256,
+                &der[tbs.1..tbs.3],
+                sig
+            ),
+            Some(true)
+        );
     }
 }

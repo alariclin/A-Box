@@ -4573,6 +4573,7 @@ fn xhttp_cdn_validate_cert(
         is_ca: facts.is_ca,
         issuer: facts.issuer.clone(),
         subject: facts.subject.clone(),
+        signature_self_signed: facts.signature_self_signed,
         cert_pubkey_sha256: facts.cert_pubkey_sha256.clone(),
         key_pubkey_sha256: facts.cert_pubkey_sha256.clone(),
     })

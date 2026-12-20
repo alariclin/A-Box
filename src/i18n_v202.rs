@@ -438,6 +438,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Применить этот резолвер %s как локальный DNS?",
         "این حل‌کننده %s به‌عنوان DNS محلی اعمال شود؟",
     ]),
+    ("v202_confirm_clean_detached_keys", [
+        "将删除全部的分离恢复密钥（含仍在磁盘上的备份的密钥）；没有信任密钥时这些备份将无法验证/恢复。确定清理？",
+        "將刪除全部的分離恢復金鑰（含仍在磁碟上的備份的金鑰）；沒有信任金鑰時這些備份將無法驗證/恢復。確定清理？",
+        "This deletes ALL separated recovery keys, including keys of backups still on disk; without the trust key those backups can never verify/restore. Clean up anyway?",
+        "分離復旧キーをすべて削除します（ディスク上にあるバックアップのキーも含む）。信頼キーがない場合、それらのバックアップは検証/復元できなくなります。消去しますか？",
+        "Будут удалены ВСЕ отдельные ключи восстановления, включая ключи резервных копий на диске; без доверенного ключа эти копии нельзя будет проверить/восстановить. Очистить?",
+        "همه کلیدهای بازیابی جدا حذف می‌شود، از جمله کلید پشتیبان‌های روی دیسک؛ بدون کلید اعتماد آن پشتیبان‌ها دیگر قابل بررسی/بازیابی نیستند. پاک شود؟",
+    ]),
     ("v202_confirm_delete_wallos", [
         "删除 Wallos 容器与数据？",
         "刪除 Wallos 容器與資料？",
@@ -678,6 +686,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Отдельных ключей восстановления для очистки нет (0)",
         "کلید بازیابی جدایی برای پاک‌کردن نیست (0)",
     ]),
+    ("v202_detached_keys_partial", [
+        "分离恢复密钥清理未完全成功（已清理 %s 个）：%s",
+        "分離恢復金鑰清理未完全成功（已清理 %s 個）：%s",
+        "Separated recovery key cleanup incomplete (%s removed): %s",
+        "分離復旧キーの消去が完了しませんでした（%s 件消去）: %s",
+        "Очистка отдельных ключей восстановления не завершена (удалено %s): %s",
+        "پاک‌سازی کلیدهای بازیابی جدا کامل نشد (%s حذف شد): %s",
+    ]),
     ("v202_dns_bench_note", [
         "%s 自动测速：每个候选对 example.com 发起 3 次真实查询%s；本机有 IPv6 时另测胜出者的 IPv6 配对",
         "%s 自動測速：每個候選對 example.com 發起 3 次真實查詢%s；本機有 IPv6 時另測勝出者的 IPv6 配對",
@@ -838,6 +854,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Не реализовано: %s",
         "پیاده‌سازی نشده است: %s",
     ]),
+    ("v202_notify_cfg_corrupt", [
+        "现有通知配置损坏或不可读，已中止保存（未覆盖原文件）：%s",
+        "現有通知設定損壞或不可讀，已中止儲存（未覆寫原檔）：%s",
+        "Existing notify config is corrupt or unreadable; save aborted (original file untouched): %s",
+        "既存の通知設定が破損しているか読めません。保存を中止しました（元のファイルは未変更）: %s",
+        "Существующая конфигурация уведомлений повреждена или нечитаема; сохранение прервано (исходный файл не тронут): %s",
+        "پیکربندی اعلان موجود خراب یا ناخواناست؛ ذخیره متوقف شد (فایل اصلی دست‌نخورده ماند): %s",
+    ]),
     ("v202_ntp_live", [
         "启用 NTP 需 live 双门（--live + ABOX_RS_ALLOW_LIVE=1）；systemd 走 timedatectl，OpenRC 走 ntpd/chronyd",
         "啟用 NTP 需 live 雙門（--live + ABOX_RS_ALLOW_LIVE=1）；systemd 走 timedatectl，OpenRC 走 ntpd/chronyd",
@@ -982,6 +1006,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Этот файл не ярлык A-Box; не удалён",
         "آن فایل میانبر A-Box نیست؛ حذف نشد",
     ]),
+    ("v202_shortcut_refused", [
+        "拒绝写入快捷命令 %s：%s",
+        "拒絕寫入快捷命令 %s：%s",
+        "Refusing to write shortcut %s: %s",
+        "ショートカット %s の書き込みを拒否しました: %s",
+        "Отказ в записи ярлыка %s: %s",
+        "از نوشتن میانبر %s خودداری شد: %s",
+    ]),
     ("v202_shortcut_reset", [
         "快捷命令已重置为 ab / abox",
         "快捷指令已重置為 ab / abox",
@@ -1101,6 +1133,22 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "SS-2022 パスワードは 16 または 32 バイトの base64 でなければなりません（Enter=自動生成）",
         "Пароль SS-2022 должен быть base64 на 16 или 32 байта (Enter = сгенерировать)",
         "گذرواژه SS-2022 باید base64 شانزده یا 32 بایتی باشد (Enter=ساخت خودکار)",
+    ]),
+    ("v202_ssh_authorized_keys_absent", [
+        "authorized_keys：不存在",
+        "authorized_keys：不存在",
+        "authorized_keys: absent",
+        "authorized_keys: ありません",
+        "authorized_keys: отсутствует",
+        "authorized_keys: موجود نیست",
+    ]),
+    ("v202_ssh_authorized_keys_present", [
+        "authorized_keys：存在",
+        "authorized_keys：存在",
+        "authorized_keys: present",
+        "authorized_keys: あります",
+        "authorized_keys: присутствует",
+        "authorized_keys: موجود است",
     ]),
     ("v202_ssh_key_only_note", [
         "SSH 只用密钥登录：先把公钥放进 ~/.ssh/authorized_keys，新开窗口验证能登，再选 2 试运行，确认无误选 3 固定。",
@@ -1365,5 +1413,6 @@ mod tests {
             }
         }
         assert_eq!(V202_MSGS.len(), 162);
+        assert_eq!(V202_MSGS.len(), 166);
     }
 }

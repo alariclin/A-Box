@@ -15347,33 +15347,45 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    // ds87: this menu item deletes EVERY separated
+                    // recovery key, including keys of backups
+                    // still on disk; without the trust key those
+                    // backups can then never verify/restore.
+                    // Irreversible: explicit confirmation, taken
+                    // under the write lock so no new key can be
+                    // created between confirming and deleting.
                     let Some(_lock) = self.menu_write_lock() else {
                         continue;
                     };
+                    match self.confirm_yn(i18n::tr(&self.lang, "v202_confirm_clean_detached_keys"))
+                    {
+                        Some(true) => {}
+                        Some(false) => {
+                            println!(
+                                "{}",
+                                self.theme.yellow(i18n::tr(&self.lang, "v202_cancelled"))
+                            );
+                            self.pause();
+                            continue;
+                        }
+                        None => return true,
+                    }
                     // Separated recovery keys live in
                     // root/A-Box-backup-keys/*.key (apply.rs
                     // RECOVERY_KEYS_REL) plus legacy single-file
-                    // spots. Clean those, count honestly.
-                    let mut removed = 0usize;
-                    let key_dir = self.root().join(apply::RECOVERY_KEYS_REL);
-                    if let Ok(rd) = std::fs::read_dir(&key_dir) {
-                        for e in rd.flatten() {
-                            let name = e.file_name().to_string_lossy().into_owned();
-                            if name.ends_with(".key") && std::fs::remove_file(e.path()).is_ok() {
-                                removed += 1;
-                            }
-                        }
-                    }
-                    for rel in [
-                        "etc/ddr/recovery-key.json",
-                        "etc/ddr/.recovery-key",
-                        "root/A-Box-recovery-key.json",
-                    ] {
-                        if std::fs::remove_file(self.root().join(rel)).is_ok() {
-                            removed += 1;
-                        }
-                    }
-                    if removed > 0 {
+                    // spots. Clean those, count honestly (ds87:
+                    // failures surface, never read as "none").
+                    let (removed, failures) = clean_detached_keys(self.root());
+                    if !failures.is_empty() {
+                        println!(
+                            "{}",
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_detached_keys_partial",
+                                &[&(removed).to_string(), &(failures.join("; ")).to_string()]
+                            ))
+                        );
+                    } else if removed > 0 {
                         println!(
                             "{}",
                             self.theme.green(&i18n::trf(
@@ -15496,14 +15508,28 @@ impl MenuCtx<'_> {
         }
         // Bash .notify.json shape, merged over existing config:
         // {"telegram":{"bot_token":..,"chat_id":..},"ntfy_url":..}
-        let mut cfg: Value = crate::safe_open::read_capped_string(
-            self.root().join("etc/ddr/.notify.json"),
-            crate::safe_open::CAP_CONFIG_BYTES,
-        )
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .filter(|v: &Value| v.is_object())
-        .unwrap_or_else(|| json!({}));
+        // ds87: lock BEFORE reading (a concurrent instance must
+        // not be overwritten from a stale snapshot), and a
+        // corrupt/unreadable existing config aborts the save
+        // instead of being silently replaced by an empty one.
+        let Some(_lock) = self.menu_write_lock() else {
+            return false;
+        };
+        let mut cfg: Value = match load_notify_cfg(&self.root().join("etc/ddr/.notify.json")) {
+            Ok(v) => v,
+            Err(e) => {
+                println!(
+                    "{}",
+                    self.theme.red(&i18n::trf(
+                        &self.lang,
+                        "v202_notify_cfg_corrupt",
+                        &[&(e).to_string()]
+                    ))
+                );
+                self.pause();
+                return false;
+            }
+        };
         if !token.is_empty() || !chat.is_empty() {
             // N-28: merge per field; filling only the token must
             // not erase the saved chat_id (and vice versa).
@@ -15528,9 +15554,6 @@ impl MenuCtx<'_> {
             serde_json::to_string_pretty(&cfg)
                 .expect("serializing a serde_json::Value cannot fail")
         );
-        let Some(_lock) = self.menu_write_lock() else {
-            return false;
-        };
         let r = tx::atomic_write(
             &self.root().join("etc/ddr/.notify.json"),
             body.as_bytes(),
@@ -15542,10 +15565,18 @@ impl MenuCtx<'_> {
 
     fn page_users_inbound(&mut self, core: &str, tag: &str) -> bool {
         loop {
-            let reg = users::load_registry(self.root(), core, tag)
-                .ok()
-                .flatten()
-                .unwrap_or_else(|| json!({"users": []}));
+            // ds87: a corrupt/unreadable registry must be
+            // visible, not an empty user list (same rule as
+            // page_users); only a genuinely absent registry
+            // shows zero users.
+            let reg = match users::load_registry(self.root(), core, tag) {
+                Ok(r) => r.unwrap_or_else(|| json!({"users": []})),
+                Err(e) => {
+                    println!("{}", self.theme.yellow(&format!("users.d: {e}")));
+                    self.pause();
+                    return false;
+                }
+            };
             let proto = reg
                 .get("protocol")
                 .and_then(|v| v.as_str())
@@ -16142,6 +16173,21 @@ impl MenuCtx<'_> {
                     let Some(_lock) = self.menu_write_lock() else {
                         continue;
                     };
+                    // ds87: never overwrite abox-rs itself or a
+                    // foreign command (delete branch already
+                    // required the managed marker; write did not).
+                    if let Some(why) = shortcut_target_refusal(self.root(), &name) {
+                        println!(
+                            "{}",
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_shortcut_refused",
+                                &[&name, &why]
+                            ))
+                        );
+                        self.pause();
+                        continue;
+                    }
                     let script =
                         "#!/bin/sh\n# Managed by A-Box\nexec /usr/local/bin/abox-rs \"$@\"\n";
                     let r = tx::atomic_write(
@@ -16162,8 +16208,24 @@ impl MenuCtx<'_> {
                     };
                     let script =
                         "#!/bin/sh\n# Managed by A-Box\nexec /usr/local/bin/abox-rs \"$@\"\n";
+                    // ds87: reset only (re)writes absent or
+                    // A-Box-managed targets, never foreign ones;
+                    // precheck both so a foreign second target
+                    // cannot leave a half-applied reset.
                     let mut r = Ok(());
                     for name in ["ab", "abox"] {
+                        if let Some(why) = shortcut_target_refusal(self.root(), name) {
+                            r = Err(std::io::Error::new(
+                                std::io::ErrorKind::AlreadyExists,
+                                i18n::trf(&self.lang, "v202_shortcut_refused", &[name, &why]),
+                            ));
+                            break;
+                        }
+                    }
+                    for name in ["ab", "abox"] {
+                        if r.is_err() {
+                            break;
+                        }
                         r = tx::atomic_write(
                             &self.root().join(format!("usr/local/bin/{name}")),
                             script.as_bytes(),
@@ -16193,16 +16255,19 @@ impl MenuCtx<'_> {
                         continue;
                     }
                     let path = self.root().join(format!("usr/local/bin/{name}"));
-                    let managed = crate::safe_open::read_capped_string(
+                    // ds87: lock first, then check the marker and
+                    // delete inside the same serialized interval
+                    // (was: check outside the lock, delete inside).
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
+                    let managed = crate::safe_open::read_capped_string_nofollow(
                         &path,
                         crate::safe_open::CAP_CONFIG_BYTES,
                     )
                     .map(|t| has_managed_marker(&t))
                     .unwrap_or(false);
                     if managed {
-                        let Some(_lock) = self.menu_write_lock() else {
-                            continue;
-                        };
                         let r = std::fs::remove_file(&path);
                         self.report(r.map(|_| {
                             vec![i18n::trf(&self.lang, "v202_shortcut_deleted", &[&name])]
@@ -16228,14 +16293,17 @@ impl MenuCtx<'_> {
                 Flow::Back => return false,
                 Flow::Choice(1) => {
                     println!("{}", i18n::tr(&self.lang, "v202_ssh_key_only_note"));
-                    println!("authorized_keys: {}", {
-                        let p = self.root().join("root/.ssh/authorized_keys");
-                        if p.exists() {
-                            "present"
-                        } else {
-                            "absent"
-                        }
-                    });
+                    println!(
+                        "{}",
+                        i18n::tr(
+                            &self.lang,
+                            if self.root().join("root/.ssh/authorized_keys").exists() {
+                                "v202_ssh_authorized_keys_present"
+                            } else {
+                                "v202_ssh_authorized_keys_absent"
+                            },
+                        )
+                    );
                     self.pause();
                 }
                 Flow::Choice(2) => {
@@ -17174,6 +17242,105 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
 fn has_managed_marker(text: &str) -> bool {
     text.lines()
         .any(|l| l.trim_end_matches('\r') == "# Managed by A-Box")
+}
+
+/// ds87: a shortcut write must never clobber the runtime binary
+/// itself (abox-rs would become a script exec'ing itself) nor a
+/// foreign pre-existing command. Absent target or an existing
+/// A-Box-managed shortcut may be (re)written; anything else
+/// (foreign file, symlink, non-regular, unreadable) is refused
+/// with a reason. Caller must hold the menu write lock so the
+/// check and the write are one serialized interval.
+fn shortcut_target_refusal(root: &std::path::Path, name: &str) -> Option<String> {
+    if name == "abox-rs" {
+        return Some("abox-rs is the A-Box runtime binary".into());
+    }
+    let path = root.join(format!("usr/local/bin/{name}"));
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("{}: {e}", path.display())),
+        Ok(m) if m.file_type().is_symlink() || !m.is_file() => Some(format!(
+            "{} exists and is not a regular file",
+            path.display()
+        )),
+        Ok(_) => match crate::safe_open::read_capped_string_nofollow(
+            &path,
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            Ok(t) if has_managed_marker(&t) => None,
+            Ok(_) => Some(format!(
+                "{} exists and is not managed by A-Box",
+                path.display()
+            )),
+            Err(e) => Some(format!("{}: {e}", path.display())),
+        },
+    }
+}
+
+/// ds87: delete separated recovery keys, counting honestly.
+/// Only NotFound means "nothing there"; every other read_dir /
+/// entry / remove failure is collected and reported, never
+/// folded into a "none to clean" success. Returns
+/// (removed, failures).
+fn clean_detached_keys(root: &std::path::Path) -> (usize, Vec<String>) {
+    let mut removed = 0usize;
+    let mut failures: Vec<String> = Vec::new();
+    let key_dir = root.join(apply::RECOVERY_KEYS_REL);
+    match std::fs::read_dir(&key_dir) {
+        Ok(rd) => {
+            for e in rd {
+                match e {
+                    Ok(e) => {
+                        let name = e.file_name().to_string_lossy().into_owned();
+                        if name.ends_with(".key") {
+                            match std::fs::remove_file(e.path()) {
+                                Ok(()) => removed += 1,
+                                Err(err) => failures.push(format!("{}: {err}", e.path().display())),
+                            }
+                        }
+                    }
+                    Err(err) => failures.push(format!("{}: {err}", key_dir.display())),
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => failures.push(format!("{}: {e}", key_dir.display())),
+    }
+    for rel in [
+        "etc/ddr/recovery-key.json",
+        "etc/ddr/.recovery-key",
+        "root/A-Box-recovery-key.json",
+    ] {
+        match std::fs::remove_file(root.join(rel)) {
+            Ok(()) => removed += 1,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => failures.push(format!("{rel}: {e}")),
+        }
+    }
+    (removed, failures)
+}
+
+/// ds87: load .notify.json for merge-overwrite. Only a missing
+/// file starts from {}; unreadable / oversize / corrupt /
+/// non-object config is an error so the caller aborts instead
+/// of silently overwriting the saved config with an empty one.
+fn load_notify_cfg(path: &std::path::Path) -> std::io::Result<Value> {
+    match crate::safe_open::read_capped_string(path, crate::safe_open::CAP_CONFIG_BYTES) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(json!({})),
+        Err(e) => Err(e),
+        Ok(t) => {
+            let v: Value = serde_json::from_str(&t)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if v.is_object() {
+                Ok(v)
+            } else {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    ".notify.json top level is not an object",
+                ))
+            }
+        }
+    }
 }
 
 /// A-Box managed units under root (exact marker, same gate as
@@ -20525,5 +20692,104 @@ mod ds82_tests {
         };
         assert!(cron_live_merge(&mut exec, &install).is_err());
         assert!(exec.installs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ds87_tests {
+    use super::*;
+
+    fn root(tag: &str) -> std::path::PathBuf {
+        let r = std::env::temp_dir().join(format!("abox-ds87-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(&r).unwrap();
+        r
+    }
+
+    #[test]
+    fn ds87_shortcut_refuses_reserved_and_foreign() {
+        let r = root("sc");
+        std::fs::create_dir_all(r.join("usr/local/bin")).unwrap();
+        // Reserved runtime name refused even when absent.
+        assert!(shortcut_target_refusal(&r, "abox-rs").is_some());
+        // Absent ordinary name allowed.
+        assert!(shortcut_target_refusal(&r, "mycmd").is_none());
+        // Foreign existing file refused.
+        std::fs::write(r.join("usr/local/bin/ab"), "#!/bin/sh\necho foreign\n").unwrap();
+        assert!(shortcut_target_refusal(&r, "ab").is_some());
+        // Managed shortcut may be overwritten (reset path).
+        std::fs::write(
+            r.join("usr/local/bin/abox"),
+            "#!/bin/sh\n# Managed by A-Box\nexec /usr/local/bin/abox-rs \"$@\"\n",
+        )
+        .unwrap();
+        assert!(shortcut_target_refusal(&r, "abox").is_none());
+        // Symlink target refused.
+        #[cfg(unix)]
+        std::os::unix::fs::symlink("/bin/true", r.join("usr/local/bin/linkcmd")).unwrap();
+        assert!(shortcut_target_refusal(&r, "linkcmd").is_some());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds87_clean_detached_keys_reports_failures() {
+        let r = root("keys");
+        // Absent dir + absent legacy files: clean zero, no failure.
+        let (removed, failures) = clean_detached_keys(&r);
+        assert_eq!(removed, 0);
+        assert!(failures.is_empty(), "{failures:?}");
+        // key_dir as a regular file: read_dir error must surface,
+        // not masquerade as "none".
+        std::fs::create_dir_all(r.join("root")).unwrap();
+        std::fs::write(r.join(apply::RECOVERY_KEYS_REL), "not a dir").unwrap();
+        let (removed, failures) = clean_detached_keys(&r);
+        assert_eq!(removed, 0);
+        assert!(!failures.is_empty(), "read_dir failure swallowed");
+        // Real keys removed and counted; non-.key kept.
+        std::fs::remove_file(r.join(apply::RECOVERY_KEYS_REL)).unwrap();
+        std::fs::create_dir_all(r.join(apply::RECOVERY_KEYS_REL)).unwrap();
+        std::fs::write(r.join(apply::RECOVERY_KEYS_REL).join("a.key"), "k").unwrap();
+        std::fs::write(r.join(apply::RECOVERY_KEYS_REL).join("keep.txt"), "k").unwrap();
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        std::fs::write(r.join("etc/ddr/.recovery-key"), "k").unwrap();
+        let (removed, failures) = clean_detached_keys(&r);
+        assert_eq!(removed, 2);
+        assert!(failures.is_empty(), "{failures:?}");
+        assert!(r.join(apply::RECOVERY_KEYS_REL).join("keep.txt").exists());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds87_notify_cfg_corrupt_refused_not_emptied() {
+        let r = root("notify");
+        let p = r.join(".notify.json");
+        // Missing file: empty object (first save).
+        assert_eq!(load_notify_cfg(&p).unwrap(), json!({}));
+        // Corrupt JSON: error, never empty-overwrite fodder.
+        std::fs::write(&p, "{broken").unwrap();
+        assert!(load_notify_cfg(&p).is_err());
+        // Non-object top level: error.
+        std::fs::write(&p, "[1,2]").unwrap();
+        assert!(load_notify_cfg(&p).is_err());
+        // Valid object preserved verbatim.
+        std::fs::write(&p, "{\"ntfy_url\":\"https://x\"}").unwrap();
+        assert_eq!(load_notify_cfg(&p).unwrap()["ntfy_url"], "https://x");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds87_new_i18n_keys_resolve_all_langs() {
+        for key in [
+            "v202_confirm_clean_detached_keys",
+            "v202_detached_keys_partial",
+            "v202_notify_cfg_corrupt",
+            "v202_shortcut_refused",
+            "v202_ssh_authorized_keys_present",
+            "v202_ssh_authorized_keys_absent",
+        ] {
+            for lang in ["zh", "zh-tw", "en", "ja", "ru", "fa"] {
+                assert_ne!(i18n::tr(lang, key), key, "{key} missing for {lang}");
+            }
+        }
     }
 }

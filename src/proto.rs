@@ -46,8 +46,9 @@ pub const TROJAN_TAG: &str = "trojan-landing";
 const TROJAN_LEGACY_TAG: &str = "trojan-in";
 
 pub(crate) fn valid_reality_key(v: &str) -> bool {
-    // Mirror core::valid_reality_key: 43-char unpadded base64url.
-    let core = v.trim_end_matches('=');
+    // Mirror core::valid_reality_key: 43-char unpadded base64url,
+    // or exactly one trailing '=' (ds32).
+    let core = v.strip_suffix('=').unwrap_or(v);
     core.len() == 43
         && core
             .bytes()

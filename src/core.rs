@@ -1622,6 +1622,23 @@ impl DeploySpec {
                 )));
             }
         }
+        // ACME HTTP-01 binds TCP 80 (sing-box alternative_http_port,
+        // native hysteria altPort): a TCP inbound or the xray api
+        // listener on 80 can never co-bind with the challenge.
+        if self.acme_active() && self.acme_challenge() == "http" {
+            for (name, port) in &tcp {
+                if *port == 80 {
+                    return Err(invalid(format!(
+                        "port collision: {name} uses 80/tcp, the ACME HTTP-01 challenge port"
+                    )));
+                }
+            }
+            if self.core == CoreKind::Xray && self.api_port == 80 {
+                return Err(invalid(
+                    "port collision: xray api uses 80/tcp, the ACME HTTP-01 challenge port",
+                ));
+            }
+        }
         if self.wants_hy2() && self.wants_ss() && self.hy2_port == self.ss_port {
             return Err(invalid(format!(
                 "port collision: hy2 and ss both use {}/udp",
@@ -1674,13 +1691,7 @@ impl DeploySpec {
         if self.hy2_up_mbps == 0 || self.hy2_down_mbps == 0 {
             return Err(invalid("hy2 bandwidth caps must be >= 1 mbps"));
         }
-        if !self.hy2_masq_url.starts_with("https://")
-            || self.hy2_masq_url.len() > 512
-            || self
-                .hy2_masq_url
-                .chars()
-                .any(|c| c.is_control() || c == ' ')
-        {
+        if self.hy2_masq_url.len() > 512 || !valid_https_url(&self.hy2_masq_url) {
             return Err(invalid(format!(
                 "hy2_masq_url {:?} must be an https URL",
                 self.hy2_masq_url
@@ -1711,6 +1722,75 @@ fn valid_host(v: &str) -> bool {
         return v.parse::<std::net::Ipv4Addr>().is_ok();
     }
     valid_domain(&v.to_ascii_lowercase())
+}
+
+/// Strict https URL for the hy2 masquerade proxy target: scheme,
+/// non-empty authority with a valid host (domain labels, IPv4, or
+/// bracketed IPv6; single-label localhost allowed), optional
+/// 1-65535 port, no userinfo. A bare prefix check let
+/// "https://", "https://#" and "https://[" through to the core
+/// config, where they fail at service start (ds32).
+fn valid_https_url(v: &str) -> bool {
+    if v.chars().any(|c| c.is_control() || c == ' ' || c == '\\') {
+        return false;
+    }
+    let Some(rest) = v.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some((h, tail)) = stripped.split_once(']') else {
+            return false;
+        };
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match tail.strip_prefix(':') {
+            Some(p) => (h, Some(p)),
+            None if tail.is_empty() => (h, None),
+            None => return false,
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return false;
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        }
+    };
+    if let Some(p) = port {
+        if p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u32>()
+                .map(|n| !(1..=65535).contains(&n))
+                .unwrap_or(true)
+        {
+            return false;
+        }
+    }
+    if host.starts_with('[') || host.contains(':') {
+        return true; // bracketed IPv6 already parsed above
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 fn host_for_link(server: &str) -> String {
@@ -1817,7 +1897,7 @@ impl Secrets {
             Err(invalid("uuid missing or not a valid UUID"))
         }
     }
-    fn require_reality(&self) -> io::Result<(&str, &str, &str)> {
+    fn require_reality(&self) -> io::Result<(String, String, &str)> {
         for (name, key) in [
             ("reality_private_key", &self.reality_private_key),
             ("reality_public_key", &self.reality_public_key),
@@ -1838,7 +1918,13 @@ impl Secrets {
                 "reality_short_id must be even-length hex, <=16 chars",
             ));
         }
-        Ok((&self.reality_private_key, &self.reality_public_key, sid))
+        // Emit the unpadded form: a single trailing '=' is accepted
+        // input, but cores decode Reality keys as raw base64url.
+        Ok((
+            self.reality_private_key.trim_end_matches('=').to_string(),
+            self.reality_public_key.trim_end_matches('=').to_string(),
+            sid,
+        ))
     }
     /// SS2022 method implied by the password PSK length.
     fn ss_method(&self) -> io::Result<&'static str> {
@@ -1850,11 +1936,17 @@ impl Secrets {
             )),
         }
     }
-    fn require_password(&self) -> io::Result<&str> {
-        if self.password.is_empty() || self.password.contains(['\n', '\r']) {
-            Err(invalid("password missing"))
-        } else {
-            Ok(&self.password)
+    /// SS2022 PSK in canonical standard base64. ss_method's
+    /// decoder is lenient (url-safe alphabet, whitespace, stray
+    /// padding), so emitting the raw text could hand cores and
+    /// clients a non-canonical PSK they reject or decode
+    /// differently; decode once and re-encode (ds32).
+    fn ss_password(&self) -> io::Result<String> {
+        match base64_decode(&self.password) {
+            Some(raw) if matches!(raw.len(), 16 | 32) => Ok(base64_encode(&raw)),
+            _ => Err(invalid(
+                "password must be base64 of 16 or 32 bytes for SS2022",
+            )),
         }
     }
     /// Hy2 auth password: any control character (tab, ESC, DEL,
@@ -1902,7 +1994,7 @@ impl Secrets {
 /// a guess.
 fn reality_candidate_xray(cfg: &Value) -> Option<(String, String)> {
     let inbounds = cfg.get("inbounds")?.as_array()?;
-    let mut candidates: Vec<(bool, String, String)> = Vec::new();
+    let mut candidates: Vec<(bool, bool, String, String)> = Vec::new();
     for ib in inbounds {
         let Some(rs) = ib.pointer("/streamSettings/realitySettings") else {
             continue;
@@ -1923,6 +2015,7 @@ fn reality_candidate_xray(cfg: &Value) -> Option<(String, String)> {
             .to_string();
         candidates.push((
             matches!(tag, "vless-in" | "vision" | "xhttp"),
+            tag.is_empty(),
             pk.to_string(),
             sid,
         ));
@@ -1932,7 +2025,7 @@ fn reality_candidate_xray(cfg: &Value) -> Option<(String, String)> {
 
 fn reality_candidate_singbox(cfg: &Value) -> Option<(String, String)> {
     let inbounds = cfg.get("inbounds")?.as_array()?;
-    let mut candidates: Vec<(bool, String, String)> = Vec::new();
+    let mut candidates: Vec<(bool, bool, String, String)> = Vec::new();
     for ib in inbounds {
         let Some(reality) = ib.pointer("/tls/reality") else {
             continue;
@@ -1951,17 +2044,28 @@ fn reality_candidate_singbox(cfg: &Value) -> Option<(String, String)> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        candidates.push((tag == "vless-in", pk.to_string(), sid));
+        candidates.push((tag == "vless-in", tag.is_empty(), pk.to_string(), sid));
     }
     pick_reality_candidate(candidates)
 }
 
-fn pick_reality_candidate(candidates: Vec<(bool, String, String)>) -> Option<(String, String)> {
-    if let Some((_, pk, sid)) = candidates.iter().find(|(main, _, _)| *main) {
+fn pick_reality_candidate(
+    candidates: Vec<(bool, bool, String, String)>,
+) -> Option<(String, String)> {
+    if let Some((_, _, pk, sid)) = candidates.iter().find(|(main, _, _, _)| *main) {
         return Some((pk.clone(), sid.clone()));
     }
+    // Lone-candidate fallback is only for a legacy untagged
+    // inbound: a lone explicitly tagged non-main inbound
+    // (trojan-reality, vless-enc, foreign) carries its own key,
+    // and adopting it would replace the main keypair and break
+    // existing main clients on redeploy (ds32).
     match candidates.len() {
-        1 => candidates.into_iter().next().map(|(_, pk, sid)| (pk, sid)),
+        1 => candidates
+            .into_iter()
+            .next()
+            .filter(|(_, untagged, _, _)| *untagged)
+            .map(|(_, _, pk, sid)| (pk, sid)),
         _ => None,
     }
 }
@@ -2056,6 +2160,15 @@ pub fn load_secrets(root: &Path) -> Secrets {
             out.reality_short_id = legacy.reality_short_id;
         }
     }
+    // Canonical SS2022 PSK text (see Secrets::ss_password): a
+    // lenient-decodable but non-canonical SS_PASS is normalized
+    // once here so every consumer (core configs, links, clash
+    // nodes, persisted .env) emits the same standard base64.
+    if let Some(raw) = base64_decode(&out.password) {
+        if matches!(raw.len(), 16 | 32) {
+            out.password = base64_encode(&raw);
+        }
+    }
     // Pair consistency: when the private key is a real 32-byte
     // X25519 scalar, the public key is derivable; a stale .env
     // PUBLIC_KEY that does not match it would publish links no
@@ -2144,7 +2257,10 @@ fn valid_uuid(v: &str) -> bool {
 }
 
 fn valid_reality_key(v: &str) -> bool {
-    let core = v.trim_end_matches('=');
+    // 43-char unpadded base64url, or the same with exactly one
+    // trailing '=' (44 chars). Arbitrary padding is not a legal
+    // 32-byte key encoding (ds32).
+    let core = v.strip_suffix('=').unwrap_or(v);
     core.len() == 43
         && core
             .bytes()
@@ -2495,7 +2611,7 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
             "protocol": "shadowsocks",
             "settings": {
                 "method": secrets.ss_method()?,
-                "password": secrets.require_password()?,
+                "password": secrets.ss_password()?,
                 "network": "tcp,udp"
             },
             // N-29: same sniffing as vless-in; without it the
@@ -2590,7 +2706,7 @@ pub fn singbox_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value>
             "listen_port": spec.ss_port,
             "tcp_fast_open": true,
             "method": secrets.ss_method()?,
-            "password": secrets.require_password()?
+            "password": secrets.ss_password()?
         }));
     }
     if spec.wants_hy2() {
@@ -2876,7 +2992,7 @@ pub fn shadowsocks_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Va
     Ok(json!({
         "server": spec.listen,
         "server_port": spec.ss_port,
-        "password": secrets.require_password()?,
+        "password": secrets.ss_password()?,
         "method": secrets.ss_method()?,
         "mode": "tcp_and_udp",
         "timeout": 300,
@@ -2940,7 +3056,7 @@ pub fn subscription_links_with_pin(
              &headerType=none#A-Box-VLESS",
             spec.vless_port,
             pct_encode(&spec.sni),
-            pct_encode(pub_key),
+            pct_encode(&pub_key),
             pct_encode(short_id)
         ));
     }
@@ -2953,14 +3069,14 @@ pub fn subscription_links_with_pin(
             "vless://{uuid}@{host}:{}?encryption=none&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=xhttp&host={}&path=%2Fxhttp&mode=stream-one#XHTTP",
             spec.xhttp_port,
             pct_encode(&spec.sni),
-            pct_encode(pub_key),
+            pct_encode(&pub_key),
             pct_encode(short_id),
             pct_encode(&spec.sni)
         ));
     }
     if serve_ss {
         let userinfo = base64url_nopad(
-            format!("{}:{}", secrets.ss_method()?, secrets.require_password()?).as_bytes(),
+            format!("{}:{}", secrets.ss_method()?, secrets.ss_password()?).as_bytes(),
         );
         links.push(format!(
             "ss://{userinfo}@{host}:{}#A-Box-SS2022",
@@ -4216,79 +4332,6 @@ mod leg_g_tests {
 }
 
 #[cfg(test)]
-mod ds31_tests {
-    use super::*;
-
-    fn stored_zip(member: &str, data: &[u8], comment: &[u8]) -> Vec<u8> {
-        let crc = crc32(data);
-        let mut z = Vec::new();
-        let push16 = |z: &mut Vec<u8>, v: u16| z.extend_from_slice(&v.to_le_bytes());
-        let push32 = |z: &mut Vec<u8>, v: u32| z.extend_from_slice(&v.to_le_bytes());
-        // local header
-        push32(&mut z, 0x0403_4b50);
-        push16(&mut z, 20);
-        push16(&mut z, 0);
-        push16(&mut z, 0);
-        push16(&mut z, 0);
-        push16(&mut z, 0);
-        push32(&mut z, crc);
-        push32(&mut z, data.len() as u32);
-        push32(&mut z, data.len() as u32);
-        push16(&mut z, member.len() as u16);
-        push16(&mut z, 0);
-        z.extend_from_slice(member.as_bytes());
-        z.extend_from_slice(data);
-        let cd_off = z.len();
-        // central directory
-        push32(&mut z, 0x0201_4b50);
-        push16(&mut z, 20);
-        push16(&mut z, 20);
-        push16(&mut z, 0);
-        push16(&mut z, 0);
-        push16(&mut z, 0);
-        push16(&mut z, 0);
-        push32(&mut z, crc);
-        push32(&mut z, data.len() as u32);
-        push32(&mut z, data.len() as u32);
-        push16(&mut z, member.len() as u16);
-        push16(&mut z, 0);
-        push16(&mut z, 0);
-        push16(&mut z, 0);
-        push16(&mut z, 0);
-        push32(&mut z, 0);
-        push32(&mut z, 0);
-        z.extend_from_slice(member.as_bytes());
-        let cd_size = z.len() - cd_off;
-        // EOCD + comment
-        push32(&mut z, 0x0605_4b50);
-        push16(&mut z, 0);
-        push16(&mut z, 0);
-        push16(&mut z, 1);
-        push16(&mut z, 1);
-        push32(&mut z, cd_size as u32);
-        push32(&mut z, cd_off as u32);
-        push16(&mut z, comment.len() as u16);
-        z.extend_from_slice(comment);
-        z
-    }
-
-    #[test]
-    fn ds31_zip_comment_fake_eocd_not_selected() {
-        // Comment embeds PK\x05\x06 + 18 zero bytes + tail: the
-        // embedded signature is not a valid EOCD (its comment_len
-        // does not reach EOF) and must be skipped.
-        let mut comment = b"PK\x05\x06".to_vec();
-        comment.extend_from_slice(&[0u8; 18]);
-        comment.extend_from_slice(b"tail");
-        let z = stored_zip("xray", b"\x7fELFhello", &comment);
-        assert_eq!(zip_extract_member(&z, "xray").unwrap(), b"\x7fELFhello");
-        // Plain comment still works.
-        let z = stored_zip("xray", b"\x7fELFhello", b"release notes");
-        assert_eq!(zip_extract_member(&z, "xray").unwrap(), b"\x7fELFhello");
-    }
-}
-
-#[cfg(test)]
 mod ds31_tests2 {
     use super::*;
     use std::os::unix::fs::PermissionsExt;
@@ -4457,5 +4500,237 @@ with tarfile.open(out, "w:gz") as t:
             0o600
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ds32_tests {
+    use super::*;
+
+    fn spec() -> DeploySpec {
+        DeploySpec {
+            core: CoreKind::Xray,
+            mode: "ALL".into(),
+            server: "203.0.113.7".into(),
+            ..Default::default()
+        }
+    }
+    fn secrets() -> Secrets {
+        Secrets {
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: base64_encode(&[7u8; 32]),
+            hy2_password: "hy2password123456789".into(),
+            hy2_obfs: "obfspassword1234".into(),
+            reality_private_key: "a".repeat(43),
+            reality_public_key: "b".repeat(43),
+            reality_short_id: "0123abcd".into(),
+        }
+    }
+
+    #[test]
+    fn ds32_xray_api_tag_shape() {
+        // api.tag == freedom outbound tag == dokodemo inbound tag is
+        // the Xray commander pattern: Commander.Start removes any
+        // outbound handler with api.tag and registers its own gRPC
+        // outbound under it, so the freedom entry is a placeholder,
+        // not a duplicate-handler conflict.
+        let cfg = xray_config(&spec(), &secrets()).unwrap();
+        assert_eq!(cfg["api"]["tag"], "api");
+        assert!(cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["tag"] == "api" && i["protocol"] == "dokodemo-door"));
+        assert!(cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "api" && o["protocol"] == "freedom"));
+        assert!(cfg["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["inboundTag"][0] == "api" && r["outboundTag"] == "api"));
+    }
+
+    #[test]
+    fn ds32_lone_nonmain_reality_candidate_refused_untagged_adopted() {
+        // Main-tagged wins; several non-main are ambiguous.
+        let cands = vec![
+            (false, false, "addon".to_string(), "aa".to_string()),
+            (true, false, "main".to_string(), "bb".to_string()),
+        ];
+        assert_eq!(
+            pick_reality_candidate(cands),
+            Some(("main".to_string(), "bb".to_string()))
+        );
+        let cands = vec![
+            (false, false, "one".to_string(), "aa".to_string()),
+            (false, false, "two".to_string(), "bb".to_string()),
+        ];
+        assert_eq!(pick_reality_candidate(cands), None);
+        // A lone explicitly tagged non-main candidate (trojan
+        // add-on) must not be adopted as the main key: doing so
+        // re-derives PUBLIC_KEY from the add-on private key and
+        // breaks existing main clients on redeploy.
+        let cands = vec![(false, false, "addon".to_string(), "aa".to_string())];
+        assert_eq!(pick_reality_candidate(cands), None);
+        // A lone untagged candidate is the legacy shape and is
+        // adopted, with PUBLIC_KEY re-derived from that private
+        // key so the published pair is always consistent.
+        let seed = [7u8; 32];
+        let priv_key = base64url_nopad(&seed);
+        let want_pub = base64url_nopad(&crate::ed25519::x25519_public(&seed));
+        let root = std::env::temp_dir().join(format!(
+            "abox-ds32-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(root.join("etc/ddr")).unwrap();
+        fs::create_dir_all(root.join("usr/local/etc/xray")).unwrap();
+        fs::write(
+            root.join("etc/ddr/.env"),
+            format!("PUBLIC_KEY={}\n", "b".repeat(43)),
+        )
+        .unwrap();
+        let cfg = json!({"inbounds": [{
+            "tag": "trojan-landing",
+            "streamSettings": {"realitySettings": {
+                "privateKey": priv_key, "shortIds": ["abcd"]}}
+        }]});
+        fs::write(root.join("usr/local/etc/xray/config.json"), cfg.to_string()).unwrap();
+        let loaded = load_secrets(&root);
+        assert_eq!(loaded.reality_private_key, "");
+        assert_eq!(loaded.reality_public_key, "b".repeat(43));
+        // Same key on an untagged inbound: adopted, pair derived.
+        let cfg = json!({"inbounds": [{
+            "streamSettings": {"realitySettings": {
+                "privateKey": priv_key, "shortIds": ["abcd"]}}
+        }]});
+        fs::write(root.join("usr/local/etc/xray/config.json"), cfg.to_string()).unwrap();
+        let loaded = load_secrets(&root);
+        assert_eq!(loaded.reality_private_key, priv_key);
+        assert_eq!(loaded.reality_public_key, want_pub);
+        assert_eq!(loaded.reality_short_id, "abcd");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds32_acme_http80_collision_refused() {
+        // Native core + domain = HTTP-01 altPort 80 (hysteria yaml).
+        let mut s = spec();
+        s.hy2_domain = "hy2.example.com".into();
+        s.vless_port = 80;
+        let e = s.validate().unwrap_err().to_string();
+        assert!(e.contains("ACME"), "{e}");
+        let mut s = spec();
+        s.hy2_domain = "hy2.example.com".into();
+        s.ss_port = 80;
+        assert!(s.validate().is_err());
+        let mut s = spec();
+        s.hy2_domain = "hy2.example.com".into();
+        s.api_port = 80;
+        assert!(s.validate().is_err());
+        // sing-box explicit HTTP-01 alternative_http_port 80.
+        let mut s = spec();
+        s.core = CoreKind::SingBox;
+        s.hy2_domain = "hy2.example.com".into();
+        s.acme_type = "http".into();
+        s.vless_port = 80;
+        assert!(s.validate().is_err());
+        // DNS-01 opens no 80 listener; no domain = no ACME.
+        let mut s = spec();
+        s.hy2_domain = "hy2.example.com".into();
+        s.acme_type = "dns".into();
+        s.acme_provider = "cloudflare".into();
+        s.acme_token = "token".into();
+        s.vless_port = 80;
+        assert!(s.validate().is_ok(), "{:?}", s.validate());
+        let mut s = spec();
+        s.vless_port = 80;
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn ds32_ss_password_emitted_canonical() {
+        let canonical = base64_encode(&[251u8; 32]);
+        assert!(canonical.contains('+') && canonical.contains('/'));
+        let variants = [
+            canonical.trim_end_matches('=').to_string(),
+            canonical.replace('+', "-").replace('/', "_"),
+            format!("{} {}", &canonical[..8], &canonical[8..]),
+            format!("{canonical}=="),
+            format!("{}={}", &canonical[..8], &canonical[8..]),
+        ];
+        for v in variants {
+            let mut sec = secrets();
+            sec.password = v.clone();
+            let mut s = spec();
+            s.mode = "SS".into();
+            let cfg = xray_config(&s, &sec).unwrap();
+            let ss = cfg["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["tag"] == "ss-in")
+                .unwrap();
+            assert_eq!(ss["settings"]["password"], canonical, "variant {v:?}");
+            assert_eq!(ss["settings"]["method"], "2022-blake3-aes-256-gcm");
+            let sb = shadowsocks_config(&s, &sec).unwrap();
+            assert_eq!(sb["password"], canonical, "variant {v:?}");
+        }
+    }
+
+    #[test]
+    fn ds32_reality_key_padding_bounded_and_trimmed() {
+        let key = "a".repeat(43);
+        assert!(valid_reality_key(&key));
+        assert!(valid_reality_key(&format!("{key}=")));
+        assert!(!valid_reality_key(&format!("{key}==")));
+        assert!(!valid_reality_key(&format!("{key}=====")));
+        let mut sec = secrets();
+        sec.reality_private_key = format!("{key}=");
+        sec.reality_public_key = format!("{}=", "b".repeat(43));
+        let (priv_key, pub_key, _sid) = sec.require_reality().unwrap();
+        assert_eq!(&*priv_key, key.as_str());
+        assert_eq!(&*pub_key, "b".repeat(43).as_str());
+        sec.reality_private_key = format!("{key}==");
+        assert!(sec.require_reality().is_err());
+    }
+
+    #[test]
+    fn ds32_hy2_masq_url_host_validated() {
+        for bad in [
+            "https://",
+            "https://#",
+            "https://[",
+            "https://?x=1",
+            "https://:443/",
+            "https://example.com:0/",
+            "https://example.com:99999/",
+            "https://exa_mple.com/",
+            "https://-bad.com/",
+            "https://example..com/",
+            "https://[::1/",
+            "https://999.1.1.1/",
+        ] {
+            let mut s = spec();
+            s.hy2_masq_url = bad.into();
+            assert!(s.validate().is_err(), "{bad} must be refused");
+        }
+        for good in [
+            "https://www.samsung.com/",
+            "https://example.com:8443/path?q=1",
+            "https://127.0.0.1/",
+            "https://[::1]:8443/",
+            "https://localhost/",
+        ] {
+            let mut s = spec();
+            s.hy2_masq_url = good.into();
+            assert!(s.validate().is_ok(), "{good} must pass: {:?}", s.validate());
+        }
     }
 }

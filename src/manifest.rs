@@ -49,7 +49,14 @@ fn secret_key_found(v: &Value, path: &str, out: &mut Vec<String>) {
     // and camelCase humps are not split, so "privatekey" is a
     // listed whole segment; "author"/"passage" never match).
     fn is_secret_key(k: &str) -> bool {
-        let lk = k.to_lowercase();
+        // Normalize separators so hyphen/dot/space variants
+        // ("private-key", "api.key", "api key") match the
+        // underscore forms below.
+        let lk: String = k
+            .to_lowercase()
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
         if lk.contains("password")
             || lk.contains("secret")
             || lk.contains("token")
@@ -227,14 +234,24 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
         .get("core")
         .and_then(|v| v.as_str())
         .unwrap_or("xray");
-    if deploy.get("core").map(|v| !v.is_null()).unwrap_or(false)
-        && !matches!(core, "xray" | "singbox" | "hysteria" | "shadowsocks")
-    {
-        problems.push(format!(
-            "deploy.core '{core}' not in xray|singbox|hysteria|shadowsocks"
-        ));
+    // Absent/null take the default; a non-string non-null value
+    // must not silently degrade to it (apply would write the raw
+    // value into .env and only fail later).
+    match deploy.get("core") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(_)) => {
+            if !matches!(core, "xray" | "singbox" | "hysteria" | "shadowsocks") {
+                problems.push(format!(
+                    "deploy.core '{core}' not in xray|singbox|hysteria|shadowsocks"
+                ));
+            }
+        }
+        Some(_) => problems.push("deploy.core must be a string".into()),
     }
     let mode = deploy.get("mode").and_then(|v| v.as_str()).unwrap_or("ALL");
+    if matches!(deploy.get("mode"), Some(v) if !v.is_null() && !v.is_string()) {
+        problems.push("deploy.mode must be a string".into());
+    }
     // N-62: SOCKS is a legacy envfile-only sole-inbound shape
     // (MODE=SOCKS in an old .env). Deploy has no SOCKS
     // sole-inbound and manifest deploy does not support it;
@@ -255,11 +272,14 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
         problems.push("deploy.mode XHTTP requires deploy.core xray".into());
     }
     // N-62: core/mode pairing aligned with envfile for the cores
-    // deploy supports. SOCKS is reported once, above, with its
-    // legacy-shape explanation; do not also flag the pair.
-    if mode != "SOCKS"
-        && deploy.get("core").map(|v| !v.is_null()).unwrap_or(false)
-        && deploy.get("mode").map(|v| !v.is_null()).unwrap_or(false)
+    // deploy supports. Absent/null core/mode resolve to the
+    // xray/ALL defaults that plan/apply actually deploy, so the
+    // resolved pair is always checked (mode HY2 alone would
+    // otherwise deploy the illegal xray/HY2). Individually
+    // invalid values (incl. SOCKS, reported once above) are not
+    // also flagged as a bad pair.
+    if matches!(core, "xray" | "singbox" | "hysteria" | "shadowsocks")
+        && matches!(mode, "ALL" | "VISION" | "VLESS_SS" | "SS" | "HY2" | "XHTTP")
     {
         let ok_pair = matches!(
             (core, mode),

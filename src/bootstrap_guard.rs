@@ -131,10 +131,12 @@ fn read_regular(path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> {
             if m.len() > max {
                 return Err(invalid_data(format!("{} too large", path.display())));
             }
-            Ok(Some(crate::safe_open::read_capped(
-                path,
-                crate::safe_open::CAP_LARGE_BYTES,
-            )?))
+            // Enforce the CALLER's max on the opened handle
+            // (O_NOFOLLOW, same inode): the metadata check above
+            // alone is a TOCTOU window, and the global cap both
+            // over-reads small-max callers and refuses files
+            // within a larger caller max (ds20).
+            Ok(Some(crate::safe_open::read_capped_nofollow(path, max)?))
         }
     }
 }
@@ -639,19 +641,30 @@ fn cf_effective_target(root: &Path) -> io::Result<(String, &'static str, Vec<Str
 }
 
 /// Identify installed bytes by digest only (never executed).
-fn cf_identify(root: &Path, arch: &str, candidate: Option<(&str, &str)>) -> Option<String> {
-    let digest = sha256_of(&root.join(CF_BIN_REL)).ok().flatten()?;
+/// Ok(None) = absent, or present with a successfully computed
+/// digest matching nothing vetted (foreign/tampered). Err =
+/// present but unhashable (unreadable/oversize/symlink): callers
+/// must fail closed, never treat a read failure as "foreign"
+/// and replace past the downgrade guard (ds20).
+fn cf_identify(
+    root: &Path,
+    arch: &str,
+    candidate: Option<(&str, &str)>,
+) -> io::Result<Option<String>> {
+    let Some(digest) = sha256_of(&root.join(CF_BIN_REL))? else {
+        return Ok(None);
+    };
     if let Some((ver, sha)) = candidate {
         if digest == sha.to_ascii_lowercase() {
-            return Some(ver.to_string());
+            return Ok(Some(ver.to_string()));
         }
     }
     for ver in CF_KNOWN_VERSIONS {
         if cf_trusted_sha256(ver, arch) == Some(digest.as_str()) {
-            return Some(ver.to_string());
+            return Ok(Some(ver.to_string()));
         }
     }
-    None
+    Ok(None)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,16 +685,27 @@ pub fn cf_candidate(
 ) -> io::Result<CfCandidate> {
     if let Some(json_text) = latest_json {
         if let Ok((ver, sha)) = cf_release_metadata_digest(json_text, arch, None) {
-            match version_compare(&ver, fallback) {
-                Some(0) | Some(1) => {
-                    return Ok(CfCandidate {
-                        version: ver,
-                        sha256: sha,
-                        source: "latest",
-                    })
+            // A vetted version's digest is anchored in the
+            // compile-time table: self-consistent metadata
+            // (tag+asset+notes from the same API response) with
+            // a different digest must not override it. Mismatch
+            // falls through to the verified fallback (ds20).
+            let vetted_ok = match cf_trusted_sha256(&ver, arch) {
+                Some(trusted) => sha == trusted,
+                None => true,
+            };
+            if vetted_ok {
+                match version_compare(&ver, fallback) {
+                    Some(0) | Some(1) => {
+                        return Ok(CfCandidate {
+                            version: ver,
+                            sha256: sha,
+                            source: "latest",
+                        })
+                    }
+                    Some(-1) => {}
+                    _ => return Err(invalid_data("cannot compare latest cloudflared")),
                 }
-                Some(-1) => {}
-                _ => return Err(invalid_data("cannot compare latest cloudflared")),
             }
         }
     }
@@ -783,17 +807,37 @@ fn cf_restart_units(
             failed.push(unit.to_string());
             continue;
         }
-        let active = if systemd {
-            exec.run_status(&["systemctl", "is-active", unit], b"")
-                .map(|(ok, _)| ok)
-                .unwrap_or(false)
+        // Tri-state: only an explicit inactive/failed verdict
+        // skips the unit. A status-query failure (spawn error,
+        // D-Bus down, unexpected code/output) is unknown, not
+        // stopped: keep the unit pending so the restart is
+        // retried instead of silently dropped (ds20; same
+        // discipline as autorecover::Svc::state).
+        let state: Option<bool> = if systemd {
+            match exec.run_rc(&["systemctl", "is-active", unit], b"") {
+                Ok((code, out)) => match out.trim() {
+                    "active" => Some(true),
+                    "inactive" | "failed" => Some(false),
+                    // rc 0 with no output is the sandbox executor.
+                    "" if code == 0 => Some(true),
+                    _ => None,
+                },
+                Err(_) => None,
+            }
         } else {
-            exec.run_status(&["rc-service", unit, "status"], b"")
-                .map(|(ok, _)| ok)
-                .unwrap_or(false)
+            match exec.run_rc(&["rc-service", unit, "status"], b"") {
+                Ok((0, _)) => Some(true),
+                Ok((3 | 16 | 32, _)) => Some(false),
+                _ => None,
+            }
         };
-        if !active {
-            continue;
+        match state {
+            Some(true) => {}
+            Some(false) => continue,
+            None => {
+                failed.push(unit.to_string());
+                continue;
+            }
         }
         let restarted = if systemd {
             exec.run(&["systemctl", "restart", unit]).is_ok()
@@ -876,7 +920,7 @@ pub fn install_cloudflared(
     };
 
     let bin = root.join(CF_BIN_REL);
-    let identified = cf_identify(root, &arch, Some((&candidate.version, &candidate.sha256)));
+    let identified = cf_identify(root, &arch, Some((&candidate.version, &candidate.sha256)))?;
     if let Some(inst) = &identified {
         if *inst == candidate.version {
             // Already the verified install: register target if
@@ -1050,7 +1094,7 @@ pub fn register_cloudflared(root: &Path, arch_in: Option<&str>) -> io::Result<Ve
             "cloudflared is not installed; cannot register a target version",
         ));
     }
-    let inst = cf_identify(root, &arch, None).ok_or_else(|| {
+    let inst = cf_identify(root, &arch, None)?.ok_or_else(|| {
         invalid_data(
             "registration refused: installed cloudflared matches no trusted digest (unknown version or tampered); not registered, not executed",
         )
@@ -6545,5 +6589,130 @@ mod audit19_bootstrap {
         let kept = victim.join("keep").exists();
         let _ = std::fs::remove_dir_all(&base);
         assert!(kept, "stage_dir deleted through symlinked etc/ddr");
+    }
+}
+
+// DeepSeek shard-20 regression fixtures (RED first, 2026-12-19)
+#[cfg(test)]
+mod ds20_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!("abox-ds20-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn ds20_cf_candidate_known_version_metadata_digest_must_match_trusted() {
+        // Self-consistent metadata (tag+asset+notes agree) for a
+        // vetted version but with a digest that is NOT the vetted
+        // one must not become the candidate.
+        let fake = "a".repeat(64);
+        let json = format!(
+            r#"{{"draft":false,"prerelease":false,"tag_name":"2026.12.2","assets":[{{"name":"cloudflared-linux-amd64","digest":"sha256:{fake}"}}],"body":"cloudflared-linux-amd64: {fake}"}}"#
+        );
+        let cand = cf_candidate(CF_PIN_VERSION, "pin", "amd64", Some(&json)).unwrap();
+        assert_ne!(cand.sha256, fake, "unvetted digest accepted: {cand:?}");
+        assert_eq!(
+            cand.sha256,
+            cf_trusted_sha256(CF_PIN_VERSION, "amd64").unwrap()
+        );
+    }
+
+    #[test]
+    fn ds20_install_refuses_when_installed_binary_unhashable() {
+        // Installed regular binary too large to hash (>512 MiB):
+        // identify fails; that must fail closed, never replace.
+        let root = tempdir("unhashable");
+        let bin = root.join(CF_BIN_REL);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        let f = fs::File::create(&bin).unwrap();
+        f.set_len((512 << 20) + 1).unwrap();
+        drop(f);
+        let fixture = root.join("cf.bin");
+        fs::write(&fixture, b"fake-cloudflared").unwrap();
+        let sha = crate::cert::sha256_hex_reader(&b"fake-cloudflared"[..]).unwrap();
+        let opts = BootstrapOpts {
+            arch: Some("amd64".into()),
+            live: false,
+            from_file: Some(fixture),
+            version: Some("2026.12.2".into()),
+            sha256: Some(sha),
+            release_json: None,
+            exact_release_json: None,
+            consent: false,
+        };
+        let mut exec = crate::apply::RecordExecutor::new();
+        let res = install_cloudflared(&root, &mut exec, &opts, false, true);
+        let len_after = fs::metadata(&bin).unwrap().len();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            res.is_err(),
+            "unhashable installed binary replaced: {res:?}"
+        );
+        assert_eq!(len_after, (512 << 20) + 1, "installed binary touched");
+    }
+
+    #[test]
+    fn ds20_cf_restart_status_query_failure_stays_pending() {
+        let root = tempdir("restart");
+        fs::create_dir_all(root.join("etc/systemd/system")).unwrap();
+        fs::write(root.join("etc/systemd/system/argo.service"), "[Unit]\n").unwrap();
+        // Status query itself fails: unknown, not inactive -> pending.
+        let mut exec =
+            crate::apply::RecordExecutor::new().fail_on("systemctl is-active", "dbus down");
+        let failed = cf_restart_units(&root, &mut exec, true, None, true);
+        assert_eq!(
+            failed,
+            vec!["argo".to_string()],
+            "query failure dropped retry"
+        );
+        // Explicitly inactive: skipped, no restart attempted.
+        let mut exec =
+            crate::apply::RecordExecutor::new().respond("systemctl is-active", "inactive");
+        let failed = cf_restart_units(&root, &mut exec, true, None, true);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(
+            !exec.log().iter().any(|l| l.contains("restart")),
+            "inactive unit restarted: {:?}",
+            exec.log()
+        );
+        // Active: restarted.
+        let mut exec = crate::apply::RecordExecutor::new().respond("systemctl is-active", "active");
+        let failed = cf_restart_units(&root, &mut exec, true, None, true);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(
+            exec.log().iter().any(|l| l == "systemctl restart argo"),
+            "active unit not restarted: {:?}",
+            exec.log()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds20_read_regular_honors_caller_max() {
+        // Caller max (512 MiB) above the global CAP_LARGE (256 MiB):
+        // a file within caller max must read; the bound enforced
+        // must be the caller's, on the opened handle.
+        let root = tempdir("readmax");
+        let p = root.join("big.bin");
+        let f = fs::File::create(&p).unwrap();
+        f.set_len((256 << 20) + 1).unwrap();
+        drop(f);
+        let got = read_regular(&p, 512 << 20);
+        let small = root.join("small.bin");
+        fs::write(&small, b"12345").unwrap();
+        let over = read_regular(&small, 4);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            got.unwrap().map(|b| b.len()),
+            Some((256 << 20) + 1),
+            "within caller max refused"
+        );
+        assert!(over.is_err(), "over caller max accepted");
     }
 }

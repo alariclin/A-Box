@@ -194,8 +194,12 @@ fn warp_deploy_with_owned_wgcf_and_persisted_profile() {
     assert!(out(&o).contains("warp-out outbound"), "{}", out(&o));
     let x = fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
     assert!(x.contains("warp-out"), "{x}");
-    // Private key never echoed.
+    // Dual-core fixture: sing-box must get the outbound too.
+    let sb = fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
+    assert!(sb.contains("warp-out"), "{sb}");
+    // Private key never echoed on either stream.
     assert!(!out(&o).contains(key));
+    assert!(!String::from_utf8_lossy(&o.stderr).contains(key));
 }
 
 #[test]
@@ -322,6 +326,10 @@ fn autoupdate_debian_and_alpine() {
     let o = run(&r, &["guard", "autoupdate", "off", "--json"]);
     assert!(o.status.success(), "{}", out(&o));
     assert!(!r.join("etc/apt/apt.conf.d/20auto-upgrades").exists());
+    assert!(
+        !r.join("etc/apt/apt.conf.d/52a-box-no-reboot").exists(),
+        "off must remove the no-reboot drop-in too"
+    );
 
     let r = root("au-alp");
     fs::write(r.join("etc/os-release"), "ID=alpine\n").unwrap();
@@ -388,10 +396,35 @@ fn hy2_quota_and_user_guard_tick() {
     assert!(o.status.success(), "{}", out(&o));
     let reg = fs::read_to_string(r.join("etc/ddr/users.d/xray__vless-in.json")).unwrap();
     assert!(reg.contains("\"blocked\": \"quota\""), "{reg}");
-    // Window block: outside 09:00-10:00 at 12:00, quota cleared first.
-    let reg2 = reg
-        .replace("\"quota_gb\": 1", "\"quota_gb\": 0")
-        .replace("\"window\": \"\"", "\"window\": \"09:00-10:00\"");
+    // Quota cleared (quota_gb 0 = unlimited), no window: the
+    // quota block must actually lift, not just be overwritten
+    // by a later window block.
+    let reg2 = reg.replace("\"quota_gb\": 1", "\"quota_gb\": 0");
+    fs::write(r.join("etc/ddr/users.d/xray__vless-in.json"), &reg2).unwrap();
+    let o = run(
+        &r,
+        &[
+            "guard",
+            "tick",
+            "--period",
+            "2026-12",
+            "--hhmm",
+            "12:00",
+            "--stats-fixture",
+            stats.to_str().unwrap(),
+            "--hy2-fixture",
+            hy2.to_str().unwrap(),
+            "--json",
+        ],
+    );
+    assert!(o.status.success(), "{}", out(&o));
+    let reg = fs::read_to_string(r.join("etc/ddr/users.d/xray__vless-in.json")).unwrap();
+    assert!(
+        reg.contains("\"blocked\": \"\""),
+        "quota block lifted: {reg}"
+    );
+    // Window block: outside 09:00-10:00 at 12:00.
+    let reg2 = reg.replace("\"window\": \"\"", "\"window\": \"09:00-10:00\"");
     fs::write(r.join("etc/ddr/users.d/xray__vless-in.json"), reg2).unwrap();
     let o = run(
         &r,

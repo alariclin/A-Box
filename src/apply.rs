@@ -2465,6 +2465,16 @@ fn verify_ota_meta_with_keys(
             ));
         }
     }
+    verify_ota_meta_fields(root, meta, now_epoch)
+}
+
+/// Post-signature field gates of verify_ota_meta (seq>0,
+/// unexpired, arch, sha256 shape, blocked hash, downgrade).
+/// Split out so the gates are unit-testable: the compiled-in
+/// trust root means no test can sign a meta, so through
+/// verify_ota_meta alone these branches were unreachable in
+/// tests (ds117: expiry/replay/sha had zero regression cover).
+fn verify_ota_meta_fields(root: &Path, meta: &Value, now_epoch: i64) -> io::Result<OtaMetaInfo> {
     let seq = meta["seq"]
         .as_i64()
         .filter(|n| *n > 0)
@@ -2531,6 +2541,22 @@ fn verify_ota_meta_with_keys(
     })
 }
 
+/// Package-bytes gates: sha256 must match the signed meta and
+/// seq must clear the recorded high-water mark (replay refused).
+/// Split out for unit tests (see verify_ota_meta_fields).
+fn ota_pkg_gate(info: &OtaMetaInfo, data: &[u8]) -> io::Result<()> {
+    if !ct_eq(&tx::sha256_hex(data), &info.sha256.to_ascii_lowercase()) {
+        return Err(ota_invalid("ota sha256 mismatch"));
+    }
+    if info.seq <= info.cur_seq {
+        return Err(ota_invalid(format!(
+            "ota seq {} <= current {} (rollback refused)",
+            info.seq, info.cur_seq
+        )));
+    }
+    Ok(())
+}
+
 pub fn apply_ota(root: &Path, pkg: &Path, meta: &Value, now_epoch: i64) -> io::Result<Vec<String>> {
     let info = verify_ota_meta(root, meta, now_epoch)?;
     let (seq, version, cur_seq, cur_version) = (
@@ -2540,14 +2566,7 @@ pub fn apply_ota(root: &Path, pkg: &Path, meta: &Value, now_epoch: i64) -> io::R
         info.cur_version.as_str(),
     );
     let data = read_regular_no_symlink(pkg)?;
-    if !ct_eq(&tx::sha256_hex(&data), &info.sha256.to_ascii_lowercase()) {
-        return Err(ota_invalid("ota sha256 mismatch"));
-    }
-    if seq <= cur_seq {
-        return Err(ota_invalid(format!(
-            "ota seq {seq} <= current {cur_seq} (rollback refused)"
-        )));
-    }
+    ota_pkg_gate(&info, &data)?;
     let mut tx = Tx::begin(root)?;
     let mut changed = Vec::new();
     let r = (|| -> io::Result<()> {
@@ -2968,6 +2987,46 @@ mod leg_b_tests {
             b"old-binary"
         );
         assert!(!r.join("etc/ddr/A-Box.sh").exists());
+    }
+
+    #[test]
+    fn ds117_ota_field_and_pkg_gates_reachable() {
+        // Post-signature gates exercised directly: through the
+        // compiled-in trust root no test meta can be signed, so
+        // expiry/seq/sha branches were previously unreachable.
+        let r = root("ota-fields");
+        let sha = tx::sha256_hex(b"new-binary");
+        let base = |seq: i64, expires: i64, sha: &str| {
+            json!({"version":"999.0.0","seq":seq,"expires":expires,
+                   "arch":std::env::consts::ARCH,"sha256":sha})
+        };
+        // Valid fields pass.
+        let info = verify_ota_meta_fields(&r, &base(5, 9999999999, &sha), 1000).unwrap();
+        assert_eq!(info.seq, 5);
+        // Expired.
+        let e = verify_ota_meta_fields(&r, &base(5, 1, &sha), 1000).unwrap_err();
+        assert!(e.to_string().contains("expired"), "{e}");
+        // seq<=0 / expires<=0.
+        let e = verify_ota_meta_fields(&r, &base(0, 9999999999, &sha), 1000).unwrap_err();
+        assert!(e.to_string().contains("seq>0"), "{e}");
+        let e = verify_ota_meta_fields(&r, &base(5, 0, &sha), 1000).unwrap_err();
+        assert!(e.to_string().contains("expires>0"), "{e}");
+        // Malformed sha / wrong arch.
+        let e = verify_ota_meta_fields(&r, &base(5, 9999999999, "zz"), 1000).unwrap_err();
+        assert!(e.to_string().contains("sha256 malformed"), "{e}");
+        let mut m = base(5, 9999999999, &sha);
+        m["arch"] = json!("no-such-arch");
+        let e = verify_ota_meta_fields(&r, &m, 1000).unwrap_err();
+        assert!(e.to_string().contains("arch"), "{e}");
+        // Pkg gate: sha mismatch, then replayed seq, then pass.
+        let e = ota_pkg_gate(&info, b"tampered").unwrap_err();
+        assert!(e.to_string().contains("sha256 mismatch"), "{e}");
+        let mut replay = info.clone();
+        replay.cur_seq = 5;
+        let e = ota_pkg_gate(&replay, b"new-binary").unwrap_err();
+        assert!(e.to_string().contains("rollback refused"), "{e}");
+        ota_pkg_gate(&info, b"new-binary").unwrap();
+        let _ = fs::remove_dir_all(&r);
     }
 
     #[test]

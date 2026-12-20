@@ -37,8 +37,18 @@ fn invalid(msg: impl Into<String>) -> io::Error {
 /// below checks the chain, not just the final component. A
 /// missing ancestor means nothing below it exists: safe.
 fn ancestor_unsafe(root: &Path, rel: &str) -> bool {
-    let rel = rel.trim_start_matches('/');
-    let parts: Vec<&str> = rel.split('/').filter(|c| !c.is_empty()).collect();
+    ancestor_unsafe_path(root, Path::new(rel.trim_start_matches('/')))
+}
+
+/// Path form (runtime-cleanup names may be non-UTF8).
+fn ancestor_unsafe_path(root: &Path, rel: &Path) -> bool {
+    let parts: Vec<std::ffi::OsString> = rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(os) => Some(os.to_os_string()),
+            _ => None,
+        })
+        .collect();
     let mut cur = root.to_path_buf();
     for comp in &parts[..parts.len().saturating_sub(1)] {
         cur.push(comp);
@@ -869,15 +879,16 @@ pub fn uninstall_full(
         // through either would remove foreign files. Only regular
         // files under a real chain are removed.
         let abs = root.join(&rel);
-        if ancestor_unsafe(root, &rel) || !is_regular_nofollow(&abs) {
-            total
-                .notes
-                .push(format!("kept {rel}: symlinked/non-regular (not followed)"));
+        let rel_disp = rel.display();
+        if ancestor_unsafe_path(root, &rel) || !is_regular_nofollow(&abs) {
+            total.notes.push(format!(
+                "kept {rel_disp}: symlinked/non-regular (not followed)"
+            ));
             continue;
         }
         match fs::remove_file(&abs) {
-            Ok(()) => total.removed.push(format!("/{rel}")),
-            Err(e) => total.notes.push(format!("cleanup {rel} failed: {e}")),
+            Ok(()) => total.removed.push(format!("/{rel_disp}")),
+            Err(e) => total.notes.push(format!("cleanup {rel_disp} failed: {e}")),
         }
     }
     let fw_dir = root.join(schema::FW_DIR_REL);
@@ -1077,7 +1088,7 @@ pub fn uninstall_plan(
     }
     if family == "full" || family == "all" {
         for rel in schema::runtime_cleanup_paths(root) {
-            lines.push(format!("full: would remove {rel}"));
+            lines.push(format!("full: would remove {}", rel.display()));
         }
     }
     if family == "full" {

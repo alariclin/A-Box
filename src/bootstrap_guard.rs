@@ -2646,6 +2646,9 @@ pub struct PatrolTarget {
     pub core: String, // xray | sing-box
     pub tag: String,
     pub sni: String,
+    /// Reality dest/handshake port the SNI probe must connect to
+    /// (dest may be host:8443; probing 443 judges the wrong service).
+    pub port: u16,
 }
 
 /// Enumerate Reality inbounds from live configs (JSONC-aware).
@@ -2670,10 +2673,19 @@ pub fn patrol_targets(root: &Path) -> Vec<PatrolTarget> {
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
                         if !tag.is_empty() && !sni.is_empty() {
+                            let port = ["dest", "target"]
+                                .iter()
+                                .find_map(|k| {
+                                    rs.get(k).and_then(|v| v.as_str()).and_then(|d| {
+                                        d.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+                                    })
+                                })
+                                .unwrap_or(443);
                             out.push(PatrolTarget {
                                 core: "xray".into(),
                                 tag: tag.into(),
                                 sni: sni.into(),
+                                port,
                             });
                         }
                     }
@@ -2709,10 +2721,16 @@ pub fn patrol_targets(root: &Path) -> Vec<PatrolTarget> {
                             })
                             .unwrap_or("");
                         if !tag.is_empty() && !sni.is_empty() {
+                            let port = ib
+                                .pointer("/tls/reality/handshake/server_port")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|p| u16::try_from(p).ok())
+                                .unwrap_or(443);
                             out.push(PatrolTarget {
                                 core: "sing-box".into(),
                                 tag: tag.into(),
                                 sni: sni.into(),
+                                port,
                             });
                         }
                     }
@@ -2919,6 +2937,7 @@ pub fn sni_probe_tier(
     exec: &mut dyn Executor,
     live: bool,
     domain: &str,
+    port: u16,
     fixture: &BTreeMap<String, String>,
 ) -> String {
     if let Some(t) = fixture.get(domain) {
@@ -2927,7 +2946,7 @@ pub fn sni_probe_tier(
     if !live || !crate::health::valid_sni(domain) {
         return "N".into();
     }
-    let connect = format!("{domain}:443");
+    let connect = format!("{domain}:{port}");
     match exec.run_status_stderr(
         &[
             "openssl",
@@ -3087,7 +3106,25 @@ pub fn apply_sni_switch(
             ib["tls"]["server_name"] = json!(new_sni);
         }
     } else {
-        ib["streamSettings"]["realitySettings"]["serverNames"] = json!([new_sni]);
+        let names = ib["streamSettings"]["realitySettings"]["serverNames"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut out_names: Vec<Value> = Vec::new();
+        for n in names {
+            let v = if n.as_str() == Some(target.sni.as_str()) {
+                json!(new_sni)
+            } else {
+                n
+            };
+            if !out_names.contains(&v) {
+                out_names.push(v);
+            }
+        }
+        if out_names.is_empty() {
+            out_names.push(json!(new_sni));
+        }
+        ib["streamSettings"]["realitySettings"]["serverNames"] = Value::Array(out_names);
         for key in ["dest", "target"] {
             if let Some(v) = ib["streamSettings"]["realitySettings"][key]
                 .as_str()
@@ -3345,11 +3382,19 @@ pub fn reality_patrol(
     }
     for target in &targets {
         let key = format!("{}/{}", target.core, target.tag);
-        let mut fails = state
-            .get("fails")
+        let bound_sni = state
+            .get("fails_sni")
             .and_then(|f| f.get(&key))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+            .and_then(|v| v.as_str());
+        let mut fails = if bound_sni.is_some_and(|b| b != target.sni) {
+            0 // counts belong to the previous SNI, not this one
+        } else {
+            state
+                .get("fails")
+                .and_then(|f| f.get(&key))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+        };
         // Non-live with no fixture tier = nothing was probed. It
         // must not accumulate failures (an offline tick would
         // otherwise manufacture a switch) nor stamp last_check
@@ -3361,17 +3406,21 @@ pub fn reality_patrol(
             ));
             continue;
         }
-        let tier = sni_probe_tier(exec, live, &target.sni, fixture_tiers);
+        let tier = sni_probe_tier(exec, live, &target.sni, target.port, fixture_tiers);
         // N-39: only A (strict TLS1.3+h2+verified) is healthy;
         // D (and legacy fixture B/C weak tiers) is a
         // deterministic failure; N/unknown is transient and
         // must not accumulate fails -- it gets its own counter
         // for visibility, reset by any deterministic verdict.
-        let mut unknown = state
-            .get("unknown")
-            .and_then(|f| f.get(&key))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let mut unknown = if bound_sni.is_some_and(|b| b != target.sni) {
+            0
+        } else {
+            state
+                .get("unknown")
+                .and_then(|f| f.get(&key))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+        };
         match tier.as_str() {
             "A" => {
                 fails = 0;
@@ -3389,6 +3438,10 @@ pub fn reality_patrol(
             state["fails"] = json!({});
         }
         state["fails"][&key] = json!(fails);
+        if !state.get("fails_sni").is_some_and(|f| f.is_object()) {
+            state["fails_sni"] = json!({});
+        }
+        state["fails_sni"][&key] = json!(target.sni);
         if !state.get("unknown").is_some_and(|f| f.is_object()) {
             state["unknown"] = json!({});
         }
@@ -3438,7 +3491,23 @@ pub fn reality_patrol(
         // bad: they are skipped, never switched to.
         let mut candidate: Option<String> = None;
         let mut probed = 0usize;
-        for cand in sni_candidates(root, &[&target.sni]) {
+        let all_cands = sni_candidates(root, &[&target.sni]);
+        let cursor = state
+            .get("candidate_cursor")
+            .and_then(|f| f.get(&key))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let start = if all_cands.is_empty() {
+            0
+        } else {
+            cursor % all_cands.len()
+        };
+        let rotated: Vec<String> = all_cands[start..]
+            .iter()
+            .chain(all_cands[..start].iter())
+            .cloned()
+            .collect();
+        for cand in rotated {
             if probed >= 16 {
                 break;
             }
@@ -3446,7 +3515,7 @@ pub fn reality_patrol(
                 continue;
             }
             probed += 1;
-            let ctier = sni_probe_tier(exec, live, &cand, fixture_tiers);
+            let ctier = sni_probe_tier(exec, live, &cand, target.port, fixture_tiers);
             if ctier == "A" {
                 candidate = Some(cand);
                 break;
@@ -3454,6 +3523,21 @@ pub fn reality_patrol(
             notes.push(format!(
                 "patrol: candidate {cand} tier={ctier}; not switching"
             ));
+        }
+        if !all_cands.is_empty() {
+            if !state.get("candidate_cursor").is_some_and(|f| f.is_object()) {
+                state["candidate_cursor"] = json!({});
+            }
+            state["candidate_cursor"][&key] = json!((start + probed) % all_cands.len());
+            write_state(
+                &state_path,
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&state).map_err(io::Error::other)?
+                )
+                .as_bytes(),
+                0o600,
+            )?;
         }
         let Some(candidate) = candidate else {
             notes.push(format!(
@@ -3775,6 +3859,7 @@ pub fn reality_verify_deploy_outcome(
         core: core.to_string(),
         tag: tag.to_string(),
         sni: sni.to_string(),
+        port: 443,
     };
     let exec_cell = std::cell::RefCell::new(exec);
     // Sync notes from each swap (ds22): the loop's apply leg
@@ -5924,12 +6009,22 @@ pub fn probe_tick(
     // N-36: only A-Box-owned units of the active init family are
     // driven; a foreign same-named unit is named and skipped.
     let present = |unit: &str| owns_service(root, unit, systemd);
-    let desired = crate::safe_open::read_capped_string(
+    let desired = match crate::safe_open::read_capped_string(
         root.join("etc/ddr/.desired_state"),
         crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .map(|t| t.trim().to_string())
-    .unwrap_or_default();
+    ) {
+        Ok(t) => t.trim().to_string(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            // Unreadable desired state is UNKNOWN, never RUNNING:
+            // restarting a MANUAL_STOPPED/TRAFFIC_BLOCKED fleet on a
+            // read error breaks the interlock.
+            trial_notes.push(format!(
+                "probe: desired_state unreadable ({e}); state unknown, no units driven"
+            ));
+            return Ok(trial_notes);
+        }
+    };
     let mut notes = Vec::new();
     if desired == "MANUAL_STOPPED" {
         for unit in units {
@@ -5993,12 +6088,21 @@ pub fn probe_tick(
     // restart per unit per 5 minutes, at most 3 per hour. systemd
     // Restart=always already retries; probe must not hammer.
     let restart_state_path = dir.join(".probe-restarts.json");
-    let mut restart_state: Value = read_regular(&restart_state_path, 1 << 20)
-        .ok()
-        .flatten()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .filter(|v: &Value| v.is_object())
-        .unwrap_or_else(|| json!({}));
+    let (mut restart_state, restart_state_unknown): (Value, bool) =
+        match read_regular(&restart_state_path, 1 << 20) {
+            Ok(None) => (json!({}), false),
+            Ok(Some(b)) => match serde_json::from_slice::<Value>(&b) {
+                Ok(v) if v.is_object() => (v, false),
+                _ => (json!({}), true),
+            },
+            Err(_) => (json!({}), true),
+        };
+    if restart_state_unknown {
+        notes.push(
+            "probe: restart budget state unreadable/corrupt; restarts suppressed, state kept"
+                .into(),
+        );
+    }
     let mut restart_state_dirty = false;
     let mut failed: Vec<String> = Vec::new();
     for unit in units {
@@ -6026,14 +6130,19 @@ pub fn probe_tick(
             ));
             continue;
         }
-        let active = if systemd {
+        let active: Option<bool> = if systemd {
             exec.run_status(&["systemctl", "is-active", unit], b"")
                 .map(|(ok, out)| ok && out.trim() == "active")
-                .unwrap_or(false)
+                .ok()
         } else {
             exec.run_status(&["rc-service", unit, "status"], b"")
                 .map(|(ok, _)| ok)
-                .unwrap_or(false)
+                .ok()
+        };
+        let Some(active) = active else {
+            // Query failure != inactive: never restart on unknown.
+            notes.push(format!("probe {unit}: state unknown (status query failed)"));
+            continue;
         };
         // Only judge sockets ss actually reported on; a failed ss
         // leg makes that protocol unknown, not missing.
@@ -6091,7 +6200,10 @@ pub fn probe_tick(
                 })
                 .unwrap_or_default();
             let last_restart = history.iter().max().copied();
-            if last_restart.is_some_and(|t| now - t < 300) || history.len() >= 3 {
+            if restart_state_unknown
+                || last_restart.is_some_and(|t| now - t < 300)
+                || history.len() >= 3
+            {
                 notes.push(format!(
                     "probe {unit}: restart suppressed (cooldown/budget: {} in last hour)",
                     history.len()
@@ -6301,26 +6413,44 @@ pub fn traffic_tick(
     let Some(_lock) = try_flock(&dir.join(".traffic.lock"))? else {
         return Ok(vec!["traffic: another run holds the lock; skipped".into()]);
     };
-    let env = crate::envfile::parse_env(
-        &crate::safe_open::read_capped_string(
-            root.join("etc/ddr/.env"),
-            crate::safe_open::CAP_CONFIG_BYTES,
-        )
-        .unwrap_or_default(),
-    );
-    let limit_gb: f64 = env.get("TRAFFIC_LIMIT_GB").parse().unwrap_or(0.0);
+    let read_state_string = |path: &Path| -> io::Result<String> {
+        match crate::safe_open::read_capped_string(path, crate::safe_open::CAP_CONFIG_BYTES) {
+            Ok(t) => Ok(t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e),
+        }
+    };
+    let env = crate::envfile::parse_env(&read_state_string(&root.join("etc/ddr/.env"))?);
+    let limit_raw = env.get("TRAFFIC_LIMIT_GB").trim();
+    let limit_gb: f64 = if limit_raw.is_empty() {
+        0.0
+    } else {
+        match limit_raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => v,
+            _ => {
+                return Err(invalid_data(format!(
+                    "traffic: invalid TRAFFIC_LIMIT_GB {limit_raw:?}; refusing to guess"
+                )))
+            }
+        }
+    };
     if limit_gb <= 0.0 {
         return Ok(vec!["traffic: no limit configured".into()]);
     }
     let mode = {
-        let m = env.get("TRAFFIC_LIMIT_MODE");
-        if m.is_empty() { "total" } else { m }.to_string()
+        let m = env.get("TRAFFIC_LIMIT_MODE").trim();
+        match m {
+            "" | "total" => "total".to_string(),
+            "rx" | "tx" => m.to_string(),
+            _ => {
+                return Err(invalid_data(format!(
+                    "traffic: invalid TRAFFIC_LIMIT_MODE {m:?}; refusing to guess"
+                )))
+            }
+        }
     };
     let state_path = root.join("etc/ddr/.traffic-block-state");
-    let blocked_period =
-        crate::safe_open::read_capped_string(&state_path, crate::safe_open::CAP_CONFIG_BYTES)
-            .map(|t| t.trim().to_string())
-            .unwrap_or_default();
+    let blocked_period = read_state_string(&state_path)?.trim().to_string();
     let (period, _hhmm) = local_period_hhmm(exec, live, now);
     let used_gb: Option<f64> = if let Some(f) = fixture {
         let v: Value = serde_json::from_slice(&crate::safe_open::read_capped(
@@ -6406,10 +6536,7 @@ pub fn traffic_tick(
     // are A-Box-owned units of the active init family only
     // (N-36 marker gate), shadowsocks included.
     let desired_path = root.join("etc/ddr/.desired_state");
-    let desired_now =
-        crate::safe_open::read_capped_string(&desired_path, crate::safe_open::CAP_CONFIG_BYTES)
-            .map(|t| t.trim().to_string())
-            .unwrap_or_default();
+    let desired_now = read_state_string(&desired_path)?.trim().to_string();
     let traffic_owned_desired = matches!(desired_now.as_str(), "" | "RUNNING" | "TRAFFIC_BLOCKED");
     let drive_units = |exec: &mut dyn Executor, action: &str, notes: &mut Vec<String>| {
         for unit in ["xray", "sing-box", "hysteria", "shadowsocks"] {
@@ -6621,6 +6748,7 @@ mod leg_g_tests {
             core: "xray".into(),
             tag: "vless-in".into(),
             sni: "old.example.com".into(),
+            port: 443,
         };
         apply_sni_switch(&root, &target, "new.example.com").unwrap();
         let cfg = crate::safe_open::read_capped_string(
@@ -6844,6 +6972,7 @@ mod leg_g_tests {
             core: "xray".into(),
             tag: "vless-in".into(),
             sni: "old.example.com".into(),
+            port: 443,
         };
         let err = apply_sni_switch(&root, &target, "new.example.com")
             .unwrap_err()
@@ -6932,7 +7061,7 @@ mod leg_g_tests {
         // validates): the old shape was refused and read N with
         // an empty log.
         let mut exec = crate::apply::RecordExecutor::new().respond("openssl s_client", good);
-        let tier = sni_probe_tier(&mut exec, true, "good.example.com", &BTreeMap::new());
+        let tier = sni_probe_tier(&mut exec, true, "good.example.com", 443, &BTreeMap::new());
         assert_eq!(tier, "A");
         let log = crate::apply::Executor::log(&exec);
         assert_eq!(log.len(), 1, "{log:?}");
@@ -7671,6 +7800,301 @@ mod ds20_tests {
             "within caller max refused"
         );
         assert!(over.is_err(), "over caller max accepted");
+    }
+}
+
+#[cfg(test)]
+mod arena_b_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!("abox-arena-b-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn reality_cfg(root: &Path, sni: &str, dest: &str, names: &str) {
+        write(
+            root,
+            "usr/local/etc/xray/config.json",
+            &format!(
+                r#"{{"inbounds":[{{"tag":"vision","port":443,"protocol":"vless","streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"dest":"{dest}","serverNames":{names}}}}}}}]}}"#
+            ),
+        );
+        let _ = sni;
+    }
+    #[derive(Default)]
+    struct Stub {
+        log: Vec<String>,
+        status_err: bool,
+    }
+    impl Executor for Stub {
+        fn run(&mut self, argv: &[&str]) -> io::Result<()> {
+            self.log.push(argv.join(" "));
+            Ok(())
+        }
+        fn run_stdin(&mut self, argv: &[&str], _s: &[u8]) -> io::Result<String> {
+            self.log.push(argv.join(" "));
+            Ok(String::new())
+        }
+        fn run_status(&mut self, argv: &[&str], _s: &[u8]) -> io::Result<(bool, String)> {
+            self.log.push(argv.join(" "));
+            if argv.contains(&"is-active") && self.status_err {
+                return Err(io::Error::other("dbus unavailable"));
+            }
+            if argv.first() == Some(&"ss") {
+                return Ok((true, String::new()));
+            }
+            Ok((false, "inactive".into()))
+        }
+        fn run_status_stderr(
+            &mut self,
+            argv: &[&str],
+            _s: &[u8],
+        ) -> io::Result<(bool, String, String)> {
+            self.log.push(argv.join(" "));
+            Ok((false, "connect:errno=111\n".into(), String::new()))
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+    }
+    fn managed_xray(root: &Path) {
+        write(
+            root,
+            "etc/systemd/system/xray.service",
+            "[Unit]\n# Managed by A-Box\n",
+        );
+    }
+
+    #[test]
+    fn arena_b_sni_fails_bound_to_sni() {
+        let root = tempdir("fails-bound");
+        reality_cfg(
+            &root,
+            "old.example.com",
+            "old.example.com:443",
+            r#"["old.example.com"]"#,
+        );
+        write(
+            &root,
+            "etc/ddr/optbatch/sni-patrol.json",
+            r#"{"last_check":0,"fails":{"xray/vision":2},"fails_sni":{"xray/vision":"previous.example.com"},"last_switch":0}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/A-Box-sni-candidates.txt",
+            "lib.example.com\n",
+        );
+        let fixture: BTreeMap<String, String> = [
+            ("old.example.com".into(), "D".into()),
+            ("lib.example.com".into(), "A".into()),
+        ]
+        .into_iter()
+        .collect();
+        let mut exec = Stub::default();
+        let notes =
+            reality_patrol(&root, &mut exec, false, 1_700_000_000, true, &fixture, true).unwrap();
+        assert!(notes.iter().any(|n| n.contains("fails=1")), "{notes:?}");
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains("old.example.com"),
+            "must not switch on inherited fails: {cfg}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_server_names_preserve_alternates() {
+        let root = tempdir("servernames");
+        reality_cfg(
+            &root,
+            "old.example.com",
+            "old.example.com:443",
+            r#"["old.example.com","alt.example.com"]"#,
+        );
+        let target = PatrolTarget {
+            core: "xray".into(),
+            tag: "vision".into(),
+            sni: "old.example.com".into(),
+            port: 443,
+        };
+        apply_sni_switch(&root, &target, "new.example.com").unwrap();
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(cfg.contains("new.example.com"), "{cfg}");
+        assert!(
+            cfg.contains("alt.example.com"),
+            "alternate serverName dropped: {cfg}"
+        );
+        assert!(!cfg.contains("old.example.com"), "{cfg}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_candidate_cursor_advances_past_first_batch() {
+        let root = tempdir("cursor");
+        reality_cfg(
+            &root,
+            "old.example.com",
+            "old.example.com:443",
+            r#"["old.example.com"]"#,
+        );
+        let cands = sni_candidates(&root, &["old.example.com"]);
+        let pick = cands[20].clone();
+        write(
+            &root,
+            "etc/ddr/optbatch/sni-patrol.json",
+            r#"{"last_check":0,"fails":{"xray/vision":2},"candidate_cursor":{"xray/vision":20},"last_switch":0}"#,
+        );
+        let fixture: BTreeMap<String, String> = [
+            ("old.example.com".into(), "D".into()),
+            (pick.clone(), "A".into()),
+        ]
+        .into_iter()
+        .collect();
+        let mut exec = Stub::default();
+        let notes =
+            reality_patrol(&root, &mut exec, true, 1_700_000_000, true, &fixture, true).unwrap();
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains(&pick),
+            "cursor candidate {pick} not reached: {notes:?} {cfg}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_sni_probe_uses_dest_port() {
+        let root = tempdir("destport");
+        reality_cfg(
+            &root,
+            "old.example.com",
+            "old.example.com:8443",
+            r#"["old.example.com"]"#,
+        );
+        let mut exec = Stub::default();
+        let _ = reality_patrol(
+            &root,
+            &mut exec,
+            true,
+            1_700_000_000,
+            true,
+            &BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            exec.log
+                .iter()
+                .any(|l| l.contains("-connect old.example.com:8443")),
+            "probe must use dest port: {:?}",
+            exec.log
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_probe_unreadable_desired_state_no_restart() {
+        let root = tempdir("probe-desired");
+        managed_xray(&root);
+        let p = root.join("etc/ddr/.desired_state");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, [0xff, 0xfe]).unwrap();
+        let mut exec = Stub::default();
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        assert!(
+            !exec.log.iter().any(|l| l.contains("restart")),
+            "{:?} {notes:?}",
+            exec.log
+        );
+        assert!(notes.iter().any(|n| n.contains("desired")), "{notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_probe_status_query_failure_is_unknown_not_inactive() {
+        let root = tempdir("probe-status");
+        managed_xray(&root);
+        let mut exec = Stub {
+            status_err: true,
+            ..Default::default()
+        };
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        assert!(
+            !exec.log.iter().any(|l| l.contains("restart")),
+            "{:?} {notes:?}",
+            exec.log
+        );
+        assert!(notes.iter().any(|n| n.contains("unknown")), "{notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_probe_corrupt_restart_budget_not_reset() {
+        let root = tempdir("probe-budget");
+        managed_xray(&root);
+        write(&root, "etc/ddr/optbatch/.probe-restarts.json", "{corrupt");
+        let mut exec = Stub::default();
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        assert!(
+            !exec.log.iter().any(|l| l.contains("restart")),
+            "{:?} {notes:?}",
+            exec.log
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/ddr/optbatch/.probe-restarts.json")).unwrap(),
+            "{corrupt",
+            "corrupt budget state must not be overwritten/reset"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_traffic_invalid_limit_and_unreadable_state_fail_closed() {
+        // NaN limit must not silently mean "no limit / never over".
+        let root = tempdir("traffic-nan");
+        write(&root, "etc/ddr/.env", "TRAFFIC_LIMIT_GB=NaN\n");
+        let mut exec = Stub::default();
+        assert!(traffic_tick(&root, &mut exec, false, 1_700_000_000, true, None).is_err());
+        // Unreadable block-state must not read as "not blocked".
+        let root2 = tempdir("traffic-blocked");
+        write(&root2, "etc/ddr/.env", "TRAFFIC_LIMIT_GB=10\n");
+        let p = root2.join("etc/ddr/.traffic-block-state");
+        fs::write(&p, [0xff, 0xfe]).unwrap();
+        let mut exec = Stub::default();
+        assert!(traffic_tick(&root2, &mut exec, false, 1_700_000_000, true, None).is_err());
+        // Unreadable desired_state must not be treated as traffic-owned/empty.
+        let root3 = tempdir("traffic-desired");
+        write(&root3, "etc/ddr/.env", "TRAFFIC_LIMIT_GB=10\n");
+        let p = root3.join("etc/ddr/.desired_state");
+        fs::write(&p, [0xff, 0xfe]).unwrap();
+        let fixture = root3.join("used.json");
+        fs::write(&fixture, r#"{"used_gb":99}"#).unwrap();
+        let mut exec = Stub::default();
+        assert!(traffic_tick(
+            &root3,
+            &mut exec,
+            false,
+            1_700_000_000,
+            true,
+            Some(&fixture)
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(&p).unwrap(),
+            vec![0xff, 0xfe],
+            "desired_state overwritten"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+        let _ = fs::remove_dir_all(&root3);
     }
 }
 

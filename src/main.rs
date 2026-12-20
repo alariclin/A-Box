@@ -15228,7 +15228,7 @@ impl MenuCtx<'_> {
                     } else {
                         resolve(&out)
                     };
-                    if out_path == legacy_path || out_path.join("manifest.json").exists() {
+                    if convert_target_refused(&legacy_path, &out_path) {
                         println!(
                             "{}",
                             self.theme.red(&i18n::trf(
@@ -15273,9 +15273,15 @@ impl MenuCtx<'_> {
                     // A v4 source bundle verifies against the trust
                     // key; seed staging with the real root's key
                     // (staging is removed afterwards either way).
-                    let trust_src = self.root().join(apply::BACKUP_KEY_REL);
-                    if trust_src.is_file() {
-                        copy_key_atomic(&trust_src, &staging.join(apply::BACKUP_KEY_REL));
+                    if !seed_trust_key(self.root(), &staging) {
+                        let _ = std::fs::remove_dir_all(&staging);
+                        println!(
+                            "{}",
+                            self.theme
+                                .red(i18n::tr(&self.lang, "v202_convert_stage_fail"))
+                        );
+                        self.pause();
+                        continue;
                     }
                     let Some(_lock) = self.menu_write_lock() else {
                         continue;
@@ -16448,6 +16454,7 @@ impl MenuCtx<'_> {
     fn deploy_qa(&mut self, action: &str, _choice_n: u32) -> bool {
         let (core, mode) = menu::deploy_preset(action).unwrap_or(("xray", "ALL"));
         if self.gate_refused() {
+            self.pause();
             return false;
         }
         let (want_vless, want_ss, want_hy2, want_sni, want_pw) = menu::deploy_prompts(mode);
@@ -16467,6 +16474,7 @@ impl MenuCtx<'_> {
                 self.theme
                     .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
             );
+            self.pause();
             return false;
         }
         ans.server = server;
@@ -16518,6 +16526,7 @@ impl MenuCtx<'_> {
                 self.theme
                     .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
             );
+            self.pause();
             return false;
         }
         if want_sni {
@@ -16564,6 +16573,7 @@ impl MenuCtx<'_> {
                     self.theme
                         .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
                 );
+                self.pause();
                 return false;
             }
         }
@@ -16577,6 +16587,7 @@ impl MenuCtx<'_> {
                     self.theme
                         .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
                 );
+                self.pause();
                 return false;
             }
             if !v.is_empty() && !menu::valid_hostname(&v) {
@@ -16588,6 +16599,7 @@ impl MenuCtx<'_> {
                         &[&(v).to_string()]
                     ))
                 );
+                self.pause();
                 return false;
             }
             ans.hy2_domain = v;
@@ -16614,8 +16626,13 @@ impl MenuCtx<'_> {
                         None => return true,
                         Some(false) => {}
                         Some(true) => {
-                            println!("{}", menu_pages::trx(&self.lang, "pi_acme_cf_token_scope"));
-                            let Some(token) = self.ask_secret("Cloudflare API Token: ") else {
+                            println!(
+                                "{}",
+                                menu_pages::trx(&self.lang, "v202_acme_cf_token_scope")
+                            );
+                            let Some(token) =
+                                self.ask_secret(i18n::tr(&self.lang, "v202_ask_cf_api_token"))
+                            else {
                                 return true;
                             };
                             if token.is_empty()
@@ -16625,8 +16642,9 @@ impl MenuCtx<'_> {
                                 println!(
                                     "{}",
                                     self.theme
-                                        .red(menu_pages::trx(&self.lang, "pi_acme_token_bad"))
+                                        .red(menu_pages::trx(&self.lang, "v202_acme_token_bad"))
                                 );
+                                self.pause();
                                 return false;
                             }
                             ans.acme_type = "dns".to_string();
@@ -16665,6 +16683,7 @@ impl MenuCtx<'_> {
                     self.theme
                         .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
                 );
+                self.pause();
                 return false;
             }
         }
@@ -16713,6 +16732,7 @@ impl MenuCtx<'_> {
                 self.theme
                     .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
             );
+            self.pause();
             return false;
         }
         let init = schema::Init::detect(self.root());
@@ -16818,6 +16838,30 @@ impl MenuCtx<'_> {
             }
             Err(e) => {
                 println!("{}", self.theme.red(&format!("stage failed: {e}")));
+                // The builtin fallback makes network requests
+                // too: it needs the same explicit confirmation
+                // as the staged path, never auto-runs on a
+                // staging failure (ds88).
+                if action == "benchmark" || action == "ip-quality" {
+                    let run_prompt = format!(
+                        "{}{}",
+                        i18n::tr(&self.lang, "v202_confirm_run_now"),
+                        i18n::yn_suffix(&self.lang)
+                    );
+                    match self.ask(&run_prompt) {
+                        Some(c) if i18n::is_yes(c.trim()) => {}
+                        Some(_) => {
+                            println!(
+                                "{}",
+                                self.theme
+                                    .yellow(i18n::tr(&self.lang, "v202_staged_not_run"))
+                            );
+                            self.pause();
+                            return false;
+                        }
+                        None => return true,
+                    }
+                }
                 if action == "benchmark" {
                     match toolbox::run_builtin_benchmark(
                         self.root(),
@@ -17408,18 +17452,95 @@ fn managed_units(root: &std::path::Path) -> Vec<(String, schema::Init)> {
 /// fs::copy leaves the mode to umask, and a half-copied key is
 /// worse than none).
 fn copy_key_atomic(src: &std::path::Path, dst: &std::path::Path) -> bool {
-    let Ok(bytes) = crate::safe_open::read_capped(src, crate::safe_open::CAP_CONFIG_BYTES) else {
+    let Ok(bytes) = crate::safe_open::read_capped_nofollow(src, crate::safe_open::CAP_CONFIG_BYTES)
+    else {
         return false;
     };
     if let Some(parent) = dst.parent() {
-        // Creation only; atomic_write's parent walk refuses any
-        // symlink component, and callers ensure managed parents
-        // (recovery-keys 0700) before copying a key in.
-        if std::fs::create_dir_all(parent).is_err() {
-            return false;
+        // Create missing parent components one by one at 0700,
+        // refusing any symlink component: create_dir_all would
+        // follow a planted symlink and create directories
+        // outside the root before atomic_write refuses (ds88).
+        let mut cur = std::path::PathBuf::new();
+        for comp in parent.components() {
+            cur.push(comp.as_os_str());
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+                Ok(_) => return false,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    use std::os::unix::fs::DirBuilderExt;
+                    let mut b = std::fs::DirBuilder::new();
+                    b.mode(0o700);
+                    if b.create(&cur).is_err() {
+                        // Lost a race: only proceed if what
+                        // appeared is a real directory.
+                        match std::fs::symlink_metadata(&cur) {
+                            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+                            _ => return false,
+                        }
+                    }
+                }
+                Err(_) => return false,
+            }
         }
     }
     tx::atomic_write(dst, &bytes, 0o600).is_ok()
+}
+
+/// Legacy-conversion target gate shared by the CLI and menu
+/// paths: any existing target (empty dir, file, dangling
+/// symlink) refuses, and so does a target that is, contains,
+/// or is contained in the source under lexical normalization
+/// or canonical alias resolution (ds88).
+fn convert_target_refused(legacy: &std::path::Path, out: &std::path::Path) -> bool {
+    if std::fs::symlink_metadata(out).is_ok() {
+        return true;
+    }
+    fn normalize(p: &std::path::Path) -> std::path::PathBuf {
+        let mut out = std::path::PathBuf::new();
+        for comp in p.components() {
+            match comp {
+                std::path::Component::CurDir => {}
+                std::path::Component::ParentDir => {
+                    out.pop();
+                }
+                c => out.push(c.as_os_str()),
+            }
+        }
+        out
+    }
+    let (legacy_n, out_n) = (normalize(legacy), normalize(out));
+    if out_n == legacy_n || out_n.starts_with(&legacy_n) || legacy_n.starts_with(&out_n) {
+        return true;
+    }
+    // Symlink alias: canonical source vs canonical target
+    // parent + final name (target itself must not exist,
+    // checked above).
+    if let Ok(legacy_c) = std::fs::canonicalize(legacy) {
+        if let (Some(parent), Some(name)) = (out.parent(), out.file_name()) {
+            if let Ok(parent_c) = std::fs::canonicalize(parent) {
+                let out_c = parent_c.join(name);
+                if out_c == legacy_c || out_c.starts_with(&legacy_c) || legacy_c.starts_with(&out_c)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Seed conversion staging with the existing trust key. A
+/// present-but-uncopyable key aborts the conversion: minting
+/// a fresh key in staging would produce a bundle under a
+/// different trust chain while reporting success (ds88).
+/// Returns false only on that abort condition.
+fn seed_trust_key(root: &std::path::Path, staging: &std::path::Path) -> bool {
+    let trust_src = root.join(apply::BACKUP_KEY_REL);
+    if std::fs::symlink_metadata(&trust_src).is_err() {
+        return true; // no existing key: fresh chain is intended
+    }
+    copy_key_atomic(&trust_src, &staging.join(apply::BACKUP_KEY_REL))
 }
 
 fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
@@ -17445,7 +17566,7 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
                 .unwrap_or_else(|| PathBuf::from(name))
         }
     };
-    if out_path == legacy_path || out_path.join("manifest.json").exists() {
+    if convert_target_refused(&legacy_path, &out_path) {
         return emit(
             g.json,
             4,
@@ -17476,9 +17597,14 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
             &format!("cannot create private staging dir: {e}"),
         );
     }
-    let trust_src = g.root.join(apply::BACKUP_KEY_REL);
-    if trust_src.is_file() {
-        copy_key_atomic(&trust_src, &staging.join(apply::BACKUP_KEY_REL));
+    if !seed_trust_key(&g.root, &staging) {
+        let _ = std::fs::remove_dir_all(&staging);
+        return emit(
+            g.json,
+            4,
+            "--convert-legacy-backup",
+            "existing trust key could not be copied into staging; conversion aborted",
+        );
     }
     let r = apply::backup_restore(&staging, &legacy_path)
         .and_then(|_| backup_create_nonempty(&staging, &out_path));
@@ -20692,6 +20818,181 @@ mod ds82_tests {
         };
         assert!(cron_live_merge(&mut exec, &install).is_err());
         assert!(exec.installs.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod ds88_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    fn scratch(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!("abox-ds88-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    fn legacy_v3(dir: &Path) {
+        let env = b"CORE=xray\n";
+        std::fs::create_dir_all(dir.join("etc/ddr")).unwrap();
+        std::fs::write(dir.join("etc/ddr/.env"), env).unwrap();
+        let manifest = format!(
+            "{{\"version\":3,\"files\":[{{\"path\":\"etc/ddr/.env\",\"sha256\":\"{}\",\"size\":{}}}]}}",
+            tx::sha256_hex(env),
+            env.len()
+        );
+        std::fs::write(dir.join("manifest.json"), manifest).unwrap();
+    }
+
+    fn global(root: &Path) -> Global {
+        extract_globals(&["--root".to_string(), root.to_string_lossy().into_owned()]).0
+    }
+
+    #[test]
+    fn ds88_trust_key_copy_failure_aborts_conversion() {
+        let root = scratch("trust");
+        let legacy = root.join("legacy");
+        legacy_v3(&legacy);
+        // Existing trust key that cannot be copied (over the read
+        // cap): conversion must abort, not mint a fresh key in
+        // staging and report success under a different trust chain.
+        let key = root.join(apply::BACKUP_KEY_REL);
+        std::fs::create_dir_all(key.parent().unwrap()).unwrap();
+        std::fs::write(&key, vec![b'0'; (16 << 20) + 1]).unwrap();
+        let out = root.join("converted");
+        let rc = convert_legacy_backup(
+            &global(&root),
+            &legacy.to_string_lossy(),
+            Some(&out.to_string_lossy()),
+        );
+        assert_ne!(rc, 0, "conversion succeeded despite trust-key copy failure");
+        assert!(!out.exists(), "converted bundle was created anyway");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds88_existing_empty_target_refused() {
+        let root = scratch("target");
+        let legacy = root.join("legacy");
+        legacy_v3(&legacy);
+        let out = root.join("converted");
+        std::fs::create_dir_all(&out).unwrap();
+        let rc = convert_legacy_backup(
+            &global(&root),
+            &legacy.to_string_lossy(),
+            Some(&out.to_string_lossy()),
+        );
+        assert_ne!(rc, 0, "existing target dir was accepted");
+        assert!(!out.join("manifest.json").exists());
+        // A .. alias of the source is the source, not a fresh target.
+        let alias = root.join("legacy/../legacy");
+        let rc = convert_legacy_backup(
+            &global(&root),
+            &legacy.to_string_lossy(),
+            Some(&alias.to_string_lossy()),
+        );
+        assert_ne!(rc, 0, ".. alias of source was accepted");
+        let link = root.join("link-to-legacy");
+        std::os::unix::fs::symlink(&legacy, &link).unwrap();
+        let rc = convert_legacy_backup(
+            &global(&root),
+            &legacy.to_string_lossy(),
+            Some(&link.to_string_lossy()),
+        );
+        assert_ne!(rc, 0, "symlink alias of source was accepted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds88_copy_key_atomic_symlink_parent_and_mode() {
+        let root = scratch("copykey");
+        let src = root.join("src.key");
+        std::fs::write(&src, b"abcd\n").unwrap();
+        // Symlinked parent component: nothing may be created
+        // outside the root, and the copy must fail.
+        let outside = scratch("copykey-outside");
+        std::os::unix::fs::symlink(&outside, root.join("root")).unwrap();
+        let dst = root.join("root/A-Box-backup-keys/x.key");
+        assert!(!copy_key_atomic(&src, &dst));
+        assert!(
+            !outside.join("A-Box-backup-keys").exists(),
+            "directory created outside root through symlink"
+        );
+        // Fresh recovery-keys dir is private (0700), key 0600.
+        let root2 = scratch("copykey2");
+        let dst2 = root2.join("root/A-Box-backup-keys/x.key");
+        assert!(copy_key_atomic(&src, &dst2));
+        let dmode = std::fs::metadata(dst2.parent().unwrap())
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(dmode, 0o700, "recovery-keys dir mode {dmode:o}");
+        let fmode = std::fs::metadata(&dst2).unwrap().permissions().mode() & 0o777;
+        assert_eq!(fmode, 0o600);
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ds88_cf_token_prompt_localized() {
+        for lang in LANGS {
+            let s = i18n::tr(lang, "v202_ask_cf_api_token");
+            assert_ne!(s, "v202_ask_cf_api_token", "{lang} missing prompt key");
+            assert!(s.contains("Cloudflare"), "{lang}: {s}");
+        }
+        let src = include_str!("main.rs");
+        assert!(
+            !src.contains("ask_secret(\"Cloudflare API Token: \")"),
+            "hardcoded CF API token prompt remains"
+        );
+        for key in ["v202_acme_cf_token_scope", "v202_acme_token_bad"] {
+            for lang in LANGS {
+                assert_ne!(i18n::tr(lang, key), key, "{lang} missing {key}");
+            }
+        }
+    }
+
+    #[test]
+    fn ds88_toolbox_fallback_confirms_before_network() {
+        let src = include_str!("main.rs");
+        let start = src.find("fn toolbox_test_script").unwrap();
+        let end = src[start..].find("fn toolbox_loop").unwrap() + start;
+        let seg = &src[start..end];
+        let confirms: Vec<usize> = seg
+            .match_indices("v202_confirm_run_now")
+            .map(|(i, _)| i)
+            .collect();
+        assert!(
+            confirms.len() >= 2,
+            "fallback path lacks its own run confirmation"
+        );
+        let bench = seg.find("run_builtin_benchmark").unwrap();
+        let ip = seg.find("fetch_ip_info").unwrap();
+        assert!(
+            confirms[1] < bench && confirms[1] < ip,
+            "fallback confirmation must precede network calls"
+        );
+    }
+
+    #[test]
+    fn ds88_deploy_qa_feedback_pauses_before_return() {
+        let src = include_str!("main.rs");
+        let start = src.find("fn deploy_qa").unwrap();
+        let end = src[start..].find("fn toolbox_test_script").unwrap() + start;
+        let lines: Vec<&str> = src[start..end].lines().collect();
+        for (i, l) in lines.iter().enumerate() {
+            if l.trim() == "return false;" {
+                let window = lines[i.saturating_sub(4)..i].join("\n");
+                assert!(
+                    window.contains("self.pause();") || window.contains("gate_refused"),
+                    "deploy_qa return false without pause near: {window}"
+                );
+            }
+        }
     }
 }
 

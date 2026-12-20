@@ -14,6 +14,22 @@
 //! order; the terminal's bidi handling renders them RTL.
 
 pub static V202_MSGS: &[(&str, [&str; 6])] = &[
+    ("v202_acme_cf_token_scope", [
+        "Cloudflare API Token 需要该域名的 Zone DNS 编辑权限（DNS-01 验证用）",
+        "Cloudflare API Token 需要該網域的 Zone DNS 編輯權限（DNS-01 驗證用）",
+        "The Cloudflare API Token needs Zone DNS edit permission for this domain (for DNS-01 validation)",
+        "Cloudflare API Token にはこのドメインの Zone DNS 編集権限が必要です（DNS-01 検証用）",
+        "Cloudflare API Token должен иметь право редактирования Zone DNS для этого домена (для проверки DNS-01)",
+        "Cloudflare API Token به مجوز ویرایش Zone DNS برای این دامنه نیاز دارد (برای اعتبارسنجی DNS-01)",
+    ]),
+    ("v202_acme_token_bad", [
+        "Cloudflare API Token 无效（不能为空、单行、至多 512 字符）",
+        "Cloudflare API Token 無效（不能為空、單行、至多 512 字元）",
+        "Invalid Cloudflare API Token (must be non-empty, single-line, at most 512 characters)",
+        "Cloudflare API Token が無効です（空でなく、1 行、最大 512 文字）",
+        "Недопустимый Cloudflare API Token (непустой, одна строка, не более 512 символов)",
+        "Cloudflare API Token نامعتبر است (نباید خالی باشد، تک‌خطی، حداکثر 512 نویسه)",
+    ]),
     ("v202_alert_saved", [
         "告警通知配置已保存（流量到 80% 等）",
         "告警通知設定已儲存（流量到 80% 等）",
@@ -53,6 +69,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "証明書ファイルのパス: ",
         "Путь к файлу сертификата: ",
         "مسیر فایل گواهی: ",
+    ]),
+    ("v202_ask_cf_api_token", [
+        "Cloudflare API Token（回车取消）：",
+        "Cloudflare API Token（Enter 取消）：",
+        "Cloudflare API Token (Enter = cancel): ",
+        "Cloudflare API Token（Enter=キャンセル）: ",
+        "Cloudflare API Token (Enter = отмена): ",
+        "Cloudflare API Token (Enter=لغو): ",
     ]),
     ("v202_ask_cf_protocol", [
         "Cloudflare 协议 http2/quic [http2]：",
@@ -1414,5 +1438,6 @@ mod tests {
         }
         assert_eq!(V202_MSGS.len(), 162);
         assert_eq!(V202_MSGS.len(), 166);
+        assert_eq!(V202_MSGS.len(), 163);
     }
 }

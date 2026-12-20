@@ -943,19 +943,23 @@ fn limbs_to_bytes(limbs: &[u64; 4]) -> [u8; 32] {
     out
 }
 
-/// `a >= L` for a 256-bit little-endian scalar, no early exit.
+/// `a >= L` for a 256-bit little-endian scalar. Constant-time
+/// (ds38): masked compare, no secret-dependent branch or break --
+/// sign() reduces secret-derived values through here.
 fn scalar_ge_l(a: &[u8; 32]) -> bool {
-    let limbs = limbs_from_bytes(a);
-    let mut gt = false;
-    let mut eq = true;
-    for i in (0..4).rev() {
-        if limbs[i] != L_LIMBS[i] {
-            gt = limbs[i] > L_LIMBS[i];
-            eq = false;
-            break;
-        }
+    limbs_ge_l(&limbs_from_bytes(a))
+}
+
+/// Constant-time `limbs >= L`: borrow out of `limbs - L` is 0
+/// exactly when limbs >= L. Fixed 4-limb loop, mask arithmetic.
+fn limbs_ge_l(limbs: &[u64; 4]) -> bool {
+    let mut borrow = 0u64;
+    for i in 0..4 {
+        let (v, b1) = limbs[i].overflowing_sub(L_LIMBS[i]);
+        let (_, b2) = v.overflowing_sub(borrow);
+        borrow = u64::from(b1 || b2);
     }
-    gt || eq
+    borrow == 0
 }
 
 /// Reduce a 64-byte little-endian integer mod L (the SHA-512 challenge).
@@ -970,21 +974,15 @@ fn scalar_reduce64(input: &[u8; 64]) -> [u8; 32] {
             *limb = (*limb << 1) | carry;
             carry = next_carry;
         }
-        let mut ge = true;
-        for i in (0..4).rev() {
-            if rem[i] != L_LIMBS[i] {
-                ge = rem[i] > L_LIMBS[i];
-                break;
-            }
-        }
-        if ge {
-            let mut borrow = 0u64;
-            for i in 0..4 {
-                let (v, b1) = rem[i].overflowing_sub(L_LIMBS[i]);
-                let (v, b2) = v.overflowing_sub(borrow);
-                rem[i] = v;
-                borrow = u64::from(b1 || b2);
-            }
+        // ds38: constant-time conditional subtraction -- always
+        // compute rem - L, select by mask (ge ? diff : rem).
+        let ge_mask = 0u64.wrapping_sub(u64::from(limbs_ge_l(&rem)));
+        let mut borrow = 0u64;
+        for i in 0..4 {
+            let (v, b1) = rem[i].overflowing_sub(L_LIMBS[i]);
+            let (v, b2) = v.overflowing_sub(borrow);
+            borrow = u64::from(b1 || b2);
+            rem[i] = (v & ge_mask) | (rem[i] & !ge_mask);
         }
     }
     limbs_to_bytes(&rem)
@@ -1003,12 +1001,12 @@ fn scalar_mul_add_mod(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
             prod[i + j] = t as u64;
             carry = t >> 64;
         }
-        let mut idx = i + 4;
-        while carry > 0 {
+        // ds38: fixed-trip carry propagation (was while carry>0,
+        // secret-dependent trip count in sign()).
+        for idx in (i + 4)..8 {
             let t = u128::from(prod[idx]) + carry;
             prod[idx] = t as u64;
             carry = t >> 64;
-            idx += 1;
         }
     }
     let mut wide = [0u8; 64];
@@ -1021,12 +1019,11 @@ fn scalar_mul_add_mod(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
         wide[i] = t as u8;
         carry = t >> 8;
     }
-    let mut idx = 32;
-    while carry > 0 {
+    // ds38: fixed-trip carry propagation (see above).
+    for idx in 32..64 {
         let t = u16::from(wide[idx]) + carry;
         wide[idx] = t as u8;
         carry = t >> 8;
-        idx += 1;
     }
     scalar_reduce64(&wide)
 }

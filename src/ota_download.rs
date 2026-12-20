@@ -98,7 +98,35 @@ fn cleanup_stale_stages(root: &Path) {
         if !name.starts_with(".ota-stage-") {
             continue;
         }
+        // ds98: stage names embed the owner pid
+        // (.ota-stage-<pid>-<rand>); never delete a stage whose
+        // owner is still alive (concurrent ota check/update).
+        // Unparseable names fall back to a 24h mtime age gate.
+        let owner_alive = name
+            .strip_prefix(".ota-stage-")
+            .and_then(|r| r.split('-').next())
+            .and_then(|pid| pid.parse::<i32>().ok())
+            .filter(|pid| *pid > 0)
+            .map(|pid| {
+                pid == std::process::id() as i32
+                    || unsafe { libc::kill(pid, 0) } == 0
+                    || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+            });
         let path = entry.path();
+        match owner_alive {
+            Some(true) => continue,
+            None => {
+                let fresh = fs::symlink_metadata(&path)
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|t| t.elapsed().ok())
+                    .is_some_and(|age| age < std::time::Duration::from_secs(24 * 3600));
+                if fresh {
+                    continue;
+                }
+            }
+            Some(false) => {}
+        }
         match fs::symlink_metadata(&path) {
             Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
                 let _ = fs::remove_dir_all(&path);
@@ -152,6 +180,11 @@ fn curl_download(
     max_bytes: u64,
     max_time_secs: u32,
 ) -> io::Result<()> {
+    // ds98: curl --max-filesize 0 disables the cap entirely;
+    // a zero cap is never a legitimate download.
+    if max_bytes == 0 {
+        return Err(invalid("ota download cap is zero; refusing"));
+    }
     if !url.starts_with("https://") {
         return Err(invalid(format!(
             "ota download URL must use https://; refusing {url}"
@@ -186,7 +219,19 @@ fn curl_download(
         url,
     ]);
     match r {
-        Ok(()) => crate::safe_open::finish_download_tmp(&tmp, dest),
+        Ok(()) => {
+            // ds98: --max-filesize enforcement on chunked/unknown
+            // -length responses varies by curl version; verify the
+            // landed size before the rename regardless.
+            let got = fs::symlink_metadata(&tmp).map(|m| m.len()).unwrap_or(0);
+            if got > max_bytes {
+                let _ = fs::remove_file(&tmp);
+                return Err(invalid(format!(
+                    "ota download exceeded cap: {got} bytes > {max_bytes}; refusing"
+                )));
+            }
+            crate::safe_open::finish_download_tmp(&tmp, dest)
+        }
         Err(e) => {
             let _ = fs::remove_file(&tmp);
             Err(e)
@@ -559,5 +604,33 @@ mod audit19_ota {
         let kept = victim.join("keep").exists();
         let _ = std::fs::remove_dir_all(&base);
         assert!(kept, "cleanup deleted through symlinked etc/ddr");
+    }
+    #[test]
+    fn ds98_cleanup_keeps_live_pid_stage_removes_dead() {
+        let base = std::env::temp_dir().join(format!("abox-ds98-ota-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ddr = base.join("etc/ddr");
+        std::fs::create_dir_all(&ddr).unwrap();
+        let live = ddr.join(format!(".ota-stage-{}-aaaa", std::process::id()));
+        let dead = ddr.join(".ota-stage-999999999-bbbb");
+        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&dead).unwrap();
+        cleanup_stale_stages(&base);
+        let (l, d) = (live.exists(), dead.exists());
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(l, "live-pid stage must survive cleanup");
+        assert!(!d, "dead-pid stage must be cleaned");
+    }
+    #[test]
+    fn ds98_curl_download_zero_cap_refused() {
+        struct NoExec;
+        impl Executor for NoExec {
+            fn run_stdin(&mut self, _a: &[&str], _s: &[u8]) -> io::Result<String> {
+                panic!("curl must not run for zero cap")
+            }
+            fn log(&self) -> Vec<String> { Vec::new() }
+        }
+        let dest = std::env::temp_dir().join("abox-ds98-zero-cap");
+        assert!(curl_download(&mut NoExec, "https://example.com/x", &dest, 0, 10).is_err());
     }
 }

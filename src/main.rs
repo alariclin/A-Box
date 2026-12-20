@@ -2765,6 +2765,66 @@ fn wlive_live(
 /// unit logs root:abox-argo 0660 BEFORE any unit naming
 /// User=abox-argo is written or started. A managed legacy
 /// (root) unit is migrated by the caller's rewrite; note it.
+/// DS-79: the unit's actual run user, parsed from the real
+/// directive (systemd `[Service] User=` / OpenRC
+/// `command_user=`), never from a substring anywhere in the
+/// file (a comment or path mentioning abox-argo in a root unit
+/// must not read as migrated). `None` = no explicit user
+/// (init default: root). Conflicting or malformed directives
+/// yield `Some("?unknown")`.
+fn argo_unit_run_user(text: &str, init: schema::Init) -> Option<String> {
+    let mut users: Vec<String> = Vec::new();
+    match init {
+        schema::Init::Systemd => {
+            let mut in_service = false;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                    continue;
+                }
+                if line.starts_with('[') {
+                    in_service = line == "[Service]";
+                    continue;
+                }
+                if in_service {
+                    if let Some(v) = line.strip_prefix("User=") {
+                        users.push(v.trim().to_string());
+                    }
+                }
+            }
+        }
+        schema::Init::OpenRc => {
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some(v) = line.strip_prefix("command_user=") {
+                    let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
+                    users.push(v.split(':').next().unwrap_or_default().to_string());
+                }
+            }
+        }
+    }
+    // An empty assignment resets to the default (root).
+    if users.last().is_some_and(|u| u.is_empty()) {
+        return None;
+    }
+    users.retain(|u| !u.is_empty());
+    users.dedup();
+    match users.len() {
+        0 => None,
+        1 => {
+            let u = users.into_iter().next().unwrap();
+            let sane = u.len() <= 64
+                && u.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+            Some(if sane { u } else { "?unknown".into() })
+        }
+        _ => Some("?unknown".into()),
+    }
+}
+
 fn argo_prepare(
     root: &std::path::Path,
     init: schema::Init,
@@ -2782,7 +2842,7 @@ fn argo_prepare(
                 crate::safe_open::CAP_CONFIG_BYTES,
             )
             .unwrap_or_default();
-            if !text.contains("abox-argo") {
+            if argo_unit_run_user(&text, init).as_deref() != Some("abox-argo") {
                 notes.push(format!(
                     "argo unit {u}: legacy root unit migrated to abox-argo"
                 ));
@@ -5821,17 +5881,6 @@ fn wired_cmd(
         "tuic" | "anytls" | "shadowtls" | "snell" | "vless-enc" => {
             let server = arg("--server").unwrap_or_default();
             let sni = arg("--sni").unwrap_or_else(|| "www.microsoft.com".into());
-            let password = match arg("--password").filter(|p| !p.is_empty()) {
-                Some(p) => p,
-                None => {
-                    let saved = core::load_secrets(root).password;
-                    if saved.is_empty() {
-                        wgen_password()?
-                    } else {
-                        saved
-                    }
-                }
-            };
             if sub == "remove" {
                 let (rel, singbox, tags, strip): (&str, bool, Vec<&str>, Vec<(&str, &str)>) =
                     match cmd {
@@ -5873,6 +5922,23 @@ fn wired_cmd(
                 notes.push(format!("{cmd} removed (ENC pair file kept for vless-enc)"));
                 return Ok(notes);
             }
+            // DS-79: remove (above) never reads/generates a
+            // password; vless-enc does not use one either.
+            let password = if cmd == "vless-enc" {
+                String::new()
+            } else {
+                match arg("--password").filter(|p| !p.is_empty()) {
+                    Some(p) => p,
+                    None => {
+                        let saved = core::load_secrets(root).password;
+                        if saved.is_empty() {
+                            wgen_password()?
+                        } else {
+                            saved
+                        }
+                    }
+                }
+            };
             match cmd {
                 "tuic" => {
                     let mut spec = proto2::TuicSpec::new(
@@ -6017,6 +6083,14 @@ fn wired_cmd(
                 }
                 _ => {
                     // vless-enc: explicit opt-in, separate inbounds.
+                    // DS-79: exactly one of the pair flags is an
+                    // operator error, never silently ignored in
+                    // favour of the saved/generated pair.
+                    if arg("--decryption").is_some() != arg("--encryption").is_some() {
+                        return Err(werr(
+                            "vless-enc: --decryption and --encryption must be given together",
+                        ));
+                    }
                     let pair = if let (Some(d), Some(e)) =
                         (arg("--decryption"), arg("--encryption"))
                     {
@@ -6187,16 +6261,29 @@ fn wired_cmd(
                             root.join(&rel),
                             crate::safe_open::CAP_CONFIG_BYTES,
                         ) {
-                            Ok(t) if t.contains("abox-argo") => {
-                                notes.push(format!("argo {u} run_user=abox-argo"));
-                            }
-                            Ok(t) if t.contains("# Managed by A-Box") => {
-                                notes.push(format!(
-                                    "argo {u} run_user=root (legacy unit; redeploy argo to migrate to abox-argo)"
-                                ));
-                            }
-                            Ok(_) => {
+                            Ok(t) if !t.contains("# Managed by A-Box") => {
                                 notes.push(format!("argo {u} unit is foreign (no A-Box marker)"));
+                            }
+                            Ok(t) => {
+                                // DS-79: parse the actual User= /
+                                // command_user= directive; a mere
+                                // abox-argo substring (comment,
+                                // path) proves nothing.
+                                match argo_unit_run_user(&t, init).as_deref() {
+                                    Some("abox-argo") => {
+                                        notes.push(format!("argo {u} run_user=abox-argo"));
+                                    }
+                                    None | Some("root") => {
+                                        notes.push(format!(
+                                            "argo {u} run_user=root (legacy unit; redeploy argo to migrate to abox-argo)"
+                                        ));
+                                    }
+                                    Some(other) => {
+                                        notes.push(format!(
+                                            "argo {u} run_user={other} (unexpected; redeploy argo to migrate to abox-argo)"
+                                        ));
+                                    }
+                                }
                             }
                             Err(_) => {
                                 notes.push(format!("argo {u} unit file missing"));
@@ -6207,19 +6294,36 @@ fn wired_cmd(
                 // Tunnel readiness from the cloudflared logs when
                 // present: a stale log (previous run) must not
                 // read as ready, hence the fresh-since anchor.
-                for (label, rel) in [
-                    ("vmess", "etc/ddr/argo-vmess.log"),
-                    ("vless", "etc/ddr/argo-vless.log"),
-                ] {
-                    if let Ok(log) = crate::safe_open::read_capped_string(
+                // DS-79: only the current mode's logs count -- a
+                // fixed tunnel must not inherit readiness from
+                // leftover temp-mode logs (its own unit logs to
+                // etc/ddr/argo.log).
+                let readiness_logs: Vec<(&str, &str)> = match cfg.mode {
+                    argo_cdn::ArgoMode::Temp => vec![
+                        ("vmess", "etc/ddr/argo-vmess.log"),
+                        ("vless", "etc/ddr/argo-vless.log"),
+                    ],
+                    argo_cdn::ArgoMode::Fixed => vec![("fixed", "etc/ddr/argo.log")],
+                };
+                for (label, rel) in readiness_logs {
+                    match crate::safe_open::read_capped_string(
                         root.join(rel),
                         crate::safe_open::CAP_LARGE_BYTES,
                     ) {
-                        let ready = argo_cdn::tunnel_readiness(
-                            &log,
-                            argo_cdn::argo_capture_fresh_since(now_epoch()),
-                        );
-                        notes.push(format!("argo {label} tunnel readiness={ready:?}"));
+                        Ok(log) => {
+                            let ready = argo_cdn::tunnel_readiness(
+                                &log,
+                                argo_cdn::argo_capture_fresh_since(now_epoch()),
+                            );
+                            notes.push(format!("argo {label} tunnel readiness={ready:?}"));
+                        }
+                        Err(e)
+                            if cfg.mode == argo_cdn::ArgoMode::Fixed
+                                && e.kind() == std::io::ErrorKind::NotFound =>
+                        {
+                            notes.push(format!("argo {label} tunnel readiness=Unknown (no {rel})"));
+                        }
+                        Err(_) => {}
                     }
                 }
                 Ok(notes)
@@ -6281,6 +6385,23 @@ fn wired_cmd(
                     )?;
                 }
                 if sub == "temp" && (cfg.vmess_domain.is_none() || cfg.vless_domain.is_none()) {
+                    // DS-79: validate everything except the
+                    // to-be-captured domain(s) BEFORE any live
+                    // side effect (install / unit+inbound writes
+                    // / service starts). A supplied invalid
+                    // domain, bad uuid or equal ports must fail
+                    // here, not at the post-capture validate()
+                    // with running units and no .argo-state.
+                    {
+                        let mut pre = cfg.clone();
+                        if pre.vmess_domain.is_none() {
+                            pre.vmess_domain = Some("placeholder.trycloudflare.com".into());
+                        }
+                        if pre.vless_domain.is_none() {
+                            pre.vless_domain = Some("placeholder.trycloudflare.com".into());
+                        }
+                        pre.validate().map_err(werr)?;
+                    }
                     if !live_allowed(g) {
                         return Err(werr(
                             "argo temp: trycloudflare domains come from live cloudflared quick tunnels; needs --live + ABOX_RS_ALLOW_LIVE=1 (or pass --vmess-domain/--vless-domain, or --vmess-log/--vless-log from a running tunnel)",
@@ -6524,10 +6645,24 @@ fn wired_cmd(
                     0o600,
                 )];
                 let mut units: Vec<&str> = Vec::new();
-                if let Ok(text) = crate::safe_open::read_capped_string(
+                // DS-79: only NotFound means "no tunnel yet".
+                // Any other read failure (permission, cap,
+                // symlink refusal, IO) must abort before the
+                // protocol file is written, never masquerade
+                // as unconfigured success.
+                let state_text = match crate::safe_open::read_capped_string(
                     root.join("etc/ddr/.argo-state"),
                     crate::safe_open::CAP_CONFIG_BYTES,
                 ) {
+                    Ok(t) => Some(t),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        return Err(werr(format!(
+                            "argo cfproto: cannot read etc/ddr/.argo-state: {e}"
+                        )))
+                    }
+                };
+                if let Some(text) = state_text {
                     let cfg = argo_cdn::ArgoConfig::parse_state(&text, proto).map_err(werr)?;
                     units = match cfg.mode {
                         argo_cdn::ArgoMode::Temp => vec!["argo-vmess", "argo-vless"],
@@ -17381,6 +17516,268 @@ mod ds75_tests {
             err.to_string().contains(".env"),
             "error should name .env: {err}"
         );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod ds79_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-ds79-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(&r).unwrap();
+        r
+    }
+    fn global(r: &Path) -> Global {
+        Global {
+            root: r.to_path_buf(),
+            root_explicit: true,
+            state_dir: r.join("etc/ddr"),
+            state_explicit: true,
+            json: false,
+            lang: "en".into(),
+            lang_explicit: false,
+            force_fallback: false,
+            allow_nonroot: true,
+            live: false,
+            suppress_output: true,
+        }
+    }
+    fn write(r: &Path, rel: &str, body: &str) {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, body).unwrap();
+    }
+    fn run(r: &Path, cmd: &str, args: &[&str], init: schema::Init) -> std::io::Result<Vec<String>> {
+        let g = global(r);
+        let mut exec = apply::RecordExecutor::new();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        wired_cmd(cmd, &args, &g, &mut exec, init)
+    }
+    const UUID: &str = "123e4567-e89b-42d3-a456-426614174000";
+
+    #[test]
+    fn ds79_vless_enc_single_pair_arg_rejected() {
+        // A saved pair exists: a lone --decryption must not be
+        // silently ignored in favour of the saved pair.
+        let r = root("enc");
+        write(
+            &r,
+            "etc/ddr/.vless-enc-pair",
+            "decryption=mlkem768x25519plus.native.600s.saveddec\nencryption=mlkem768x25519plus.native.0rtt.savedenc\n",
+        );
+        for lone in ["--decryption", "--encryption"] {
+            let err = run(
+                &r,
+                "vless-enc",
+                &["deploy", lone, "mlkem768x25519plus.native.600s.operator"],
+                schema::Init::Systemd,
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("must be given together"), "{lone}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds79_argo_temp_prevalidates_before_live_capture() {
+        // One supplied domain is invalid, the other is missing
+        // (live-capture path): validation must fire before the
+        // live gate / install / writes, not after side effects.
+        let r = root("tempval");
+        let err = run(
+            &r,
+            "argo",
+            &[
+                "temp",
+                "--uuid",
+                UUID,
+                "--vmess-domain",
+                "not-a-trycloudflare.example.com",
+            ],
+            schema::Init::Systemd,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("trycloudflare"), "{err}");
+        assert!(!r.join("etc/systemd/system/argo-vmess.service").exists());
+        assert!(!r.join("etc/sing-box/config.json").exists());
+        // Equal ws ports likewise, before any live step.
+        let err = run(
+            &r,
+            "argo",
+            &[
+                "temp",
+                "--uuid",
+                UUID,
+                "--vmess-port",
+                "28080",
+                "--vless-port",
+                "28080",
+                "--vmess-domain",
+                "abc.trycloudflare.com",
+            ],
+            schema::Init::Systemd,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("must differ"), "{err}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds79_argo_cfproto_unreadable_state_errors() {
+        // .argo-state exists but cannot be read as a file
+        // (a directory): not "no tunnel configured".
+        let r = root("cfproto");
+        std::fs::create_dir_all(r.join("etc/ddr/.argo-state")).unwrap();
+        let err = run(
+            &r,
+            "argo",
+            &["cfproto", "--protocol", "quic"],
+            schema::Init::Systemd,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(!err.is_empty());
+        assert!(
+            !r.join("etc/ddr/.abox-cf-protocol").exists(),
+            "protocol file must not be written on state read error"
+        );
+        // Genuinely absent state still saves for next deploy.
+        let r2 = root("cfproto2");
+        let notes = run(
+            &r2,
+            "argo",
+            &["cfproto", "--protocol", "quic"],
+            schema::Init::Systemd,
+        )
+        .unwrap();
+        assert!(
+            notes.join(" ").contains("no tunnel configured"),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+        let _ = std::fs::remove_dir_all(&r2);
+    }
+
+    fn seed_temp_state(r: &Path) {
+        write(
+            r,
+            "etc/ddr/.argo-state",
+            &format!(
+                "mode=temp\nuuid={UUID}\nvmess_port=28080\nvless_port=28081\nvmess_domain=abc.trycloudflare.com\nvless_domain=def.trycloudflare.com\n"
+            ),
+        );
+    }
+
+    #[test]
+    fn ds79_argo_status_run_user_parsed_not_substring() {
+        // systemd: User=root with abox-argo only in a comment /
+        // path must report root, never abox-argo.
+        let r = root("runuser");
+        seed_temp_state(&r);
+        for u in ["argo-vmess", "argo-vless"] {
+            write(
+                &r,
+                &format!("etc/systemd/system/{u}.service"),
+                "# Managed by A-Box\n[Service]\n# abox-argo mentioned\nUser=root\nExecStart=/opt/abox-argo/cloudflared tunnel\n",
+            );
+        }
+        let notes = run(&r, "argo", &["status"], schema::Init::Systemd).unwrap();
+        let joined = notes.join("\n");
+        assert!(!joined.contains("run_user=abox-argo"), "{joined}");
+        assert!(joined.contains("run_user=root"), "{joined}");
+        // Genuine User=abox-argo still reports abox-argo.
+        for u in ["argo-vmess", "argo-vless"] {
+            write(
+                &r,
+                &format!("etc/systemd/system/{u}.service"),
+                "# Managed by A-Box\n[Service]\nUser=abox-argo\nGroup=abox-argo\nExecStart=/usr/local/bin/cloudflared tunnel\n",
+            );
+        }
+        let notes = run(&r, "argo", &["status"], schema::Init::Systemd).unwrap();
+        assert!(notes.join("\n").contains("run_user=abox-argo"), "{notes:?}");
+        // OpenRC: command_user=root with abox-argo in a comment.
+        for u in ["argo-vmess", "argo-vless"] {
+            write(
+                &r,
+                &format!("etc/init.d/{u}"),
+                "#!/sbin/openrc-run\n# Managed by A-Box\n# abox-argo mentioned\ncommand_user=\"root:root\"\ncommand=\"/usr/local/bin/cloudflared\"\n",
+            );
+        }
+        let notes = run(&r, "argo", &["status"], schema::Init::OpenRc).unwrap();
+        let joined = notes.join("\n");
+        assert!(!joined.contains("run_user=abox-argo"), "{joined}");
+        assert!(joined.contains("run_user=root"), "{joined}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds79_argo_status_fixed_ignores_temp_logs() {
+        let r = root("fixedlog");
+        write(
+            &r,
+            "etc/ddr/.argo-state",
+            &format!(
+                "mode=fixed\nuuid={UUID}\nvmess_port=28080\nvless_port=28081\ndomain=tunnel.example.com\n"
+            ),
+        );
+        write(
+            &r,
+            "etc/systemd/system/argo.service",
+            "# Managed by A-Box\n[Service]\nUser=abox-argo\nExecStart=/usr/local/bin/cloudflared tunnel run\n",
+        );
+        // Fresh-looking stale temp logs must not read as the
+        // fixed tunnel's readiness.
+        for rel in ["etc/ddr/argo-vmess.log", "etc/ddr/argo-vless.log"] {
+            write(
+                &r,
+                rel,
+                "2999-01-01T00:00:00Z INF Registered tunnel connection connIndex=0\n",
+            );
+        }
+        let notes = run(&r, "argo", &["status"], schema::Init::Systemd).unwrap();
+        let joined = notes.join("\n");
+        assert!(!joined.contains("vmess tunnel readiness"), "{joined}");
+        assert!(!joined.contains("vless tunnel readiness"), "{joined}");
+        assert!(
+            joined.contains("fixed tunnel readiness=Unknown"),
+            "{joined}"
+        );
+        // The fixed unit's own log is the readiness source.
+        write(
+            &r,
+            "etc/ddr/argo.log",
+            "2999-01-01T00:00:00Z INF Registered tunnel connection connIndex=0\n",
+        );
+        let notes = run(&r, "argo", &["status"], schema::Init::Systemd).unwrap();
+        assert!(
+            notes.join("\n").contains("fixed tunnel readiness=Ready"),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds79_proto2_remove_needs_no_password() {
+        // Remove with no saved password and no --password must
+        // succeed (regression guard for the reorder; the
+        // pre-fix code generated a password it never used).
+        let r = root("remove");
+        let notes = run(&r, "tuic", &["remove"], schema::Init::Systemd).unwrap();
+        assert!(notes.join(" ").contains("tuic removed"), "{notes:?}");
         let _ = std::fs::remove_dir_all(&r);
     }
 }

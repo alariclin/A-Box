@@ -77,8 +77,14 @@ pub fn yaml_plain_or_quote(s: &str) -> String {
     let oct_like = (s.starts_with("0o") || s.starts_with("0O"))
         && s.len() > 2
         && s[2..].bytes().all(|b| matches!(b, b'0'..=b'7' | b'_'));
+    // ds95: binary (0b101) re-parses as int in YAML 1.1 parsers
+    // (PyYAML verified); quote it like hex/octal.
+    let bin_like = (s.starts_with("0b") || s.starts_with("0B"))
+        && s.len() > 2
+        && s[2..].bytes().all(|b| matches!(b, b'0' | b'1' | b'_'));
     let numeric_like = hex_like
         || oct_like
+        || bin_like
         || (s.bytes().next().is_some_and(|b| b.is_ascii_digit())
             && s.bytes().all(|b| {
                 b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_' | b'+' | b'e' | b'E')
@@ -212,6 +218,12 @@ impl ClashNode {
         if self.name().is_empty() {
             return Err("node with empty name".to_string());
         }
+        // ds95: render_clash_yaml always emits a PROXY group whose
+        // members end with the built-in DIRECT; a node carrying
+        // either name is ambiguous / self-referential there.
+        if matches!(self.name(), "DIRECT" | "PROXY") {
+            return Err(format!("node name {} is reserved", self.name()));
+        }
         match self {
             ClashNode::Vision { uuid, .. } | ClashNode::Xhttp { uuid, .. } => {
                 if uuid.is_empty() {
@@ -219,7 +231,11 @@ impl ClashNode {
                 }
             }
             ClashNode::Hy2 {
-                password, ports, ..
+                password,
+                ports,
+                sni,
+                fingerprint,
+                ..
             } => {
                 if password.is_empty() {
                     return Err(format!("node {}: empty password", self.name()));
@@ -228,6 +244,25 @@ impl ClashNode {
                     if !valid_hop_ports(p) {
                         return Err(format!("node {}: invalid hop ports", self.name()));
                     }
+                }
+                // ds95: no SNI renders skip-cert-verify: true, so
+                // the fingerprint pin is the only certificate
+                // anchor; without it the node is MITM-open.
+                // An empty SNI is not a domain node either.
+                match sni {
+                    Some(s) if s.trim().is_empty() => {
+                        return Err(format!("node {}: empty sni", self.name()));
+                    }
+                    Some(_) => {}
+                    None => match fingerprint {
+                        Some(fp) if !fp.trim().is_empty() => {}
+                        _ => {
+                            return Err(format!(
+                                "node {}: self-signed Hy2 node without fingerprint pin",
+                                self.name()
+                            ));
+                        }
+                    },
                 }
             }
             ClashNode::Ss {
@@ -1054,14 +1089,21 @@ pub fn zram_size_mb(mem_kb: u64) -> u64 {
 
 /// Pick the best supported compression algorithm in Bash preference
 /// order zstd > lz4 > lzo-rle > lzo; blind fallback is lz4 when the
-/// supported list is unreadable (empty).
-pub fn zram_pick_algo(supported: &[&str]) -> &'static str {
+/// supported list is unreadable (empty). ds95: a non-empty list with
+/// no known candidate is known-unsupported, not unreadable -- return
+/// None instead of an lz4 the kernel already said it lacks (and
+/// parse_zram_conf would reject any non-ZRAM_ALGOS name anyway).
+pub fn zram_pick_algo(supported: &[&str]) -> Option<&'static str> {
     for cand in ZRAM_ALGOS {
         if supported.contains(&cand) {
-            return cand;
+            return Some(cand);
         }
     }
-    "lz4"
+    if supported.is_empty() {
+        Some("lz4")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1094,18 +1136,32 @@ pub enum ZramPlan {
         dev: String,
     },
     RefuseNoKernelSupport,
+    /// Supported-algorithm list is readable but contains none of
+    /// ZRAM_ALGOS (ds95); creating would write a config the kernel
+    /// (and parse_zram_conf) rejects.
+    RefuseNoSupportedAlgo,
 }
 
 pub fn plan_zram(f: &ZramFacts) -> ZramPlan {
     if !f.active_zram_devs.is_empty() {
-        let ours = match (&f.recorded_dev, &f.recorded_boot, &f.current_boot) {
-            (Some(dev), Some(rb), Some(cb)) => {
-                !rb.is_empty() && rb == cb && f.active_zram_devs.iter().any(|d| d == dev)
+        // ds95: ours only when EVERY active device is the recorded
+        // one; a foreign device alongside ours is still a second
+        // manager and must be refused (named, not masked by ours).
+        let recorded = match (&f.recorded_dev, &f.recorded_boot, &f.current_boot) {
+            (Some(dev), Some(rb), Some(cb)) if !dev.is_empty() && !rb.is_empty() && rb == cb => {
+                Some(dev)
             }
-            _ => false,
+            _ => None,
         };
-        if ours {
-            return ZramPlan::RepairPersistence;
+        if let Some(dev) = recorded {
+            match f.active_zram_devs.iter().find(|d| *d != dev) {
+                None => return ZramPlan::RepairPersistence,
+                Some(foreign) => {
+                    return ZramPlan::RefuseForeignActive {
+                        dev: foreign.clone(),
+                    }
+                }
+            }
         }
         return ZramPlan::RefuseForeignActive {
             dev: f.active_zram_devs[0].clone(),
@@ -1115,9 +1171,12 @@ pub fn plan_zram(f: &ZramFacts) -> ZramPlan {
         return ZramPlan::RefuseNoKernelSupport;
     }
     let supported: Vec<&str> = f.supported_algos.iter().map(|s| s.as_str()).collect();
-    ZramPlan::Create {
-        size_mb: zram_size_mb(f.mem_kb),
-        algo: zram_pick_algo(&supported),
+    match zram_pick_algo(&supported) {
+        Some(algo) => ZramPlan::Create {
+            size_mb: zram_size_mb(f.mem_kb),
+            algo,
+        },
+        None => ZramPlan::RefuseNoSupportedAlgo,
     }
 }
 
@@ -3074,9 +3133,10 @@ mod tests {
         assert_eq!(zram_size_mb(512 * 1024), 256);
         assert_eq!(zram_size_mb(2 * 1024 * 1024), 1024);
         assert_eq!(zram_size_mb(64 * 1024 * 1024), 2048);
-        assert_eq!(zram_pick_algo(&["lz4", "zstd"]), "zstd");
-        assert_eq!(zram_pick_algo(&["lzo"]), "lzo");
-        assert_eq!(zram_pick_algo(&[]), "lz4");
+        assert_eq!(zram_pick_algo(&["lz4", "zstd"]), Some("zstd"));
+        assert_eq!(zram_pick_algo(&["lzo"]), Some("lzo"));
+        assert_eq!(zram_pick_algo(&[]), Some("lz4"));
+        assert_eq!(zram_pick_algo(&["deflate"]), None);
         let base = ZramFacts {
             active_zram_devs: vec![],
             recorded_dev: None,
@@ -3717,5 +3777,103 @@ mod v199_batch1_tests {
         assert_eq!(compare_versions("1.2.x", "1.2.3"), None);
         assert_eq!(compare_versions("1.2.3-", "1.2.3"), None);
         assert_eq!(compare_versions("", "1.2.3"), None);
+    }
+
+    // ds95 (shard-95 DeepSeek): Hy2 skip-cert-verify needs a pin.
+    fn ds95_hy2(sni: Option<String>, fingerprint: Option<String>) -> ClashNode {
+        ClashNode::Hy2 {
+            name: "Hy2".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            ports: None,
+            password: "pw".into(),
+            sni,
+            fingerprint,
+            obfs_password: None,
+        }
+    }
+
+    #[test]
+    fn ds95_hy2_no_sni_requires_fingerprint() {
+        assert!(render_clash_yaml(&[ds95_hy2(None, None)], None).is_err());
+        assert!(render_clash_yaml(&[ds95_hy2(None, Some(String::new()))], None).is_err());
+        assert!(render_clash_yaml(&[ds95_hy2(None, Some("  ".into()))], None).is_err());
+        assert!(render_clash_yaml(&[ds95_hy2(Some(String::new()), None)], None).is_err());
+        assert!(render_clash_yaml(&[ds95_hy2(None, Some("AB12".into()))], None).is_ok());
+        assert!(render_clash_yaml(&[ds95_hy2(Some("hy2.example.com".into()), None)], None).is_ok());
+    }
+
+    #[test]
+    fn ds95_reserved_node_names_rejected() {
+        for reserved in ["DIRECT", "PROXY"] {
+            let mut node = ds95_hy2(Some("hy2.example.com".into()), None);
+            if let ClashNode::Hy2 { name, .. } = &mut node {
+                *name = reserved.into();
+            }
+            assert!(render_clash_yaml(&[node], None).is_err(), "{reserved}");
+        }
+        let mut node = ds95_hy2(Some("hy2.example.com".into()), None);
+        if let ClashNode::Hy2 { name, .. } = &mut node {
+            *name = "direct".into();
+        }
+        assert!(render_clash_yaml(&[node], None).is_ok());
+    }
+
+    #[test]
+    fn ds95_yaml_binary_like_names_quoted() {
+        for s in ["0b101", "0B101", "0b1_01", "0B1_01"] {
+            assert_eq!(yaml_plain_or_quote(s), format!("\"{s}\""), "{s}");
+        }
+        assert_eq!(yaml_plain_or_quote("0b102"), "0b102");
+        assert_eq!(yaml_plain_or_quote("0b"), "0b");
+    }
+
+    #[test]
+    fn ds95_zram_foreign_alongside_ours_refused() {
+        let f = ZramFacts {
+            active_zram_devs: vec!["/dev/zram0".into(), "/dev/zram1".into()],
+            recorded_dev: Some("/dev/zram0".into()),
+            recorded_boot: Some("boot-1".into()),
+            current_boot: Some("boot-1".into()),
+            kernel_support: true,
+            mem_kb: 2 * 1024 * 1024,
+            supported_algos: vec!["zstd".into()],
+        };
+        assert_eq!(
+            plan_zram(&f),
+            ZramPlan::RefuseForeignActive {
+                dev: "/dev/zram1".into()
+            }
+        );
+        let mut only_ours = f.clone();
+        only_ours.active_zram_devs = vec!["/dev/zram0".into(), "/dev/zram0".into()];
+        assert_eq!(plan_zram(&only_ours), ZramPlan::RepairPersistence);
+    }
+
+    #[test]
+    fn ds95_zram_no_supported_candidate_refused() {
+        let f = ZramFacts {
+            active_zram_devs: vec![],
+            recorded_dev: None,
+            recorded_boot: None,
+            current_boot: Some("boot-1".into()),
+            kernel_support: true,
+            mem_kb: 2 * 1024 * 1024,
+            supported_algos: vec!["deflate".into(), "842".into()],
+        };
+        assert!(
+            !matches!(plan_zram(&f), ZramPlan::Create { .. }),
+            "{:?}",
+            plan_zram(&f)
+        );
+        let mut unreadable = f.clone();
+        unreadable.supported_algos = vec![];
+        assert_eq!(
+            plan_zram(&unreadable),
+            ZramPlan::Create {
+                size_mb: 1024,
+                algo: "lz4"
+            }
+        );
     }
 }

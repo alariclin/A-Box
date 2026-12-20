@@ -2860,14 +2860,24 @@ pub fn sni_candidates(root: &Path, exclude: &[&str]) -> Vec<String> {
 /// - "N": unknown/transient -- empty/garbage output, timeouts,
 ///   anything without deterministic evidence. Never counts as
 ///   a failure and never passes a candidate.
-pub fn classify_sni_probe_output(out: &str) -> &'static str {
+pub fn classify_sni_probe_output(out: &str, process_ok: bool) -> &'static str {
     let lower = out.to_ascii_lowercase();
-    let tls13 = lower.contains("tlsv1.3");
-    let alpn_h2 = lower
-        .lines()
-        .any(|l| l.contains("alpn") && (l.trim_end().ends_with("h2") || l.contains(": h2")));
-    let verify_ok = out.contains("Verification: OK");
-    if tls13 && alpn_h2 && verify_ok {
+    // Pass evidence must be OpenSSL's own lines, anchored at the
+    // line start (ds22): certificate subject/issuer fields are
+    // server-controlled and can carry "TLSv1.3", "alpn: h2" and
+    // "Verification: OK" as substrings on a subject=/s: line,
+    // which the old unanchored contains() checks read as a pass
+    // on a failed-verification TLS1.2 handshake.
+    let anchored = |pred: &dyn Fn(&str) -> bool| out.lines().any(|l| pred(l.trim()));
+    let tls13 = anchored(&|t| {
+        t.starts_with("New, TLSv1.3,")
+            || t == "Protocol: TLSv1.3"
+            || (t.starts_with("Protocol") && t.ends_with(": TLSv1.3"))
+    });
+    let alpn_h2 = anchored(&|t| t == "ALPN protocol: h2");
+    let verify_ok = anchored(&|t| t == "Verification: OK");
+    let verify_rc0 = anchored(&|t| t == "Verify return code: 0 (ok)");
+    if tls13 && alpn_h2 && verify_ok && (process_ok || verify_rc0) {
         return "A";
     }
     let handshake_evidence = out.contains("CONNECTION ESTABLISHED")
@@ -2934,8 +2944,8 @@ pub fn sni_probe_tier(
         ],
         b"",
     ) {
-        Ok((_ok, stdout, stderr)) => {
-            classify_sni_probe_output(&format!("{stdout}\n{stderr}")).into()
+        Ok((ok, stdout, stderr)) => {
+            classify_sni_probe_output(&format!("{stdout}\n{stderr}"), ok).into()
         }
         Err(_) => "N".into(),
     }
@@ -3049,10 +3059,16 @@ pub fn apply_sni_switch(
             .join(format!("{name}.link"));
         if let Some(bytes) = read_regular(&link_path, 1 << 20)? {
             let link = String::from_utf8_lossy(&bytes);
-            if let Some(v) = link_sni_value(&link) {
-                if v != target.sni {
+            // A present link must carry exactly sni=<old> (ds22):
+            // a missing sni= is a mismatch too -- the sync leg
+            // only rewrites an existing old value, so accepting
+            // it would switch the config and silently leave the
+            // published link without the new SNI.
+            match link_sni_value(&link) {
+                Some(v) if v == target.sni => {}
+                other => {
                     return Err(invalid_data(format!(
-                        "link {name}.link sni={v:?} != probed {:?}; refusing SNI switch",
+                        "link {name}.link sni={other:?} != probed {:?}; refusing SNI switch",
                         target.sni
                     )));
                 }
@@ -3147,6 +3163,18 @@ pub fn apply_sni_switch(
                             };
                             if val == target.sni || val.is_empty() {
                                 replaced = Some(format!("{k}={q}{new_sni}{q}"));
+                            } else {
+                                // Non-empty foreign value (ds22):
+                                // refusing beats marking the key
+                                // seen and reporting ".env synced"
+                                // while the subscription rebuild
+                                // still reads the stale SNI. The
+                                // sync error rolls config+links
+                                // back; .env is not yet written.
+                                return Err(invalid_data(format!(
+                                    ".env {k}={val:?} != probed {:?}; refusing SNI switch",
+                                    target.sni
+                                )));
                             }
                         }
                     }
@@ -3185,6 +3213,70 @@ pub fn apply_sni_switch(
         Err(e) => notes.push(format!("patrol: subscription refresh skipped ({e})")),
     }
     Ok(notes)
+}
+
+/// apply_sni_switch + core restart as one transaction (ds22):
+/// when the restart fails, the switch is applied in reverse
+/// (config/link/.env/subscription back to the old SNI, which is
+/// what the still-running service uses) and a restart is
+/// attempted again; the error reports the rollback outcome.
+/// Leaving the new SNI on disk over a service running the old
+/// one made patrol/deploy state claim a switch that never took
+/// effect. Sync notes (incl. subscription-refresh failures) are
+/// returned on success and folded into the error on failure,
+/// never discarded.
+fn sni_switch_and_restart(
+    root: &Path,
+    exec: &mut dyn Executor,
+    systemd: bool,
+    target: &PatrolTarget,
+    new_sni: &str,
+) -> io::Result<Vec<String>> {
+    let mut notes = apply_sni_switch(root, target, new_sni)?;
+    let unit = if target.core == "xray" {
+        "xray"
+    } else {
+        "sing-box"
+    };
+    let restart = |exec: &mut dyn Executor| {
+        if systemd {
+            exec.run(&["systemctl", "restart", unit]).is_ok()
+        } else {
+            exec.run(&["rc-service", unit, "restart"]).is_ok()
+        }
+    };
+    if restart(exec) {
+        notes.push(format!("{unit} restarted"));
+        return Ok(notes);
+    }
+    let back = PatrolTarget {
+        sni: new_sni.to_string(),
+        ..target.clone()
+    };
+    let rollback = apply_sni_switch(root, &back, &target.sni);
+    let restarted_back = restart(exec);
+    let detail = match rollback {
+        Ok(rb_notes) => {
+            notes.extend(rb_notes);
+            format!(
+                "config/link/.env rolled back to {}{}",
+                target.sni,
+                if restarted_back {
+                    format!("; {unit} restarted on the old config")
+                } else {
+                    format!("; {unit} restart on the old config also FAILED")
+                }
+            )
+        }
+        Err(e) => format!(
+            "rollback to {} FAILED ({e}); config/link/.env may disagree with the running {unit} -- restore manually",
+            target.sni
+        ),
+    };
+    Err(io::Error::other(format!(
+        "reality swap: {unit} restart FAILED; {detail}; sync notes: {}",
+        notes.join("; ")
+    )))
 }
 
 /// Exact `sni=` query value in a link (stops at & or #).
@@ -3380,32 +3472,26 @@ pub fn reality_patrol(
             ));
             continue;
         };
-        match apply_sni_switch(root, target, &candidate) {
+        // Live: switch+restart is one transaction (ds22) -- a
+        // restart failure rolls back to the old SNI and is an
+        // Err here, so fails/cooldown/success-notify below only
+        // run when the running service really took the new SNI.
+        // Offline: config-only switch, restart skipped.
+        let switched = if live {
+            sni_switch_and_restart(root, exec, systemd, target, &candidate)
+        } else {
+            apply_sni_switch(root, target, &candidate).map(|mut n| {
+                n.push("patrol: restart skipped offline".into());
+                n
+            })
+        };
+        match switched {
             Ok(sync_notes) => {
                 notes.push(format!(
                     "patrol: switched {}/{} SNI {} -> {}",
                     target.core, target.tag, target.sni, candidate
                 ));
                 notes.extend(sync_notes);
-                if live {
-                    let unit = if target.core == "xray" {
-                        "xray"
-                    } else {
-                        "sing-box"
-                    };
-                    let restarted = if systemd {
-                        exec.run(&["systemctl", "restart", unit]).is_ok()
-                    } else {
-                        exec.run(&["rc-service", unit, "restart"]).is_ok()
-                    };
-                    notes.push(if restarted {
-                        format!("patrol: {unit} restarted")
-                    } else {
-                        format!("patrol: {unit} restart FAILED; config already switched")
-                    });
-                } else {
-                    notes.push("patrol: restart skipped offline".into());
-                }
                 state["fails"][&key] = json!(0);
                 if !state
                     .get("last_switch_by_key")
@@ -3434,7 +3520,24 @@ pub fn reality_patrol(
                     &format!("{} -> {}", target.sni, candidate),
                 ));
             }
-            Err(e) => notes.push(format!("patrol: switch failed: {e}")),
+            Err(e) => {
+                // Switch/restart failed (rolled back where the
+                // restart leg failed): fails stay at/above the
+                // threshold and no cooldown is stamped, so the
+                // next patrol retries instead of reading the
+                // state as healthy for 6h (ds22).
+                notes.push(format!("patrol: switch failed: {e}"));
+                notes.extend(notify_once(
+                    root,
+                    exec,
+                    live,
+                    now,
+                    &format!("sni-switch-failed-{}-{}", target.core, target.tag),
+                    21600,
+                    "Reality SNI switch FAILED",
+                    &format!("{} -> {}: {e}", target.sni, candidate),
+                ));
+            }
         }
     }
     Ok(notes)
@@ -3674,8 +3777,13 @@ pub fn reality_verify_deploy_outcome(
         sni: sni.to_string(),
     };
     let exec_cell = std::cell::RefCell::new(exec);
+    // Sync notes from each swap (ds22): the loop's apply leg
+    // returns only io::Result<()>, so stash them here and merge
+    // into the outcome notes instead of discarding them (a
+    // subscription-refresh failure rode in those notes).
+    let sync_notes: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let mut cur = target;
-    crate::probe::reality_verify_loop(
+    let result = crate::probe::reality_verify_loop(
         sni,
         explicit,
         |s| {
@@ -3697,28 +3805,29 @@ pub fn reality_verify_deploy_outcome(
         },
         |old, candidate| {
             cur.sni = old.to_string();
-            let sync = apply_sni_switch(root, &cur, candidate)?;
-            let unit = if core == "xray" { "xray" } else { "sing-box" };
-            let ok = if systemd {
-                exec_cell
-                    .borrow_mut()
-                    .run(&["systemctl", "restart", unit])
-                    .is_ok()
-            } else {
-                exec_cell
-                    .borrow_mut()
-                    .run(&["rc-service", unit, "restart"])
-                    .is_ok()
-            };
-            if !ok {
-                return Err(io::Error::other(format!(
-                    "reality swap: {unit} restart FAILED"
-                )));
+            // Switch+restart transaction (ds22): a restart
+            // failure rolls config/link/.env back to `old`
+            // before the error propagates, and the sync notes
+            // are kept either way.
+            match sni_switch_and_restart(
+                root,
+                &mut **exec_cell.borrow_mut(),
+                systemd,
+                &cur,
+                candidate,
+            ) {
+                Ok(n) => {
+                    sync_notes.borrow_mut().extend(n);
+                    Ok(())
+                }
+                Err(e) => Err(e),
             }
-            let _ = sync;
-            Ok(())
         },
-    )
+    );
+    result.map(|(outcome, mut notes)| {
+        notes.extend(sync_notes.into_inner());
+        (outcome, notes)
+    })
 }
 
 /// Notes-only wrapper for existing callers: a HandshakeFailed or
@@ -3808,14 +3917,23 @@ pub fn autoupdate_status(
     distro: Distro,
 ) -> Option<bool> {
     match distro {
-        Distro::Debian => Some(
-            crate::safe_open::read_capped_string(
-                root.join(AUTOUPDATE_APT_REL),
-                crate::safe_open::CAP_CONFIG_BYTES,
-            )
-            .map(|t| t.contains("Unattended-Upgrade \"1\""))
-            .unwrap_or(false),
-        ),
+        Distro::Debian => match crate::safe_open::read_capped_string(
+            root.join(AUTOUPDATE_APT_REL),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            // Line-anchored, comment-aware (ds22): a commented
+            // `# APT::Periodic::Unattended-Upgrade "1";` is off,
+            // and a read failure is unknown (None), not off --
+            // only a missing file reads as off.
+            Ok(t) => Some(t.lines().any(|l| {
+                let code = l.split("//").next().unwrap_or("");
+                let code = code.split('#').next().unwrap_or("");
+                code.split_whitespace().collect::<Vec<_>>().join(" ")
+                    == "APT::Periodic::Unattended-Upgrade \"1\";"
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        },
         Distro::Alpine => Some(root.join(AUTOUPDATE_PERIODIC_REL).is_file()),
         Distro::Rhel => {
             if live {
@@ -3947,8 +4065,23 @@ pub fn autoupdate_set(
             notes.push("automatic security updates ON (never auto-reboot)".into());
         }
         (Distro::Debian, false) => {
-            let _ = fs::remove_file(root.join(AUTOUPDATE_APT_REL));
-            let _ = fs::remove_file(root.join(AUTOUPDATE_APT_NOREBOOT_REL));
+            // Delete failures are errors, not OFF (ds22): only
+            // an already-missing file counts as removed. Both
+            // files are attempted; any failure is reported.
+            let mut failures = Vec::new();
+            for rel in [AUTOUPDATE_APT_REL, AUTOUPDATE_APT_NOREBOOT_REL] {
+                match fs::remove_file(root.join(rel)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => failures.push(format!("{rel}: {e}")),
+                }
+            }
+            if !failures.is_empty() {
+                return Err(io::Error::other(format!(
+                    "automatic security updates NOT turned off; could not remove {}",
+                    failures.join("; ")
+                )));
+            }
             notes.push("automatic security updates OFF".into());
         }
         (Distro::Rhel, true) => {
@@ -3997,7 +4130,12 @@ pub fn autoupdate_set(
         }
         (Distro::Rhel, false) => {
             if live {
-                let _ = exec.run(&["systemctl", "disable", "--now", "dnf-automatic.timer"]);
+                exec.run(&["systemctl", "disable", "--now", "dnf-automatic.timer"])
+                    .map_err(|e| {
+                        io::Error::other(format!(
+                            "automatic security updates NOT turned off; dnf-automatic.timer disable failed: {e}"
+                        ))
+                    })?;
             }
             notes.push("automatic security updates OFF".into());
         }
@@ -4040,7 +4178,15 @@ pub fn autoupdate_set(
             );
         }
         (Distro::Alpine, false) => {
-            let _ = fs::remove_file(root.join(AUTOUPDATE_PERIODIC_REL));
+            match fs::remove_file(root.join(AUTOUPDATE_PERIODIC_REL)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(io::Error::other(format!(
+                        "automatic updates NOT turned off; could not remove {AUTOUPDATE_PERIODIC_REL}: {e}"
+                    )));
+                }
+            }
             notes.push("automatic updates OFF".into());
         }
         (Distro::Unknown, _) => {
@@ -6399,15 +6545,15 @@ mod leg_g_tests {
         // 3.5, 2026-12-16): -brief never emits the ALPN line and
         // writes to stderr, which made tier A unreachable live.
         let good = "Verification: OK\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nProtocol: TLSv1.3\nALPN protocol: h2\nVerify return code: 0 (ok)\n";
-        assert_eq!(classify_sni_probe_output(good), "A");
+        assert_eq!(classify_sni_probe_output(good, true), "A");
         // TLS1.2 / no-h2 / garbage never pass (old B/C hole).
         let tls12 = "Verification: OK\nNew, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256\nProtocol: TLSv1.2\nALPN protocol: h2\n";
-        assert_eq!(classify_sni_probe_output(tls12), "D");
+        assert_eq!(classify_sni_probe_output(tls12, true), "D");
         let no_h2 = "Verification: OK\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nProtocol: TLSv1.3\nNo ALPN negotiated\n";
-        assert_eq!(classify_sni_probe_output(no_h2), "D");
-        assert_eq!(classify_sni_probe_output("total garbage\n"), "N");
-        assert_eq!(classify_sni_probe_output(""), "N");
-        assert_eq!(classify_sni_probe_output("connect:errno=111\n"), "D");
+        assert_eq!(classify_sni_probe_output(no_h2, true), "D");
+        assert_eq!(classify_sni_probe_output("total garbage\n", true), "N");
+        assert_eq!(classify_sni_probe_output("", true), "N");
+        assert_eq!(classify_sni_probe_output("connect:errno=111\n", false), "D");
         // The live argv must pass validate_argv (RecordExecutor
         // validates): the old shape was refused and read N with
         // an empty log.
@@ -6422,6 +6568,231 @@ mod leg_g_tests {
             log[0].contains("-verify_hostname good.example.com"),
             "{log:?}"
         );
+    }
+
+    #[test]
+    fn ds22_sni_probe_cert_subject_cannot_fake_tier_a() {
+        // Hostile cert subject carrying all three pass strings,
+        // while the real handshake is TLS1.2, no ALPN, verify
+        // failed: must not classify A.
+        let evil = "subject=O = TLSv1.3, OU = alpn: h2, CN = Verification: OK\nissuer=CN = evil\nVerification error: self-signed certificate\nNew, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256\nNo ALPN negotiated\nVerify return code: 21 (unable to verify the first certificate)\n";
+        assert_eq!(classify_sni_probe_output(evil, false), "D");
+        // Anchored pass lines but the process failed and no
+        // anchored verify-return-code-0 line: not a pass.
+        let failed_proc =
+            "Verification: OK\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nALPN protocol: h2\n";
+        assert_eq!(classify_sni_probe_output(failed_proc, false), "D");
+        assert_eq!(classify_sni_probe_output(failed_proc, true), "A");
+    }
+
+    #[test]
+    fn ds22_apply_sni_switch_env_other_value_refused_and_rolled_back() {
+        let root = tempdir("ds22-env-other");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","streamSettings":{"realitySettings":{"dest":"old.example.com:443","serverNames":["old.example.com"]}}}]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/.env",
+            "VISION_SNI=other.example.com\nVLESS_SNI=old.example.com\n",
+        );
+        write(
+            &root,
+            "etc/ddr/standalone-links.d/vision.link",
+            "vless://u@203.0.113.9:443?security=reality&sni=old.example.com#Vision\n",
+        );
+        let target = PatrolTarget {
+            core: "xray".into(),
+            tag: "vless-in".into(),
+            sni: "old.example.com".into(),
+        };
+        let err = apply_sni_switch(&root, &target, "new.example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("VISION_SNI"), "{err}");
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains("old.example.com") && !cfg.contains("new.example.com"),
+            "{cfg}"
+        );
+        let link = fs::read_to_string(root.join("etc/ddr/standalone-links.d/vision.link")).unwrap();
+        assert!(link.contains("sni=old.example.com"), "{link}");
+        let env = fs::read_to_string(root.join("etc/ddr/.env")).unwrap();
+        assert!(env.contains("other.example.com"), "{env}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds22_apply_sni_switch_link_without_sni_refused() {
+        let root = tempdir("ds22-link-nosni");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","streamSettings":{"realitySettings":{"dest":"old.example.com:443","serverNames":["old.example.com"]}}}]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/standalone-links.d/vision.link",
+            "vless://u@203.0.113.9:443?security=reality#Vision\n",
+        );
+        let target = PatrolTarget {
+            core: "xray".into(),
+            tag: "vless-in".into(),
+            sni: "old.example.com".into(),
+        };
+        let err = apply_sni_switch(&root, &target, "new.example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("vision.link"), "{err}");
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains("old.example.com") && !cfg.contains("new.example.com"),
+            "{cfg}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds22_autoupdate_status_comment_and_read_error() {
+        let root = tempdir("ds22-au-status");
+        let mut exec = crate::apply::RecordExecutor::new();
+        // Commented-out enable line is not enabled.
+        write(
+            &root,
+            AUTOUPDATE_APT_REL,
+            "# APT::Periodic::Unattended-Upgrade \"1\";\n// APT::Periodic::Unattended-Upgrade \"1\";\n",
+        );
+        assert_eq!(
+            autoupdate_status(&root, &mut exec, false, Distro::Debian),
+            Some(false)
+        );
+        write(
+            &root,
+            AUTOUPDATE_APT_REL,
+            "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n",
+        );
+        assert_eq!(
+            autoupdate_status(&root, &mut exec, false, Distro::Debian),
+            Some(true)
+        );
+        // Missing file = off; unreadable (a directory) = unknown.
+        fs::remove_file(root.join(AUTOUPDATE_APT_REL)).unwrap();
+        assert_eq!(
+            autoupdate_status(&root, &mut exec, false, Distro::Debian),
+            Some(false)
+        );
+        fs::create_dir_all(root.join(AUTOUPDATE_APT_REL)).unwrap();
+        assert_eq!(
+            autoupdate_status(&root, &mut exec, false, Distro::Debian),
+            None
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds22_autoupdate_off_delete_failure_is_error_not_off() {
+        let root = tempdir("ds22-au-off");
+        // A directory where the file should be: remove_file fails.
+        fs::create_dir_all(root.join(AUTOUPDATE_APT_REL)).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let err = autoupdate_set(&root, &mut exec, false, Distro::Debian, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("20auto-upgrades"), "{err}");
+        assert!(root.join(AUTOUPDATE_APT_REL).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds22_patrol_restart_failure_keeps_fails_and_rolls_back() {
+        let root = tempdir("ds22-patrol-restart");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","streamSettings":{"network":"tcp","security":"reality","realitySettings":{"dest":"old.example.com:443","serverNames":["old.example.com"]}}}],"outbounds":[]}"#,
+        );
+        write(&root, "etc/ddr/.sni-last-successful", "new.example.com\n");
+        write(
+            &root,
+            "etc/ddr/optbatch/sni-patrol.json",
+            "{\"fails\":{\"xray/vless-in\":2},\"last_check\":0}\n",
+        );
+        let fixture: BTreeMap<String, String> = [
+            ("old.example.com".to_string(), "D".to_string()),
+            ("new.example.com".to_string(), "A".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let mut exec =
+            crate::apply::RecordExecutor::new().fail_on("systemctl restart", "unit failed");
+        let notes =
+            reality_patrol(&root, &mut exec, true, 1_700_000_000, true, &fixture, true).unwrap();
+        let joined = notes.join("\n");
+        assert!(joined.contains("restart FAILED"), "{joined}");
+        assert!(!joined.contains("Reality SNI switched"), "{joined}");
+        // Config rolled back to the SNI the running service uses.
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains("old.example.com") && !cfg.contains("new.example.com"),
+            "{cfg}"
+        );
+        // Fails not cleared, no switch cooldown stamped.
+        let state = fs::read_to_string(root.join("etc/ddr/optbatch/sni-patrol.json")).unwrap();
+        assert!(state.contains("\"xray/vless-in\": 3"), "{state}");
+        assert!(!state.contains("last_switch_by_key"), "{state}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds22_switch_and_restart_rolls_back_and_keeps_sync_notes() {
+        let root = tempdir("ds22-swap-tx");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","streamSettings":{"realitySettings":{"dest":"old.example.com:443","serverNames":["old.example.com"]}}}]}"#,
+        );
+        write(&root, "etc/ddr/.env", "VISION_SNI=old.example.com\n");
+        write(
+            &root,
+            "etc/ddr/standalone-links.d/vision.link",
+            "vless://u@203.0.113.9:443?security=reality&sni=old.example.com#Vision\n",
+        );
+        let target = PatrolTarget {
+            core: "xray".into(),
+            tag: "vless-in".into(),
+            sni: "old.example.com".into(),
+        };
+        // Restart failure: error, everything back on the old SNI.
+        let mut exec =
+            crate::apply::RecordExecutor::new().fail_on("systemctl restart", "unit failed");
+        let err = sni_switch_and_restart(&root, &mut exec, true, &target, "new.example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("restart FAILED"), "{err}");
+        assert!(err.contains("rolled back to old.example.com"), "{err}");
+        // Sync notes ride in the error, not discarded.
+        assert!(err.contains("subscription refresh skipped"), "{err}");
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains("old.example.com") && !cfg.contains("new.example.com"),
+            "{cfg}"
+        );
+        let link = fs::read_to_string(root.join("etc/ddr/standalone-links.d/vision.link")).unwrap();
+        assert!(link.contains("sni=old.example.com"), "{link}");
+        let env = fs::read_to_string(root.join("etc/ddr/.env")).unwrap();
+        assert!(env.contains("VISION_SNI=old.example.com"), "{env}");
+        // Success: sync notes (incl. subscription skip) returned.
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes =
+            sni_switch_and_restart(&root, &mut exec, true, &target, "new.example.com").unwrap();
+        let joined = notes.join("\n");
+        assert!(joined.contains("subscription refresh skipped"), "{joined}");
+        assert!(joined.contains("xray restarted"), "{joined}");
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(cfg.contains("new.example.com"), "{cfg}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

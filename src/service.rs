@@ -309,11 +309,19 @@ fn identity_tool(root: &Path, name: &str) -> Option<std::path::PathBuf> {
     None
 }
 
-fn run_identity_argv(argv: &[String]) -> io::Result<()> {
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+/// DS107-1: `prog` is the absolute path identity_tool validated
+/// (root-owned, non-writable, trusted dir); exec exactly that
+/// file. Passing the bare name re-resolved through
+/// safe_open::TRUSTED_DIRS, whose order differs (it also checks
+/// /usr/local/* first), so a different same-named tool than the
+/// validated one could run.
+fn run_identity_argv(prog: &Path, argv: &[String]) -> io::Result<()> {
+    let prog_str = prog.to_string_lossy().into_owned();
+    let mut refs: Vec<&str> = vec![&prog_str];
+    refs.extend(argv[1..].iter().map(String::as_str));
     crate::apply::live::validate_argv(&refs)?;
     let (code, _out, err) = crate::safe_open::run_bounded(
-        &argv[0],
+        &prog_str,
         &refs[1..],
         None,
         std::time::Duration::from_secs(30),
@@ -328,6 +336,23 @@ fn run_identity_argv(argv: &[String]) -> io::Result<()> {
         )));
     }
     Ok(())
+}
+
+/// DS107-3 compensation: remove a just-created service user
+/// whose ownership record (or post-create validation) failed,
+/// so a retry recreates + records it instead of finding an
+/// existing unrecorded account forever. Best-effort: the caller
+/// reports both errors when this also fails.
+fn delete_created_user(root: &Path, user: &str) -> io::Result<()> {
+    for name in ["userdel", "deluser"] {
+        if let Some(prog) = identity_tool(root, name) {
+            return run_identity_argv(&prog, &[name.to_string(), user.to_string()]);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("no userdel/deluser to roll back created service user {user}"),
+    ))
 }
 
 fn pick_shell(root: &Path) -> io::Result<&'static str> {
@@ -356,12 +381,31 @@ fn record_created_user(root: &Path, user: &str, uid: u32) -> io::Result<String> 
             ));
         }
     }
+    // DS107-2: only a missing record starts empty. Any other
+    // read failure (corrupt UTF-8, over cap, I/O) must abort:
+    // treating it as empty overwrote every previously recorded
+    // user, losing their uninstall ownership record.
     let mut lines: Vec<String> =
-        crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
-            .map(|t| t.lines().map(str::to_string).collect())
-            .unwrap_or_default();
+        match crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES) {
+            Ok(t) => t.lines().map(str::to_string).collect(),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                "cannot read {rel} to record service user {user}; refusing to overwrite it: {e}"
+            ),
+                ))
+            }
+        };
     let entry = format!("{user}:{uid}");
-    if !lines.iter().any(|l| l == &entry || l == user) {
+    // Upgrade a legacy bare-name line to the uid-bound form.
+    for l in lines.iter_mut() {
+        if l == user {
+            *l = entry.clone();
+        }
+    }
+    if !lines.iter().any(|l| l == &entry) {
         lines.push(entry);
     }
     crate::safe_open::ensure_state_dir(root)?;
@@ -411,15 +455,15 @@ fn ensure_identity_for_user(root: &Path, user: &str) -> io::Result<(Option<u32>,
             gid
         }
         None => {
-            let (tool, argv) = if identity_tool(root, "groupadd").is_some() {
-                ("groupadd", identity_create_argv("groupadd", user, "")?)
-            } else if identity_tool(root, "addgroup").is_some() {
+            let (prog, argv) = if let Some(prog) = identity_tool(root, "groupadd") {
+                (prog, identity_create_argv("groupadd", user, "")?)
+            } else if let Some(prog) = identity_tool(root, "addgroup") {
                 let kind = if alpine {
                     "addgroup"
                 } else {
                     "addgroup-debian"
                 };
-                ("addgroup", identity_create_argv(kind, user, "")?)
+                (prog, identity_create_argv(kind, user, "")?)
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -429,8 +473,7 @@ fn ensure_identity_for_user(root: &Path, user: &str) -> io::Result<(Option<u32>,
                     ),
                 ));
             };
-            let _ = tool;
-            run_identity_argv(&argv)?;
+            run_identity_argv(&prog, &argv)?;
             let text = read_etc(root, "etc/group")?;
             match parse_group_entry(&text, user) {
                 Some((gid, _)) if gid != 0 => gid,
@@ -482,11 +525,11 @@ fn ensure_identity_for_user(root: &Path, user: &str) -> io::Result<(Option<u32>,
         Some((uid, pgid, shell)) => validate(uid, pgid, &shell, root)?,
         None => {
             let shell = pick_shell(root)?;
-            let argv = if identity_tool(root, "useradd").is_some() {
-                identity_create_argv("useradd", user, shell)?
-            } else if identity_tool(root, "adduser").is_some() {
+            let (prog, argv) = if let Some(prog) = identity_tool(root, "useradd") {
+                (prog, identity_create_argv("useradd", user, shell)?)
+            } else if let Some(prog) = identity_tool(root, "adduser") {
                 let kind = if alpine { "adduser" } else { "adduser-debian" };
-                identity_create_argv(kind, user, shell)?
+                (prog, identity_create_argv(kind, user, shell)?)
             } else {
                 return Err(io::Error::new(
                     io::ErrorKind::NotFound,
@@ -496,15 +539,39 @@ fn ensure_identity_for_user(root: &Path, user: &str) -> io::Result<(Option<u32>,
                     ),
                 ));
             };
-            run_identity_argv(&argv)?;
+            run_identity_argv(&prog, &argv)?;
             let text = read_etc(root, "etc/passwd")?;
             let (uid, pgid, shell_now) = parse_passwd_entry(&text, user).ok_or_else(|| {
                 io::Error::other(format!(
                     "service user {user} still absent after creation attempt"
                 ))
             })?;
-            validate(uid, pgid, &shell_now, root)?;
-            notes.push(record_created_user(root, user, uid)?);
+            // DS107-3: from here the account exists. If validation
+            // or the ownership record fails, roll the creation
+            // back; otherwise a retry sees an existing user,
+            // skips the record branch, and the account stays
+            // unrecorded (never removed by uninstall) forever.
+            let recorded = validate(uid, pgid, &shell_now, root)
+                .and_then(|()| record_created_user(root, user, uid));
+            match recorded {
+                Ok(rel) => notes.push(rel),
+                Err(e) => {
+                    return Err(match delete_created_user(root, user) {
+                        Ok(()) => io::Error::new(
+                            e.kind(),
+                            format!(
+                                "{e}; created service user {user} (uid {uid}) rolled back, fix the cause and retry"
+                            ),
+                        ),
+                        Err(de) => io::Error::new(
+                            e.kind(),
+                            format!(
+                                "{e}; ALSO failed to roll back created service user {user} (uid {uid}): {de}; remove it manually or record it in etc/ddr/.created-service-users"
+                            ),
+                        ),
+                    });
+                }
+            }
             notes.push(format!("created service user {user} (uid {uid})"));
         }
     }
@@ -555,11 +622,14 @@ pub fn ensure_service_log(root: &Path, svc: &CoreService, gid: Option<u32>) -> i
         }
     }
     let path = root.join(rel);
+    // DS107-8: O_NONBLOCK so a planted FIFO cannot hang the
+    // append-open before the regular-file check below rejects it
+    // (same pattern as ensure_argo_log and safe_open).
     let f = fs::OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o660)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(&path)
         .map_err(|e| {
             io::Error::new(
@@ -615,7 +685,7 @@ pub fn ensure_argo_log(root: &Path, unit: &str, gid: Option<u32>) -> io::Result<
         .append(true)
         .create(true)
         .mode(0o660)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
         .open(&path)
         .map_err(|e| {
             io::Error::new(
@@ -779,6 +849,160 @@ pub fn history_generations(root: &Path, core: &str) -> Vec<(String, Option<Strin
     out
 }
 
+/// DS107-4/5: resolve a rollback selector. An exact version
+/// label wins (even a short one like "v2", and even when it is
+/// also a sha prefix of another generation); otherwise the
+/// selector is a sha16 prefix and must be >=4 chars (N-30: an
+/// empty/short prefix matches everything). Either way the match
+/// must be unique -- silently taking the sorted-first of several
+/// candidates rolls back to the wrong generation.
+fn select_generation<'a>(
+    gens: &'a [(String, Option<String>)],
+    core: &str,
+    sel: &str,
+) -> io::Result<&'a (String, Option<String>)> {
+    let by_version: Vec<_> = gens
+        .iter()
+        .filter(|(_, ver)| ver.as_deref() == Some(sel))
+        .collect();
+    if by_version.len() == 1 {
+        return Ok(by_version[0]);
+    }
+    if by_version.len() > 1 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "rollback selector {sel:?} matches {} {core} generations by version label; use a sha16 prefix",
+                by_version.len()
+            ),
+        ));
+    }
+    if sel.len() < 4 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("rollback selector {sel:?} too short (need >=4 chars or a version label)"),
+        ));
+    }
+    let by_prefix: Vec<_> = gens
+        .iter()
+        .filter(|(sha, _)| sha.starts_with(sel))
+        .collect();
+    match by_prefix.len() {
+        1 => Ok(by_prefix[0]),
+        0 => Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("no history generation matching {sel:?} for {core}"),
+        )),
+        n => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "rollback selector {sel:?} matches {n} {core} generations; use a longer sha16 prefix"
+            ),
+        )),
+    }
+}
+
+/// DS107-6: a history binary must be a complete ELF executable
+/// for this host, not just carry the 4-byte magic (a truncated
+/// "\x7fELF" file passed before and overwrote the core). Checks
+/// the ident, class/data/version, ET_EXEC/ET_DYN, e_machine
+/// against the host arch, header size, and that the program
+/// header table lies inside the file. When the generation dir
+/// is named by sha16 (the retain path's naming), the content
+/// hash must match the name, binding bytes to generation.
+fn validate_history_elf(bytes: &[u8], gen_name: &str) -> io::Result<String> {
+    let bad = |why: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("history binary is not a complete host ELF ({why}); refusing rollback"),
+        )
+    };
+    if bytes.len() < 52 || &bytes[..4] != b"\x7fELF" {
+        return Err(bad("truncated header"));
+    }
+    let class = bytes[4]; // 1=32-bit, 2=64-bit
+    let data = bytes[5]; // 1=little-endian, 2=big-endian
+    if !matches!(class, 1 | 2) || !matches!(data, 1 | 2) || bytes[6] != 1 {
+        return Err(bad("bad EI_CLASS/EI_DATA/EI_VERSION"));
+    }
+    let u16_at = |off: usize| -> u16 {
+        let b = [bytes[off], bytes[off + 1]];
+        if data == 1 {
+            u16::from_le_bytes(b)
+        } else {
+            u16::from_be_bytes(b)
+        }
+    };
+    let u32_at = |off: usize| -> u32 {
+        let b = [bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]];
+        if data == 1 {
+            u32::from_le_bytes(b)
+        } else {
+            u32::from_be_bytes(b)
+        }
+    };
+    if !matches!(u16_at(16), 2 | 3) {
+        return Err(bad("e_type is not ET_EXEC/ET_DYN"));
+    }
+    let host_machine: Option<u16> = match std::env::consts::ARCH {
+        "x86_64" => Some(62),
+        "x86" => Some(3),
+        "aarch64" => Some(183),
+        "arm" => Some(40),
+        "riscv64" => Some(243),
+        "s390x" => Some(22),
+        "powerpc64" => Some(21),
+        "loongarch64" => Some(258),
+        _ => None,
+    };
+    if let Some(want) = host_machine {
+        if u16_at(18) != want {
+            return Err(bad("e_machine does not match host arch"));
+        }
+    }
+    if u32_at(20) != 1 {
+        return Err(bad("e_version != 1"));
+    }
+    let (ehsize_want, phentsize_want) = if class == 2 { (64u16, 56u16) } else { (52, 32) };
+    let (phoff, ehsize, phentsize, phnum): (u64, u16, u16, u16) = if class == 2 {
+        if bytes.len() < 64 {
+            return Err(bad("truncated 64-bit header"));
+        }
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&bytes[32..40]);
+        let phoff = if data == 1 {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        };
+        (phoff, u16_at(52), u16_at(54), u16_at(56))
+    } else {
+        (u32_at(28) as u64, u16_at(40), u16_at(42), u16_at(44))
+    };
+    if ehsize != ehsize_want || phentsize != phentsize_want {
+        return Err(bad("bad e_ehsize/e_phentsize"));
+    }
+    // PN_XNUM (0xffff) stores the real count in section header 0;
+    // a core binary never needs it, and guessing is not allowed.
+    if phnum == 0 || phnum == 0xffff {
+        return Err(bad("no usable program header count"));
+    }
+    let ph_end = phoff
+        .checked_add((phnum as u64) * (phentsize as u64))
+        .ok_or_else(|| bad("program header table overflows"))?;
+    if phoff < ehsize as u64 || ph_end > bytes.len() as u64 {
+        return Err(bad("program header table outside file"));
+    }
+    let sha = tx::sha256_hex(bytes);
+    if gen_name.len() == 16
+        && gen_name.bytes().all(|b| b.is_ascii_hexdigit())
+        && !sha.starts_with(&gen_name.to_ascii_lowercase())
+    {
+        return Err(bad("content sha256 does not match generation name"));
+    }
+    Ok(sha)
+}
+
 /// Roll a core binary back to a retained generation (by sha16 prefix
 /// or version label; default: the only/newest-by-mtime generation).
 /// The current binary is itself retained first, so rollback is
@@ -798,27 +1022,8 @@ pub fn rollback_core(
             format!("no retained history for {core}"),
         ));
     }
-    // N-30: an empty selector prefix-matches the first
-    // generation; refuse it (and 1-3 char prefixes are too
-    // ambiguous to name a generation).
-    if let Some(sel) = selector {
-        if sel.len() < 4 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                format!("rollback selector {sel:?} too short (need >=4 chars or a version label)"),
-            ));
-        }
-    }
     let chosen = match selector {
-        Some(sel) => gens
-            .iter()
-            .find(|(sha, ver)| sha.starts_with(sel) || ver.as_deref() == Some(sel))
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("no history generation matching {sel:?} for {core}"),
-                )
-            })?,
+        Some(sel) => select_generation(&gens, core, sel)?,
         None => {
             // Newest by mtime of the binary file.
             gens.iter()
@@ -838,19 +1043,33 @@ pub fn rollback_core(
     let hist_rel = format!("etc/ddr/core-history/{core}/{}/binary", chosen.0);
     let bytes =
         crate::safe_open::read_capped(root.join(&hist_rel), crate::safe_open::CAP_LARGE_BYTES)?;
-    if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "history binary is not ELF; refusing rollback",
-        ));
-    }
-    let new_sha = tx::sha256_hex(&bytes);
+    let new_sha = validate_history_elf(&bytes, &chosen.0)?;
+    // DS107-7: read the current binary once, before any write.
+    // Missing is fine (nothing to retain); any other failure
+    // aborts instead of silently skipping the retain step and
+    // reporting a reversible rollback that is not. (The Tx
+    // journal also refuses non-regular/oversized targets, but
+    // relying on that left the error late and opaque, and a
+    // transient read failure could still slip past it.)
+    let current = match crate::safe_open::read_capped(
+        root.join(bin_rel),
+        crate::safe_open::CAP_LARGE_BYTES,
+    ) {
+        Ok(cur) => Some(cur),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                "cannot read current {core} binary {bin_rel} to retain it; refusing rollback: {e}"
+            ),
+            ))
+        }
+    };
     // N-30: rolling back to the running binary is a no-op, not a
     // "rolled back" success.
-    if let Ok(cur) =
-        crate::safe_open::read_capped(root.join(bin_rel), crate::safe_open::CAP_LARGE_BYTES)
-    {
-        if tx::sha256_hex(&cur) == new_sha {
+    if let Some(cur) = &current {
+        if tx::sha256_hex(cur) == new_sha {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 format!(
@@ -863,13 +1082,11 @@ pub fn rollback_core(
     let mut notes = Vec::new();
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
-        if let Ok(old) =
-            crate::safe_open::read_capped(root.join(bin_rel), crate::safe_open::CAP_LARGE_BYTES)
-        {
-            let old_sha = tx::sha256_hex(&old);
+        if let Some(old) = &current {
+            let old_sha = tx::sha256_hex(old);
             if old_sha != new_sha {
                 let rel = format!("etc/ddr/core-history/{core}/{}/binary", &old_sha[..16]);
-                tx.write(&rel, &old, 0o755)?;
+                tx.write(&rel, old, 0o755)?;
                 notes.push(format!("retained current as {rel}"));
             }
         }
@@ -951,5 +1168,210 @@ mod v202_argo_tests {
         .unwrap();
         assert!(check_argo_unit_ours(&root, rel).unwrap());
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod ds107_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn root(name: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let r = std::env::temp_dir().join(format!("abox-ds107-{name}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&r);
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        r
+    }
+    fn write(root: &Path, rel: &str, data: &[u8]) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, data).unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    /// Minimal complete 64-bit LE host ELF header + filler.
+    fn elf(tag: u8) -> Vec<u8> {
+        let mut b = vec![tag; 128];
+        b[..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; // ELFCLASS64
+        b[5] = 1; // little-endian
+        b[6] = 1; // EI_VERSION
+        b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        let machine: u16 = match std::env::consts::ARCH {
+            "x86_64" => 62,
+            "aarch64" => 183,
+            "arm" => 40,
+            "x86" => 3,
+            "riscv64" => 243,
+            "s390x" => 22,
+            "powerpc64" => 21,
+            "loongarch64" => 258,
+            _ => 62,
+        };
+        b[18..20].copy_from_slice(&machine.to_le_bytes());
+        b[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+        b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        b[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        b[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        b
+    }
+    fn gen(root: &Path, name: &str, bytes: &[u8], version: Option<&str>) {
+        write(
+            root,
+            &format!("etc/ddr/core-history/xray/{name}/binary"),
+            bytes,
+        );
+        if let Some(v) = version {
+            write(
+                root,
+                &format!("etc/ddr/core-history/xray/{name}/version"),
+                format!("{v}\n").as_bytes(),
+            );
+        }
+    }
+    #[test]
+    fn ds107_short_version_label() {
+        let r = root("shortver");
+        write(&r, "usr/local/bin/xray", &elf(9));
+        gen(&r, "gen-shortver", &elf(3), Some("v2"));
+        let out = rollback_core(&r, "xray", Some("v2"), Init::Systemd);
+        assert!(out.is_ok(), "short version label refused: {out:?}");
+        assert_eq!(fs::read(r.join("usr/local/bin/xray")).unwrap(), elf(3));
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn ds107_ambiguous_prefix() {
+        let r = root("ambig");
+        write(&r, "usr/local/bin/xray", &elf(9));
+        gen(&r, "abcd1111bbbb222g", &elf(3), None);
+        gen(&r, "abcd2222bbbb222g", &elf(4), None);
+        let out = rollback_core(&r, "xray", Some("abcd"), Init::Systemd);
+        assert!(out.is_err(), "ambiguous prefix silently chose: {out:?}");
+        assert_eq!(fs::read(r.join("usr/local/bin/xray")).unwrap(), elf(9));
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn ds107_truncated_elf() {
+        let r = root("trunc");
+        write(&r, "usr/local/bin/xray", &elf(9));
+        let sha = tx::sha256_hex(b"\x7fELF");
+        gen(&r, &sha[..16], b"\x7fELF", None);
+        let out = rollback_core(&r, "xray", Some(&sha[..16]), Init::Systemd);
+        assert!(out.is_err(), "truncated ELF accepted: {out:?}");
+        assert_eq!(fs::read(r.join("usr/local/bin/xray")).unwrap(), elf(9));
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn ds107_current_unreadable_fifo() {
+        let r = root("curfifo");
+        let bin = r.join("usr/local/bin/xray");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        let c = std::ffi::CString::new(bin.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o755) }, 0);
+        gen(&r, "gen-curfifo", &elf(3), None);
+        let out = rollback_core(&r, "xray", Some("gen-"), Init::Systemd);
+        assert!(out.is_err(), "unreadable current silently skipped: {out:?}");
+        assert!(
+            !fs::metadata(&bin).unwrap().is_file(),
+            "current FIFO overwritten"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn ds107_record_corrupt_preserved() {
+        let r = root("record");
+        write(
+            &r,
+            "etc/ddr/.created-service-users",
+            b"abox-xray:1001\n\xff\xfe\n",
+        );
+        let out = record_created_user(&r, "abox-hysteria", 1002);
+        assert!(out.is_err(), "corrupt record overwritten: {out:?}");
+        assert_eq!(
+            fs::read(r.join("etc/ddr/.created-service-users")).unwrap(),
+            b"abox-xray:1001\n\xff\xfe\n"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn ds107_argo_log_fifo() {
+        let r = root("logfifo");
+        let log = r.join("etc/ddr/argo.log");
+        let c = std::ffi::CString::new(log.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o660) }, 0);
+        let out = ensure_argo_log(&r, "argo", None);
+        assert!(out.is_err(), "FIFO log accepted: {out:?}");
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn ds107_ambiguous_version_and_version_beats_prefix() {
+        let gens = vec![
+            ("v2prefixgen".to_string(), Some("1.0".to_string())),
+            ("othergen".to_string(), Some("v2".to_string())),
+            ("thirdgen".to_string(), Some("dup".to_string())),
+            ("fourthgen".to_string(), Some("dup".to_string())),
+        ];
+        // Exact short version label wins over sha-prefix match.
+        assert_eq!(
+            select_generation(&gens, "xray", "v2").unwrap().0,
+            "othergen"
+        );
+        assert!(select_generation(&gens, "xray", "dup").is_err());
+        assert!(select_generation(&gens, "xray", "zz").is_err());
+        assert!(select_generation(&gens, "xray", "zzzz").is_err());
+    }
+    #[test]
+    fn ds107_elf_header_and_sha_binding() {
+        assert!(validate_history_elf(&elf(3), "gen-x").is_ok());
+        assert!(validate_history_elf(b"\x7fELF", "gen-x").is_err());
+        let mut wrong = elf(3);
+        wrong[18..20].copy_from_slice(&0x1234u16.to_le_bytes());
+        assert!(validate_history_elf(&wrong, "gen-x").is_err());
+        // 16-hex generation name must match content hash.
+        assert!(validate_history_elf(&elf(3), "0123456789abcdef").is_err());
+        let sha = tx::sha256_hex(&elf(3));
+        assert!(validate_history_elf(&elf(3), &sha[..16]).is_ok());
+    }
+    #[test]
+    fn ds107_record_preserves_and_upgrades() {
+        let r = root("recordok");
+        write(
+            &r,
+            "etc/ddr/.created-service-users",
+            b"abox-xray\nabox-hysteria:1002\n",
+        );
+        record_created_user(&r, "abox-xray", 1001).unwrap();
+        record_created_user(&r, "abox-singbox", 1003).unwrap();
+        let text = fs::read_to_string(r.join("etc/ddr/.created-service-users")).unwrap();
+        assert_eq!(
+            text,
+            "abox-xray:1001\nabox-hysteria:1002\nabox-singbox:1003\n"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn ds107_service_log_fifo() {
+        let r = root("svclogfifo");
+        fs::create_dir_all(r.join("var/log")).unwrap();
+        let log = r.join("var/log/A-Box-xray.log");
+        let c = std::ffi::CString::new(log.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o660) }, 0);
+        let svc = core_service("xray").unwrap();
+        assert!(ensure_service_log(&r, &svc, None).is_err());
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn ds107_identity_tool_path_bound_and_validates() {
+        // The validated absolute path is what run_identity_argv
+        // execs; validate_argv must accept that shape.
+        let r = root("identtool");
+        write(&r, "usr/sbin/groupadd", b"#!/bin/sh\n");
+        let prog = identity_tool(&r, "groupadd").expect("root-owned fake tool");
+        assert_eq!(prog, std::path::PathBuf::from("/usr/sbin/groupadd"));
+        crate::apply::live::validate_argv(&["/usr/sbin/groupadd", "--system", "abox-xray"])
+            .unwrap();
+        crate::apply::live::validate_argv(&["/usr/sbin/userdel", "abox-xray"]).unwrap();
+        let _ = fs::remove_dir_all(&r);
     }
 }

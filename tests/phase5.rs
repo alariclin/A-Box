@@ -94,8 +94,31 @@ fn write(root: &Path, rel: &str, data: &[u8], mode: u32) {
 }
 
 fn elf(tag: u8) -> Vec<u8> {
-    let mut b = b"\x7fELF".to_vec();
-    b.resize(128, tag);
+    // Minimal complete 64-bit LE host ELF header + filler
+    // (DS107: rollback validates the full header + arch).
+    let mut b = vec![tag; 128];
+    b[..4].copy_from_slice(b"\x7fELF");
+    b[4] = 2;
+    b[5] = 1;
+    b[6] = 1;
+    b[16..18].copy_from_slice(&3u16.to_le_bytes());
+    let machine: u16 = match std::env::consts::ARCH {
+        "x86_64" => 62,
+        "aarch64" => 183,
+        "arm" => 40,
+        "x86" => 3,
+        "riscv64" => 243,
+        "s390x" => 22,
+        "powerpc64" => 21,
+        "loongarch64" => 258,
+        _ => 62,
+    };
+    b[18..20].copy_from_slice(&machine.to_le_bytes());
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[32..40].copy_from_slice(&64u64.to_le_bytes());
+    b[52..54].copy_from_slice(&64u16.to_le_bytes());
+    b[54..56].copy_from_slice(&56u16.to_le_bytes());
+    b[56..58].copy_from_slice(&1u16.to_le_bytes());
     b
 }
 

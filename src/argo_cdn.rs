@@ -1566,29 +1566,90 @@ pub fn build_routing_rule(
         }
         x.push('}');
 
-        let mut s = if outbound == "block" {
-            "{\"action\":\"reject\"".to_string()
-        } else {
-            format!("{{\"outbound\":{}", json_str(outbound))
+        // sing-box semantics differ from Xray's grouping: Xray is
+        // (domain tokens OR) AND (ip tokens OR), while a flat
+        // sing-box rule ORs the whole destination group
+        // (domain*/ip_cidr) and treats rule_set as its own
+        // condition, so a mixed rule matched differently per
+        // core. Emit an explicit logical rule encoding the Xray
+        // grouping whenever token kinds mix; single-kind rules
+        // (all presets) keep the flat shape byte for byte.
+        let kind = |t: &MatchToken| match t {
+            MatchToken::All => 0,
+            MatchToken::Geosite(_) => 1,
+            MatchToken::Geoip(_) => 2,
+            MatchToken::DomainFull(_) => 3,
+            MatchToken::DomainKeyword(_) => 4,
+            MatchToken::IpCidr(_) => 5,
+            MatchToken::DomainSuffix(_) => 6,
         };
-        let mut rule_set: Vec<String> = geo.iter().map(|v| format!("geosite-{v}")).collect();
-        rule_set.extend(gip.iter().map(|v| format!("geoip-{v}")));
-        if !rule_set.is_empty() {
-            s.push_str(&format!(",\"rule_set\":{}", json_str_array(&rule_set)));
-        }
-        if !plain.is_empty() {
-            s.push_str(&format!(",\"domain_suffix\":{}", json_str_array(&plain)));
-        }
-        if !full.is_empty() {
-            s.push_str(&format!(",\"domain\":{}", json_str_array(&full)));
-        }
-        if !kw.is_empty() {
-            s.push_str(&format!(",\"domain_keyword\":{}", json_str_array(&kw)));
-        }
-        if !cidr.is_empty() {
-            s.push_str(&format!(",\"ip_cidr\":{}", json_str_array(&cidr)));
-        }
-        s.push('}');
+        let same_kind = tokens.iter().all(|t| kind(t) == kind(&tokens[0]));
+        let head = if outbound == "block" {
+            "\"action\":\"reject\"".to_string()
+        } else {
+            format!("\"outbound\":{}", json_str(outbound))
+        };
+        let s = if same_kind {
+            let mut s = format!("{{{head}");
+            let mut rule_set: Vec<String> = geo.iter().map(|v| format!("geosite-{v}")).collect();
+            rule_set.extend(gip.iter().map(|v| format!("geoip-{v}")));
+            if !rule_set.is_empty() {
+                s.push_str(&format!(",\"rule_set\":{}", json_str_array(&rule_set)));
+            }
+            if !plain.is_empty() {
+                s.push_str(&format!(",\"domain_suffix\":{}", json_str_array(&plain)));
+            }
+            if !full.is_empty() {
+                s.push_str(&format!(",\"domain\":{}", json_str_array(&full)));
+            }
+            if !kw.is_empty() {
+                s.push_str(&format!(",\"domain_keyword\":{}", json_str_array(&kw)));
+            }
+            if !cidr.is_empty() {
+                s.push_str(&format!(",\"ip_cidr\":{}", json_str_array(&cidr)));
+            }
+            s.push('}');
+            s
+        } else {
+            let sub = |field: &str, v: &str| {
+                format!("{{\"{field}\":{}}}", json_str_array(&[v.to_string()]))
+            };
+            let mut domain_subs: Vec<String> = Vec::new();
+            domain_subs.extend(geo.iter().map(|v| sub("rule_set", &format!("geosite-{v}"))));
+            domain_subs.extend(plain.iter().map(|v| sub("domain_suffix", v)));
+            domain_subs.extend(full.iter().map(|v| sub("domain", v)));
+            domain_subs.extend(kw.iter().map(|v| sub("domain_keyword", v)));
+            let mut ip_subs: Vec<String> = Vec::new();
+            ip_subs.extend(gip.iter().map(|v| sub("rule_set", &format!("geoip-{v}"))));
+            ip_subs.extend(cidr.iter().map(|v| sub("ip_cidr", v)));
+            let or_rule = |subs: &[String]| {
+                if subs.len() == 1 {
+                    subs[0].clone()
+                } else {
+                    format!(
+                        "{{\"type\":\"logical\",\"mode\":\"or\",\"rules\":[{}]}}",
+                        subs.join(",")
+                    )
+                }
+            };
+            if !domain_subs.is_empty() && !ip_subs.is_empty() {
+                format!(
+                    "{{{head},\"type\":\"logical\",\"mode\":\"and\",\"rules\":[{},{}]}}",
+                    or_rule(&domain_subs),
+                    or_rule(&ip_subs)
+                )
+            } else if !domain_subs.is_empty() {
+                format!(
+                    "{{{head},\"type\":\"logical\",\"mode\":\"or\",\"rules\":[{}]}}",
+                    domain_subs.join(",")
+                )
+            } else {
+                format!(
+                    "{{{head},\"type\":\"logical\",\"mode\":\"or\",\"rules\":[{}]}}",
+                    ip_subs.join(",")
+                )
+            }
+        };
         (x, s)
     };
     Ok(RoutingRule {
@@ -2219,22 +2280,45 @@ mod tests {
         assert!(r
             .xray_rule_json
             .contains("\"ip\":[\"geoip:us\",\"10.0.0.0/8\"]"));
-        assert!(r
-            .singbox_rule_json
-            .contains("\"rule_set\":[\"geosite-netflix\",\"geoip-us\"]"));
-        assert!(r
-            .singbox_rule_json
-            .contains("\"domain_suffix\":[\"example.org\"]"));
-        assert!(r
-            .singbox_rule_json
-            .contains("\"domain\":[\"api.example.com\"]"));
-        assert!(r
-            .singbox_rule_json
-            .contains("\"domain_keyword\":[\"tracker\"]"));
-        assert!(r.singbox_rule_json.contains("\"ip_cidr\":[\"10.0.0.0/8\"]"));
+        // sing-box must encode the same grouping as Xray:
+        // (domain tokens OR) AND (ip tokens OR), via logical
+        // rules -- a flat rule would OR domain with ip_cidr and
+        // treat rule_set as a separate condition.
+        assert_eq!(
+            r.singbox_rule_json,
+            "{\"outbound\":\"warp-out\",\"type\":\"logical\",\"mode\":\"and\",\"rules\":[{\"type\":\"logical\",\"mode\":\"or\",\"rules\":[{\"rule_set\":[\"geosite-netflix\"]},{\"domain_suffix\":[\"example.org\"]},{\"domain\":[\"api.example.com\"]},{\"domain_keyword\":[\"tracker\"]}]},{\"type\":\"logical\",\"mode\":\"or\",\"rules\":[{\"rule_set\":[\"geoip-us\"]},{\"ip_cidr\":[\"10.0.0.0/8\"]}]}]}"
+        );
         let state = r.render_state_json();
         assert!(state.contains("\"owner\":\"custom\""));
         assert!(state.contains("\"type\":\"geosite\",\"value\":\"netflix\""));
+        // geosite+geoip: Xray domain AND ip, so sing-box logical and.
+        let r = build_routing_rule("geosite:ads,geoip:cn", "block", "custom", 8, 0).unwrap();
+        assert_eq!(
+            r.singbox_rule_json,
+            "{\"action\":\"reject\",\"type\":\"logical\",\"mode\":\"and\",\"rules\":[{\"rule_set\":[\"geosite-ads\"]},{\"rule_set\":[\"geoip-cn\"]}]}"
+        );
+        // Domain-side kinds only: OR, matching Xray's domain array.
+        let r = build_routing_rule("full:api.example.com,example.org", "direct", "custom", 9, 0)
+            .unwrap();
+        assert!(r.singbox_rule_json.contains("\"mode\":\"or\""));
+        assert!(!r.singbox_rule_json.contains("\"mode\":\"and\""));
+        // IP-side kinds only: OR, matching Xray's ip array.
+        let r = build_routing_rule("geoip:us,10.0.0.0/8", "direct", "custom", 10, 0).unwrap();
+        assert!(r.singbox_rule_json.contains("\"mode\":\"or\""));
+        assert!(!r.singbox_rule_json.contains("\"mode\":\"and\""));
+        // Single-kind rules (every preset) keep the flat shape.
+        let r = build_routing_rule(
+            "geosite:netflix,geosite:youtube",
+            "warp-out",
+            "preset:warp",
+            11,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            r.singbox_rule_json,
+            "{\"outbound\":\"warp-out\",\"rule_set\":[\"geosite-netflix\",\"geosite-youtube\"]}"
+        );
     }
 
     #[test]

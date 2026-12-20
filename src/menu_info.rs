@@ -107,9 +107,58 @@ fn is_file(p: &Path) -> bool {
 }
 
 fn nonempty_file(p: &Path) -> bool {
-    std::fs::metadata(p)
-        .map(|m| m.is_file() && m.len() > 0)
+    // symlink_metadata: a final symlink is not a regular file
+    // here, so a planted link cannot borrow a host file's size
+    // to fake a present/blocked state.
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_file() && m.len() > 0)
         .unwrap_or(false)
+}
+
+/// DS91: under a sandbox root, no component of a state path may
+/// be a symlink -- checking only the final component let a
+/// planted `etc`/`etc/ddr`/`users.d` link leak or fake host
+/// state. Production root `/` is exempt: its directories are
+/// root-owned, an admin-placed link there is deliberate, and
+/// final-component rules below still apply. The root itself is
+/// the caller's choice and is not checked.
+fn chain_no_symlink(root: &Path, p: &Path) -> bool {
+    if root == Path::new("/") {
+        return true;
+    }
+    let Ok(rel) = p.strip_prefix(root) else {
+        return false;
+    };
+    let mut cur = root.to_path_buf();
+    for c in rel.components() {
+        cur.push(c);
+        match std::fs::symlink_metadata(&cur) {
+            Ok(m) if !m.file_type().is_symlink() => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn state_path(root: &Path, rel: &str) -> Option<PathBuf> {
+    let p = rp(root, rel);
+    chain_no_symlink(root, &p).then_some(p)
+}
+
+fn read_state(root: &Path, rel: &str) -> String {
+    state_path(root, rel).map(|p| read(&p)).unwrap_or_default()
+}
+
+fn read_jsonc_state(root: &Path, rel: &str) -> Option<Value> {
+    state_path(root, rel).and_then(|p| read_jsonc(&p))
+}
+
+fn is_file_state(root: &Path, rel: &str) -> bool {
+    state_path(root, rel).is_some_and(|p| is_file(&p))
+}
+
+fn nonempty_state(root: &Path, rel: &str) -> bool {
+    state_path(root, rel).is_some_and(|p| nonempty_file(&p))
 }
 
 fn read(p: &Path) -> String {
@@ -144,10 +193,13 @@ const CMD_OUT_CAP: usize = 4 << 20;
 
 /// Spawn `prog args`, wait at most `timeout`, kill on expiry.
 /// Returns (success, stdout) or None on spawn failure/timeout/
-/// oversize output. The stdout reader thread is not joined on
-/// timeout: a grandchild holding the pipe must not block us past
-/// the deadline (it exits when the pipe closes; its buffer is
-/// capped, so a detached thread cannot grow without bound).
+/// oversize output. DS91: the child runs in its own process
+/// group and timeout kills the whole group (mirrors safe_open
+/// H-04), and the stdout reader polls with a cancellation flag
+/// and is always joined -- a grandchild inheriting the pipe
+/// (even one that escaped the group via setsid) cannot leave a
+/// reader thread blocked in read() past our return, so repeated
+/// redraws cannot accumulate leaked threads.
 fn cmd_run(
     prog: &str,
     args: &[&str],
@@ -155,7 +207,12 @@ fn cmd_run(
     capture: bool,
 ) -> Option<(bool, String)> {
     use std::io::Read as _;
-    let mut child = crate::safe_open::hardened_command(prog)
+    use std::os::unix::io::AsRawFd as _;
+    use std::os::unix::process::CommandExt as _;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let mut cmd = crate::safe_open::hardened_command(prog);
+    cmd.process_group(0);
+    let mut child = cmd
         .args(args)
         .stdin(std::process::Stdio::null())
         .stdout(if capture {
@@ -167,39 +224,81 @@ fn cmd_run(
         .spawn()
         .ok()?;
     let (rtx, rrx) = std::sync::mpsc::channel::<Vec<u8>>();
+    let cancel = std::sync::Arc::new(AtomicBool::new(false));
+    let mut reader = None;
     if capture {
         if let Some(mut pipe) = child.stdout.take() {
-            std::thread::spawn(move || {
+            let cancel = cancel.clone();
+            reader = Some(std::thread::spawn(move || {
+                let fd = pipe.as_raw_fd();
+                unsafe {
+                    let flags = libc::fcntl(fd, libc::F_GETFL);
+                    if flags >= 0 {
+                        libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+                    }
+                }
                 let mut buf: Vec<u8> = Vec::new();
                 let mut chunk = [0u8; 64 * 1024];
                 loop {
+                    if cancel.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    let r = unsafe { libc::poll(&mut pfd, 1, 50) };
+                    if r < 0 {
+                        if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+                        {
+                            continue;
+                        }
+                        break;
+                    }
+                    if r == 0 {
+                        continue;
+                    }
                     match pipe.read(&mut chunk) {
-                        Ok(0) | Err(_) => break,
+                        Ok(0) => break,
                         Ok(n) => {
                             if buf.len() <= CMD_OUT_CAP {
                                 let keep = (CMD_OUT_CAP + 1 - buf.len()).min(n);
                                 buf.extend_from_slice(&chunk[..keep]);
                             }
                         }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => continue,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => break,
                     }
                 }
                 let _ = rtx.send(buf);
-            });
+            }));
         }
     }
+    let reap_reader = |cancel: &AtomicBool, reader: &mut Option<std::thread::JoinHandle<()>>| {
+        cancel.store(true, Ordering::Relaxed);
+        if let Some(h) = reader.take() {
+            let _ = h.join();
+        }
+    };
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
             Ok(None) if std::time::Instant::now() >= deadline => {
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
+                reap_reader(&cancel, &mut reader);
                 return None;
             }
             Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
             Err(_) => {
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
+                reap_reader(&cancel, &mut reader);
                 return None;
             }
         }
@@ -210,6 +309,7 @@ fn cmd_run(
         let buf = rrx
             .recv_timeout(std::time::Duration::from_millis(500))
             .unwrap_or_default();
+        reap_reader(&cancel, &mut reader);
         if buf.len() > CMD_OUT_CAP {
             return None;
         }
@@ -258,8 +358,11 @@ fn owns_service(root: &Path, name: &str) -> bool {
         format!("etc/systemd/system/{name}.service"),
         format!("etc/init.d/{name}"),
     ] {
-        let p = rp(root, &rel);
-        if is_file(&p) && read(&p).lines().any(|l| l == "# Managed by A-Box") {
+        if is_file_state(root, &rel)
+            && read_state(root, &rel)
+                .lines()
+                .any(|l| l == "# Managed by A-Box")
+        {
             return true;
         }
     }
@@ -292,6 +395,100 @@ fn listening(root: &Path) -> Vec<(String, u64)> {
 
 fn port_listening(listen: &[(String, u64)], proto: &str, port: u64) -> bool {
     listen.iter().any(|(p, n)| p == proto && *n == port)
+}
+
+/// DS91: xray Trojan cell over ALL Trojan inbounds -- any
+/// listening port is Run, configured-but-none-listening is
+/// Stop, none configured is Off.
+fn trojan_xray_cell(xr_cfg: &Option<Value>, listen: &[(String, u64)]) -> CellState {
+    let mut st = Off;
+    for ib in inbounds(xr_cfg) {
+        if ib.get("protocol").and_then(|p| p.as_str()) == Some("trojan") {
+            if let Some(p) = port_of(ib) {
+                if port_listening(listen, "tcp", p) {
+                    return Run;
+                }
+                st = Stop;
+            }
+        }
+    }
+    st
+}
+
+/// DS91: BBR cell from the host congestion-control value
+/// (production only; sandbox stays Off in collect).
+fn bbr_cell(cc: &str) -> CellState {
+    if cc.trim() == "bbr" {
+        Run
+    } else {
+        Off
+    }
+}
+
+/// DS91: block-device source of the `/` mount from /proc/mounts
+/// text (last `/` entry wins, octal escapes undone), or None
+/// when root is not a plain block device (overlay/tmpfs/nfs) --
+/// then the disk kind is unknown, never another disk's.
+fn root_mount_source(mounts: &str) -> Option<String> {
+    let mut src: Option<String> = None;
+    for line in mounts.lines() {
+        let mut f = line.split_whitespace();
+        let (Some(s), Some(m)) = (f.next(), f.next()) else {
+            continue;
+        };
+        if m == "/" {
+            src = Some(
+                s.replace("\\040", " ")
+                    .replace("\\011", "\t")
+                    .replace("\\012", "\n")
+                    .replace("\\134", "\\"),
+            );
+        }
+    }
+    src.filter(|s| s.starts_with("/dev/"))
+}
+
+fn disk_kind_from_rota(rota: &str) -> &'static str {
+    match rota.lines().next().map(str::trim) {
+        Some("0") => "SSD",
+        Some("1") => "HDD",
+        _ => "",
+    }
+}
+
+/// DS91: rotational flag of the device backing `/` from sysfs
+/// (partition -> parent disk; /dev/mapper, /dev/root and
+/// by-uuid links resolved by canonicalize). Empty when unknown.
+fn rota_for_root_source(src: &str) -> String {
+    let name = std::fs::canonicalize(src)
+        .ok()
+        .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        .or_else(|| {
+            Path::new(src)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        });
+    let Some(name) = name.filter(|n| !n.is_empty() && n != "." && n != "..") else {
+        return String::new();
+    };
+    let base = Path::new("/sys/class/block").join(&name);
+    let dev = if base.join("partition").exists() {
+        std::fs::canonicalize(&base)
+            .ok()
+            .and_then(|p| {
+                p.parent()
+                    .and_then(|d| d.file_name())
+                    .map(|n| n.to_string_lossy().into_owned())
+            })
+            .unwrap_or(name)
+    } else {
+        name
+    };
+    read_host(
+        &Path::new("/sys/class/block")
+            .join(dev)
+            .join("queue/rotational"),
+    )
 }
 
 fn panel_rank(cell: &str) -> u32 {
@@ -331,11 +528,15 @@ pub fn fmt_bytes(b: u64) -> String {
 }
 
 fn core_cell(root: &Path, bin: &str, cfg: &str, svc: &str) -> (CellState, bool) {
-    let has_bin = rp(root, bin).is_file();
+    let bin_path = rp(root, bin);
+    // Sandbox: a planted link anywhere in the chain (final
+    // included) must not borrow a host binary; production keeps
+    // following an admin-placed binary symlink.
+    let has_bin = chain_no_symlink(root, &bin_path) && bin_path.is_file();
     let running = has_bin && service_running(root, svc);
     let mut st = Off;
     if has_bin {
-        if nonempty_file(&rp(root, cfg)) || owns_service(root, svc) {
+        if nonempty_state(root, cfg) || owns_service(root, svc) {
             st = Stop;
         }
         if running {
@@ -378,9 +579,9 @@ fn strip_ctrl(s: &str) -> String {
 pub fn collect(root: &Path, lang: &str) -> PanelData {
     let prod = root == Path::new("/");
     let mut d = PanelData::default();
-    let xr_cfg = read_jsonc(&rp(root, "usr/local/etc/xray/config.json"));
-    let sb_cfg = read_jsonc(&rp(root, "etc/sing-box/config.json"));
-    let env = crate::envfile::parse_env(&read(&rp(root, "etc/ddr/.env")));
+    let xr_cfg = read_jsonc_state(root, "usr/local/etc/xray/config.json");
+    let sb_cfg = read_jsonc_state(root, "etc/sing-box/config.json");
+    let env = crate::envfile::parse_env(&read_state(root, "etc/ddr/.env"));
 
     // --- status matrix ---
     let (xst, xrun) = core_cell(
@@ -434,18 +635,14 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     };
     let mut trojan = proto_cell("trojan-landing", "tcp");
     if trojan != Run {
-        for ib in inbounds(&xr_cfg) {
-            if ib.get("protocol").and_then(|p| p.as_str()) == Some("trojan") {
-                if let Some(p) = port_of(ib) {
-                    trojan = if port_listening(&listen, "tcp", p) {
-                        Run
-                    } else {
-                        Stop
-                    };
-                }
-                break;
-            }
-        }
+        // DS91: every xray Trojan inbound counts, not just the
+        // first -- a later listening port is Run even when the
+        // first configured one is down.
+        trojan = match (trojan, trojan_xray_cell(&xr_cfg, &listen)) {
+            (_, Run) => Run,
+            (Stop, _) | (_, Stop) => Stop,
+            _ => Off,
+        };
     }
     d.cells[3] = trojan;
     d.cells[4] = proto_cell("tuic-in", "udp");
@@ -498,14 +695,14 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
 
     // Cloudflare: Argo state or Wallos CF tunnel, running if any
     // of the tunnel services is up.
-    let wallos_state = read(&rp(root, "opt/wallos/.abox-state"));
+    let wallos_state = read_state(root, "opt/wallos/.abox-state");
     let wallos_mode = wallos_state
         .lines()
         .find_map(|l| l.strip_prefix("MODE="))
         .unwrap_or("")
         .trim()
         .trim_matches('\'');
-    let cf_present = rp(root, "etc/ddr/.argo-state").is_file() || wallos_mode == "cftunnel";
+    let cf_present = is_file_state(root, "etc/ddr/.argo-state") || wallos_mode == "cftunnel";
     let cf_run = ["argo", "argo-vmess", "argo-vless", "abox-wallos-cftunnel"]
         .iter()
         .any(|s| service_running(root, s));
@@ -552,7 +749,7 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     let traffic_limit_gb: f64 = env.get("TRAFFIC_LIMIT_GB").parse().unwrap_or(0.0);
     d.cells[12] = if traffic_limit_gb <= 0.0 {
         Off
-    } else if nonempty_file(&rp(root, "etc/ddr/.traffic-block-state")) {
+    } else if nonempty_state(root, "etc/ddr/.traffic-block-state") {
         Stop
     } else {
         Run
@@ -566,8 +763,15 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     } else {
         Off
     };
-    let cc = read(Path::new("/proc/sys/net/ipv4/tcp_congestion_control"));
-    d.cells[14] = if cc.trim() == "bbr" { Run } else { Off };
+    // DS91: BBR is a host probe; the empty-sandbox contract
+    // (file header) is every cell Off, like Fail2ban/Docker.
+    d.cells[14] = if prod {
+        bbr_cell(&read_host(Path::new(
+            "/proc/sys/net/ipv4/tcp_congestion_control",
+        )))
+    } else {
+        Off
+    };
     d.cells[15] = firewall_cell(root, prod);
 
     collect_system(&mut d);
@@ -734,7 +938,12 @@ fn probe_static_system() -> StaticSystem {
     // Independent spawns, concurrently: wall time is the slowest
     // probe, not the sum. Results are assigned in the original
     // order, so the panel bytes are unchanged.
-    let (virt, df, rota) = std::thread::scope(|scope| {
+    // DS91: ROTA of the disk actually backing `/`, not the
+    // first enumerated disk (loop devices sort first and lied).
+    let rota = root_mount_source(&read_host(Path::new("/proc/mounts")))
+        .map(|src| rota_for_root_source(&src))
+        .unwrap_or_default();
+    let (virt, df) = std::thread::scope(|scope| {
         let virt = scope.spawn(|| {
             if in_path("systemd-detect-virt") {
                 cmd_out("systemd-detect-virt", &[])
@@ -743,17 +952,9 @@ fn probe_static_system() -> StaticSystem {
             }
         });
         let df = scope.spawn(|| cmd_out("df", &["-h", "/"]));
-        let rota = scope.spawn(|| {
-            if in_path("lsblk") {
-                cmd_out("lsblk", &["-dno", "ROTA"])
-            } else {
-                String::new()
-            }
-        });
         (
             virt.join().unwrap_or_default(),
             df.join().unwrap_or_default(),
-            rota.join().unwrap_or_default(),
         )
     });
     let virt = virt.trim();
@@ -765,11 +966,7 @@ fn probe_static_system() -> StaticSystem {
             st.disk = sz.to_string();
         }
     }
-    match rota.lines().next().map(str::trim) {
-        Some("0") => st.disk_kind = "SSD".into(),
-        Some("1") => st.disk_kind = "HDD".into(),
-        _ => {}
-    }
+    st.disk_kind = disk_kind_from_rota(&rota).to_string();
     st
 }
 
@@ -847,7 +1044,7 @@ fn dns_group(root: &Path, v6: bool, env: &crate::envfile::EnvFile) -> String {
         let text = if root == Path::new("/") {
             read_host(Path::new(&format!("/{rel}")))
         } else {
-            read(&rp(root, rel))
+            read_state(root, rel)
         };
         if !text.is_empty() {
             sources.push(text);
@@ -898,7 +1095,7 @@ fn dns_group(root: &Path, v6: bool, env: &crate::envfile::EnvFile) -> String {
             break;
         }
     }
-    let state = read(&rp(root, "etc/ddr/.dns-state"));
+    let state = read_state(root, "etc/ddr/.dns-state");
     let key = if v6 { "v6=" } else { "v4=" };
     for field in state.split(';') {
         let field = field.trim();
@@ -919,7 +1116,7 @@ fn dns_group(root: &Path, v6: bool, env: &crate::envfile::EnvFile) -> String {
 
 fn collect_network(root: &Path, lang: &str, env: &crate::envfile::EnvFile, d: &mut PanelData) {
     // Public IPv4 from the Bash cache only (no fetch in render).
-    let cache = read(&rp(root, "etc/ddr/.public_ip.cache"));
+    let cache = read_state(root, "etc/ddr/.public_ip.cache");
     let ip = cache.lines().next().unwrap_or("").trim();
     if valid_ipv4(ip) {
         d.ipv4 = ip.to_string();
@@ -927,7 +1124,7 @@ fn collect_network(root: &Path, lang: &str, env: &crate::envfile::EnvFile, d: &m
     // Geo suffix from etc/ddr/.ip-geo (12-line Bash cache), only
     // when it belongs to the shown IPv4 and the UI language.
     if !d.ipv4.is_empty() {
-        let geo = read(&rp(root, "etc/ddr/.ip-geo"));
+        let geo = read_state(root, "etc/ddr/.ip-geo");
         let lines: Vec<&str> = geo.lines().collect();
         if lines.len() >= 12
             && lines[0].trim() == d.ipv4
@@ -1013,8 +1210,9 @@ fn collect_network(root: &Path, lang: &str, env: &crate::envfile::EnvFile, d: &m
         }
     }
     // Global-unicast IPv6 from the host (Bash ip -6 scope global,
-    // ULA fc00::/7 dropped).
-    if in_path("ip") {
+    // ULA fc00::/7 dropped). DS91: production only -- the
+    // empty-sandbox contract is IPv6 none.
+    if root == Path::new("/") && in_path("ip") {
         for line in cmd_out("ip", &["-6", "addr", "show", "scope", "global"]).lines() {
             let line = line.trim();
             if let Some(rest) = line.strip_prefix("inet6 ") {
@@ -1033,7 +1231,7 @@ fn collect_network(root: &Path, lang: &str, env: &crate::envfile::EnvFile, d: &m
     }
     d.dns4 = dns_group(root, false, env);
     d.dns6 = dns_group(root, true, env);
-    let state = read(&rp(root, "etc/ddr/.dns-state"));
+    let state = read_state(root, "etc/ddr/.dns-state");
     let mut mode = String::new();
     for field in state.split(';') {
         if let Some(v) = field.trim().strip_prefix("mode=") {
@@ -1043,7 +1241,7 @@ fn collect_network(root: &Path, lang: &str, env: &crate::envfile::EnvFile, d: &m
         }
     }
     if mode.is_empty() {
-        let resolved = read(&rp(root, "etc/systemd/resolved.conf"));
+        let resolved = read_state(root, "etc/systemd/resolved.conf");
         mode = if resolved.lines().any(|l| l.starts_with("DNSOverTLS=yes")) {
             "dot".into()
         } else {
@@ -1056,7 +1254,7 @@ fn collect_network(root: &Path, lang: &str, env: &crate::envfile::EnvFile, d: &m
         _ => i18n::tr(lang, "mi_dns_plain").to_string(),
     };
     if mode == "doh" && d.dns4.is_empty() && d.dns6.is_empty() {
-        let toml = read(&rp(root, "etc/dnscrypt-proxy/dnscrypt-proxy.toml"));
+        let toml = read_state(root, "etc/dnscrypt-proxy/dnscrypt-proxy.toml");
         for line in toml.lines() {
             if line.starts_with("server_names") {
                 if let Some(name) = line.split('\'').nth(1) {
@@ -1248,7 +1446,7 @@ fn segment_label(
             None
         }
         "hy2" | "hysteria" => {
-            if is_file(&rp(root, "etc/hysteria/config.yaml")) {
+            if is_file_state(root, "etc/hysteria/config.yaml") {
                 let base = env.get("HY2_BASE_PORT");
                 Some(format!("Hy2:{}", if base.is_empty() { "?" } else { base }))
             } else {
@@ -1256,7 +1454,7 @@ fn segment_label(
             }
         }
         "shadowsocks" => {
-            let cfg = read_jsonc(&rp(root, "etc/shadowsocks/config.json"))?;
+            let cfg = read_jsonc_state(root, "etc/shadowsocks/config.json")?;
             let p = cfg.get("server_port").and_then(|p| p.as_u64())?;
             Some(format!("SS:{p}"))
         }
@@ -1272,19 +1470,28 @@ fn collect_users(
     env: &crate::envfile::EnvFile,
     d: &mut PanelData,
 ) {
-    let dir = rp(root, "etc/ddr/users.d");
+    // DS91: enumerate only through a link-free chain; a planted
+    // users.d (or ancestor) link must not expose a host registry.
+    let dir = state_path(root, "etc/ddr/users.d");
     let mut files: Vec<PathBuf> = Vec::new();
-    if let Ok(rd) = std::fs::read_dir(&dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            let name = e.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".json")
-                && ["xray__", "sing-box__", "hy2__", "shadowsocks__"]
-                    .iter()
-                    .any(|pre| name.starts_with(pre))
-                && is_file(&p)
-            {
-                files.push(p);
+    if let Some(dir) = dir.filter(|d| {
+        std::fs::symlink_metadata(d)
+            .map(|m| m.file_type().is_dir())
+            .unwrap_or(false)
+    }) {
+        if let Ok(rd) = std::fs::read_dir(&dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                let name = e.file_name().to_string_lossy().into_owned();
+                if name.ends_with(".json")
+                    && ["xray__", "sing-box__", "hy2__", "shadowsocks__"]
+                        .iter()
+                        .any(|pre| name.starts_with(pre))
+                    && is_file(&p)
+                    && chain_no_symlink(root, &p)
+                {
+                    files.push(p);
+                }
             }
         }
     }
@@ -1356,14 +1563,16 @@ fn collect_users(
 pub fn orphan_line(root: &Path, lang: &str) -> Option<String> {
     // A-Box home gone (fresh / complete uninstall) or config
     // present: no orphan.
-    if !rp(root, "etc/ddr").is_dir() {
+    // DS91: a planted ancestor link must neither fake nor
+    // suppress the banner; untrusted chain means no banner.
+    if !chain_no_symlink(root, &rp(root, "etc/ddr")) || !rp(root, "etc/ddr").is_dir() {
         return None;
     }
     let cfg = rp(root, "etc/sing-box/config.json");
-    if cfg.exists() && !cfg.is_symlink() {
+    if cfg.exists() && !cfg.is_symlink() && chain_no_symlink(root, &cfg) {
         return None;
     }
-    let manifest = read(&rp(root, "etc/ddr/.managed-core-files.tsv"));
+    let manifest = read_state(root, "etc/ddr/.managed-core-files.tsv");
     let manifest_family = manifest.lines().any(|l| {
         let mut f = l.split('\t');
         matches!(f.next(), Some("F") | Some("D")) && f.next() == Some("sing-box")
@@ -1380,7 +1589,7 @@ pub fn orphan_line(root: &Path, lang: &str) -> Option<String> {
         .copied()
         .filter(|rel| {
             let p = rp(root, rel);
-            p.exists() || p.is_symlink()
+            chain_no_symlink(root, &p) && (p.exists() || p.is_symlink())
         })
         .collect();
     let evidence = manifest_family
@@ -1402,11 +1611,11 @@ pub fn orphan_line(root: &Path, lang: &str) -> Option<String> {
             suspect = true;
         }
     }
-    let env = crate::envfile::parse_env(&read(&rp(root, "etc/ddr/.env")));
+    let env = crate::envfile::parse_env(&read_state(root, "etc/ddr/.env"));
     if env.get("CORE") != "singbox" || !manifest_family {
         suspect = true;
     }
-    let desired = read(&rp(root, "etc/ddr/.desired_state"));
+    let desired = read_state(root, "etc/ddr/.desired_state");
     if !desired.contains("RUNNING") {
         suspect = true;
     }
@@ -1852,5 +2061,181 @@ mod fixc_tests {
         let x86 = "model name\t: Intel(R) Core(TM) i7-9700 CPU @ 3.00GHz\n";
         assert_eq!(cpu_model_from_cpuinfo(x86), "Intel Core i7-9700");
         assert_eq!(cpu_model_from_cpuinfo(""), std::env::consts::ARCH);
+    }
+}
+
+#[cfg(test)]
+mod ds91_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn root(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds91-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
+    fn link(target: &Path, at: &Path) {
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    #[test]
+    fn ds91_ancestor_symlink_must_not_leak_host_state() {
+        // Host tree with deployment state; sandbox `etc` is a
+        // symlink to it. Final components are regular files, so a
+        // final-component-only check passes and leaks.
+        let host = root("host");
+        write(&host, "etc/ddr/.env", "TRAFFIC_LIMIT_GB='100'\n");
+        write(&host, "etc/ddr/.public_ip.cache", "203.0.113.7\n");
+        write(&host, "etc/ddr/.traffic-block-state", "2026-12\n");
+        let r = root("sbx");
+        link(&host.join("etc"), &r.join("etc"));
+        let d = collect(&r, "zh");
+        assert_eq!(d.ipv4, "", "ancestor link leaked host cache");
+        assert_eq!(d.cells[12], Off, "ancestor link leaked traffic state");
+        let _ = std::fs::remove_dir_all(&r);
+        let _ = std::fs::remove_dir_all(&host);
+    }
+
+    #[test]
+    fn ds91_users_d_symlink_must_not_enumerate_host_registry() {
+        let host = root("uhost");
+        write(
+            &host,
+            "users.d/sing-box__trojan-landing.json",
+            r#"{"core":"sing-box","tag":"trojan-landing","users":[{"name":"alice"}]}"#,
+        );
+        let r = root("usbx");
+        write(
+            &r,
+            "etc/sing-box/config.json",
+            r#"{"inbounds":[{"type":"trojan","tag":"trojan-landing","listen_port":443}]}"#,
+        );
+        link(&host.join("users.d"), &r.join("etc/ddr/users.d"));
+        let d = collect(&r, "zh");
+        assert!(
+            d.user_segments.is_empty(),
+            "users.d link leaked registry: {:?}",
+            d.user_segments
+        );
+        let _ = std::fs::remove_dir_all(&r);
+        let _ = std::fs::remove_dir_all(&host);
+    }
+
+    #[test]
+    fn ds91_final_symlink_must_not_fake_traffic_or_argo_state() {
+        let host = root("fhost");
+        write(&host, "nonempty", "2026-12\n");
+        let r = root("fsbx");
+        write(&r, "etc/ddr/.env", "TRAFFIC_LIMIT_GB='100'\n");
+        link(
+            &host.join("nonempty"),
+            &r.join("etc/ddr/.traffic-block-state"),
+        );
+        link(&host.join("nonempty"), &r.join("etc/ddr/.argo-state"));
+        let d = collect(&r, "zh");
+        assert_eq!(d.cells[12], Run, "linked block-state faked Stop");
+        assert_eq!(d.cells[9], Off, "linked argo-state faked Stop");
+        let _ = std::fs::remove_dir_all(&r);
+        let _ = std::fs::remove_dir_all(&host);
+    }
+
+    #[test]
+    fn ds91_empty_sandbox_bbr_off_and_no_ipv6() {
+        let r = root("empty");
+        let d = collect(&r, "zh");
+        assert_eq!(d.cells[14], Off, "host BBR leaked into sandbox");
+        assert_eq!(d.ipv6, "", "host IPv6 leaked into sandbox");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds91_trojan_any_listening_inbound_is_run() {
+        let cfg: Option<Value> = serde_json::from_str(
+            r#"{"inbounds":[{"protocol":"trojan","port":8443},{"protocol":"vless","port":443},{"protocol":"trojan","port":9443}]}"#,
+        )
+        .ok();
+        // First Trojan down, second listening: Run (was Stop).
+        assert_eq!(trojan_xray_cell(&cfg, &[("tcp".into(), 9443)]), Run);
+        assert_eq!(trojan_xray_cell(&cfg, &[]), Stop);
+        assert_eq!(trojan_xray_cell(&None, &[("tcp".into(), 443)]), Off);
+        let none: Option<Value> =
+            serde_json::from_str(r#"{"inbounds":[{"protocol":"vless","port":443}]}"#).ok();
+        assert_eq!(trojan_xray_cell(&none, &[("tcp".into(), 443)]), Off);
+    }
+
+    #[test]
+    fn ds91_disk_kind_from_root_mount_not_first_disk() {
+        assert_eq!(
+            root_mount_source("overlay / overlay rw 0 0\n"),
+            None,
+            "overlay root: kind unknown, not loop0's"
+        );
+        assert_eq!(
+            root_mount_source("/dev/loop0 /snap squashfs ro 0 0\n/dev/sda2 / ext4 rw 0 0\n"),
+            Some("/dev/sda2".to_string())
+        );
+        // Last / entry wins (overmount).
+        assert_eq!(
+            root_mount_source("/dev/sda2 / ext4 rw 0 0\n/dev/mapper/vg-lv / ext4 rw 0 0\n"),
+            Some("/dev/mapper/vg-lv".to_string())
+        );
+        assert_eq!(disk_kind_from_rota("0\n"), "SSD");
+        assert_eq!(disk_kind_from_rota("1\n"), "HDD");
+        assert_eq!(disk_kind_from_rota(""), "");
+    }
+
+    #[test]
+    fn ds91_bbr_cell_value() {
+        assert_eq!(bbr_cell("bbr\n"), Run);
+        assert_eq!(bbr_cell("cubic\n"), Off);
+        assert_eq!(bbr_cell(""), Off);
+    }
+
+    fn thread_count() -> usize {
+        std::fs::read_to_string("/proc/self/status")
+            .unwrap_or_default()
+            .lines()
+            .find_map(|l| l.strip_prefix("Threads:"))
+            .and_then(|v| v.trim().parse().ok())
+            .unwrap_or(0)
+    }
+
+    #[test]
+    fn ds91_cmd_run_timeout_reaps_reader_thread() {
+        // Grandchild inherits stdout and outlives the killed
+        // child; the reader thread must not stay blocked on the
+        // pipe after cmd_run returns.
+        let _ = cmd_run("true", &[], CMD_TIMEOUT, true);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let before = thread_count();
+        for _ in 0..5 {
+            let out = cmd_run(
+                "sh",
+                &["-c", "sleep 3 & wait"],
+                std::time::Duration::from_millis(200),
+                true,
+            );
+            assert!(out.is_none());
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let after = thread_count();
+        assert!(
+            after <= before + 2,
+            "reader threads leaked: before={before} after={after}"
+        );
     }
 }

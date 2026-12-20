@@ -383,7 +383,10 @@ fn validate_semantics(m: &BTreeMap<String, String>) -> Vec<String> {
         if !(body.len() == 43
             && body
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'_' | b'-')))
+                // Base64url alphabet only, mirroring
+                // core/proto valid_reality_key: standard-base64
+                // '+'/'/' keys pass no downstream strict decode.
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')))
         {
             p.push("PUBLIC_KEY must be 43-char base64url (+optional '=')".into());
         }
@@ -397,9 +400,39 @@ fn validate_semantics(m: &BTreeMap<String, String>) -> Vec<String> {
         if !proto.is_empty() && !matches!(proto, "socks" | "mixed") {
             p.push(format!("SOCKS_PROTO='{proto}' not in socks|mixed"));
         }
-        for other in ["VLESS_PORT", "SS_PORT", "HY2_BASE_PORT"] {
+        // Every inbound that can listen alongside the SOCKS5
+        // add-on: main-mode legs (incl. XHTTP), the Trojan add-on,
+        // the VLESS-enc legs (only while VLESS_ENC is on, mirroring
+        // autorecover) and the XHTTP-CDN inbound. HY2_MONITOR_PORT
+        // is excluded: no listener is generated for it.
+        for other in [
+            "VLESS_PORT",
+            "XHTTP_PORT",
+            "SS_PORT",
+            "HY2_BASE_PORT",
+            "TROJAN_PORT",
+            "VLESS_ENC_PORT",
+            "VLESS_ENC_XHTTP_PORT",
+            "XHTTP_CDN_PORT",
+        ] {
+            if matches!(other, "VLESS_ENC_PORT" | "VLESS_ENC_XHTTP_PORT") && g("VLESS_ENC") == "0" {
+                continue;
+            }
             if !g(other).is_empty() && g("SOCKS_PORT") == g(other) {
                 p.push(format!("SOCKS_PORT collides with {other}"));
+            }
+        }
+        if g("HY2_HOP") == "true" {
+            if let (Ok(socks), Ok(start), Ok(end)) = (
+                g("SOCKS_PORT").parse::<u32>(),
+                g("HY2_RANGE_START").parse::<u32>(),
+                g("HY2_RANGE_END").parse::<u32>(),
+            ) {
+                if (start..=end).contains(&socks) {
+                    p.push(format!(
+                        "SOCKS_PORT collides with HY2 hop range {start}-{end}"
+                    ));
+                }
             }
         }
         if g("SOCKS_PORT") == "10085" {
@@ -413,4 +446,84 @@ fn validate_semantics(m: &BTreeMap<String, String>) -> Vec<String> {
         );
     }
     p
+}
+
+#[cfg(test)]
+mod ds39_tests {
+    use super::parse_env;
+
+    fn problems(env: &str) -> Vec<String> {
+        parse_env(env).problems
+    }
+
+    #[test]
+    fn socks_collides_with_xhttp_and_other_coenabled_inbounds() {
+        // DeepSeek shard-39: XHTTP mode + SOCKS5 add-on on the same
+        // port passed validation (two inbounds, one listen port).
+        let p = problems("CORE=xray\nMODE=XHTTP\nXHTTP_PORT=2053\nSOCKS_PORT=2053\n");
+        assert!(
+            p.iter()
+                .any(|s| s.contains("SOCKS_PORT collides with XHTTP_PORT")),
+            "{p:?}"
+        );
+        for other in [
+            "TROJAN_PORT",
+            "VLESS_ENC_PORT",
+            "VLESS_ENC_XHTTP_PORT",
+            "XHTTP_CDN_PORT",
+        ] {
+            let p = problems(&format!(
+                "CORE=xray\nMODE=ALL\nVLESS_PORT=443\n{other}=1080\nSOCKS_PORT=1080\n"
+            ));
+            assert!(
+                p.iter()
+                    .any(|s| s.contains(&format!("SOCKS_PORT collides with {other}"))),
+                "{other}: {p:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn socks_distinct_and_disabled_enc_legs_do_not_collide() {
+        let p =
+            problems("CORE=xray\nMODE=XHTTP\nXHTTP_PORT=2053\nTROJAN_PORT=8443\nSOCKS_PORT=1080\n");
+        assert!(!p.iter().any(|s| s.contains("collides")), "{p:?}");
+        // VLESS_ENC=0: stale enc-leg ports are not listening.
+        let p = problems(
+            "CORE=xray\nMODE=VISION\nVLESS_PORT=443\nVLESS_ENC=0\nVLESS_ENC_PORT=1080\nSOCKS_PORT=1080\n",
+        );
+        assert!(!p.iter().any(|s| s.contains("collides")), "{p:?}");
+    }
+
+    #[test]
+    fn socks_inside_active_hy2_hop_range_collides() {
+        let p = problems(
+            "CORE=singbox\nMODE=ALL\nHY2_HOP=true\nHY2_RANGE_START=20000\nHY2_RANGE_END=25000\nSOCKS_PORT=21000\n",
+        );
+        assert!(p.iter().any(|s| s.contains("HY2 hop range")), "{p:?}");
+        let p = problems(
+            "CORE=singbox\nMODE=ALL\nHY2_HOP=false\nHY2_RANGE_START=20000\nHY2_RANGE_END=25000\nSOCKS_PORT=21000\n",
+        );
+        assert!(!p.iter().any(|s| s.contains("collides")), "{p:?}");
+    }
+
+    #[test]
+    fn public_key_rejects_standard_base64_alphabet() {
+        // DeepSeek shard-39: '+'/'/' passed the env check but are
+        // not base64url; core/proto valid_reality_key reject them.
+        for bad in ['+', '/'] {
+            let pk = format!("{}{bad}", "A".repeat(42));
+            let p = problems(&format!("PUBLIC_KEY={pk}\n"));
+            assert!(p.iter().any(|s| s.contains("PUBLIC_KEY")), "{bad}: {p:?}");
+        }
+        for good in ['-', '_'] {
+            let pk = format!("{}{good}", "A".repeat(42));
+            assert!(problems(&format!("PUBLIC_KEY={pk}\n")).is_empty());
+            assert!(problems(&format!("PUBLIC_KEY={pk}=\n")).is_empty());
+        }
+        let pk = format!("{}-==", "A".repeat(42));
+        assert!(problems(&format!("PUBLIC_KEY={pk}\n"))
+            .iter()
+            .any(|s| s.contains("PUBLIC_KEY")));
+    }
 }

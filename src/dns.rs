@@ -425,13 +425,26 @@ impl DnsSpec {
     }
 
     /// Bash .dns-state line: backend=resolved;mode=..;v4=..;v6=..
-    fn state_line(&self) -> String {
-        format!(
-            "backend=resolved;mode={};v4={};v6={}\n",
+    /// plus ds36 rsha/dsha digests of the resolv.conf / dnscrypt
+    /// config bytes this apply (or an earlier carried-over apply)
+    /// wrote, so off/switch only restores over byte-identical
+    /// managed files, never over operator edits. Extra fields are
+    /// ignored by Bash/menu parsers (split on ';', key lookup).
+    fn state_line(&self, rsha: Option<&str>, dsha: Option<&str>) -> String {
+        let mut out = format!(
+            "backend=resolved;mode={};v4={};v6={}",
             self.mode(),
             self.v4.join(","),
             self.v6.join(",")
-        )
+        );
+        if let Some(h) = rsha {
+            out.push_str(&format!(";rsha={h}"));
+        }
+        if let Some(h) = dsha {
+            out.push_str(&format!(";dsha={h}"));
+        }
+        out.push('\n');
+        out
     }
 }
 
@@ -1148,6 +1161,9 @@ fn snapshot_complete(root: &Path) -> bool {
 /// the same Tx (Bash snapshot_dns_state + install gate); an
 /// augment of an existing snapshot must not overwrite the
 /// captured dns-state baseline with the current managed state.
+/// Write the Bash-layout snapshot entries for `rels` into the Tx,
+/// plus backend/dns-state records and the COMPLETE marker last
+/// in the same Tx (Bash snapshot_dns_state + install gate).
 fn write_snapshot_entries(
     tx: &mut Tx,
     root: &Path,
@@ -1231,27 +1247,40 @@ fn write_snapshot_entries(
             },
         }
     }
-    if include_meta {
-        tx.write("etc/ddr/.dns-backup/backend", b"resolved\n", 0o600)?;
-        match crate::safe_open::read_capped(root.join(STATE_REL), crate::safe_open::CAP_LARGE_BYTES)
-        {
-            Ok(bytes) => {
-                tx.write("etc/ddr/.dns-backup/dns-state", &bytes, 0o600)?;
-                tx.delete("etc/ddr/.dns-backup/dns-state.absent")?;
-            }
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                tx.delete("etc/ddr/.dns-backup/dns-state")?;
-                tx.write("etc/ddr/.dns-backup/dns-state.absent", b"absent", 0o600)?;
-            }
-            Err(e) => return Err(e),
-        }
-        tx.write("etc/ddr/.dns-backup/COMPLETE", b"", 0o600)?;
+    if !include_meta {
+        // Augmenting a partial snapshot: backend/dns-state/COMPLETE
+        // already record the pre-A-Box baseline; rewriting them
+        // with current managed state would corrupt rollback.
+        return Ok(());
     }
+    tx.write("etc/ddr/.dns-backup/backend", b"resolved\n", 0o600)?;
+    match crate::safe_open::read_capped(root.join(STATE_REL), crate::safe_open::CAP_LARGE_BYTES) {
+        Ok(bytes) => {
+            tx.write("etc/ddr/.dns-backup/dns-state", &bytes, 0o600)?;
+            tx.delete("etc/ddr/.dns-backup/dns-state.absent")?;
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            tx.delete("etc/ddr/.dns-backup/dns-state")?;
+            tx.write("etc/ddr/.dns-backup/dns-state.absent", b"absent", 0o600)?;
+        }
+        Err(e) => return Err(e),
+    }
+    tx.write("etc/ddr/.dns-backup/COMPLETE", b"", 0o600)?;
     Ok(())
 }
 
+/// Parsed .dns-state. rsha/dsha: digests of managed resolv.conf /
+/// dnscrypt bytes (ds36); absent in legacy/Bash-written state.
+struct DnsState {
+    mode: String,
+    v4: String,
+    v6: String,
+    rsha: Option<String>,
+    dsha: Option<String>,
+}
+
 /// Parse .dns-state (Bash `k=v;...` line, or legacy Rust JSON).
-fn parse_dns_state(text: &str) -> Option<(String, String, String)> {
+fn parse_dns_state(text: &str) -> Option<DnsState> {
     let t = text.trim();
     if t.starts_with('{') {
         let v: Value = serde_json::from_str(t).ok()?;
@@ -1265,11 +1294,13 @@ fn parse_dns_state(text: &str) -> Option<(String, String, String)> {
                 })
                 .unwrap_or_default()
         };
-        return Some((
-            v["mode"].as_str().unwrap_or("plain").to_string(),
-            join("v4"),
-            join("v6"),
-        ));
+        return Some(DnsState {
+            mode: v["mode"].as_str().unwrap_or("plain").to_string(),
+            v4: join("v4"),
+            v6: join("v6"),
+            rsha: None,
+            dsha: None,
+        });
     }
     let get = |k: &str| {
         t.split(';').find_map(|part| {
@@ -1278,11 +1309,13 @@ fn parse_dns_state(text: &str) -> Option<(String, String, String)> {
                 .map(|v| v.trim().trim_matches(['\'', '"']).to_string())
         })
     };
-    Some((
-        get("mode")?,
-        get("v4").unwrap_or_default(),
-        get("v6").unwrap_or_default(),
-    ))
+    Some(DnsState {
+        mode: get("mode")?,
+        v4: get("v4").unwrap_or_default(),
+        v6: get("v6").unwrap_or_default(),
+        rsha: get("rsha").filter(|h| !h.is_empty()),
+        dsha: get("dsha").filter(|h| !h.is_empty()),
+    })
 }
 
 fn resolv_is_symlink(root: &Path) -> bool {
@@ -1355,28 +1388,99 @@ fn restore_snapshot_entry(tx: &mut Tx, root: &Path, rel: &str) -> io::Result<boo
     Ok(true)
 }
 
-/// Current resolv.conf nameservers equal the managed state's
-/// server list: the file still carries exactly what a plain (or
-/// legacy DoT) apply wrote, so restoring the snapshot cannot
-/// clobber a later operator edit.
-fn resolv_matches_state(root: &Path, v4: &str, v6: &str) -> bool {
+/// Live resolv.conf is byte-identical to what a plain apply
+/// wrote (ds36): digest match when state carries rsha. Legacy
+/// state without digest: only a plain-mode state, marker present,
+/// nameservers equal, and exact reconstruction from the snapshot
+/// (marker + state servers + snapshot search/domain/options)
+/// proves ownership -- a coincidental nameserver match under
+/// doh/dot, or an operator search/options edit, is not ours and
+/// must never be restored over.
+fn resolv_is_ours(root: &Path, st: &DnsState) -> bool {
     if resolv_is_symlink(root) {
         return false;
     }
-    let cur = parse_resolv_nameservers(
-        &crate::safe_open::read_capped_string(
-            root.join(RESOLV_REL),
-            crate::safe_open::CAP_CONFIG_BYTES,
-        )
-        .unwrap_or_default(),
-    );
-    let want: Vec<String> = [v4, v6]
+    let Ok(cur) = crate::safe_open::read_capped_string(
+        root.join(RESOLV_REL),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) else {
+        return false;
+    };
+    if let Some(h) = &st.rsha {
+        return crate::tx::sha256_hex(cur.as_bytes()) == *h;
+    }
+    if st.mode != "plain" || !cur.starts_with(MANAGED_MARKER) {
+        return false;
+    }
+    let split = |csv: &str| {
+        csv.split(',')
+            .filter(|x| !x.is_empty())
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let snap = root.join("etc/ddr/.dns-backup/resolv.conf");
+    let existing = if snap.is_file() && !is_symlink(root, "etc/ddr/.dns-backup/resolv.conf") {
+        match crate::safe_open::read_capped_string(&snap, crate::safe_open::CAP_CONFIG_BYTES) {
+            Ok(t) => Some(t),
+            Err(_) => return false,
+        }
+    } else if root.join("etc/ddr/.dns-backup/resolv.conf.absent").exists() {
+        None
+    } else {
+        return false;
+    };
+    cur == dns_resolv_conf(&split(&st.v4), &split(&st.v6), existing.as_deref())
+}
+
+/// Live dnscrypt config is byte-identical to the DoH merge an
+/// apply wrote (ds36): digest match when state carries dsha
+/// (carried across plain/dot switches, so doh -> plain -> off
+/// still undoes the merge). Legacy doh state without digest:
+/// exact re-merge of the snapshot with the state's provider
+/// server must reproduce the live bytes; any operator edit
+/// breaks equality and is preserved. Legacy non-doh state has
+/// no proof of ownership: not ours.
+fn dnscrypt_is_ours(root: &Path, st: &DnsState) -> bool {
+    if is_symlink(root, DNSCRYPT_REL) {
+        return false;
+    }
+    let Ok(cur) = crate::safe_open::read_capped_string(
+        root.join(DNSCRYPT_REL),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) else {
+        return false;
+    };
+    if let Some(h) = &st.dsha {
+        return crate::tx::sha256_hex(cur.as_bytes()) == *h;
+    }
+    if st.mode != "doh" {
+        return false;
+    }
+    let Some(server) = PROVIDERS
         .iter()
-        .flat_map(|csv| csv.split(','))
-        .filter(|x| !x.is_empty())
-        .map(String::from)
-        .collect();
-    !want.is_empty() && cur == want
+        .find(|p| p.v4.join(",") == st.v4 && p.v6.join(",") == st.v6)
+        .and_then(|p| p.doh_server)
+    else {
+        return false;
+    };
+    if !root
+        .join("etc/ddr/.dns-backup/dnscrypt-config-state")
+        .exists()
+    {
+        return false;
+    }
+    let snap = root.join("etc/ddr/.dns-backup/dnscrypt-proxy/dnscrypt-proxy.toml");
+    let existing = if snap.is_file() {
+        match crate::safe_open::read_capped_string(&snap, crate::safe_open::CAP_CONFIG_BYTES) {
+            Ok(t) => Some(t),
+            Err(_) => return false,
+        }
+    } else {
+        None
+    };
+    merge_dnscrypt_config(existing.as_deref(), server)
+        .map(|merged| merged == cur)
+        .unwrap_or(false)
 }
 
 /// Apply spec: snapshot-once + drop-in + resolv.conf (unless
@@ -1418,37 +1522,50 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
         let merged = merge_dnscrypt_config(existing.as_deref(), &spec.doh_server)?;
         doh_files = Some((merged, mode));
     }
+    let prev_state = crate::safe_open::read_capped_string(
+        root.join(STATE_REL),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .ok()
+    .and_then(|t| parse_dns_state(&t));
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<Vec<String>> {
         let mut notes = Vec::new();
+        // Digests carry across mode switches until the file they
+        // prove ownership of is restored or rewritten (ds36).
+        let mut rsha = prev_state.as_ref().and_then(|st| st.rsha.clone());
+        let mut dsha = prev_state.as_ref().and_then(|st| st.dsha.clone());
         if !snapshot_complete(root) {
             write_snapshot_entries(&mut tx, root, &SNAPSHOT_RELS, true)?;
             notes.push(format!("snapshot saved to {SNAPSHOT_REL}/"));
-        } else if root.join(SNAPSHOT_REL).join("COMPLETE").is_file() {
-            // Augment an older snapshot lacking the dnscrypt pair
-            // and/or the legacy 60- drop-in capture with their
-            // current (still pre-this-apply) state, so apply
-            // deleting the legacy drop-in stays rollback-able.
-            // The dnscrypt pair is skipped when DoH is already
-            // managed -- then current files are ours and must not
-            // become the rollback baseline.
-            let mut augment: Vec<&str> = Vec::new();
-            if !root
-                .join(SNAPSHOT_REL)
-                .join("dnscrypt-config-state")
-                .exists()
-            {
-                let already_doh = crate::safe_open::read_capped_string(
-                    root.join(STATE_REL),
-                    crate::safe_open::CAP_CONFIG_BYTES,
-                )
-                .ok()
-                .and_then(|t| parse_dns_state(&t))
-                .map(|(mode, _, _)| mode == "doh")
+        } else if root.join(SNAPSHOT_REL).join("COMPLETE").is_file()
+            && !root.join(LEGACY_SNAPSHOT_REL).exists()
+        {
+            // Augment an older snapshot lacking either dnscrypt
+            // record (ds36: config record present but socket
+            // record missing left the socket drop-in uncaptured,
+            // so rollback skipped it) and/or the legacy 60-
+            // drop-in capture (ds35) with only the missing
+            // entries' current (still pre-this-apply) state, so
+            // apply deleting the legacy drop-in stays
+            // rollback-able. The dnscrypt pair is skipped when
+            // DoH is already managed -- then current files are
+            // ours and must not become the rollback baseline.
+            let already_doh = prev_state
+                .as_ref()
+                .map(|st| st.mode == "doh")
                 .unwrap_or(false);
-                if !already_doh {
-                    augment.extend([DNSCRYPT_REL, DNSCRYPT_SOCKET_DROPIN_REL]);
-                }
+            let mut augment: Vec<&str> = Vec::new();
+            if !already_doh {
+                augment.extend(
+                    [
+                        (DNSCRYPT_REL, "dnscrypt-config-state"),
+                        (DNSCRYPT_SOCKET_DROPIN_REL, "dnscrypt-socket-state"),
+                    ]
+                    .into_iter()
+                    .filter(|(_, rec)| !root.join(SNAPSHOT_REL).join(rec).exists())
+                    .map(|(rel, _)| rel),
+                );
             }
             if !root.join(SNAPSHOT_REL).join("legacy-dropin-state").exists() {
                 augment.push(LEGACY_DROPIN_REL);
@@ -1458,6 +1575,7 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
             }
         }
         if let Some((merged, mode)) = &doh_files {
+            dsha = Some(crate::tx::sha256_hex(merged.as_bytes()));
             tx.write(DNSCRYPT_REL, merged.as_bytes(), *mode)?;
             tx.write(
                 DNSCRYPT_SOCKET_DROPIN_REL,
@@ -1472,7 +1590,8 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
         } else if socket_dropin_is_ours(root) {
             // Switching away from DoH tears down our socket
             // drop-in (Bash dns_disable_doh); the dnscrypt config
-            // itself stays until rollback restores the snapshot.
+            // itself stays, its dsha carried in state so a later
+            // off still undoes the merge (ds36).
             tx.delete(DNSCRYPT_SOCKET_DROPIN_REL)?;
             notes.push(
                 "removed A-Box dnscrypt-proxy.socket drop-in; \
@@ -1498,16 +1617,11 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
             // file (a resolved stub symlink stays authoritative);
             // if it still carries exactly our earlier plain
             // write, restore the pre-A-Box snapshot instead.
-            let prev = crate::safe_open::read_capped_string(
-                root.join(STATE_REL),
-                crate::safe_open::CAP_CONFIG_BYTES,
-            )
-            .ok()
-            .and_then(|t| parse_dns_state(&t));
-            let ours = prev
+            let ours = prev_state
                 .as_ref()
-                .is_some_and(|(_, v4, v6)| resolv_matches_state(root, v4, v6));
+                .is_some_and(|st| resolv_is_ours(root, st));
             if ours && restore_snapshot_entry(&mut tx, root, RESOLV_REL)? {
+                rsha = None;
                 notes.push(format!(
                     "{RESOLV_REL} restored from snapshot (DoT has no \
                      plaintext resolv.conf form)"
@@ -1526,13 +1640,15 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
                 crate::safe_open::CAP_CONFIG_BYTES,
             )
             .ok();
-            tx.write(
-                RESOLV_REL,
-                spec.resolv_text_preserving(existing.as_deref()).as_bytes(),
-                0o644,
-            )?;
+            let text = spec.resolv_text_preserving(existing.as_deref());
+            rsha = Some(crate::tx::sha256_hex(text.as_bytes()));
+            tx.write(RESOLV_REL, text.as_bytes(), 0o644)?;
         }
-        tx.write(STATE_REL, spec.state_line().as_bytes(), 0o600)?;
+        tx.write(
+            STATE_REL,
+            spec.state_line(rsha.as_deref(), dsha.as_deref()).as_bytes(),
+            0o600,
+        )?;
         notes.push(format!(
             "dns {} mode={} IPv4={} IPv6={} dot={}; {}",
             if spec.provider.is_empty() {
@@ -1587,13 +1703,15 @@ pub fn dns_off(root: &Path) -> io::Result<Vec<String>> {
         if ours {
             tx.delete(DNSCRYPT_SOCKET_DROPIN_REL)?;
         }
-        if let Some((mode, v4, v6)) = &state {
-            if resolv_matches_state(root, v4, v6)
-                && restore_snapshot_entry(&mut tx, root, RESOLV_REL)?
-            {
+        if let Some(st) = &state {
+            // Only byte-identical managed files are restored
+            // (ds36): operator edits and coincidental matches
+            // survive off; dsha carried across mode switches
+            // makes doh -> plain -> off undo the merge too.
+            if resolv_is_ours(root, st) && restore_snapshot_entry(&mut tx, root, RESOLV_REL)? {
                 notes.push(format!("{RESOLV_REL} restored from snapshot"));
             }
-            if mode == "doh" && restore_snapshot_entry(&mut tx, root, DNSCRYPT_REL)? {
+            if dnscrypt_is_ours(root, st) && restore_snapshot_entry(&mut tx, root, DNSCRYPT_REL)? {
                 notes.push(format!("{DNSCRYPT_REL} restored from snapshot"));
             }
         }
@@ -1654,7 +1772,10 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
                         .map(|m| m as u32)
                         .unwrap_or(0o644);
                     tx.write(rel, content.as_bytes(), mode)?;
-                } else if entry.get("symlink").is_none() {
+                } else if entry.get("symlink").is_none() && !is_symlink(root, rel) {
+                    // Never delete/replace a live symlink (ds36:
+                    // the Bash-layout branch already guards this;
+                    // tx.delete would error and abort rollback).
                     tx.delete(rel)?;
                 }
             }
@@ -1765,15 +1886,18 @@ pub fn dns_status(root: &Path) -> Vec<String> {
     .ok()
     .and_then(|t| parse_dns_state(&t))
     {
-        Some((mode, v4, v6)) => {
+        Some(st) => {
             let provider = PROVIDERS
                 .iter()
-                .find(|p| p.v4.join(",") == v4 && p.v6.join(",") == v6)
+                .find(|p| p.v4.join(",") == st.v4 && p.v6.join(",") == st.v6)
                 .map(|p| p.name)
                 .unwrap_or("custom");
             lines.push(format!(
-                "managed: provider={provider} mode={mode} IPv4={v4} IPv6={v6} dot={}",
-                mode == "dot"
+                "managed: provider={provider} mode={} IPv4={} IPv6={} dot={}",
+                st.mode,
+                st.v4,
+                st.v6,
+                st.mode == "dot"
             ))
         }
         None => lines.push("managed: none".into()),
@@ -2649,6 +2773,158 @@ mod ds35_tests {
             .file_type()
             .is_symlink());
         assert!(!r.join(DROPIN_REL).exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod ds36_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn root(tag: &str) -> std::path::PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let r = std::env::temp_dir().join(format!("abox-ds36-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&r);
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        r
+    }
+    fn seed(r: &Path, rel: &str, text: &str) {
+        let p = r.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn read(r: &Path, rel: &str) -> String {
+        fs::read_to_string(r.join(rel)).unwrap()
+    }
+
+    #[test]
+    fn ds36_1_operator_resolv_edits_not_clobbered() {
+        // (a) DoH never wrote resolv.conf; coincidental provider
+        // nameservers + operator search must survive dns_off.
+        let r = root("1a");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\n");
+        apply_dns(&r, &DnsSpec::from_provider_doh("cloudflare").unwrap()).unwrap();
+        let op = "nameserver 1.1.1.1\nnameserver 2606:4700:4700::1111\nsearch mine.lan\n";
+        seed(&r, RESOLV_REL, op);
+        dns_off(&r).unwrap();
+        assert_eq!(read(&r, RESOLV_REL), op);
+        let _ = fs::remove_dir_all(&r);
+        // (b) Plain write, then operator edits search: off must not
+        // restore over the edit.
+        let r = root("1b");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\nsearch orig.lan\n");
+        apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).unwrap();
+        let edited = read(&r, RESOLV_REL).replace("search orig.lan", "search mine.lan");
+        seed(&r, RESOLV_REL, &edited);
+        dns_off(&r).unwrap();
+        assert_eq!(read(&r, RESOLV_REL), edited);
+        let _ = fs::remove_dir_all(&r);
+        // (c) Unedited plain write still restored by off.
+        let r = root("1c");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\nsearch orig.lan\n");
+        apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).unwrap();
+        dns_off(&r).unwrap();
+        assert_eq!(
+            read(&r, RESOLV_REL),
+            "nameserver 192.0.2.1\nsearch orig.lan\n"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds36_2_doh_plain_off_restores_dnscrypt() {
+        let r = root("2");
+        let foreign = "# operator\nmax_clients = 250\n";
+        seed(&r, DNSCRYPT_REL, foreign);
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\n");
+        apply_dns(&r, &DnsSpec::from_provider_doh("google").unwrap()).unwrap();
+        apply_dns(&r, &DnsSpec::from_provider("quad9", false).unwrap()).unwrap();
+        dns_off(&r).unwrap();
+        assert_eq!(read(&r, DNSCRYPT_REL), foreign);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds36_3_operator_dnscrypt_edit_not_clobbered_by_off() {
+        let r = root("3");
+        seed(&r, DNSCRYPT_REL, "# operator\nmax_clients = 250\n");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\n");
+        apply_dns(&r, &DnsSpec::from_provider_doh("google").unwrap()).unwrap();
+        let edited = format!("{}# operator later\n", read(&r, DNSCRYPT_REL));
+        seed(&r, DNSCRYPT_REL, &edited);
+        dns_off(&r).unwrap();
+        assert_eq!(read(&r, DNSCRYPT_REL), edited);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds36_4_legacy_rollback_never_deletes_live_symlink() {
+        let r = root("4");
+        seed(&r, "etc/stub-resolv.conf", "nameserver 127.0.0.53\n");
+        std::os::unix::fs::symlink("stub-resolv.conf", r.join(RESOLV_REL)).unwrap();
+        seed(
+            &r,
+            LEGACY_SNAPSHOT_REL,
+            &format!("{{\"{RESOLV_REL}\":{{}}}}"),
+        );
+        dns_rollback(&r).unwrap();
+        assert!(is_symlink(&r, RESOLV_REL), "live symlink deleted");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds36_5_augment_missing_socket_record_only() {
+        let r = root("5");
+        // Complete Bash snapshot with dnscrypt-config record but no
+        // dnscrypt-socket record (partial legacy snapshot).
+        seed(&r, "etc/ddr/.dns-backup/COMPLETE", "");
+        seed(&r, "etc/ddr/.dns-backup/dnscrypt-config-state", "absent");
+        seed(
+            &r,
+            "etc/ddr/.dns-backup/resolv.conf",
+            "nameserver 192.0.2.1\n",
+        );
+        seed(&r, "etc/ddr/.dns-backup/dns-state.absent", "absent");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\n");
+        apply_dns(&r, &DnsSpec::from_provider_doh("google").unwrap()).unwrap();
+        assert!(r.join(DNSCRYPT_SOCKET_DROPIN_REL).exists());
+        dns_rollback(&r).unwrap();
+        assert!(
+            !r.join(DNSCRYPT_SOCKET_DROPIN_REL).exists(),
+            "socket drop-in residue"
+        );
+        assert!(!r.join(DNSCRYPT_REL).exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds36_6_legacy_state_without_digests_still_restores_unedited() {
+        // Strip rsha: legacy plain state, unedited file, exact
+        // reconstruction from snapshot proves ownership.
+        let r = root("6a");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\nsearch orig.lan\n");
+        apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).unwrap();
+        let st = read(&r, STATE_REL);
+        let st = st.split(";rsha=").next().unwrap().to_string() + "\n";
+        seed(&r, STATE_REL, &st);
+        dns_off(&r).unwrap();
+        assert_eq!(
+            read(&r, RESOLV_REL),
+            "nameserver 192.0.2.1\nsearch orig.lan\n"
+        );
+        let _ = fs::remove_dir_all(&r);
+        // Strip dsha: legacy doh state, unedited merge, exact
+        // re-merge of snapshot proves ownership.
+        let r = root("6b");
+        seed(&r, DNSCRYPT_REL, "# operator\nmax_clients = 250\n");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\n");
+        apply_dns(&r, &DnsSpec::from_provider_doh("google").unwrap()).unwrap();
+        let st = read(&r, STATE_REL);
+        let st = st.split(";dsha=").next().unwrap().to_string() + "\n";
+        seed(&r, STATE_REL, &st);
+        dns_off(&r).unwrap();
+        assert_eq!(read(&r, DNSCRYPT_REL), "# operator\nmax_clients = 250\n");
         let _ = fs::remove_dir_all(&r);
     }
 }

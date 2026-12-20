@@ -519,11 +519,14 @@ pub struct BackupSummary {
 ///
 /// Rules: 1..=10000 members; no absolute path; no dot-only path
 /// component (`.`, `..`, `...`); allowlist `db`, `db/...`,
-/// `logos`, `logos/...`, `.abox-state` only; exactly one
+/// `logos`, `logos/...`, `.abox-state`, `docker-compose.yml`
+/// only (ds82: the backup leg bundles the compose file, so the
+/// validator must accept the bundle it produces); exactly one
 /// `.abox-state` (duplicates screen/restore differently in tar);
-/// only regular files and directories (no links/specials);
-/// per-file <= 512 MiB; total <= 1 GiB. All violations are
-/// collected (Bash fails fast on the first).
+/// at most one `docker-compose.yml`; only regular files and
+/// directories (no links/specials); per-file <= 512 MiB; total
+/// <= 1 GiB. All violations are collected (Bash fails fast on
+/// the first).
 pub fn wallos_validate_backup_manifest(
     members: &[BackupMember],
     state_text: Option<&str>,
@@ -541,6 +544,7 @@ pub fn wallos_validate_backup_manifest(
     let mut seen_db = false;
     let mut seen_logos = false;
     let mut state_count = 0usize;
+    let mut compose_count = 0usize;
     let mut db_file: Option<&BackupMember> = None;
     let mut total: u64 = 0;
     for m in members {
@@ -554,13 +558,14 @@ pub fn wallos_validate_backup_manifest(
             errs.push(format!("dot-only path component: {p:?}"));
         }
         let allowed = p == ".abox-state"
+            || p == "docker-compose.yml"
             || p == "db"
             || p.starts_with("db/")
             || p == "logos"
             || p.starts_with("logos/");
         if !allowed {
             errs.push(format!(
-                "member outside allowlist (db/, logos/, .abox-state): {p:?}"
+                "member outside allowlist (db/, logos/, .abox-state, docker-compose.yml): {p:?}"
             ));
         }
         match p {
@@ -580,6 +585,12 @@ pub fn wallos_validate_backup_manifest(
                 state_count += 1;
                 if m.kind != BackupMemberKind::File {
                     errs.push(".abox-state is not a regular file".into());
+                }
+            }
+            "docker-compose.yml" => {
+                compose_count += 1;
+                if m.kind != BackupMemberKind::File {
+                    errs.push("docker-compose.yml is not a regular file".into());
                 }
             }
             "db/wallos.db" => db_file = Some(m),
@@ -608,6 +619,11 @@ pub fn wallos_validate_backup_manifest(
     if state_count != 1 {
         errs.push(format!(
             "exactly one .abox-state member required, found {state_count}"
+        ));
+    }
+    if compose_count > 1 {
+        errs.push(format!(
+            "at most one docker-compose.yml member allowed, found {compose_count}"
         ));
     }
     let db_bytes = match db_file {

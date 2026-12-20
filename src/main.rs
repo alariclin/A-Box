@@ -4121,6 +4121,88 @@ fn acme_live(
     Ok(())
 }
 
+/// HTTP-01 predicate shared by `acme status` and `acme renew`: an
+/// explicit `type: http`, or no type at all with a domain
+/// (hysteria's default challenge). Renew previously checked
+/// `challenge == "http"` only, so a default-challenge config
+/// restarted hysteria without opening 80/tcp and issuance
+/// failed while status said port 80 was still needed (ds82).
+fn acme_http01(facts: &wallos_acme::AcmeConfigFacts, domain: &str) -> bool {
+    facts.challenge == "http" || (facts.challenge.is_empty() && !domain.is_empty())
+}
+
+/// Advisory lock serialising abox's own crontab read-modify-write
+/// cycles (ds82): two concurrent `ops cron apply --live` runs
+/// cannot interleave read/merge/install. External editors do not
+/// take this lock; the CAS re-read inside cron_live_merge is the
+/// guard for them, with a residual window between the CAS read
+/// and `crontab -` that crontab(1) offers no atomic CAS to close.
+fn cron_lock(root: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    let dir = root.join("etc/ddr");
+    std::fs::create_dir_all(&dir)?;
+    let path = dir.join(".crontab.lock");
+    if let Ok(m) = std::fs::symlink_metadata(&path) {
+        if !m.file_type().is_file() {
+            return Err(werr(format!(
+                "crontab lock {} is not a regular file; refusing to follow it",
+                path.display()
+            )));
+        }
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)?;
+    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+    if rc != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(file)
+}
+
+/// Live crontab merge (Bash commit_crontab_if_unchanged): read
+/// (no-crontab = empty, other read failure aborts), strip
+/// marked/bare A-Box lines keeping foreign lines verbatim,
+/// re-read CAS check, install, re-read verify. Returns the
+/// ORIGINAL crontab text so the caller can restore it if a later
+/// step (cron.d removal) fails. A verify mismatch after install
+/// restores the original before erroring, so a failed apply never
+/// leaves the merged table half-committed (ds82).
+fn cron_live_merge(
+    exec: &mut dyn apply::Executor,
+    install: &[ops::CronBlock],
+) -> std::io::Result<String> {
+    let read_cron = |exec: &mut dyn apply::Executor| {
+        let (ok, out, err) = exec.run_status_stderr(&["crontab", "-l"], b"")?;
+        ops::crontab_read_result(ok, &out, &err)
+    };
+    let current = read_cron(exec)?;
+    let merged = ops::merge_crontab(&current, install, "/etc/ddr")?;
+    if read_cron(exec)? != current {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "crontab changed concurrently before commit; aborted to protect external tasks",
+        ));
+    }
+    exec.run_stdin(&["crontab", "-"], merged.as_bytes())?;
+    if read_cron(exec)? != merged {
+        let restored = exec.run_stdin(&["crontab", "-"], current.as_bytes());
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "crontab verification failed: installed content differs from the candidate; original crontab {}",
+                if restored.is_ok() {
+                    "restored"
+                } else {
+                    "RESTORE FAILED -- check `crontab -l` by hand"
+                }
+            ),
+        ));
+    }
+    Ok(current)
+}
+
 /// Wallos previous-generation layout (rollback source): the
 /// install leg saves the outgoing state/compose plus a db/logos
 /// data snapshot here before overwriting, Bash
@@ -4189,15 +4271,24 @@ fn wallos_run_argv(spec: &wallos_acme::WallosSpec) -> Vec<String> {
     argv
 }
 
-/// Copy a data tree for the Wallos previous-generation snapshot.
-/// Symlinks and special files refuse the whole snapshot
-/// (fail-closed, Bash backup validation口径); member/byte caps
-/// are wallos_acme's backup caps. Modes are preserved.
+/// Copy a data tree for the Wallos previous-generation snapshot
+/// or a backup bundle. Symlinks and special files refuse the
+/// whole copy (fail-closed, Bash backup validation口径);
+/// member/byte caps are wallos_acme's backup caps. Modes are
+/// preserved. When `manifest` is given (backup bundles), every
+/// copied dir/file is recorded as a BackupMember under `rel`
+/// (ds82: the old manifest listed only `db/` and `logos/`, so
+/// backup-verify could not see a missing/truncated member and
+/// db_bytes was always wrong); names the space-separated
+/// manifest format cannot express (whitespace/control) refuse
+/// the backup instead of producing an unverifiable bundle.
 fn wallos_copy_tree(
     src: &std::path::Path,
     dst: &std::path::Path,
+    rel: &str,
     members: &mut usize,
     total: &mut u64,
+    manifest: &mut Option<&mut Vec<wallos_acme::BackupMember>>,
 ) -> std::io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     // O_NOFOLLOW on the opened handle: check and copy hit the
@@ -4226,6 +4317,19 @@ fn wallos_copy_open(
     use std::io::{Read, Write};
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let meta = f.metadata()?;
+    use std::os::unix::fs::PermissionsExt;
+    let meta = std::fs::symlink_metadata(src)?;
+    if meta.file_type().is_symlink() {
+        return Err(werr(format!(
+            "wallos data snapshot refuses symlink {}",
+            src.display()
+        )));
+    }
+    if manifest.is_some() && rel.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(werr(format!(
+            "wallos backup refuses member name the manifest cannot express: {rel:?} (rename it and retry)"
+        )));
+    }
     *members += 1;
     if *members > wallos_acme::WALLOS_BACKUP_MAX_MEMBERS {
         return Err(werr("wallos data snapshot exceeds member cap"));
@@ -4242,6 +4346,23 @@ fn wallos_copy_open(
             dst,
             std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777),
         )?;
+        if let Some(m) = manifest.as_deref_mut() {
+            m.push(wallos_acme::BackupMember::dir(&format!("{rel}/")));
+        }
+        // Sorted entries: manifest order is deterministic.
+        let mut entries: Vec<_> = std::fs::read_dir(src)?.collect::<Result<_, _>>()?;
+        entries.sort_by_key(|e| e.file_name());
+        for entry in entries {
+            let name = entry.file_name().to_string_lossy().into_owned();
+            wallos_copy_tree(
+                &entry.path(),
+                &dst.join(entry.file_name()),
+                &format!("{rel}/{name}"),
+                members,
+                total,
+                manifest,
+            )?;
+        }
         Ok(())
     } else if meta.is_file() {
         if let Some(parent) = dst.parent() {
@@ -4274,6 +4395,14 @@ fn wallos_copy_open(
         out.set_permissions(std::fs::Permissions::from_mode(
             meta.permissions().mode() & 0o777,
         ))?;
+        std::fs::copy(src, dst)?;
+        std::fs::set_permissions(
+            dst,
+            std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777),
+        )?;
+        if let Some(m) = manifest.as_deref_mut() {
+            m.push(wallos_acme::BackupMember::file(rel, meta.len()));
+        }
         Ok(())
     } else {
         Err(werr(format!(
@@ -4415,7 +4544,14 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         for leaf in ["db", "logos"] {
             let src = root.join("opt/wallos").join(leaf);
             match std::fs::symlink_metadata(&src) {
-                Ok(_) => wallos_copy_tree(&src, &staging.join(leaf), &mut members, &mut total)?,
+                Ok(_) => wallos_copy_tree(
+                    &src,
+                    &staging.join(leaf),
+                    leaf,
+                    &mut members,
+                    &mut total,
+                    &mut None,
+                )?,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                     std::fs::create_dir_all(staging.join(leaf))?
                 }
@@ -4516,7 +4652,107 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         return Err(e);
     }
     let _ = wallos_remove_tree(&old_data);
+    // ds82: keep the outgoing prev-data until the new prev
+    // state/compose are written; a write failure swaps the old
+    // prev-data back instead of leaving new data paired with the
+    // old prev state (a rollback target that never existed).
+    let old_prev_state = crate::safe_open::read_capped(
+        root.join(WALLOS_PREV_STATE),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .ok();
+    let old_prev_compose = crate::safe_open::read_capped(
+        root.join(WALLOS_PREV_COMPOSE),
+        crate::safe_open::CAP_LARGE_BYTES,
+    )
+    .ok();
+    let prev_data = root.join(WALLOS_PREV_DATA);
+    let trash = root.join(format!("opt/wallos/.prev-data.old-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&trash);
+    let had_prev = prev_data.exists();
+    if had_prev {
+        std::fs::rename(&prev_data, &trash)?;
+    }
+    let commit = (|| -> std::io::Result<()> {
+        std::fs::rename(&staging, &prev_data)?;
+        tx::atomic_write(&root.join(WALLOS_PREV_STATE), cur_state.as_bytes(), 0o600)?;
+        match &cur_compose {
+            Some(bytes) => {
+                tx::atomic_write(&root.join(WALLOS_PREV_COMPOSE), bytes, 0o600)?;
+            }
+            None => {
+                let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
+            }
+        }
+        Ok(())
+    })();
+    if let Err(e) = commit {
+        let _ = std::fs::remove_dir_all(&prev_data);
+        let _ = std::fs::remove_dir_all(&staging);
+        if had_prev {
+            let _ = std::fs::rename(&trash, &prev_data);
+        }
+        let restore = |rel: &str, bytes: &Option<Vec<u8>>| match bytes {
+            Some(b) => {
+                let _ = tx::atomic_write(&root.join(rel), b, 0o600);
+            }
+            None => {
+                let _ = std::fs::remove_file(root.join(rel));
+            }
+        };
+        restore(WALLOS_PREV_STATE, &old_prev_state);
+        restore(WALLOS_PREV_COMPOSE, &old_prev_compose);
+        return Err(e);
+    }
+    let _ = std::fs::remove_dir_all(&trash);
     Ok(true)
+}
+
+/// Best-effort restart of the prior Wallos container after a
+/// failed install/rollback step already removed it (ds82).
+/// Returns a short outcome for the error message; offline it is
+/// a no-op (wlive records only). An absent prior state means
+/// there is nothing to restart.
+fn wallos_restart_prior(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    root: &std::path::Path,
+    prior_state: Option<&[u8]>,
+) -> String {
+    let Some(bytes) = prior_state else {
+        return "no prior container to restart".into();
+    };
+    let Ok(text) = std::str::from_utf8(bytes) else {
+        return "prior state unreadable, container not restarted".into();
+    };
+    let Ok(mut spec) = wallos_acme::wallos_spec_from_state(&wallos_acme::wallos_parse_state(text))
+    else {
+        return "prior state invalid, container not restarted".into();
+    };
+    spec.dir = wallos_dir_for_root(root);
+    let mut notes = Vec::new();
+    // Tolerate rm failure (absent container / docker down): the
+    // run below surfaces the real failure.
+    let _ = wlive(
+        g,
+        exec,
+        &["docker", "rm", "-f", wallos_acme::WALLOS_CONTAINER],
+        "docker rm wallos (restore prior)",
+        &mut notes,
+    );
+    let argv = wallos_run_argv(&spec);
+    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+    match wlive(
+        g,
+        exec,
+        &argv_ref,
+        "docker run wallos (restore prior)",
+        &mut notes,
+    ) {
+        Ok(()) if live_allowed(g) => "prior container restarted".into(),
+        Ok(()) => "prior container restart skipped (offline)".into(),
+        Err(e) => format!("prior container restart FAILED ({e}) -- start it by hand"),
+    }
 }
 
 /// Swap one data leaf (db/logos) with its previous-generation
@@ -9004,6 +9240,11 @@ fn wired_cmd(
                 }
                 "cron" => {
                     let action = args.get(1).map(|s| s.as_str()).unwrap_or("plan");
+                    // ds82: a typo'd action must error, not
+                    // silently fall through to plan success.
+                    if !matches!(action, "plan" | "apply") {
+                        return Err(werr("ops cron plan|apply"));
+                    }
                     let facts = ops::CronFacts {
                         owns_xray: root.join(xr).is_file(),
                         cn_block_enabled: schema::policy_enabled(&schema::load_policy(root)),
@@ -9042,11 +9283,6 @@ fn wired_cmd(
                                 ops::CronAction::Remove(_) => None,
                             })
                             .collect();
-                        let text = ops::render_cron_d_text(&install, "/etc/ddr");
-                        notes.extend(wwrite(
-                            root,
-                            &[("etc/cron.d/abox".into(), text.clone().into_bytes(), 0o644)],
-                        )?);
                         notes.push(
                             "cron blocks point at the Rust guard runner (/usr/local/bin/abox-rs guard ...), not legacy Bash".into(),
                         );
@@ -9056,44 +9292,46 @@ fn wired_cmd(
                             );
                         }
                         if live_allowed(g) {
-                            // Merge into the user crontab the Bash
-                            // way (commit_crontab_if_unchanged):
-                            // read (no-crontab = empty, other read
-                            // failure aborts), strip marked/bare
-                            // A-Box lines keeping foreign lines
-                            // verbatim, re-read CAS check, install,
-                            // re-read verify. Malformed markers
-                            // abort before anything is written.
-                            let read_cron = |exec: &mut dyn apply::Executor| {
-                                let (ok, out, err) =
-                                    exec.run_status_stderr(&["crontab", "-l"], b"")?;
-                                ops::crontab_read_result(ok, &out, &err)
-                            };
-                            let current = read_cron(&mut *exec)?;
-                            let merged = ops::merge_crontab(&current, &install, "/etc/ddr")?;
-                            if read_cron(&mut *exec)? != current {
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    "crontab changed concurrently before commit; aborted to protect external tasks",
-                                ));
-                            }
-                            exec.run_stdin(&["crontab", "-"], merged.as_bytes())?;
-                            if read_cron(&mut *exec)? != merged {
-                                return Err(std::io::Error::new(
-                                    std::io::ErrorKind::InvalidData,
-                                    "crontab verification failed: installed content differs from the candidate",
-                                ));
-                            }
-                            // The user crontab is now the single
-                            // schedule source (Bash parity); the
-                            // sandbox cron.d copy would double-run.
+                            // ds82: merge the user crontab FIRST
+                            // and never pre-write etc/cron.d/abox
+                            // in live mode. The old order wrote
+                            // cron.d unconditionally, so a merge/
+                            // verify failure left cron.d live, and
+                            // a verify/removal failure after
+                            // `crontab -` succeeded left BOTH
+                            // sources running every task twice.
+                            // Now a failed merge changes nothing,
+                            // and cron.d is removed only after the
+                            // merged crontab verifies; if that
+                            // removal fails the original crontab
+                            // is restored before erroring.
+                            let _lock = cron_lock(root)?;
+                            let original = cron_live_merge(&mut *exec, &install)?;
                             let cron_d = root.join("etc/cron.d/abox");
                             if cron_d.is_file() && !cron_d.is_symlink() {
-                                std::fs::remove_file(&cron_d)?;
+                                if let Err(e) = std::fs::remove_file(&cron_d) {
+                                    let restored =
+                                        exec.run_stdin(&["crontab", "-"], original.as_bytes());
+                                    return Err(werr(format!(
+                                        "live: crontab merged but removing etc/cron.d/abox failed ({e}); original crontab {} to avoid double-running tasks",
+                                        if restored.is_ok() {
+                                            "restored"
+                                        } else {
+                                            "RESTORE FAILED -- remove etc/cron.d/abox or restore `crontab -l` by hand"
+                                        }
+                                    )));
+                                }
                                 notes.push("live: removed etc/cron.d/abox (user crontab is the single source)".into());
                             }
                             notes.push("live: crontab merged+verified (foreign lines kept, legacy Bash lines stripped)".into());
                         } else {
+                            // Offline/sandbox: cron.d is the
+                            // single schedule source.
+                            let text = ops::render_cron_d_text(&install, "/etc/ddr");
+                            notes.extend(wwrite(
+                                root,
+                                &[("etc/cron.d/abox".into(), text.into_bytes(), 0o644)],
+                            )?);
                             notes.push(
                                 "live skipped (crontab merge): needs --live + ABOX_RS_ALLOW_LIVE=1"
                                     .into(),
@@ -9336,6 +9574,27 @@ fn wired_cmd(
                 }
                 let state_text =
                     wallos_acme::wallos_state_text(&spec).map_err(|e| werr(e.to_string()))?;
+                // Prior state/compose bytes, restored if the
+                // container start fails after the write.
+                let prior_state = crate::safe_open::read_capped(
+                    root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .ok();
+                let prior_compose = crate::safe_open::read_capped(
+                    root.join("opt/wallos/docker-compose.yml"),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                )
+                .ok();
+                // Save the outgoing generation (state/compose +
+                // db/logos snapshot) before overwriting, so
+                // `wallos rollback` has a real target. ds82:
+                // snapshot BEFORE `docker rm` -- the old order
+                // removed the running container first, so a
+                // snapshot failure (disk/permission/symlink in
+                // data) aborted with the service already down
+                // and nothing restarted it.
+                let saved_prev = wallos_snapshot_prev(root, &state_text)?;
                 // N-14: remove the same-name container BEFORE
                 // docker run (reinstall used to conflict), and
                 // before any state write so a docker failure
@@ -9354,39 +9613,36 @@ fn wired_cmd(
                         "docker rm wallos: {e} (no existing container? continuing to docker run)"
                     ));
                 }
-                // Prior state/compose bytes, restored if the
-                // container start fails after the write.
-                let prior_state = crate::safe_open::read_capped(
-                    root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
-                    crate::safe_open::CAP_CONFIG_BYTES,
-                )
-                .ok();
-                let prior_compose = crate::safe_open::read_capped(
-                    root.join("opt/wallos/docker-compose.yml"),
-                    crate::safe_open::CAP_LARGE_BYTES,
-                )
-                .ok();
-                // Save the outgoing generation (state/compose +
-                // db/logos snapshot) before overwriting, so
-                // `wallos rollback` has a real target.
-                let saved_prev = wallos_snapshot_prev(root, &state_text)?;
-                notes.extend(wwrite(
-                    root,
-                    &[
-                        (
-                            "opt/wallos/.abox-state".into(),
-                            state_text.into_bytes(),
-                            0o600,
-                        ),
-                        (
-                            "opt/wallos/docker-compose.yml".into(),
-                            wallos_acme::wallos_compose_yaml(&spec)
-                                .map_err(|e| werr(e.to_string()))?
-                                .into_bytes(),
-                            0o600,
-                        ),
-                    ],
-                )?);
+                let write_res = (|| -> std::io::Result<Vec<String>> {
+                    wwrite(
+                        root,
+                        &[
+                            (
+                                "opt/wallos/.abox-state".into(),
+                                state_text.into_bytes(),
+                                0o600,
+                            ),
+                            (
+                                "opt/wallos/docker-compose.yml".into(),
+                                wallos_acme::wallos_compose_yaml(&spec)
+                                    .map_err(|e| werr(e.to_string()))?
+                                    .into_bytes(),
+                                0o600,
+                            ),
+                        ],
+                    )
+                })();
+                match write_res {
+                    Ok(n) => notes.extend(n),
+                    Err(e) => {
+                        // Container already removed, state write
+                        // failed: put the prior container back.
+                        let outcome = wallos_restart_prior(g, exec, root, prior_state.as_deref());
+                        return Err(werr(format!(
+                            "wallos install: state/compose write failed ({e}); {outcome}"
+                        )));
+                    }
+                }
                 if saved_prev {
                     notes.push(
                         "previous wallos generation saved (.abox-state.prev + .prev-data); `wallos rollback` restores it"
@@ -9409,8 +9665,9 @@ fn wired_cmd(
                     };
                     restore("opt/wallos/.abox-state", &prior_state);
                     restore("opt/wallos/docker-compose.yml", &prior_compose);
+                    let outcome = wallos_restart_prior(g, exec, root, prior_state.as_deref());
                     return Err(werr(format!(
-                        "wallos install: docker run failed ({e}); prior state/compose restored, container may be absent -- fix docker and re-run install"
+                        "wallos install: docker run failed ({e}); prior state/compose restored; {outcome} -- fix docker and re-run install"
                     )));
                 }
                 Ok(notes)
@@ -9451,63 +9708,146 @@ fn wired_cmd(
                     crate::safe_open::CAP_LARGE_BYTES,
                 )
                 .ok();
+                let raw_prev_compose = crate::safe_open::read_capped(
+                    root.join(WALLOS_PREV_COMPOSE),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                )
+                .ok();
                 let has_prev_data = root.join(WALLOS_PREV_DATA).is_dir();
-                // Data swap first: a failure here leaves state
-                // untouched and the running generation coherent.
-                if has_prev_data {
+                // ds82: the swap sequence is compensated. The
+                // old code chained db swap, logos swap, state
+                // write, docker rm/run with `?` and no rollback,
+                // so any mid-sequence failure left data, state
+                // and container on different generations. Now:
+                // a logos failure swaps db back; a state-write
+                // or docker failure swaps data back, restores
+                // both state/compose slots byte-for-byte, and
+                // restarts the pre-rollback container.
+                let swap_both = |root: &std::path::Path| -> std::io::Result<()> {
                     wallos_swap_data_leaf(root, "db")?;
-                    wallos_swap_data_leaf(root, "logos")?;
+                    if let Err(e) = wallos_swap_data_leaf(root, "logos") {
+                        let _ = wallos_swap_data_leaf(root, "db");
+                        return Err(e);
+                    }
+                    Ok(())
+                };
+                if has_prev_data {
+                    swap_both(root)?;
                 }
+                let had_cur = cur_state.is_some();
                 let mut files: Vec<(String, Vec<u8>, u32)> = vec![
                     (
                         "opt/wallos/.abox-state".into(),
-                        prev_state.into_bytes(),
+                        prev_state.clone().into_bytes(),
                         0o600,
                     ),
-                    ("opt/wallos/docker-compose.yml".into(), prev_compose, 0o600),
+                    (
+                        "opt/wallos/docker-compose.yml".into(),
+                        prev_compose.clone(),
+                        0o600,
+                    ),
                 ];
-                if let Some(cur) = cur_state {
-                    files.push((WALLOS_PREV_STATE.into(), cur.into_bytes(), 0o600));
-                    if let Some(cc) = cur_compose {
-                        files.push((WALLOS_PREV_COMPOSE.into(), cc, 0o600));
+                if let Some(cur) = &cur_state {
+                    files.push((WALLOS_PREV_STATE.into(), cur.clone().into_bytes(), 0o600));
+                    if let Some(cc) = &cur_compose {
+                        files.push((WALLOS_PREV_COMPOSE.into(), cc.clone(), 0o600));
                     }
                 }
-                let had_cur = files.iter().any(|(rel, _, _)| rel == WALLOS_PREV_STATE);
-                let mut notes = wwrite(root, &files)?;
-                if !had_cur {
-                    // Nothing was current: the previous slot is
-                    // consumed by this restore.
-                    let _ = std::fs::remove_file(root.join(WALLOS_PREV_STATE));
-                    let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
-                }
-                notes.push(format!(
-                    "wallos rolled back to image={} port={} version={:?}; data {}",
-                    prev_spec.image,
-                    prev_spec.port,
-                    prev_spec.version,
-                    if has_prev_data {
-                        "restored from previous-generation snapshot (current data kept in .prev-data; rollback again reverses)"
-                    } else {
-                        "untouched (no data snapshot saved)"
+                let attempt = (|| -> std::io::Result<Vec<String>> {
+                    let mut notes = wwrite(root, &files)?;
+                    if !had_cur {
+                        // Nothing was current: the previous slot
+                        // is consumed by this restore.
+                        let _ = std::fs::remove_file(root.join(WALLOS_PREV_STATE));
+                        let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
                     }
-                ));
-                wlive(
-                    g,
-                    exec,
-                    &["docker", "rm", "-f", wallos_acme::WALLOS_CONTAINER],
-                    "docker rm wallos",
-                    &mut notes,
-                )?;
-                let argv = wallos_run_argv(&prev_spec);
-                let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-                wlive(
-                    g,
-                    exec,
-                    &argv_ref,
-                    "docker run wallos (rollback)",
-                    &mut notes,
-                )?;
-                Ok(notes)
+                    notes.push(format!(
+                        "wallos rolled back to image={} port={} version={:?}; data {}",
+                        prev_spec.image,
+                        prev_spec.port,
+                        prev_spec.version,
+                        if has_prev_data {
+                            "restored from previous-generation snapshot (current data kept in .prev-data; rollback again reverses)"
+                        } else {
+                            "untouched (no data snapshot saved)"
+                        }
+                    ));
+                    // Tolerate rm failure (absent container):
+                    // the run surfaces a real docker failure,
+                    // and compensation below handles it. The
+                    // old `?` aborted a completed swap when the
+                    // container was simply absent.
+                    if let Err(e) = wlive(
+                        g,
+                        exec,
+                        &["docker", "rm", "-f", wallos_acme::WALLOS_CONTAINER],
+                        "docker rm wallos",
+                        &mut notes,
+                    ) {
+                        notes.push(format!(
+                            "docker rm wallos: {e} (no existing container? continuing to docker run)"
+                        ));
+                    }
+                    let argv = wallos_run_argv(&prev_spec);
+                    let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
+                    wlive(
+                        g,
+                        exec,
+                        &argv_ref,
+                        "docker run wallos (rollback)",
+                        &mut notes,
+                    )?;
+                    Ok(notes)
+                })();
+                match attempt {
+                    Ok(notes) => Ok(notes),
+                    Err(e) => {
+                        let mut problems: Vec<String> = Vec::new();
+                        if has_prev_data {
+                            if let Err(se) = swap_both(root) {
+                                problems.push(format!("data swap-back failed ({se})"));
+                            }
+                        }
+                        let restore = |rel: &str, bytes: Option<&[u8]>| match bytes {
+                            Some(b) => tx::atomic_write(&root.join(rel), b, 0o600),
+                            None => match std::fs::remove_file(root.join(rel)) {
+                                Ok(()) => Ok(()),
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                                Err(e) => Err(e),
+                            },
+                        };
+                        for (rel, bytes) in [
+                            (
+                                "opt/wallos/.abox-state",
+                                cur_state.as_deref().map(|s| s.as_bytes()),
+                            ),
+                            ("opt/wallos/docker-compose.yml", cur_compose.as_deref()),
+                            (WALLOS_PREV_STATE, Some(prev_state.as_bytes())),
+                            (WALLOS_PREV_COMPOSE, raw_prev_compose.as_deref()),
+                        ] {
+                            if let Err(re) = restore(rel, bytes) {
+                                problems.push(format!("restore {rel} failed ({re})"));
+                            }
+                        }
+                        let outcome = wallos_restart_prior(
+                            g,
+                            exec,
+                            root,
+                            cur_state.as_deref().map(|s| s.as_bytes()),
+                        );
+                        Err(werr(format!(
+                            "wallos rollback failed ({e}); pre-rollback generation {} ; {outcome}",
+                            if problems.is_empty() {
+                                "restored (data + state/compose)".to_string()
+                            } else {
+                                format!(
+                                    "PARTIALLY restored: {} -- inspect opt/wallos by hand",
+                                    problems.join("; ")
+                                )
+                            }
+                        )))
+                    }
+                }
             }
             "remove" => {
                 let mut notes = Vec::new();
@@ -9584,8 +9924,13 @@ fn wired_cmd(
                 }
                 let mut members = 0usize;
                 let mut total = 0u64;
-                let copy = (|| -> std::io::Result<Vec<String>> {
-                    let mut lines = Vec::new();
+                // ds82: the manifest records EVERY member with
+                // its size (the old one listed only `db/` and
+                // `logos/`, so backup-verify could not detect a
+                // missing/truncated file and the bundle the
+                // backup leg produced failed its own verify).
+                let copy = (|| -> std::io::Result<Vec<wallos_acme::BackupMember>> {
+                    let mut manifest: Vec<wallos_acme::BackupMember> = Vec::new();
                     for rel in [".abox-state", "docker-compose.yml"] {
                         let src = root.join("opt/wallos").join(rel);
                         if src.is_file() {
@@ -9594,7 +9939,7 @@ fn wired_cmd(
                                 crate::safe_open::CAP_LARGE_BYTES,
                             )?;
                             tx::atomic_write(&dest.join(rel), &data, 0o600)?;
-                            lines.push(format!("{rel} {}", data.len()));
+                            manifest.push(wallos_acme::BackupMember::file(rel, data.len() as u64));
                             members += 1;
                             total += data.len() as u64;
                         }
@@ -9602,14 +9947,29 @@ fn wired_cmd(
                     for leaf in ["db", "logos"] {
                         let src = root.join("opt/wallos").join(leaf);
                         if src.is_dir() {
-                            wallos_copy_tree(&src, &dest.join(leaf), &mut members, &mut total)?;
-                            lines.push(format!("{leaf}/"));
+                            wallos_copy_tree(
+                                &src,
+                                &dest.join(leaf),
+                                leaf,
+                                &mut members,
+                                &mut total,
+                                &mut Some(&mut manifest),
+                            )?;
+                        } else {
+                            // Missing leaf (e.g. logos never
+                            // created): bundle carries the empty
+                            // dir so the manifest shape is whole;
+                            // the validator gate below still
+                            // refuses a bundle with no database.
+                            std::fs::create_dir_all(dest.join(leaf))?;
+                            manifest.push(wallos_acme::BackupMember::dir(&format!("{leaf}/")));
+                            members += 1;
                         }
                     }
-                    Ok(lines)
+                    Ok(manifest)
                 })();
-                let lines = match copy {
-                    Ok(l) => l,
+                let manifest = match copy {
+                    Ok(m) => m,
                     Err(e) => {
                         let _ = std::fs::remove_dir_all(&dest);
                         return Err(e);
@@ -9619,11 +9979,41 @@ fn wired_cmd(
                     let _ = std::fs::remove_dir_all(&dest);
                     return Err(werr("wallos backup: nothing to back up (empty install)"));
                 }
-                tx::atomic_write(
+                // Fail-closed: never emit a bundle our own
+                // backup-verify would reject (no db/wallos.db,
+                // oversize member, ...). Clean up so a retry
+                // with the same --dest is not blocked.
+                if let Err(errs) =
+                    wallos_acme::wallos_validate_backup_manifest(&manifest, Some(&state_text))
+                {
+                    let _ = std::fs::remove_dir_all(&dest);
+                    return Err(werr(format!(
+                        "wallos backup: bundle would not verify ({}); nothing kept -- fix the install (wallos repair) and retry",
+                        errs.join("; ")
+                    )));
+                }
+                let lines: Vec<String> = manifest
+                    .iter()
+                    .map(|m| {
+                        if m.kind == wallos_acme::BackupMemberKind::Dir {
+                            m.path.clone()
+                        } else {
+                            format!("{} {}", m.path, m.size)
+                        }
+                    })
+                    .collect();
+                // ds82: manifest write failure cleans the new
+                // bundle like copy failure does; the old `?`
+                // left a manifest-less dest that blocked retry
+                // via dest.exists().
+                if let Err(e) = tx::atomic_write(
                     &dest.join("backup-manifest.txt"),
                     format!("{}\n", lines.join("\n")).as_bytes(),
                     0o600,
-                )?;
+                ) {
+                    let _ = std::fs::remove_dir_all(&dest);
+                    return Err(e);
+                }
                 let mut notes = vec![format!(
                     "wallos backup created: {} members={members} total_bytes={total}",
                     dest.display()
@@ -9739,13 +10129,23 @@ fn wired_cmd(
                     )?);
                     repaired.push("re-rendered docker-compose.yml from state".into());
                 }
-                wlive(
+                // ds82: tolerate rm failure like install does.
+                // Repair exists to recreate a MISSING container;
+                // `docker rm -f` on an absent container errors,
+                // and the old `?` aborted repair before the run
+                // that would have recreated it. A real docker
+                // failure surfaces at docker run.
+                if let Err(e) = wlive(
                     g,
                     exec,
                     &["docker", "rm", "-f", wallos_acme::WALLOS_CONTAINER],
                     "docker rm wallos (repair)",
                     &mut notes,
-                )?;
+                ) {
+                    notes.push(format!(
+                        "docker rm wallos (repair): {e} (no existing container? continuing to docker run)"
+                    ));
+                }
                 let argv = wallos_run_argv(&spec);
                 let argv_ref: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
                 wlive(g, exec, &argv_ref, "docker run wallos (repair)", &mut notes)?;
@@ -9768,20 +10168,101 @@ fn wired_cmd(
                     crate::safe_open::read_capped_string(&file, crate::safe_open::CAP_CONFIG_BYTES)?
                         .lines()
                 {
-                    let mut it = line.split_whitespace();
-                    let Some(path) = it.next() else { continue };
-                    let size: u64 = it.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-                    // Optional kind token: path size symlink|
-                    // hardlink|special|file|dir (validator refuses
-                    // links/specials explicitly).
-                    if let Some(token) = it.next() {
-                        let m = wallos_acme::BackupMember::with_kind_token(path, size, token)
-                            .ok_or_else(|| werr(format!("bad backup manifest kind {token:?}")))?;
-                        members.push(m);
-                    } else if path.ends_with('/') {
-                        members.push(wallos_acme::BackupMember::dir(path));
-                    } else {
-                        members.push(wallos_acme::BackupMember::file(path, size));
+                    // ds82: strict field grammar. The old parse
+                    // turned a missing/non-numeric size into 0
+                    // and ignored trailing tokens, so a corrupt
+                    // manifest (`db/wallos.db invalid`, junk
+                    // fields) verified as a size-0 file. Grammar:
+                    // `path/` (dir, alone) | `path size` |
+                    // `path size kind` where kind is symlink|
+                    // hardlink|special|file|dir (validator
+                    // refuses links/specials explicitly).
+                    let toks: Vec<&str> = line.split_whitespace().collect();
+                    let Some(path) = toks.first().copied() else {
+                        continue;
+                    };
+                    let bad = |why: &str| werr(format!("bad backup manifest line {line:?}: {why}"));
+                    match toks.len() {
+                        1 => {
+                            if !path.ends_with('/') {
+                                return Err(bad("file member needs a size"));
+                            }
+                            members.push(wallos_acme::BackupMember::dir(path));
+                        }
+                        2 | 3 => {
+                            if path.ends_with('/') && toks.len() == 2 {
+                                return Err(bad("directory member takes no size"));
+                            }
+                            let size: u64 = toks[1]
+                                .parse()
+                                .map_err(|_| bad("size is not a non-negative integer"))?;
+                            if toks.len() == 3 {
+                                let m =
+                                    wallos_acme::BackupMember::with_kind_token(path, size, toks[2])
+                                        .ok_or_else(|| {
+                                            werr(format!("bad backup manifest kind {:?}", toks[2]))
+                                        })?;
+                                members.push(m);
+                            } else {
+                                members.push(wallos_acme::BackupMember::file(path, size));
+                            }
+                        }
+                        _ => return Err(bad("too many fields")),
+                    }
+                }
+                // ds82: when the manifest sits inside its bundle
+                // (the layout `wallos backup` produces), cross-
+                // check the members on disk: a manifest alone
+                // cannot see a member deleted/truncated after
+                // the backup. A standalone manifest (tar-listing
+                // style, no members beside it) keeps manifest-
+                // only validation.
+                let manifest_path = std::path::PathBuf::from(&file);
+                if let Some(bundle) = manifest_path.parent() {
+                    let in_bundle = manifest_path
+                        .file_name()
+                        .is_some_and(|n| n == "backup-manifest.txt")
+                        || members
+                            .iter()
+                            .any(|m| bundle.join(m.path.trim_end_matches('/')).exists());
+                    if in_bundle {
+                        let mut disk_errs: Vec<String> = Vec::new();
+                        for m in &members {
+                            let rel = m.path.trim_end_matches('/');
+                            let p = bundle.join(rel);
+                            match std::fs::symlink_metadata(&p) {
+                                Err(_) => disk_errs.push(format!("member missing on disk: {rel}")),
+                                Ok(meta) if meta.file_type().is_symlink() => {
+                                    disk_errs.push(format!("member is a symlink: {rel}"))
+                                }
+                                Ok(meta) => match m.kind {
+                                    wallos_acme::BackupMemberKind::Dir => {
+                                        if !meta.is_dir() {
+                                            disk_errs
+                                                .push(format!("member is not a directory: {rel}"));
+                                        }
+                                    }
+                                    wallos_acme::BackupMemberKind::File => {
+                                        if !meta.is_file() {
+                                            disk_errs.push(format!("member is not a file: {rel}"));
+                                        } else if meta.len() != m.size {
+                                            disk_errs.push(format!(
+                                                "member size mismatch: {rel} manifest={} disk={}",
+                                                m.size,
+                                                meta.len()
+                                            ));
+                                        }
+                                    }
+                                    _ => {}
+                                },
+                            }
+                        }
+                        if !disk_errs.is_empty() {
+                            return Err(werr(format!(
+                                "backup bundle on disk does not match manifest: {}",
+                                disk_errs.join("; ")
+                            )));
+                        }
                     }
                 }
                 let state = crate::safe_open::read_capped_string(
@@ -9840,8 +10321,7 @@ fn wired_cmd(
                     Some((_, a, _, _)) => (a.status, a.days_remaining),
                     None => (wallos_acme::CertStatus::Unknown, None),
                 };
-                let http01 =
-                    facts.challenge == "http" || (facts.challenge.is_empty() && !domain.is_empty());
+                let http01 = acme_http01(&facts, &domain);
                 return Ok(vec![
                     format!(
                         "acme configured={} domain={} challenge={} dir={} tls_block={}",
@@ -9897,7 +10377,7 @@ fn wired_cmd(
                             g,
                             exec,
                             root,
-                            facts.challenge == "http",
+                            acme_http01(&facts, &domain),
                             false,
                             true,
                             &mut notes,
@@ -18416,5 +18896,106 @@ mod ds78_tests {
             "cert_pem not bound to cert_path"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod ds82_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    /// Scripted crontab executor: queued `crontab -l` replies,
+    /// captured `crontab -` installs. Never touches the host
+    /// crontab.
+    struct FakeCron {
+        reads: VecDeque<String>,
+        installs: Vec<String>,
+        fail_install: bool,
+    }
+    impl apply::Executor for FakeCron {
+        fn run_stdin(&mut self, argv: &[&str], stdin: &[u8]) -> std::io::Result<String> {
+            assert_eq!(argv, ["crontab", "-"]);
+            if self.fail_install {
+                return Err(std::io::Error::other("crontab install failed"));
+            }
+            self.installs
+                .push(String::from_utf8_lossy(stdin).into_owned());
+            Ok(String::new())
+        }
+        fn run_status_stderr(
+            &mut self,
+            argv: &[&str],
+            _stdin: &[u8],
+        ) -> std::io::Result<(bool, String, String)> {
+            assert_eq!(argv, ["crontab", "-l"]);
+            Ok((
+                true,
+                self.reads.pop_front().expect("scripted crontab -l reply"),
+                String::new(),
+            ))
+        }
+        fn log(&self) -> Vec<String> {
+            Vec::new()
+        }
+    }
+
+    const ORIG: &str = "0 1 * * * /usr/bin/foreign-job\n";
+
+    #[test]
+    fn ds82_cron_live_merge_success_returns_original() {
+        let install = [ops::CronBlock::Probe];
+        let merged = ops::merge_crontab(ORIG, &install, "/etc/ddr").unwrap();
+        assert!(merged.contains("foreign-job"), "{merged}");
+        let mut exec = FakeCron {
+            reads: [ORIG.into(), ORIG.into(), merged.clone()].into(),
+            installs: Vec::new(),
+            fail_install: false,
+        };
+        let original = cron_live_merge(&mut exec, &install).unwrap();
+        assert_eq!(original, ORIG);
+        assert_eq!(exec.installs, vec![merged]);
+    }
+
+    #[test]
+    fn ds82_cron_live_merge_cas_abort_installs_nothing() {
+        let install = [ops::CronBlock::Probe];
+        let mut exec = FakeCron {
+            reads: [ORIG.into(), "9 9 * * * /usr/bin/external-edit\n".into()].into(),
+            installs: Vec::new(),
+            fail_install: false,
+        };
+        let err = cron_live_merge(&mut exec, &install).unwrap_err();
+        assert!(err.to_string().contains("changed concurrently"), "{err}");
+        assert!(exec.installs.is_empty(), "CAS abort must not install");
+    }
+
+    #[test]
+    fn ds82_cron_live_merge_verify_mismatch_restores_original() {
+        let install = [ops::CronBlock::Probe];
+        let merged = ops::merge_crontab(ORIG, &install, "/etc/ddr").unwrap();
+        let mut exec = FakeCron {
+            // Verify readback differs from the candidate.
+            reads: [ORIG.into(), ORIG.into(), "tampered\n".into()].into(),
+            installs: Vec::new(),
+            fail_install: false,
+        };
+        let err = cron_live_merge(&mut exec, &install).unwrap_err();
+        assert!(
+            err.to_string().contains("original crontab restored"),
+            "{err}"
+        );
+        assert_eq!(exec.installs, vec![merged, ORIG.to_string()]);
+    }
+
+    #[test]
+    fn ds82_cron_live_merge_install_failure_propagates() {
+        let install = [ops::CronBlock::Probe];
+        let mut exec = FakeCron {
+            reads: [ORIG.into(), ORIG.into()].into(),
+            installs: Vec::new(),
+            fail_install: true,
+        };
+        assert!(cron_live_merge(&mut exec, &install).is_err());
+        assert!(exec.installs.is_empty());
     }
 }

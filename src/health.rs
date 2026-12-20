@@ -1,7 +1,10 @@
 //! Phase5 leg4: SNI candidate scoring/ranking, vnStat traffic quota,
 //! diagnostic report structure, core health gate, speed-test stats.
 //!
-//! Pure functions only: no I/O, no exec, no clock reads. Callers do
+//! Pure judgement functions: no exec, no clock reads, and no I/O
+//! except the one explicitly named production adapter
+//! `default_route_iface` (reads `<root>/proc/net/route` and feeds
+//! the pure `parse_default_route_iface`). Callers do
 //! the probing (curl/openssl/vnstat/systemctl/ss/df) and feed the
 //! observed values in; everything here is the judgement layer that
 //! Bash spreads across src/03-validate.sh, src/08-argo-traffic.sh
@@ -10,9 +13,10 @@
 //! src/13-clients.sh (core_post_upgrade_health_gate) and
 //! src/16-optbatch.sh (cert inventory / security audit).
 //!
-//! Self-contained (serde_json only, no `crate::` deps) so it can be
-//! mounted via `#[path]` from a test crate without touching main.rs;
-//! wiring `mod health;` into main.rs is the parent's call. Items
+//! Dependencies: serde_json plus `crate::domain` (the single
+//! `valid_domain` source of truth; not duplicated here). Test
+//! crates mount it via `#[path]` together with a sibling
+//! `#[path = "../src/domain.rs"] mod domain;`. Items
 //! that are Rust-side judgement rather than Bash parity are marked
 //! as such where they appear.
 
@@ -540,19 +544,24 @@ pub fn valid_iface_name(name: &str) -> bool {
 }
 
 /// Default-route interface from `/proc/net/route` text (N-46):
-/// rows whose Destination is `00000000`, lowest Metric wins
-/// (first row wins ties, matching kernel order). `None` when
-/// there is no default route or no row parses -- callers must
-/// then report usage unknown, never guess interfaces[0].
+/// rows whose Destination AND Mask are both `00000000` (a
+/// `0.0.0.0/8` row has Destination zero but a nonzero Mask and
+/// is not a default route), lowest Metric wins (first row wins
+/// ties, matching kernel order). Rows with an unparseable Metric
+/// are skipped, not treated as worst-case candidates. `None`
+/// when there is no default route or no row parses -- callers
+/// must then report usage unknown, never guess interfaces[0].
 pub fn parse_default_route_iface(route_text: &str) -> Option<String> {
     let mut best: Option<(u64, String)> = None;
     for line in route_text.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        // Iface Destination Gateway Flags RefCnt Use Metric ...
-        if f.len() < 7 || f[1] != "00000000" || !valid_iface_name(f[0]) {
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+        if f.len() < 8 || f[1] != "00000000" || f[7] != "00000000" || !valid_iface_name(f[0]) {
             continue;
         }
-        let metric: u64 = f[6].parse().unwrap_or(u64::MAX);
+        let Ok(metric) = f[6].parse::<u64>() else {
+            continue;
+        };
         if best.as_ref().is_none_or(|(m, _)| metric < *m) {
             best = Some((metric, f[0].to_string()));
         }
@@ -562,7 +571,9 @@ pub fn parse_default_route_iface(route_text: &str) -> Option<String> {
 
 /// Default-route interface for `root` (production `/` reads the
 /// real `/proc/net/route`; a sandbox root reads
-/// `<root>/proc/net/route`, the fixture injection seam).
+/// `<root>/proc/net/route`, the fixture injection seam). This is
+/// the module's one I/O adapter; the judgement itself is the
+/// pure `parse_default_route_iface` above.
 pub fn default_route_iface(root: &std::path::Path) -> Option<String> {
     let text = std::fs::read_to_string(root.join("proc/net/route")).ok()?;
     parse_default_route_iface(&text)
@@ -1285,15 +1296,26 @@ impl DiagReport {
                 x.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
             )
             .to_ascii_lowercase();
-            let next = match x.section.as_str() {
-                "config" => "fix or redeploy the core config, then rerun diagnosis",
-                "deployment" => "deploy a node first, then rerun diagnosis",
-                "firewall" => "allow the configured TCP/UDP ports in both host and cloud firewalls",
-                "sni" => "run health probe-sni for the configured SNI and replace it if it fails",
-                "external" => {
-                    "test from an external network; local checks cannot prove IP/port blocking"
+            // Unknown means no evidence: never hand out the
+            // section's deterministic remediation (e.g. opening
+            // firewall ports) for an unprobed check.
+            let next = if x.status == CheckStatus::Unknown {
+                "rerun live diagnosis with --live + ABOX_RS_ALLOW_LIVE=1 to collect evidence before acting on this check"
+            } else {
+                match x.section.as_str() {
+                    "config" => "fix or redeploy the core config, then rerun diagnosis",
+                    "deployment" => "deploy a node first, then rerun diagnosis",
+                    "firewall" => {
+                        "allow the configured TCP/UDP ports in both host and cloud firewalls"
+                    }
+                    "sni" => {
+                        "run health probe-sni for the configured SNI and replace it if it fails"
+                    }
+                    "external" => {
+                        "test from an external network; local checks cannot prove IP/port blocking"
+                    }
+                    _ => "inspect this check and rerun diagnosis",
                 }
-                _ => "inspect this check and rerun diagnosis",
             };
             push(&code, x.status, x.name.clone(), x.detail.clone(), next);
         }

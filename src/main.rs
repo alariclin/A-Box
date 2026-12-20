@@ -3224,6 +3224,137 @@ fn restart_changed_cores(
     restart_cores_present(g, exec, init, &changed, notes)
 }
 
+// ---- DeepSeek shard-83 helpers ----
+// Each is a pure/injected decision so fixtures can prove the
+// failure behaviour without a live host (systemctl/userdel).
+
+/// A recorded service identity may be deleted only when the
+/// record carries a uid AND the current account still has that
+/// exact uid. A missing/unparseable recorded uid is never a
+/// licence to delete whatever same-named account exists now.
+fn service_identity_removable(recorded: Option<u32>, current: Option<u32>) -> bool {
+    matches!((recorded, current), (Some(want), Some(got)) if want == got)
+}
+
+/// The same-named group may be deleted only when its gid is
+/// still the primary gid of the account being removed (uid and
+/// gid are allocated independently, so comparing gid to the
+/// recorded uid would keep legitimate groups / could match a
+/// foreign one by coincidence).
+fn service_group_removable(primary_gid: Option<u32>, group_gid: Option<u32>) -> bool {
+    matches!((primary_gid, group_gid), (Some(want), Some(got)) if want == got)
+}
+
+/// Users mutation tail: restart and subscription refresh are
+/// independent obligations. A restart failure must not skip
+/// the refresh (a revoked user's link would keep serving from
+/// the subscription), and a refresh failure must not hide the
+/// restart result. Both are always attempted; errors aggregate.
+fn restart_then_refresh(
+    notes: &mut Vec<String>,
+    restart: impl FnOnce(&mut Vec<String>) -> std::io::Result<()>,
+    refresh: impl FnOnce(&mut Vec<String>) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let restart_res = restart(notes);
+    let refresh_res = refresh(notes);
+    match (restart_res, refresh_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(std::io::Error::new(
+            e.kind(),
+            format!("{e}; subscription was refreshed"),
+        )),
+        (Ok(()), Err(e)) => Err(e),
+        (Err(re), Err(fe)) => Err(std::io::Error::new(
+            re.kind(),
+            format!("{re}; subscription refresh also failed: {fe}"),
+        )),
+    }
+}
+
+/// Restore the exact prior cn-block policy bytes (or absence).
+/// Removing an already-absent file is a successful restore of
+/// absence; every other failure is reported, never swallowed.
+fn rollback_policy(policy_path: &std::path::Path, prior: &Option<Vec<u8>>) -> std::io::Result<()> {
+    match prior {
+        Some(bytes) => tx::atomic_write(policy_path, bytes, 0o600),
+        None => match std::fs::remove_file(policy_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// Honest cn-block sync-failure message: only claim the policy
+/// was rolled back when the restore actually succeeded.
+fn cn_block_sync_error(
+    sub: &str,
+    sync_err: &std::io::Error,
+    rollback_res: std::io::Result<()>,
+) -> std::io::Error {
+    match rollback_res {
+        Ok(()) => std::io::Error::new(
+            sync_err.kind(),
+            format!("cn-block {sub} sync failed, policy rolled back: {sync_err}"),
+        ),
+        Err(re) => std::io::Error::new(
+            sync_err.kind(),
+            format!(
+                "cn-block {sub} sync failed: {sync_err}; policy rollback FAILED ({re}); \
+                 etc/ddr/.cn-block-policy.json was NOT restored and may disagree with the configs"
+            ),
+        ),
+    }
+}
+
+/// Is there still a registry row for core/tag/name? Used to
+/// verify a users-add rollback: remove_user writes the registry
+/// before its trailing live-config sync, so a remove error does
+/// not by itself prove the row remains.
+fn registry_row_present(
+    root: &std::path::Path,
+    core_name: &str,
+    tag: &str,
+    name: &str,
+) -> std::io::Result<bool> {
+    Ok(users::list_registries(root)?.iter().any(|reg| {
+        reg.get("core").and_then(|v| v.as_str()) == Some(core_name)
+            && reg.get("tag").and_then(|v| v.as_str()) == Some(tag)
+            && reg["users"].as_array().is_some_and(|arr| {
+                arr.iter()
+                    .any(|u| u.get("name").and_then(|v| v.as_str()) == Some(name))
+            })
+    }))
+}
+
+/// Honest users-add sync-failure message: only claim the
+/// registry row was rolled back when remove_user removed it.
+fn users_add_sync_error(
+    sync_err: &std::io::Error,
+    rollback_res: std::io::Result<bool>,
+) -> std::io::Error {
+    match rollback_res {
+        Ok(true) => std::io::Error::new(
+            sync_err.kind(),
+            format!("sync to live config failed, user add rolled back: {sync_err}"),
+        ),
+        Ok(false) => std::io::Error::new(
+            sync_err.kind(),
+            format!(
+                "sync to live config failed: {sync_err}; registry rollback incomplete \
+                 (new user row not found by rollback); check `users list` before retrying add"
+            ),
+        ),
+        Err(re) => std::io::Error::new(
+            sync_err.kind(),
+            format!(
+                "sync to live config failed: {sync_err}; registry rollback ALSO failed: {re} \
+                 (the new user record may remain; run `users remove` for it before retrying add)"
+            ),
+        ),
+    }
+}
+
 // ---- N23/N24/N25/N29 guarded menu legs (main.rs only) ----
 // Each helper is executor-injected so fixtures can prove the
 // argv/order/rollback behaviour with a RecordExecutor; the menu
@@ -10430,12 +10561,28 @@ fn wired_cmd(
                     text.push('\n');
                 }
                 text.push_str(&yaml);
-                // .env persistence (Bash HY2_ACME_* keys).
-                let env_cur = crate::safe_open::read_capped_string(
+                // .env persistence (Bash HY2_ACME_* keys). Only a
+                // genuinely absent .env may start empty: a read
+                // failure (non-UTF-8, over cap, permission) must
+                // abort before any write, never be treated as an
+                // empty file and overwritten with only the four
+                // ACME keys (HY2 password/obfs/port would vanish).
+                let env_cur = match crate::safe_open::read_capped_string(
                     root.join("etc/ddr/.env"),
                     crate::safe_open::CAP_CONFIG_BYTES,
-                )
-                .unwrap_or_default();
+                ) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                    Err(e) => {
+                        return Err(std::io::Error::new(
+                            e.kind(),
+                            format!(
+                                "acme apply aborted: etc/ddr/.env exists but cannot be read ({e}); \
+                                 fix or remove it, then retry (nothing was written)"
+                            ),
+                        ))
+                    }
+                };
                 let env_text = apply::env_lossless_edit_checked(
                     &env_cur,
                     &[
@@ -10665,7 +10812,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
     let read_only = cmd == "tr"
         || (cmd == "lang" && args.first().map(|s| s.as_str()) != Some("set"))
         || (cmd == "cn-block" && args.first().map(|s| s.as_str()) == Some("status"))
-        || (cmd == "users" && args.first().map(|s| s.as_str()) == Some("list"))
+        || (cmd == "users" && matches!(args.first().map(|s| s.as_str()), Some("list" | "links")))
         || (cmd == "inbound" && args.first().map(|s| s.as_str()) == Some("list"))
         || (cmd == "ownership" && args.first().map(|s| s.as_str()) == Some("verify"))
         || (cmd == "dns"
@@ -10863,44 +11010,83 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             })
                         };
                         for (user, uid) in &created_users {
-                            let cur_uid = passwd.lines().find_map(|l| {
+                            // (uid, primary gid) of the current
+                            // same-named account, if present.
+                            let cur = passwd.lines().find_map(|l| {
                                 let f: Vec<&str> = l.split(':').collect();
-                                (f.len() >= 3 && f[0] == user)
-                                    .then(|| f[2].parse::<u32>().ok())
-                                    .flatten()
+                                (f.len() >= 4 && f[0] == user)
+                                    .then(|| (f[2].parse::<u32>().ok(), f[3].parse::<u32>().ok()))
                             });
-                            match (uid, cur_uid) {
-                                (Some(want), Some(got)) if want != &got => {
+                            let present = cur.is_some();
+                            let (cur_uid, cur_gid): (Option<u32>, Option<u32>) =
+                                cur.unwrap_or_default();
+                            if !service_identity_removable(*uid, cur_uid) {
+                                // Account already gone is silent;
+                                // a present account we cannot prove
+                                // is ours is kept and reported --
+                                // including a record with no uid
+                                // (missing/malformed), which must
+                                // never delete by name alone.
+                                if let Some(got) = cur_uid {
+                                    match uid {
+                                        Some(want) => report.notes.push(format!(
+                                            "kept service user {user}: uid {got} != recorded {want} (foreign account)"
+                                        )),
+                                        None => report.notes.push(format!(
+                                            "kept service user {user}: no recorded uid to verify against current uid {got} (identity unproven)"
+                                        )),
+                                    }
+                                } else if present {
                                     report.notes.push(format!(
-                                        "kept service user {user}: uid {got} != recorded {want} (foreign account)"
+                                        "kept service user {user}: current uid unparseable in etc/passwd (identity unproven)"
                                     ));
-                                    continue;
                                 }
-                                (_, None) => continue,
-                                _ => {}
+                                continue;
                             }
-                            if let Some(t) = tool(&["userdel", "deluser"]) {
-                                match exec.run(&[t, user]) {
+                            let mut user_removed = false;
+                            match tool(&["userdel", "deluser"]) {
+                                Some(t) => match exec.run(&[t, user]) {
                                     Ok(()) => {
+                                        user_removed = true;
                                         report.notes.push(format!("removed service user {user}"))
                                     }
                                     Err(e) => report
                                         .notes
                                         .push(format!("service user {user} removal failed: {e}")),
-                                }
+                                },
+                                None => report.notes.push(format!(
+                                    "kept service user {user}: no userdel/deluser tool found"
+                                )),
+                            }
+                            if !user_removed {
+                                continue;
                             }
                             if let Some(t) = tool(&["groupdel", "delgroup"]) {
                                 // Group may already be gone with the
-                                // user; failure here is a note only
-                                // when the group still exists.
-                                let group_left = crate::safe_open::read_capped_string(
+                                // user. Delete it only when its gid
+                                // is still the removed account's
+                                // primary gid; a same-named foreign
+                                // group is kept and reported.
+                                let group_gid = crate::safe_open::read_capped_string(
                                     g.root.join("etc/group"),
                                     crate::safe_open::CAP_CONFIG_BYTES,
                                 )
                                 .unwrap_or_default()
                                 .lines()
-                                .any(|l| l.split(':').next() == Some(user.as_str()));
-                                if group_left {
+                                .find_map(|l| {
+                                    let f: Vec<&str> = l.split(':').collect();
+                                    (f.len() >= 3 && f[0] == user)
+                                        .then(|| f[2].parse::<u32>().ok())
+                                        .flatten()
+                                });
+                                if group_gid.is_some()
+                                    && !service_group_removable(cur_gid, group_gid)
+                                {
+                                    report.notes.push(format!(
+                                        "kept service group {user}: gid {:?} != removed account primary gid {:?} (identity unproven)",
+                                        group_gid, cur_gid
+                                    ));
+                                } else if group_gid.is_some() {
                                     match exec.run(&[t, user]) {
                                         Ok(()) => report
                                             .notes
@@ -11062,12 +11248,30 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // Snapshot the policy so a sync failure
                         // restores the exact prior state instead of
                         // leaving policy and configs disagreeing.
+                        // Only a genuinely absent policy snapshots
+                        // as None: a read failure (over cap,
+                        // permission) aborts before the merge --
+                        // collapsing it to None would make the
+                        // rollback delete an existing policy while
+                        // claiming it was restored.
                         let policy_path = g.root.join("etc/ddr/.cn-block-policy.json");
-                        let prior = crate::safe_open::read_capped(
+                        let prior = match crate::safe_open::read_capped(
                             &policy_path,
                             crate::safe_open::CAP_CONFIG_BYTES,
-                        )
-                        .ok();
+                        ) {
+                            Ok(bytes) => Some(bytes),
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                            Err(e) => {
+                                return Err(std::io::Error::new(
+                                    e.kind(),
+                                    format!(
+                                        "cn-block {sub} aborted before policy change: existing \
+                                         etc/ddr/.cn-block-policy.json cannot be read ({e}); \
+                                         fix or remove it, then retry"
+                                    ),
+                                ))
+                            }
+                        };
                         let before = core_config_snapshot(
                             &g.root,
                             &["xray", "sing-box", "hysteria", "shadowsocks"],
@@ -11081,20 +11285,11 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                 restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
                                 Ok(notes)
                             }
-                            Err(e) => {
-                                match &prior {
-                                    Some(bytes) => {
-                                        let _ = tx::atomic_write(&policy_path, bytes, 0o600);
-                                    }
-                                    None => {
-                                        let _ = std::fs::remove_file(&policy_path);
-                                    }
-                                }
-                                Err(std::io::Error::new(
-                                    e.kind(),
-                                    format!("cn-block {sub} sync failed, policy rolled back: {e}"),
-                                ))
-                            }
+                            Err(e) => Err(cn_block_sync_error(
+                                sub,
+                                &e,
+                                rollback_policy(&policy_path, &prior),
+                            )),
                         }
                     }
                     "derive" => {
@@ -11225,13 +11420,34 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             Err(e) => {
                                 // Roll the registry row back: a
                                 // half-added user must not linger.
-                                let _ = users::remove_user(&g.root, &core_name, &tag, &name);
-                                return Err(std::io::Error::new(
-                                    e.kind(),
-                                    format!(
-                                        "sync to live config failed, user add rolled back: {e}"
-                                    ),
-                                ));
+                                // The rollback result is checked --
+                                // never claim a rollback that failed.
+                                // remove_user writes the registry
+                                // before its trailing live sync, so
+                                // on error verify the row itself:
+                                // absent = rolled back (trailing
+                                // sync failure reported), present
+                                // or unverifiable = not rolled back.
+                                let rollback = users::remove_user(&g.root, &core_name, &tag, &name);
+                                return Err(match rollback {
+                                    Err(re)
+                                        if matches!(
+                                            registry_row_present(
+                                                &g.root, &core_name, &tag, &name
+                                            ),
+                                            Ok(false)
+                                        ) =>
+                                    {
+                                        std::io::Error::new(
+                                            e.kind(),
+                                            format!(
+                                                "sync to live config failed, user add rolled back \
+                                                 (registry row removed; rollback sync also failed: {re}): {e}"
+                                            ),
+                                        )
+                                    }
+                                    other => users_add_sync_error(&e, other),
+                                });
                             }
                         }
                         // N-15: restart the core so the change
@@ -11239,10 +11455,21 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // running process, not just the file.
                         // shadowsocks-rust is registry-only
                         // (single password, config untouched).
-                        if core_name != "shadowsocks" {
-                            restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
-                        }
-                        refresh(&mut notes)?;
+                        // Restart failure must not skip the
+                        // subscription refresh (revoked links
+                        // would keep serving); both attempted,
+                        // errors aggregated.
+                        restart_then_refresh(
+                            &mut notes,
+                            |notes| {
+                                if core_name != "shadowsocks" {
+                                    restart_changed_cores(g, &mut *exec, init, &before, notes)
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |notes| refresh(notes),
+                        )?;
                         Ok(notes)
                     }
                     "remove" => {
@@ -11257,25 +11484,48 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             )));
                         }
                         let mut notes = vec!["removed=true".into()];
-                        notes.extend(users::sync_users(&g.root, &core_name, &tag).map_err(
-                            |e| {
-                                std::io::Error::new(
-                                    e.kind(),
-                                    format!(
-                                        "user removed from registry but sync to live config failed (revoked user may still be served): {e}"
+                        match users::sync_users(&g.root, &core_name, &tag) {
+                            Ok(n) => notes.extend(n),
+                            Err(e) => {
+                                // Registry already revoked the user:
+                                // still refresh the subscription so
+                                // the revoked link stops serving
+                                // there, then report both results.
+                                let msg = format!(
+                                    "user removed from registry but sync to live config failed (revoked user may still be served): {e}"
+                                );
+                                return Err(match refresh(&mut notes) {
+                                    Ok(()) => std::io::Error::new(
+                                        e.kind(),
+                                        format!("{msg}; subscription was refreshed"),
                                     ),
-                                )
-                            },
-                        )?);
+                                    Err(fe) => std::io::Error::new(
+                                        e.kind(),
+                                        format!("{msg}; subscription refresh also failed: {fe}"),
+                                    ),
+                                });
+                            }
+                        }
                         // N-15: restart the core so the change
                         // (above all a revocation) reaches the
                         // running process, not just the file.
                         // shadowsocks-rust is registry-only
                         // (single password, config untouched).
-                        if core_name != "shadowsocks" {
-                            restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
-                        }
-                        refresh(&mut notes)?;
+                        // Restart failure must not skip the
+                        // subscription refresh (revoked links
+                        // would keep serving); both attempted,
+                        // errors aggregated.
+                        restart_then_refresh(
+                            &mut notes,
+                            |notes| {
+                                if core_name != "shadowsocks" {
+                                    restart_changed_cores(g, &mut *exec, init, &before, notes)
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |notes| refresh(notes),
+                        )?;
                         Ok(notes)
                     }
                     "disable" | "enable" => {
@@ -11296,25 +11546,44 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             )));
                         }
                         let mut notes = vec![format!("{sub}=true")];
-                        notes.extend(users::sync_users(&g.root, &core_name, &tag).map_err(
-                            |e| {
-                                std::io::Error::new(
-                                    e.kind(),
-                                    format!(
-                                        "user {sub} in registry but sync to live config failed: {e}"
+                        match users::sync_users(&g.root, &core_name, &tag) {
+                            Ok(n) => notes.extend(n),
+                            Err(e) => {
+                                let msg = format!(
+                                    "user {sub} in registry but sync to live config failed: {e}"
+                                );
+                                return Err(match refresh(&mut notes) {
+                                    Ok(()) => std::io::Error::new(
+                                        e.kind(),
+                                        format!("{msg}; subscription was refreshed"),
                                     ),
-                                )
-                            },
-                        )?);
+                                    Err(fe) => std::io::Error::new(
+                                        e.kind(),
+                                        format!("{msg}; subscription refresh also failed: {fe}"),
+                                    ),
+                                });
+                            }
+                        }
                         // N-15: restart the core so the change
                         // (above all a revocation) reaches the
                         // running process, not just the file.
                         // shadowsocks-rust is registry-only
                         // (single password, config untouched).
-                        if core_name != "shadowsocks" {
-                            restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
-                        }
-                        refresh(&mut notes)?;
+                        // Restart failure must not skip the
+                        // subscription refresh (revoked links
+                        // would keep serving); both attempted,
+                        // errors aggregated.
+                        restart_then_refresh(
+                            &mut notes,
+                            |notes| {
+                                if core_name != "shadowsocks" {
+                                    restart_changed_cores(g, &mut *exec, init, &before, notes)
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |notes| refresh(notes),
+                        )?;
                         Ok(notes)
                     }
                     "sync" => {
@@ -11323,9 +11592,48 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             &[service::unit_name(&core_name).unwrap_or("xray")],
                         );
                         let mut notes = users::sync_users(&g.root, &core_name, &tag)?;
-                        if core_name != "shadowsocks" {
-                            restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
-                        }
+                        // Sync also refreshes the subscription
+                        // (it may be stale relative to the
+                        // registry), with the same both-attempted
+                        // rule. Without a resolvable server
+                        // (--server / LINK_IP) the rebuild cannot
+                        // run: say so in notes instead of failing
+                        // a sync that otherwise succeeded, and
+                        // never claim the subscription is fresh.
+                        let server_resolvable =
+                            arg("--server").is_some_and(|s| !s.trim().is_empty()) || {
+                                let link = crate::envfile::parse_env(
+                                    &crate::safe_open::read_capped_string(
+                                        g.root.join("etc/ddr/.env"),
+                                        crate::safe_open::CAP_CONFIG_BYTES,
+                                    )
+                                    .unwrap_or_default(),
+                                )
+                                .get("LINK_IP")
+                                .to_string();
+                                !link.is_empty() && link != "N/A"
+                            };
+                        restart_then_refresh(
+                            &mut notes,
+                            |notes| {
+                                if core_name != "shadowsocks" {
+                                    restart_changed_cores(g, &mut *exec, init, &before, notes)
+                                } else {
+                                    Ok(())
+                                }
+                            },
+                            |notes| {
+                                if server_resolvable {
+                                    refresh(notes)
+                                } else {
+                                    notes.push(
+                                        "subscription refresh skipped: no --server and no LINK_IP in .env (subscription may be stale)"
+                                            .into(),
+                                    );
+                                    Ok(())
+                                }
+                            },
+                        )?;
                         Ok(notes)
                     }
                     "links" => {
@@ -17163,6 +17471,110 @@ mod restart_plan_tests {
                 "rc-service xray status",
             ]
         );
+    }
+}
+
+#[cfg(test)]
+mod ds83_tests {
+    use super::*;
+    use std::cell::Cell;
+
+    fn err(msg: &str) -> std::io::Error {
+        std::io::Error::other(msg.to_string())
+    }
+
+    // Item 2: only an exact recorded==current uid may delete;
+    // a missing recorded uid never deletes by name alone.
+    #[test]
+    fn ds83_service_identity_matrix() {
+        assert!(service_identity_removable(Some(999), Some(999)));
+        assert!(!service_identity_removable(Some(999), Some(1000)));
+        assert!(!service_identity_removable(None, Some(999)));
+        assert!(!service_identity_removable(Some(999), None));
+        assert!(!service_identity_removable(None, None));
+        // Group: gid must equal the removed account primary gid.
+        assert!(service_group_removable(Some(998), Some(998)));
+        assert!(!service_group_removable(Some(998), Some(999)));
+        assert!(!service_group_removable(None, Some(998)));
+        assert!(!service_group_removable(Some(998), None));
+    }
+
+    // Item 3: restart failure still runs refresh; both errors
+    // aggregate; refresh-only failure propagates.
+    #[test]
+    fn ds83_restart_failure_still_refreshes() {
+        let refreshed = Cell::new(false);
+        let mut notes = Vec::new();
+        let e = restart_then_refresh(
+            &mut notes,
+            |_| Err(err("restart boom")),
+            |_| {
+                refreshed.set(true);
+                Ok(())
+            },
+        )
+        .unwrap_err();
+        assert!(refreshed.get(), "refresh must run after restart failure");
+        assert!(e.to_string().contains("restart boom"), "{e}");
+        assert!(e.to_string().contains("subscription was refreshed"), "{e}");
+
+        let e = restart_then_refresh(
+            &mut notes,
+            |_| Err(err("restart boom")),
+            |_| Err(err("refresh boom")),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("restart boom"), "{e}");
+        assert!(e.to_string().contains("refresh boom"), "{e}");
+
+        let e =
+            restart_then_refresh(&mut notes, |_| Ok(()), |_| Err(err("refresh boom"))).unwrap_err();
+        assert!(e.to_string().contains("refresh boom"), "{e}");
+        restart_then_refresh(&mut notes, |_| Ok(()), |_| Ok(())).unwrap();
+    }
+
+    // Item 4: rollback failure is reported, never claimed as
+    // rolled back; absence restore tolerates already-absent.
+    #[test]
+    fn ds83_policy_rollback_failure_is_honest() {
+        let dir = std::env::temp_dir().join(format!("abox-ds83-rb-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("policy.json")).unwrap();
+        // Prior bytes onto a directory path: atomic_write fails.
+        let res = rollback_policy(&dir.join("policy.json"), &Some(b"{}".to_vec()));
+        assert!(res.is_err(), "write onto directory must fail");
+        let e = cn_block_sync_error("off", &err("sync boom"), res);
+        assert!(e.to_string().contains("rollback FAILED"), "{e}");
+        assert!(!e.to_string().contains("policy rolled back:"), "{e}");
+        // Prior absence, path is a non-empty directory: remove fails.
+        std::fs::write(dir.join("policy.json").join("x"), b"x").unwrap();
+        let res = rollback_policy(&dir.join("policy.json"), &None);
+        assert!(res.is_err(), "remove of non-empty dir must fail");
+        // Prior absence, already absent: success.
+        rollback_policy(&dir.join("absent.json"), &None).unwrap();
+        // Prior bytes restore exactly.
+        let f = dir.join("ok.json");
+        std::fs::write(&f, b"new").unwrap();
+        rollback_policy(&f, &Some(b"old".to_vec())).unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"old");
+        let e = cn_block_sync_error("off", &err("sync boom"), Ok(()));
+        assert!(e.to_string().contains("policy rolled back"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Item 5: registry rollback failure / not-found is reported,
+    // never claimed as rolled back.
+    #[test]
+    fn ds83_users_add_rollback_failure_is_honest() {
+        let e = users_add_sync_error(&err("sync boom"), Ok(true));
+        assert!(e.to_string().contains("user add rolled back"), "{e}");
+        let e = users_add_sync_error(&err("sync boom"), Ok(false));
+        assert!(e.to_string().contains("rollback incomplete"), "{e}");
+        assert!(!e.to_string().contains("user add rolled back"), "{e}");
+        let e = users_add_sync_error(&err("sync boom"), Err(err("remove boom")));
+        assert!(e.to_string().contains("rollback ALSO failed"), "{e}");
+        assert!(e.to_string().contains("remove boom"), "{e}");
+        assert!(!e.to_string().contains("user add rolled back"), "{e}");
     }
 }
 

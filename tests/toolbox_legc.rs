@@ -737,3 +737,59 @@ fn ds110_acheck_mirror_replay_refused() {
     let bare = b"acheck.version=v4.17.1\n";
     assert!(stage_with("ds110-bare", bare, full(bare, false)).is_err());
 }
+
+#[test]
+fn ds111_timezone_symlink_etc_timezone_roundtrip() {
+    // etc/timezone as symlink (incl. dangling): apply must succeed
+    // without writing through the link, restore must recreate the
+    // exact link instead of writing saved/empty content.
+    for (tag, target, real) in [
+        ("tzlink", "timezone.real", Some("UTC\n")),
+        ("tzdangle", "timezone.missing", None),
+    ] {
+        let r = root(tag);
+        for z in ["Asia/Shanghai", "UTC"] {
+            let p = r.join("usr/share/zoneinfo").join(z);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut data = b"TZif2".to_vec();
+            data.resize(64, 0);
+            fs::write(&p, data).unwrap();
+        }
+        if let Some(c) = real {
+            fs::write(r.join("etc").join(target), c).unwrap();
+        }
+        std::os::unix::fs::symlink(target, r.join("etc/timezone")).unwrap();
+        std::os::unix::fs::symlink("/usr/share/zoneinfo/UTC", r.join("etc/localtime")).unwrap();
+        toolbox::apply_timezone(&r, "Asia/Shanghai", false)
+            .unwrap_or_else(|e| panic!("{tag} apply: {e}"));
+        assert!(!r.join("etc/timezone").is_symlink(), "{tag}");
+        assert_eq!(
+            fs::read_to_string(r.join("etc/timezone")).unwrap().trim(),
+            "Asia/Shanghai",
+            "{tag}"
+        );
+        if let Some(c) = real {
+            assert_eq!(
+                fs::read_to_string(r.join("etc").join(target)).unwrap(),
+                c,
+                "{tag} link target must not be written through"
+            );
+        }
+        toolbox::restore_timezone(&r).unwrap_or_else(|e| panic!("{tag} restore: {e}"));
+        assert_eq!(
+            fs::read_link(r.join("etc/timezone"))
+                .unwrap()
+                .to_string_lossy(),
+            target,
+            "{tag} restore must recreate symlink"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+    // Policy text must not claim upstream latest is digest-pinned.
+    let lines = toolbox::download_source_lines().join("\n");
+    assert!(
+        !lines.contains("every candidate must pass SHA-256"),
+        "{lines}"
+    );
+    assert!(lines.contains("upstream"), "{lines}");
+}

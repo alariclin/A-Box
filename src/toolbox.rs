@@ -1576,6 +1576,12 @@ pub fn stage_test_script_with_keys(
             })
             .and_then(|()| bash_syntax_ok(&upstream))
             .unwrap_or(false);
+        if upstream_ok {
+            notes.push(
+                "upstream latest is NOT digest-pinned (structural + bash -n only); verify the source and SHA-256 above before confirming"
+                    .into(),
+            );
+        }
         let (path, source) = if upstream_ok {
             (
                 upstream,
@@ -1733,6 +1739,15 @@ pub fn execute_staged(tool: &StagedTool, timeout: Duration) -> io::Result<i32> {
     Ok(rc)
 }
 
+/// Deletes the bench temp file on every exit path (write /
+/// sync / reopen / read failures included), not just success.
+struct RemoveOnDrop(PathBuf);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
 /// Toolbox 2 built-in leg: CPU (single-thread integer loop),
 /// disk write/read (32 MiB under etc/ddr, fsync on write), and an
 /// optional network download leg via Executor curl. `net_url=None`
@@ -1798,6 +1813,7 @@ pub fn run_builtin_benchmark(
                 io::Error::new(io::ErrorKind::AlreadyExists, "cannot create bench file")
             })?
         };
+        let _bench_guard = RemoveOnDrop(file.clone());
         let chunk = vec![0xa5u8; 1 << 20];
         let t0 = Instant::now();
         {
@@ -1822,7 +1838,6 @@ pub fn run_builtin_benchmark(
             }
         }
         let read_s = t1.elapsed().as_secs_f64();
-        let _ = fs::remove_file(&file);
         if total != 32 * (1 << 20) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2008,7 +2023,8 @@ pub fn download_source_lines() -> Vec<String> {
         "core order: official stable (latest) -> fixed recovery mirror".into(),
         "test tools (A-Check/bench.sh/Check.Place): upstream latest where applicable, else pinned test-tools-mirror".into(),
         "mirror metadata (SHA256SUMS) is Ed25519-signed; verification is fail-closed".into(),
-        "every candidate must pass SHA-256, structure and version checks before it runs".into(),
+        "mirror candidates must pass signed SHA-256, structure and syntax checks before they run".into(),
+        "upstream latest scripts are NOT digest-pinned: structural + bash -n only, source and SHA-256 shown for confirmation before running".into(),
     ]
 }
 
@@ -2224,50 +2240,117 @@ pub fn timezone_plan(root: &Path, tz: &str) -> io::Result<Vec<String>> {
 
 const TZ_ROLLBACK_REL: &str = "etc/ddr/.tz-rollback";
 
-fn snapshot_timezone(root: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = root.join(TZ_ROLLBACK_REL);
-    // A pre-planted symlink at the fixed rollback path must be
-    // unlinked, never followed into remove_dir_all/write-through.
-    match fs::symlink_metadata(&dir) {
-        Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
-            let _ = fs::remove_file(&dir);
-        }
-        Ok(_) => {
-            let _ = fs::remove_dir_all(&dir);
-        }
-        Err(_) => {}
-    }
-    crate::safe_open::ensure_state_dir(root)?;
-    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+fn write_tz_snapshot(root: &Path, dir: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     fs::write(
         dir.join("timezone"),
         format!("{}\n", current_timezone(root)),
     )?;
-    let localtime = root.join("etc/localtime");
-    if let Ok(target) = fs::read_link(&localtime) {
-        fs::write(
-            dir.join("localtime-link"),
-            target.to_string_lossy().as_bytes(),
-        )?;
-    } else if localtime.is_file() {
-        fs::copy(&localtime, dir.join("localtime-copy"))?;
-    } else {
-        fs::write(dir.join("localtime.absent"), b"")?;
-    }
-    let etc_tz = root.join("etc/timezone");
-    if etc_tz.is_file() && !etc_tz.is_symlink() {
-        fs::copy(&etc_tz, dir.join("etc-timezone"))?;
-    } else if etc_tz.is_symlink() {
-        // Apply writes through the link; save target content.
-        let content = crate::safe_open::read_capped(&etc_tz, crate::safe_open::CAP_LARGE_BYTES)
-            .unwrap_or_default();
-        fs::write(dir.join("etc-timezone"), content)?;
-        fs::write(dir.join("etc-timezone.was-symlink"), b"")?;
-    } else {
-        fs::write(dir.join("etc-timezone.absent"), b"")?;
+    // Symlink targets are saved as links (exact bytes), never
+    // read through: a dangling/unreadable target must not turn
+    // into empty saved content. Non-regular non-link entries
+    // fail the snapshot instead of being recorded as absent
+    // (restore would otherwise delete them).
+    for (rel, link_name, copy_name, absent_name) in [
+        (
+            "etc/localtime",
+            "localtime-link",
+            "localtime-copy",
+            "localtime.absent",
+        ),
+        (
+            "etc/timezone",
+            "etc-timezone-link",
+            "etc-timezone",
+            "etc-timezone.absent",
+        ),
+    ] {
+        let src = root.join(rel);
+        match fs::symlink_metadata(&src) {
+            Ok(md) if md.file_type().is_symlink() => {
+                let target = fs::read_link(&src)?;
+                fs::write(dir.join(link_name), target.as_os_str().as_bytes())?;
+                if rel == "etc/timezone" {
+                    // Legacy marker for older restore readers.
+                    fs::write(dir.join("etc-timezone.was-symlink"), b"")?;
+                }
+            }
+            Ok(md) if md.is_file() => {
+                fs::copy(&src, dir.join(copy_name))?;
+            }
+            Ok(_) => {
+                return Err(invalid(format!(
+                    "{rel} is not a regular file or symlink; refusing timezone snapshot"
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::write(dir.join(absent_name), b"")?;
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
+}
+
+fn snapshot_timezone(root: &Path) -> io::Result<()> {
+    // Build the new snapshot in a fresh 0700 sibling directory
+    // and swap it in only once complete: a failed build must
+    // leave the previous rollback point intact.
+    let tmp = stage_dir(root, "tz-rollback")?;
+    if let Err(e) = write_tz_snapshot(root, &tmp) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    let dir = root.join(TZ_ROLLBACK_REL);
+    match fs::symlink_metadata(&dir) {
+        Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+            // Pre-planted symlink/file at the fixed rollback
+            // path: unlink it, never follow it.
+            if let Err(e) = fs::remove_file(&dir) {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp, &dir) {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            Ok(())
+        }
+        Ok(_) => {
+            // Park the old snapshot, swap, then drop the old
+            // one; restore it if the swap rename fails.
+            let park = match stage_dir(root, "tz-rollback-old") {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp);
+                    return Err(e);
+                }
+            };
+            let _ = fs::remove_dir(&park);
+            if let Err(e) = fs::rename(&dir, &park) {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp, &dir) {
+                let _ = fs::rename(&park, &dir);
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            let _ = fs::remove_dir_all(&park);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Err(e) = fs::rename(&tmp, &dir) {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp);
+            Err(e)
+        }
+    }
 }
 
 fn apply_timezone_files(root: &Path, tz: &str) -> io::Result<()> {
@@ -2279,6 +2362,17 @@ fn apply_timezone_files(root: &Path, tz: &str) -> io::Result<()> {
         fs::remove_file(&localtime)?;
     }
     std::os::unix::fs::symlink(format!("/usr/share/zoneinfo/{tz}"), &localtime)?;
+    // etc/timezone may be a symlink (snapshot saved the link):
+    // replace the link itself, never write through it;
+    // atomic_write refuses symlink targets by design.
+    let etc_tz = root.join("etc/timezone");
+    match fs::symlink_metadata(&etc_tz) {
+        Ok(md) if md.file_type().is_symlink() => fs::remove_file(&etc_tz)?,
+        Ok(md) if !md.is_file() => {
+            return Err(invalid("etc/timezone is not a regular file; refusing"));
+        }
+        _ => {}
+    }
     // A failed etc/timezone write must fail the apply (R15-F12-03).
     tx::atomic_write(
         &root.join("etc/timezone"),
@@ -2343,31 +2437,68 @@ pub fn restore_timezone(root: &Path) -> io::Result<Vec<String>> {
     .unwrap_or_default()
     .trim()
     .to_string();
-    let localtime = root.join("etc/localtime");
-    if let Ok(target) = crate::safe_open::read_capped_string(
-        dir.join("localtime-link"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    ) {
-        let _ = fs::remove_file(&localtime);
-        std::os::unix::fs::symlink(target.trim(), &localtime)?;
-    } else if dir.join("localtime-copy").is_file() {
-        let data = crate::safe_open::read_capped(
-            dir.join("localtime-copy"),
-            crate::safe_open::CAP_LARGE_BYTES,
-        )?;
-        let _ = fs::remove_file(&localtime);
-        tx::atomic_write(&localtime, &data, 0o644)?;
-    } else if dir.join("localtime.absent").exists() {
-        let _ = fs::remove_file(&localtime);
-    }
-    if dir.join("etc-timezone").is_file() {
-        let data = crate::safe_open::read_capped(
-            dir.join("etc-timezone"),
-            crate::safe_open::CAP_LARGE_BYTES,
-        )?;
-        tx::atomic_write(&root.join("etc/timezone"), &data, 0o644)?;
-    } else if dir.join("etc-timezone.absent").exists() {
-        let _ = fs::remove_file(root.join("etc/timezone"));
+    // Restore each entry in its saved shape: link -> recreate
+    // the exact symlink, copy -> regular file, absent -> remove.
+    for (rel, link_name, copy_name, absent_name) in [
+        (
+            "etc/localtime",
+            "localtime-link",
+            "localtime-copy",
+            "localtime.absent",
+        ),
+        (
+            "etc/timezone",
+            "etc-timezone-link",
+            "etc-timezone",
+            "etc-timezone.absent",
+        ),
+    ] {
+        let dest = root.join(rel);
+        if dir.join(link_name).is_file() {
+            let target = crate::safe_open::read_capped(
+                dir.join(link_name),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )?;
+            if target.is_empty() {
+                return Err(invalid(format!("saved {link_name} target is empty")));
+            }
+            match fs::symlink_metadata(&dest) {
+                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                    return Err(invalid(format!("{rel} is a directory; refusing")));
+                }
+                Ok(_) => fs::remove_file(&dest)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            use std::os::unix::ffi::OsStringExt;
+            std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &dest)?;
+        } else if dir.join(copy_name).is_file() {
+            let data = crate::safe_open::read_capped(
+                dir.join(copy_name),
+                crate::safe_open::CAP_LARGE_BYTES,
+            )?;
+            // Legacy snapshots saved symlink target *content*
+            // under etc-timezone (+ was-symlink marker) and the
+            // live path may still be that symlink: replace the
+            // link, never write through it.
+            match fs::symlink_metadata(&dest) {
+                Ok(md) if md.file_type().is_symlink() => fs::remove_file(&dest)?,
+                Ok(md) if !md.is_file() => {
+                    return Err(invalid(format!("{rel} is not a regular file; refusing")));
+                }
+                _ => {}
+            }
+            tx::atomic_write(&dest, &data, 0o644)?;
+        } else if dir.join(absent_name).exists() {
+            match fs::symlink_metadata(&dest) {
+                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                    return Err(invalid(format!("{rel} is a directory; refusing")));
+                }
+                Ok(_) => fs::remove_file(&dest)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
     Ok(vec![format!(
         "previous timezone restored ({name}) via zoneinfo files"
@@ -2404,6 +2535,45 @@ mod leg_d_tests {
         ));
         fs::create_dir_all(&r).unwrap();
         r
+    }
+
+    #[test]
+    fn ds111_bench_guard_removes_on_early_return() {
+        let root = temp_root("bench-guard");
+        let file = root.join(".bench-disk-test");
+        fs::write(&file, vec![0xa5u8; 1024]).unwrap();
+        let early = || -> io::Result<()> {
+            let _guard = RemoveOnDrop(file.clone());
+            Err(io::Error::other("simulated write failure"))
+        };
+        assert!(early().is_err());
+        assert!(!file.exists(), "bench temp file leaked on error path");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds111_failed_tz_snapshot_keeps_previous_rollback() {
+        let root = temp_root("tz-keep-old");
+        fs::create_dir_all(root.join("etc/ddr/.tz-rollback")).unwrap();
+        fs::write(root.join("etc/ddr/.tz-rollback/timezone"), "UTC\n").unwrap();
+        fs::write(root.join("etc/ddr/.tz-rollback/marker"), b"old").unwrap();
+        // etc/localtime as a directory fails the new snapshot
+        // build; the old rollback point must survive intact.
+        fs::create_dir_all(root.join("etc/localtime")).unwrap();
+        assert!(snapshot_timezone(&root).is_err());
+        assert_eq!(
+            fs::read(root.join("etc/ddr/.tz-rollback/marker")).unwrap(),
+            b"old"
+        );
+        // No half-built tmp snapshot left behind.
+        let leftovers: Vec<_> = fs::read_dir(root.join("etc/ddr"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tz-rollback") && n != ".tz-rollback")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

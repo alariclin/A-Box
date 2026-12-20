@@ -12941,17 +12941,28 @@ impl MenuCtx<'_> {
                                     println!("{line}");
                                 }
                             }
-                            for (core, tag, proto, port) in self.inbounds() {
-                                println!("{core} {tag} {proto} :{port}");
-                            }
                         }
-                        Err(_) => println!(
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => println!(
                             "{}",
                             self.theme.yellow(menu_pages::trx(
                                 &self.lang,
                                 "view_config_no_persisted_vars"
                             ))
                         ),
+                        Err(e) => println!(
+                            "{}",
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_failed",
+                                &[&(e).to_string()]
+                            ))
+                        ),
+                    }
+                    // Inbounds come from the core configs, not
+                    // .env: show them even when .env is missing
+                    // or unreadable.
+                    for (core, tag, proto, port) in self.inbounds() {
+                        println!("{core} {tag} {proto} :{port}");
                     }
                     self.pause();
                 }
@@ -13123,8 +13134,8 @@ impl MenuCtx<'_> {
                             )
                         );
                     }
-                    println!("Auto-stable selects the latest official stable tag at install/update time (draft/prerelease excluded); config, client compatibility, and post-upgrade health gates still apply.");
-                    println!("Explicit version: menu 14 or `core --name <core> --version X.Y.Z`; a failed explicit version never silently switches versions.");
+                    println!("{}", i18n::tr(&self.lang, "v202_core_pin_docs_auto"));
+                    println!("{}", i18n::tr(&self.lang, "v202_core_pin_docs_explicit"));
                     self.pause();
                 }
                 Flow::Choice(5) => {
@@ -13187,6 +13198,7 @@ impl MenuCtx<'_> {
                     };
                     // Clear pins: remove pin state files if present.
                     let mut removed = 0;
+                    let mut failures: Vec<String> = Vec::new();
                     // Bash core_pin_file: core-history/<core>.pin
                     for rel in [
                         "etc/ddr/core-history/xray.pin",
@@ -13196,17 +13208,28 @@ impl MenuCtx<'_> {
                         "etc/ddr/core-pins.json",
                         "etc/ddr/.core-pins",
                     ] {
-                        if std::fs::remove_file(self.root().join(rel)).is_ok() {
-                            removed += 1;
+                        match std::fs::remove_file(self.root().join(rel)) {
+                            Ok(()) => removed += 1,
+                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                            Err(e) => failures.push(format!("{rel}: {e}")),
                         }
                     }
                     println!(
                         "{}",
                         self.theme.green(&format!(
-                            "{}（{removed}）",
+                            "{} ({removed})",
                             menu_pages::trx(&self.lang, "core_pin_cleared")
                         ))
                     );
+                    // A pin that survives must be named: it still
+                    // steers later upgrade/rollback selection.
+                    for f in &failures {
+                        println!(
+                            "{}",
+                            self.theme
+                                .red(&i18n::trf(&self.lang, "v202_failed", &[f.as_str()]))
+                        );
+                    }
                     self.pause();
                 }
                 Flow::Choice(n) => {
@@ -13426,11 +13449,34 @@ impl MenuCtx<'_> {
 
     fn save_traffic_limit(&self, gb: &str, mode: &str) -> std::io::Result<()> {
         let _lock = tx::acquire_lock(self.root())?;
-        let cur = crate::safe_open::read_capped_string(
+        // Only a missing .env may start empty: any other read
+        // failure (permission, non-UTF-8, oversize, symlink
+        // refusal) must abort, never overwrite the file with
+        // just the two traffic fields and wipe the rest.
+        let cur = match crate::safe_open::read_capped_string(
             self.root().join("etc/ddr/.env"),
             crate::safe_open::CAP_CONFIG_BYTES,
-        )
-        .unwrap_or_default();
+        ) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(e),
+        };
+        // Preflight the legacy file before committing .env: if
+        // it cannot be removed as a plain file/symlink, fail
+        // now instead of after the new limit already took
+        // effect.
+        let legacy = self.root().join("etc/ddr/traffic-limit.json");
+        match std::fs::symlink_metadata(&legacy) {
+            Ok(m) if m.is_file() || m.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "etc/ddr/traffic-limit.json is not a regular file; remove it manually before saving the traffic limit",
+                ))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         let out = apply::env_lossless_edit_checked(
             &cur,
             &[
@@ -13441,10 +13487,15 @@ impl MenuCtx<'_> {
         tx::atomic_write(&self.root().join("etc/ddr/.env"), out.as_bytes(), 0o600)?;
         // N-28: legacy json removal failure is an error, not a
         // silent "cleared" (NotFound = already gone).
-        match std::fs::remove_file(self.root().join("etc/ddr/traffic-limit.json")) {
+        match std::fs::remove_file(&legacy) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
+            Err(e) => Err(std::io::Error::new(
+                e.kind(),
+                format!(
+                    "traffic limit saved to .env but legacy traffic-limit.json removal failed: {e}"
+                ),
+            )),
         }
     }
 
@@ -13949,7 +14000,12 @@ impl MenuCtx<'_> {
                 let mut backup_failed = false;
                 match self.confirm(menu_pages::trx(&self.lang, "bk_create_prompt")) {
                     Some(true) => {
-                        if !self.gate_refused() {
+                        if self.gate_refused() {
+                            // User asked for a backup and none was
+                            // made: N-57 second confirmation must
+                            // still fire below.
+                            backup_failed = true;
+                        } else {
                             let dest = apply::unique_backup_dest(self.root(), "menu", now_epoch());
                             match backup_create_nonempty(self.root(), &dest) {
                                 Ok(files) => println!(

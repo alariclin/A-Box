@@ -566,6 +566,22 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Цель преобразования уже существует или совпадает с источником: %s",
         "مقصد تبدیل از قبل هست یا با منبع یکی است: %s",
     ]),
+    ("v202_core_pin_docs_auto", [
+        "auto-stable 在安装/更新时选择最新官方稳定版标签（不含 draft/prerelease）；配置、客户端兼容与升级后健康门禁仍适用。",
+        "auto-stable 在安裝/更新時選擇最新官方穩定版標籤（不含 draft/prerelease）；設定、用戶端相容與升級後健康門禁仍適用。",
+        "Auto-stable selects the latest official stable tag at install/update time (draft/prerelease excluded); config, client compatibility, and post-upgrade health gates still apply.",
+        "auto-stable はインストール/更新時に最新の公式安定版タグを選択します（draft/prerelease は除外）。設定、クライアント互換性、アップグレード後のヘルスゲートは引き続き適用されます。",
+        "auto-stable при установке/обновлении выбирает последний официальный стабильный тег (draft/prerelease исключены); конфигурация, совместимость клиентов и проверки работоспособности после обновления по-прежнему применяются.",
+        "auto-stable هنگام نصب/به‌روزرسانی آخرین برچسب پایدار رسمی را انتخاب می‌کند (draft/prerelease حذف می‌شوند)؛ پیکربندی، سازگاری کلاینت و گیت‌های سلامت پس از ارتقا همچنان اعمال می‌شوند。",
+    ]),
+    ("v202_core_pin_docs_explicit", [
+        "指定版本：菜单 14 或 `core --name <core> --version X.Y.Z`；指定版本失败时绝不静默切换版本。",
+        "指定版本：選單 14 或 `core --name <core> --version X.Y.Z`；指定版本失敗時絕不靜默切換版本。",
+        "Explicit version: menu 14 or `core --name <core> --version X.Y.Z`; a failed explicit version never silently switches versions.",
+        "明示バージョン: メニュー 14 または `core --name <core> --version X.Y.Z`。明示バージョンが失敗しても、黙って別バージョンに切り替えることはありません。",
+        "Явная версия: меню 14 или `core --name <core> --version X.Y.Z`; при сбое явной версии версия никогда не переключается молча.",
+        "نسخه صریح: منوی 14 یا `core --name <core> --version X.Y.Z`؛ اگر نسخه صریح ناموفق باشد، هرگز بی‌صدا نسخه عوض نمی‌شود。",
+    ]),
     ("v202_core_upgrade_live", [
         "核心升级需 --live + ABOX_RS_ALLOW_LIVE=1 双门（下载校验、重启与健康门离线无法执行，不假装升级）",
         "核心升級需 --live + ABOX_RS_ALLOW_LIVE=1 雙門（下載校驗、重啟與健康門離線無法執行，不假裝升級）",
@@ -1348,6 +1364,6 @@ mod tests {
                 assert_ne!(cols[2], cols[0], "{key} en == zh");
             }
         }
-        assert_eq!(V202_MSGS.len(), 160);
+        assert_eq!(V202_MSGS.len(), 162);
     }
 }

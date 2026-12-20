@@ -3981,53 +3981,153 @@ fn wallos_copy_tree(
     members: &mut usize,
     total: &mut u64,
 ) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let meta = std::fs::symlink_metadata(src)?;
-    if meta.file_type().is_symlink() {
-        return Err(werr(format!(
-            "wallos data snapshot refuses symlink {}",
-            src.display()
-        )));
-    }
+    use std::os::unix::fs::OpenOptionsExt;
+    // O_NOFOLLOW on the opened handle: check and copy hit the
+    // same inode, so a symlink swapped in after a path check
+    // cannot redirect the copy outside the data tree (ds78).
+    let f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(src)
+        .map_err(|e| {
+            werr(format!(
+                "wallos data snapshot refuses {}: {e}",
+                src.display()
+            ))
+        })?;
+    wallos_copy_open(f, src, dst, members, total)
+}
+
+fn wallos_copy_open(
+    mut f: std::fs::File,
+    src: &std::path::Path,
+    dst: &std::path::Path,
+    members: &mut usize,
+    total: &mut u64,
+) -> std::io::Result<()> {
+    use std::io::{Read, Write};
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let meta = f.metadata()?;
     *members += 1;
     if *members > wallos_acme::WALLOS_BACKUP_MAX_MEMBERS {
         return Err(werr("wallos data snapshot exceeds member cap"));
     }
     if meta.is_dir() {
-        // dst is inside a fresh backup/staging dir we just
-        // created 0700; src symlinks are refused above.
         std::fs::create_dir_all(dst)?;
+        // Children are opened relative to this directory fd
+        // (openat O_NOFOLLOW), never by re-walking the path.
+        for name in wallos_read_dir_names(&f)? {
+            let child = wallos_openat(&f, &name)?;
+            wallos_copy_open(child, &src.join(&name), &dst.join(&name), members, total)?;
+        }
         std::fs::set_permissions(
             dst,
             std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777),
         )?;
-        for entry in std::fs::read_dir(src)? {
-            let entry = entry?;
-            wallos_copy_tree(&entry.path(), &dst.join(entry.file_name()), members, total)?;
-        }
         Ok(())
     } else if meta.is_file() {
-        if meta.len() > wallos_acme::WALLOS_BACKUP_MAX_FILE_BYTES {
-            return Err(werr("wallos data snapshot file exceeds size cap"));
-        }
-        *total += meta.len();
-        if *total > wallos_acme::WALLOS_BACKUP_MAX_TOTAL_BYTES {
-            return Err(werr("wallos data snapshot exceeds total size cap"));
-        }
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        std::fs::copy(src, dst)?;
-        std::fs::set_permissions(
-            dst,
-            std::fs::Permissions::from_mode(meta.permissions().mode() & 0o777),
-        )?;
+        let mut out = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(meta.permissions().mode() & 0o777)
+            .open(dst)?;
+        // Caps count actual bytes copied: a file growing after
+        // its metadata was read cannot exceed them (ds78).
+        let mut file_bytes = 0u64;
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file_bytes += n as u64;
+            if file_bytes > wallos_acme::WALLOS_BACKUP_MAX_FILE_BYTES {
+                return Err(werr("wallos data snapshot file exceeds size cap"));
+            }
+            *total += n as u64;
+            if *total > wallos_acme::WALLOS_BACKUP_MAX_TOTAL_BYTES {
+                return Err(werr("wallos data snapshot exceeds total size cap"));
+            }
+            out.write_all(&buf[..n])?;
+        }
+        out.set_permissions(std::fs::Permissions::from_mode(
+            meta.permissions().mode() & 0o777,
+        ))?;
         Ok(())
     } else {
         Err(werr(format!(
             "wallos data snapshot refuses special file {}",
             src.display()
         )))
+    }
+}
+
+fn wallos_openat(dir: &std::fs::File, name: &std::ffi::OsStr) -> std::io::Result<std::fs::File> {
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let cname = std::ffi::CString::new(name.as_bytes())
+        .map_err(|_| werr("wallos data snapshot: bad entry name"))?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            cname.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { std::fs::File::from_raw_fd(fd) })
+}
+
+fn wallos_read_dir_names(dir: &std::fs::File) -> std::io::Result<Vec<std::ffi::OsString>> {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::io::AsRawFd;
+    let dup = unsafe { libc::dup(dir.as_raw_fd()) };
+    if dup < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    let dp = unsafe { libc::fdopendir(dup) };
+    if dp.is_null() {
+        let e = std::io::Error::last_os_error();
+        unsafe { libc::close(dup) };
+        return Err(e);
+    }
+    let mut names = Vec::new();
+    loop {
+        // readdir returns null at EOF and on error; clear errno
+        // first to tell them apart.
+        unsafe { *libc::__errno_location() = 0 };
+        let ent = unsafe { libc::readdir(dp) };
+        if ent.is_null() {
+            let errno = unsafe { *libc::__errno_location() };
+            unsafe { libc::closedir(dp) };
+            if errno != 0 {
+                return Err(std::io::Error::from_raw_os_error(errno));
+            }
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*ent).d_name.as_ptr()) };
+        let bytes = name.to_bytes();
+        if bytes != b"." && bytes != b".." {
+            names.push(std::ffi::OsString::from_vec(bytes.to_vec()));
+        }
+    }
+    names.sort();
+    Ok(names)
+}
+
+/// Remove a tree, a plain file, or a symlink itself (never its
+/// target). Missing path is Ok.
+fn wallos_remove_tree(path: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => std::fs::remove_dir_all(path),
+        Ok(_) => std::fs::remove_file(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
     }
 }
 
@@ -4038,10 +4138,21 @@ fn wallos_copy_tree(
 /// rename so a failed copy never destroys the previous one.
 fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Result<bool> {
     let cur_state_path = root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE);
-    let Ok(cur_state) =
-        crate::safe_open::read_capped_string(&cur_state_path, crate::safe_open::CAP_CONFIG_BYTES)
-    else {
-        return Ok(false);
+    // Only a genuinely absent state means "no current
+    // generation"; unreadable/symlinked/oversize state fails
+    // closed instead of silently skipping the rollback
+    // snapshot and overwriting the install (ds78).
+    let cur_state = match crate::safe_open::read_capped_string_nofollow(
+        &cur_state_path,
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => {
+            return Err(werr(format!(
+                "current wallos state unreadable, refusing overwrite: {e}"
+            )))
+        }
     };
     if cur_state == new_state {
         return Ok(false);
@@ -4055,11 +4166,18 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
             ))
         },
     )?;
-    let cur_compose = crate::safe_open::read_capped(
+    let cur_compose = match crate::safe_open::read_capped_nofollow(
         root.join("opt/wallos/docker-compose.yml"),
         crate::safe_open::CAP_LARGE_BYTES,
-    )
-    .ok();
+    ) {
+        Ok(b) => Some(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(werr(format!(
+                "current wallos compose unreadable, refusing overwrite: {e}"
+            )))
+        }
+    };
     // Data snapshot first: if it fails, nothing has changed yet.
     // H-15: a symlinked opt/wallos must not redirect the snapshot.
     crate::safe_open::ensure_dir_mode(
@@ -4072,36 +4190,114 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         },
     )?;
     let staging = root.join(format!("opt/wallos/.prev-data.tmp-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&staging);
+    let _ = wallos_remove_tree(&staging);
     let mut members = 0usize;
     let mut total = 0u64;
     let snap = (|| -> std::io::Result<()> {
         for leaf in ["db", "logos"] {
             let src = root.join("opt/wallos").join(leaf);
-            if src.exists() {
-                wallos_copy_tree(&src, &staging.join(leaf), &mut members, &mut total)?;
-            } else {
-                std::fs::create_dir_all(staging.join(leaf))?;
+            match std::fs::symlink_metadata(&src) {
+                Ok(_) => wallos_copy_tree(&src, &staging.join(leaf), &mut members, &mut total)?,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    std::fs::create_dir_all(staging.join(leaf))?
+                }
+                Err(e) => return Err(e),
             }
         }
         Ok(())
     })();
     if let Err(e) = snap {
-        let _ = std::fs::remove_dir_all(&staging);
+        let _ = wallos_remove_tree(&staging);
         return Err(e);
     }
+    // Replace the previous generation as one recoverable unit:
+    // the old prev-data is renamed aside (not deleted) and the
+    // old prev-state/compose bytes are saved, so any failure
+    // below restores the old rollback point instead of leaving
+    // new data with old state/compose (ds78).
     let prev_data = root.join(WALLOS_PREV_DATA);
-    let _ = std::fs::remove_dir_all(&prev_data);
-    std::fs::rename(&staging, &prev_data)?;
-    tx::atomic_write(&root.join(WALLOS_PREV_STATE), cur_state.as_bytes(), 0o600)?;
-    match cur_compose {
-        Some(bytes) => {
-            tx::atomic_write(&root.join(WALLOS_PREV_COMPOSE), &bytes, 0o600)?;
+    let old_data = root.join(format!("opt/wallos/.prev-data.old-{}", std::process::id()));
+    let read_prev = |rel: &str| -> std::io::Result<Option<Vec<u8>>> {
+        match crate::safe_open::read_capped_nofollow(
+            root.join(rel),
+            crate::safe_open::CAP_LARGE_BYTES,
+        ) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e),
         }
-        None => {
-            let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
+    };
+    let (old_state, old_compose) =
+        match (read_prev(WALLOS_PREV_STATE), read_prev(WALLOS_PREV_COMPOSE)) {
+            (Ok(a), Ok(b)) => (a, b),
+            (Err(e), _) | (_, Err(e)) => {
+                let _ = wallos_remove_tree(&staging);
+                return Err(werr(format!(
+                    "previous wallos generation unreadable, refusing overwrite: {e}"
+                )));
+            }
+        };
+    let had_prev_data = match std::fs::symlink_metadata(&prev_data) {
+        Ok(m) if m.file_type().is_symlink() || !m.is_dir() => {
+            let _ = wallos_remove_tree(&staging);
+            return Err(werr(
+                "previous wallos data path is not a real directory, refusing overwrite",
+            ));
         }
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            let _ = wallos_remove_tree(&staging);
+            return Err(e);
+        }
+    };
+    let _ = wallos_remove_tree(&old_data);
+    let install = (|| -> std::io::Result<()> {
+        if had_prev_data {
+            std::fs::rename(&prev_data, &old_data)?;
+        }
+        if let Err(e) = std::fs::rename(&staging, &prev_data) {
+            if had_prev_data {
+                let _ = std::fs::rename(&old_data, &prev_data);
+            }
+            return Err(e);
+        }
+        tx::atomic_write(&root.join(WALLOS_PREV_STATE), cur_state.as_bytes(), 0o600)?;
+        match &cur_compose {
+            Some(bytes) => {
+                tx::atomic_write(&root.join(WALLOS_PREV_COMPOSE), bytes, 0o600)?;
+            }
+            None => match std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            },
+        }
+        Ok(())
+    })();
+    if let Err(e) = install {
+        // Restore the old generation whole.
+        let _ = wallos_remove_tree(&prev_data);
+        if had_prev_data {
+            let _ = std::fs::rename(&old_data, &prev_data);
+        }
+        for (rel, old) in [
+            (WALLOS_PREV_STATE, &old_state),
+            (WALLOS_PREV_COMPOSE, &old_compose),
+        ] {
+            match old {
+                Some(bytes) => {
+                    let _ = tx::atomic_write(&root.join(rel), bytes, 0o600);
+                }
+                None => {
+                    let _ = std::fs::remove_file(root.join(rel));
+                }
+            }
+        }
+        let _ = wallos_remove_tree(&staging);
+        return Err(e);
     }
+    let _ = wallos_remove_tree(&old_data);
     Ok(true)
 }
 
@@ -4109,6 +4305,55 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
 /// copy. Missing dirs are created empty first so both sides
 /// always exist; the swap is three renames on one filesystem.
 fn wallos_swap_data_leaf(root: &std::path::Path, leaf: &str) -> std::io::Result<()> {
+    let cur_path = root.join(format!("opt/wallos/{leaf}"));
+    let prev_path = root.join(format!("{WALLOS_PREV_DATA}/{leaf}"));
+    let swap = root.join(format!("opt/wallos/.rollback-swap-{leaf}"));
+    let exists = |p: &std::path::Path| -> std::io::Result<bool> {
+        match std::fs::symlink_metadata(p) {
+            Ok(m) if m.file_type().is_symlink() => Err(werr(format!(
+                "wallos rollback refuses symlinked data dir {leaf}: {}",
+                p.display()
+            ))),
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    // Recover an interrupted exchange instead of deleting the
+    // swap dir, which may hold the only copy of a generation
+    // (ds78). The three-rename sequence has exactly two
+    // crash states with swap present; anything else is
+    // ambiguous and refused untouched.
+    match (exists(&cur_path)?, exists(&prev_path)?, exists(&swap)?) {
+        (true, false, true) => {
+            // Crashed after prev->cur: cur already holds the
+            // previous generation; completing is swap->prev
+            // only, never a swap back.
+            crate::safe_open::ensure_dir_mode(
+                root,
+                WALLOS_PREV_DATA,
+                &crate::safe_open::EnsureDir {
+                    mode: 0o755,
+                    chmod_existing: false,
+                    chown_root: false,
+                },
+            )?;
+            std::fs::rename(&swap, &prev_path)?;
+            return Ok(());
+        }
+        (false, true, true) => {
+            // Crashed after cur->swap: put old cur back, then
+            // run the normal exchange below.
+            std::fs::rename(&swap, &cur_path)?;
+        }
+        (true, true, true) | (false, false, true) => {
+            return Err(werr(format!(
+                "wallos rollback: ambiguous leftover {} (inspect manually; nothing deleted)",
+                swap.display()
+            )));
+        }
+        _ => {}
+    }
     // H-15: symlink leaf/ancestor refused before any rename.
     let cur = crate::safe_open::ensure_dir_mode(
         root,
@@ -4138,13 +4383,14 @@ fn wallos_swap_data_leaf(root: &std::path::Path, leaf: &str) -> std::io::Result<
             "wallos rollback refuses symlinked data dir {leaf}: {e}"
         ))
     })?;
-    let swap = root.join(format!("opt/wallos/.rollback-swap-{leaf}"));
-    let _ = std::fs::remove_dir_all(&swap);
     std::fs::rename(&cur, &swap)?;
     if let Err(e) = std::fs::rename(&prev, &cur) {
         let _ = std::fs::rename(&swap, &cur);
         return Err(e);
     }
+    // If this rename fails, the state (cur = previous gen,
+    // prev missing, swap = old cur) is exactly the recoverable
+    // crash state handled above on the next call.
     std::fs::rename(&swap, &prev)?;
     Ok(())
 }
@@ -4373,7 +4619,13 @@ fn waudit_fail2ban(root: &std::path::Path) -> Option<Vec<String>> {
         local.sort();
         files.extend(local);
     }
-    let mut jails: std::collections::BTreeMap<String, bool> = Default::default();
+    // A jail's effective enabled is its explicit value, else
+    // [DEFAULT] enabled (later files override), else enabled
+    // (a jail.d snippet naming a jail means to turn it on).
+    // [INCLUDES] is fail2ban's include directive section, not
+    // a jail (ds78).
+    let mut default_enabled: Option<bool> = None;
+    let mut jails: std::collections::BTreeMap<String, Option<bool>> = Default::default();
     for f in files {
         let Ok(text) = crate::safe_open::read_capped_string(&f, crate::safe_open::CAP_CONFIG_BYTES)
         else {
@@ -4382,19 +4634,31 @@ fn waudit_fail2ban(root: &std::path::Path) -> Option<Vec<String>> {
         let mut section = String::new();
         for line in text.lines() {
             let line = line.trim();
-            if line.starts_with('[') && line.ends_with(']') {
-                section = line[1..line.len() - 1].trim().to_ascii_lowercase();
-                if !section.is_empty() && section != "default" {
-                    jails.entry(section.clone()).or_insert(true);
+            if line.starts_with('[') {
+                if let Some(end) = line.find(']') {
+                    section = line[1..end].trim().to_ascii_lowercase();
+                    if !section.is_empty() && section != "default" && section != "includes" {
+                        jails.entry(section.clone()).or_insert(None);
+                    }
+                    continue;
                 }
-            } else if !section.is_empty() && section != "default" {
-                if let Some((k, v)) = line.split_once('=') {
-                    if k.trim().eq_ignore_ascii_case("enabled") {
-                        let on = matches!(
-                            v.trim().to_ascii_lowercase().as_str(),
-                            "true" | "yes" | "1" | "on"
-                        );
-                        jails.insert(section.clone(), on);
+            }
+            if section.is_empty() || section == "includes" {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                if k.trim().eq_ignore_ascii_case("enabled") {
+                    let v = v
+                        .split([';', '#'])
+                        .next()
+                        .unwrap_or("")
+                        .trim()
+                        .to_ascii_lowercase();
+                    let on = matches!(v.as_str(), "true" | "yes" | "1" | "on");
+                    if section == "default" {
+                        default_enabled = Some(on);
+                    } else {
+                        jails.insert(section.clone(), Some(on));
                     }
                 }
             }
@@ -4403,7 +4667,7 @@ fn waudit_fail2ban(root: &std::path::Path) -> Option<Vec<String>> {
     Some(
         jails
             .into_iter()
-            .filter(|(_, on)| *on)
+            .filter(|(_, on)| on.unwrap_or_else(|| default_enabled.unwrap_or(true)))
             .map(|(name, _)| name)
             .collect(),
     )
@@ -4459,44 +4723,112 @@ fn waudit_listening_ports(root: &std::path::Path) -> Option<Vec<u16>> {
 /// `<root>/etc/ssh`), first obtained value wins, parsing stops
 /// at the first Match block (conditional, not global).
 fn waudit_sshd(root: &std::path::Path) -> Option<std::collections::BTreeMap<String, String>> {
+    #[derive(PartialEq)]
+    enum Parsed {
+        Eof,
+        /// First Match block reached: global parsing stops
+        /// everywhere, including parent files (ds78).
+        Match,
+    }
+    // OpenSSH lexical rules that matter here: '#' starts a
+    // comment at line start or after whitespace (not inside
+    // double quotes), arguments may be double-quoted with
+    // \" and \\ escapes (ds78).
+    fn strip_comment(line: &str) -> &str {
+        let bytes = line.as_bytes();
+        let mut in_quote = false;
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' if in_quote => i += 1,
+                b'"' => in_quote = !in_quote,
+                b'#' if !in_quote && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
+                    return &line[..i];
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+        line
+    }
+    fn tokenize(value: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut cur = String::new();
+        let mut in_quote = false;
+        let mut started = false;
+        let mut chars = value.chars();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => {
+                    in_quote = !in_quote;
+                    started = true;
+                }
+                '\\' if in_quote => match chars.next() {
+                    Some(n @ ('"' | '\\')) => cur.push(n),
+                    Some(n) => {
+                        cur.push('\\');
+                        cur.push(n);
+                    }
+                    None => cur.push('\\'),
+                },
+                c if c.is_whitespace() && !in_quote => {
+                    if started || !cur.is_empty() {
+                        out.push(std::mem::take(&mut cur));
+                        started = false;
+                    }
+                }
+                c => cur.push(c),
+            }
+        }
+        if started || !cur.is_empty() {
+            out.push(cur);
+        }
+        out
+    }
     fn parse_into(
         root: &std::path::Path,
         path: &std::path::Path,
         depth: usize,
         out: &mut std::collections::BTreeMap<String, String>,
-    ) -> bool {
+    ) -> Option<Parsed> {
         if depth > 4 {
-            return false;
+            return Some(Parsed::Eof);
         }
-        let Ok(text) =
-            crate::safe_open::read_capped_string(path, crate::safe_open::CAP_CONFIG_BYTES)
-        else {
-            return false;
-        };
+        // O_NOFOLLOW: an included symlink must not read outside
+        // the audit root (ds78).
+        let text =
+            crate::safe_open::read_capped_string_nofollow(path, crate::safe_open::CAP_CONFIG_BYTES)
+                .ok()?;
         for line in text.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') {
+            let line = strip_comment(line).trim();
+            if line.is_empty() {
                 continue;
             }
-            let mut it = line.splitn(2, |c: char| c.is_whitespace() || c == '=');
-            let Some(key) = it.next() else { continue };
-            let key = key.to_ascii_lowercase();
-            let value = it
-                .next()
-                .unwrap_or("")
-                .trim()
-                .trim_start_matches('=')
+            let key_end = line
+                .find(|c: char| c.is_whitespace() || c == '=')
+                .unwrap_or(line.len());
+            let key = line[..key_end].to_ascii_lowercase();
+            let value = line[key_end..]
+                .trim_start()
+                .strip_prefix('=')
+                .unwrap_or(&line[key_end..])
                 .trim();
             if key == "match" {
-                return true; // conditional block: stop global parse
+                return Some(Parsed::Match);
             }
             if key == "include" {
-                for pat in value.split_whitespace() {
+                for pat in tokenize(value) {
+                    // The audit root is an isolation boundary:
+                    // no .. component may escape it, in plain
+                    // or glob form (ds78).
+                    if pat.split('/').any(|c| c == "..") {
+                        continue;
+                    }
                     let rel = pat.trim_start_matches('/');
                     let full = if pat.starts_with('/') {
                         root.join(rel)
                     } else {
-                        root.join("etc/ssh").join(pat)
+                        root.join("etc/ssh").join(&pat)
                     };
                     if let Some((dir, file)) = full.to_str().and_then(|s| s.rsplit_once('/')) {
                         if let Some((pre, suf)) = file.split_once('*') {
@@ -4515,27 +4847,47 @@ fn waudit_sshd(root: &std::path::Path) -> Option<std::collections::BTreeMap<Stri
                                     .collect();
                                 names.sort();
                                 for n in names {
-                                    parse_into(root, &n, depth + 1, out);
+                                    if parse_into(root, &n, depth + 1, out) == Some(Parsed::Match) {
+                                        return Some(Parsed::Match);
+                                    }
                                 }
                             }
                             continue;
                         }
                     }
-                    parse_into(root, &full, depth + 1, out);
+                    if parse_into(root, &full, depth + 1, out) == Some(Parsed::Match) {
+                        return Some(Parsed::Match);
+                    }
                 }
                 continue;
             }
             // First obtained value wins (OpenSSH semantics).
-            out.entry(key).or_insert_with(|| value.to_ascii_lowercase());
+            // Case is preserved except for known enum values the
+            // audit compares lowercased (ds78).
+            let joined = tokenize(value).join(" ");
+            let lower = joined.to_ascii_lowercase();
+            let stored = if matches!(
+                lower.as_str(),
+                "yes"
+                    | "no"
+                    | "true"
+                    | "false"
+                    | "on"
+                    | "off"
+                    | "prohibit-password"
+                    | "forced-commands-only"
+                    | "without-password"
+            ) {
+                lower
+            } else {
+                joined
+            };
+            out.entry(key).or_insert(stored);
         }
-        true
+        Some(Parsed::Eof)
     }
     let mut out = std::collections::BTreeMap::new();
-    if parse_into(root, &root.join("etc/ssh/sshd_config"), 0, &mut out) {
-        Some(out)
-    } else {
-        None
-    }
+    parse_into(root, &root.join("etc/ssh/sshd_config"), 0, &mut out).map(|_| out)
 }
 
 fn wcert_inventory(root: &std::path::Path) -> Vec<(String, Option<i64>)> {
@@ -4759,7 +5111,7 @@ fn guard_cmd(
 fn acme_find_cert(
     root: &std::path::Path,
     domain: &str,
-) -> Option<(String, wallos_acme::CertAssessment, bool)> {
+) -> Option<(String, wallos_acme::CertAssessment, bool, bool)> {
     fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>, depth: usize) {
         // N-27: never follow symlinked dirs/files (a planted link
         // must not supply the "issued" cert), bounded depth.
@@ -4785,13 +5137,30 @@ fn acme_find_cert(
     }
     let mut files = Vec::new();
     for rel in ["etc/hysteria/acme", "etc/sing-box/acme"] {
-        walk(&root.join(rel), &mut files, 0);
+        // The entry and every ancestor under root must be real
+        // directories: a symlinked acme entry must not redirect
+        // the scan to a planted tree (ds78).
+        let mut cur = root.to_path_buf();
+        let mut ok = true;
+        for part in rel.split('/') {
+            cur.push(part);
+            match std::fs::symlink_metadata(&cur) {
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+                _ => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if ok {
+            walk(&root.join(rel), &mut files, 0);
+        }
     }
     files.sort();
     // Rank: covers domain, then currently valid, then latest
     // notAfter (N-27: an expired covering cert must not shadow a
     // valid one).
-    let mut best: Option<(String, wallos_acme::CertAssessment, bool, i64)> = None;
+    let mut best: Option<(String, wallos_acme::CertAssessment, bool, bool, i64)> = None;
     for p in files {
         let Ok(bytes) = crate::safe_open::read_capped(&p, crate::safe_open::CAP_LARGE_BYTES) else {
             continue;
@@ -4824,6 +5193,13 @@ fn acme_find_cert(
                 })
             })
             .unwrap_or(false);
+        // Issued-like: not self-signed (issuer != subject) and
+        // valid for TLS server auth. A self-signed cert dropped
+        // in the ACME dir is not an issued cert (ds78); full
+        // chain validation to a trust root is not done here.
+        let issued_like = cert::cert_cdn_facts(&bytes)
+            .map(|f| !f.issuer.is_empty() && f.issuer != f.subject && f.ssl_server_yes)
+            .unwrap_or(false);
         let rel = p
             .strip_prefix(root)
             .map(|r| r.to_string_lossy().into_owned())
@@ -4834,19 +5210,20 @@ fn acme_find_cert(
         );
         let better = match &best {
             None => true,
-            Some((_, ba, best_covers, best_na)) => {
+            Some((_, ba, best_covers, best_issued, best_na)) => {
                 let best_valid = matches!(
                     ba.status,
                     wallos_acme::CertStatus::Valid | wallos_acme::CertStatus::RenewalDue
                 );
-                (covers, valid_now, na) > (*best_covers, best_valid, *best_na)
+                (covers, valid_now, issued_like, na)
+                    > (*best_covers, best_valid, *best_issued, *best_na)
             }
         };
         if better {
-            best = Some((rel, assessment, covers, na));
+            best = Some((rel, assessment, covers, issued_like, na));
         }
     }
-    best.map(|(rel, a, covers, _)| (rel, a, covers))
+    best.map(|(rel, a, covers, issued, _)| (rel, a, covers, issued))
 }
 
 /// Verify issuance after a live restart: poll for a cert covering
@@ -4860,8 +5237,9 @@ fn acme_verify(
 ) -> std::io::Result<Vec<String>> {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(wait_secs);
     loop {
-        if let Some((path, a, covers)) = acme_find_cert(root, domain) {
+        if let Some((path, a, covers, issued)) = acme_find_cert(root, domain) {
             if covers
+                && issued
                 && matches!(
                     a.status,
                     wallos_acme::CertStatus::Valid | wallos_acme::CertStatus::RenewalDue
@@ -4899,6 +5277,17 @@ fn xhttp_cdn_validate_cert(
     cert_path: &std::path::Path,
     key_path: &std::path::Path,
 ) -> std::io::Result<Vec<String>> {
+    // Bind cert_pem to cert_path: without this, facts parsed
+    // from one cert and a key matching a different cert at
+    // cert_path would validate as a pair (ds78).
+    let on_disk =
+        crate::safe_open::read_capped_nofollow(cert_path, crate::safe_open::CAP_CONFIG_BYTES)
+            .map_err(|e| werr(format!("xhttp-cdn: cannot read certificate file: {e}")))?;
+    if on_disk != cert_pem.as_bytes() {
+        return Err(werr(
+            "xhttp-cdn: certificate content does not match the certificate file",
+        ));
+    }
     let facts = cert::cert_cdn_facts(cert_pem.as_bytes())
         .ok_or_else(|| werr("xhttp-cdn: cannot parse certificate facts"))?;
     if !cert::key_matches_cert(key_path, cert_path) {
@@ -9041,7 +9430,7 @@ fn wired_cmd(
                 };
                 let cert = acme_find_cert(root, &domain);
                 let (status, days) = match &cert {
-                    Some((_, a, _)) => (a.status, a.days_remaining),
+                    Some((_, a, _, _)) => (a.status, a.days_remaining),
                     None => (wallos_acme::CertStatus::Unknown, None),
                 };
                 let http01 =
@@ -9062,8 +9451,8 @@ fn wired_cmd(
                     format!(
                         "cert status={status:?} days_remaining={} path={} covers_domain={}",
                         days.map(|d| d.to_string()).unwrap_or_else(|| "-".into()),
-                        cert.as_ref().map(|(p, _, _)| p.as_str()).unwrap_or("-"),
-                        cert.as_ref().map(|(_, _, c)| *c).unwrap_or(false)
+                        cert.as_ref().map(|(p, _, _, _)| p.as_str()).unwrap_or("-"),
+                        cert.as_ref().map(|(_, _, c, _)| *c).unwrap_or(false)
                     ),
                     format!(
                         "renew_action={:?} port80_still_needed={} renew_timer={}",
@@ -9084,7 +9473,7 @@ fn wired_cmd(
                 let cert = acme_find_cert(root, &domain);
                 let status = cert
                     .as_ref()
-                    .map(|(_, a, _)| a.status)
+                    .map(|(_, a, _, _)| a.status)
                     .unwrap_or(wallos_acme::CertStatus::Unknown);
                 return match wallos_acme::renew_action(!domain.is_empty(), status) {
                     wallos_acme::RenewAction::NotConfigured => {
@@ -16993,5 +17382,344 @@ mod ds75_tests {
             "error should name .env: {err}"
         );
         let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod ds78_tests {
+    use super::*;
+    use std::path::{Path, PathBuf};
+
+    fn scratch(name: &str) -> PathBuf {
+        let p = std::env::temp_dir().join(format!(
+            "abox-ds78-{name}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    const STATE1: &str = "IMAGE=bellamy/wallos:1.0.0\nPORT=8282\nMODE=local\nVERSION=1.0.0\n";
+    const STATE2: &str = "IMAGE=bellamy/wallos:2.0.0\nPORT=8283\nMODE=local\nVERSION=2.0.0\n";
+
+    #[test]
+    fn ds78_copy_tree_refuses_symlink_and_copies_modes() {
+        let root = scratch("copy");
+        let src = root.join("src");
+        std::fs::create_dir_all(src.join("sub")).unwrap();
+        std::fs::write(src.join("sub/f.txt"), "data").unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", src.join("link")).unwrap();
+        let (mut m, mut t) = (0usize, 0u64);
+        assert!(wallos_copy_tree(&src, &root.join("dst"), &mut m, &mut t).is_err());
+        std::fs::remove_file(src.join("link")).unwrap();
+        let (mut m, mut t) = (0usize, 0u64);
+        wallos_copy_tree(&src, &root.join("dst2"), &mut m, &mut t).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join("dst2/sub/f.txt")).unwrap(),
+            "data"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds78_snapshot_read_errors_fail_closed() {
+        // State path is a directory: unreadable state must not be
+        // treated as "no current generation".
+        let root = scratch("snap-state");
+        std::fs::create_dir_all(root.join("opt/wallos/.abox-state")).unwrap();
+        assert!(wallos_snapshot_prev(&root, STATE2).is_err());
+        let _ = std::fs::remove_dir_all(&root);
+        // Compose path is a directory: must not delete prev compose.
+        let root = scratch("snap-compose");
+        std::fs::create_dir_all(root.join("opt/wallos/docker-compose.yml")).unwrap();
+        std::fs::write(root.join("opt/wallos/.abox-state"), STATE1).unwrap();
+        std::fs::write(root.join(WALLOS_PREV_COMPOSE), "prev-compose").unwrap();
+        assert!(wallos_snapshot_prev(&root, STATE2).is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_COMPOSE)).unwrap(),
+            "prev-compose"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds78_snapshot_failure_keeps_old_prev_generation() {
+        let root = scratch("snap-keep");
+        let w = root.join("opt/wallos");
+        std::fs::create_dir_all(w.join("db")).unwrap();
+        std::fs::create_dir_all(w.join("logos")).unwrap();
+        std::fs::write(w.join(".abox-state"), STATE1).unwrap();
+        std::fs::write(w.join("docker-compose.yml"), "compose1").unwrap();
+        std::fs::write(w.join("db/wallos.db"), "new-data").unwrap();
+        // Old previous generation.
+        std::fs::create_dir_all(root.join(WALLOS_PREV_DATA).join("db")).unwrap();
+        std::fs::write(
+            root.join(WALLOS_PREV_DATA).join("db/wallos.db"),
+            "old-prev-data",
+        )
+        .unwrap();
+        // Prev-state path is a directory: the state write fails
+        // after the data snapshot would have replaced prev-data.
+        std::fs::create_dir_all(root.join(WALLOS_PREV_STATE)).unwrap();
+        assert!(wallos_snapshot_prev(&root, STATE2).is_err());
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_DATA).join("db/wallos.db")).unwrap(),
+            "old-prev-data",
+            "old rollback generation destroyed by failed snapshot"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds78_swap_recovers_interrupted_exchange() {
+        // Crash after cur->swap: cur missing, prev present,
+        // swap holds old cur. Recovery must not delete swap.
+        let root = scratch("swap-a");
+        let w = root.join("opt/wallos");
+        std::fs::create_dir_all(root.join(WALLOS_PREV_DATA).join("db")).unwrap();
+        std::fs::write(root.join(WALLOS_PREV_DATA).join("db/f"), "prev").unwrap();
+        std::fs::create_dir_all(w.join(".rollback-swap-db")).unwrap();
+        std::fs::write(w.join(".rollback-swap-db/f"), "cur").unwrap();
+        wallos_swap_data_leaf(&root, "db").unwrap();
+        assert_eq!(std::fs::read_to_string(w.join("db/f")).unwrap(), "prev");
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_DATA).join("db/f")).unwrap(),
+            "cur"
+        );
+        assert!(!w.join(".rollback-swap-db").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        // Crash after prev->cur: cur holds prev gen, prev
+        // missing, swap holds old cur. Completing must not
+        // swap back.
+        let root = scratch("swap-b");
+        let w = root.join("opt/wallos");
+        std::fs::create_dir_all(w.join("db")).unwrap();
+        std::fs::write(w.join("db/f"), "prev").unwrap();
+        std::fs::create_dir_all(w.join(".rollback-swap-db")).unwrap();
+        std::fs::write(w.join(".rollback-swap-db/f"), "cur").unwrap();
+        wallos_swap_data_leaf(&root, "db").unwrap();
+        assert_eq!(std::fs::read_to_string(w.join("db/f")).unwrap(), "prev");
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_DATA).join("db/f")).unwrap(),
+            "cur"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds78_fail2ban_default_and_includes() {
+        let root = scratch("f2b");
+        std::fs::create_dir_all(root.join("etc/fail2ban")).unwrap();
+        std::fs::write(
+            root.join("etc/fail2ban/jail.conf"),
+            "[INCLUDES]\nbefore = paths-debian.conf\n\n[DEFAULT]\nenabled = false\n\n[sshd]\nport = ssh\n\n[apache-auth]\nenabled = true\n",
+        )
+        .unwrap();
+        assert_eq!(
+            waudit_fail2ban(&root).unwrap(),
+            vec!["apache-auth".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds78_sshd_include_match_escape_and_lexing() {
+        let root = scratch("sshd");
+        let ssh = root.join("etc/ssh");
+        std::fs::create_dir_all(ssh.join("sshd_config.d")).unwrap();
+        std::fs::write(
+            ssh.join("sshd_config.d/10-a.conf"),
+            "Match User bob\n    PasswordAuthentication yes\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("outside.conf"), "PermitRootLogin yes\n").unwrap();
+        std::fs::write(
+            ssh.join("sshd_config"),
+            "Include sshd_config.d/10-a.conf\nPermitRootLogin no # comment\nPasswordAuthentication no\nBanner \"/etc/issue #1\"\nAllowUsers Alice Bob\nInclude ../../outside.conf\n",
+        )
+        .unwrap();
+        let m = waudit_sshd(&root).unwrap();
+        // Match inside the include stops global parsing entirely:
+        // nothing after the Include in the parent is global.
+        assert!(
+            !m.contains_key("permitrootlogin"),
+            "parent continued after included Match: {m:?}"
+        );
+        assert!(!m.contains_key("passwordauthentication"), "{m:?}");
+        let _ = std::fs::remove_dir_all(&root);
+
+        // Without Match: comment/quote/case handling and the
+        // .. include must not escape the root.
+        let root = scratch("sshd2");
+        let ssh = root.join("etc/ssh");
+        std::fs::create_dir_all(&ssh).unwrap();
+        std::fs::write(root.join("outside.conf"), "PermitRootLogin yes\n").unwrap();
+        std::fs::write(
+            ssh.join("sshd_config"),
+            "PermitRootLogin No # comment\nPasswordAuthentication=NO\nBanner \"/etc/issue #1\"\nAllowUsers Alice Bob\nInclude ../../outside.conf\nInclude \"/etc/ssh/extra.conf\"\n",
+        )
+        .unwrap();
+        std::fs::write(ssh.join("extra.conf"), "MaxAuthTries 3\n").unwrap();
+        let m = waudit_sshd(&root).unwrap();
+        assert_eq!(
+            m.get("permitrootlogin").map(|s| s.as_str()),
+            Some("no"),
+            "{m:?}"
+        );
+        assert_eq!(
+            m.get("passwordauthentication").map(|s| s.as_str()),
+            Some("no"),
+            "{m:?}"
+        );
+        assert_eq!(
+            m.get("banner").map(|s| s.as_str()),
+            Some("/etc/issue #1"),
+            "{m:?}"
+        );
+        assert_eq!(
+            m.get("allowusers").map(|s| s.as_str()),
+            Some("Alice Bob"),
+            "{m:?}"
+        );
+        assert_eq!(
+            m.get("maxauthtries").map(|s| s.as_str()),
+            Some("3"),
+            "{m:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn self_signed(dir: &Path, cn: &str) -> PathBuf {
+        std::fs::create_dir_all(dir).unwrap();
+        let key = dir.join("key.pem");
+        let crt = dir.join("cert.crt");
+        cert::generate_self_signed_cert_atomically(&key, &crt, cn, "").unwrap();
+        crt
+    }
+
+    #[test]
+    fn ds78_acme_entry_symlink_and_self_signed_not_verified() {
+        // Entry dir is a symlink to an outside tree holding a
+        // covering cert: must not be found.
+        let root = scratch("acme-link");
+        let outside = scratch("acme-outside");
+        self_signed(&outside, "hy2.example.com");
+        std::fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("etc/hysteria/acme")).unwrap();
+        assert!(
+            acme_find_cert(&root, "hy2.example.com").is_none(),
+            "symlinked acme entry was followed"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&outside);
+        // Self-signed covering cert in the real ACME dir is not
+        // an issued ACME cert.
+        let root = scratch("acme-self");
+        let dir = root.join("etc/hysteria/acme/certificates/ca/hy2.example.com");
+        self_signed(&dir, "hy2.example.com");
+        let notes = acme_verify(&root, "hy2.example.com", false, 0).unwrap();
+        assert!(
+            !notes.join(" ").contains("acme verified"),
+            "self-signed cert verified as ACME-issued: {notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds78_xhttp_cdn_cert_pem_bound_to_cert_path() {
+        // cert_pem is a CA-signed leaf for the domain; cert_path
+        // is a different cert whose key matches key_path. The
+        // validator must not accept the mismatched pair.
+        let root = scratch("cdn-bind");
+        let run = |args: &[&str]| {
+            std::process::Command::new("openssl")
+                .args(args)
+                .current_dir(&root)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        std::fs::write(
+            root.join("san.cnf"),
+            "subjectAltName=DNS:cdn.example.com\nextendedKeyUsage=serverAuth\n",
+        )
+        .unwrap();
+        let ok = run(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "ca.key",
+            "-out",
+            "ca.crt",
+            "-days",
+            "365",
+            "-subj",
+            "/CN=Test CA",
+        ]) && run(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "leaf.key",
+            "-out",
+            "leaf.csr",
+            "-subj",
+            "/CN=cdn.example.com",
+        ]) && run(&[
+            "x509",
+            "-req",
+            "-in",
+            "leaf.csr",
+            "-CA",
+            "ca.crt",
+            "-CAkey",
+            "ca.key",
+            "-CAcreateserial",
+            "-out",
+            "leaf.crt",
+            "-days",
+            "365",
+            "-extfile",
+            "san.cnf",
+        ]);
+        if !ok {
+            let _ = std::fs::remove_dir_all(&root);
+            return; // openssl unavailable: nothing proven either way
+        }
+        let leaf_pem = std::fs::read_to_string(root.join("leaf.crt")).unwrap();
+        // Matching pair validates.
+        assert!(
+            xhttp_cdn_validate_cert(
+                "cdn.example.com",
+                &leaf_pem,
+                &root.join("leaf.crt"),
+                &root.join("leaf.key"),
+            )
+            .is_ok(),
+            "matching leaf pair must validate"
+        );
+        // Different cert at cert_path (own key matches): refuse.
+        let other = root.join("other");
+        let other_crt = self_signed(&other, "cdn.example.com");
+        assert!(
+            xhttp_cdn_validate_cert(
+                "cdn.example.com",
+                &leaf_pem,
+                &other_crt,
+                &other.join("key.pem"),
+            )
+            .is_err(),
+            "cert_pem not bound to cert_path"
+        );
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

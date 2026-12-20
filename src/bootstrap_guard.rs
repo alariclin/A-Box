@@ -6929,6 +6929,8 @@ mod ds20_tests {
     }
 }
 
+// DeepSeek shard-21 (bootstrap_guard second slice) regressions:
+// each test was RED on main 84061e1 before the fix in this branch.
 #[cfg(test)]
 mod ds21_tests {
     use super::*;

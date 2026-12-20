@@ -2724,6 +2724,42 @@ fn wcfg(root: &std::path::Path, rel: &str, singbox: bool) -> std::io::Result<Val
             "routing":{"domainStrategy":"AsIs","rules":[]}})),
     }
 }
+/// Content-level config validity for health legs (shard-80):
+/// existence/extension is never enough. YAML needs a top-level
+/// listen port, JSON must be non-empty and parse as an object
+/// (wcfg defaults would fake-pass empty/missing files), and a
+/// native shadowsocks config needs a valid server_port.
+fn core_config_content_ok(root: &std::path::Path, rel: &str) -> bool {
+    let Ok(text) =
+        crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
+    else {
+        return false;
+    };
+    if rel.ends_with(".yaml") {
+        return !health::hy2_listen_ports(&text).is_empty();
+    }
+    if text.trim().is_empty() {
+        return false;
+    }
+    let Ok(cfg) = wcfg(root, rel, rel.contains("sing-box")) else {
+        return false;
+    };
+    if rel.ends_with("shadowsocks/config.json") {
+        return match cfg.get("server_port") {
+            Some(Value::Number(n)) => n
+                .as_u64()
+                .map(|p| (1..=65535).contains(&p))
+                .unwrap_or(false),
+            Some(Value::String(v)) => v
+                .trim()
+                .parse::<u64>()
+                .map(|p| (1..=65535).contains(&p))
+                .unwrap_or(false),
+            _ => false,
+        };
+    }
+    true
+}
 /// Subscription text with only the named link identities
 /// (scheme, fragment) stripped/replaced; every other protocol's
 /// and every registry user's link is preserved verbatim.
@@ -3266,6 +3302,7 @@ fn core_health_input(
         }
         _ => wcfg(root, rel, kind == core::CoreKind::SingBox).is_ok() && root.join(rel).is_file(),
     });
+    let config_ok = Some(root.join(rel).is_file() && core_config_content_ok(root, rel));
     let unit = service::unit_name(kind.name()).unwrap_or(kind.name());
     let ports = core_config_ports(root, kind);
     let mut service_running = None;
@@ -3286,7 +3323,7 @@ fn core_health_input(
             // no Netid column, Local is field 4 -- field 5 is
             // Peer and must never fake a listener). ss failure
             // = unknown for UDP legs.
-            let udp_set: Option<std::collections::HashSet<u16>> =
+            let udp_addrs: Option<Vec<(Option<std::net::IpAddr>, u16)>> =
                 if ports.iter().any(|(_, pr, _)| *pr != PortProto::Tcp) {
                     exec.run_status(&["ss", "-uln"], b"")
                         .ok()
@@ -3294,7 +3331,7 @@ fn core_health_input(
                             if !ok {
                                 return None;
                             }
-                            Some(health::ss_local_ports(&out).into_iter().collect())
+                            Some(health::ss_local_addrs(&out))
                         })
                 } else {
                     None
@@ -3320,12 +3357,16 @@ fn core_health_input(
             for (p, proto, listen) in &ports {
                 let leg: Option<bool> = match proto {
                     PortProto::Tcp => Some(tcp_ok(*p, *listen)),
-                    PortProto::Udp => udp_set.as_ref().map(|set| set.contains(p)),
+                    PortProto::Udp => udp_addrs
+                        .as_ref()
+                        .map(|a| health::udp_socket_listening(a, *p, *listen)),
                     PortProto::Any => {
                         if tcp_ok(*p, *listen) {
                             Some(true)
                         } else {
-                            udp_set.as_ref().map(|set| set.contains(p))
+                            udp_addrs
+                                .as_ref()
+                                .map(|a| health::udp_socket_listening(a, *p, *listen))
                         }
                     }
                 };
@@ -6964,19 +7005,57 @@ fn wired_cmd(
                     })
                     .collect();
                 let mut notes = routing_sync(g, exec, init, kept, &["warp-out"], true)?;
+                // Only the two known wgcf files are ours to
+                // delete (shard-80): foreign files survive, a
+                // failed delete of a credential file is an
+                // error, never a silent "removed" claim, and
+                // leftovers are named.
                 let warp_dir = root.join("etc/ddr/warp");
                 let mut removed_files = 0usize;
-                if let Ok(rd) = std::fs::read_dir(&warp_dir) {
-                    for e in rd.flatten() {
-                        if std::fs::remove_file(e.path()).is_ok() {
-                            removed_files += 1;
+                for name in ["wgcf-account.toml", "wgcf-profile.conf"] {
+                    match std::fs::remove_file(warp_dir.join(name)) {
+                        Ok(()) => removed_files += 1,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(e) => {
+                            return Err(werr(format!(
+                                "warp remove: failed to delete etc/ddr/warp/{name}: {e} (credential file may remain)"
+                            )))
                         }
                     }
                 }
-                let _ = std::fs::remove_dir(&warp_dir);
-                notes.push(format!(
-                    "WARP removed: rules+warp-out outbound spliced out of live configs, {removed_files} wgcf profile file(s) deleted"
-                ));
+                let mut leftovers: Vec<String> = Vec::new();
+                match std::fs::read_dir(&warp_dir) {
+                    Ok(rd) => {
+                        for e in rd {
+                            match e {
+                                Ok(e) => {
+                                    leftovers.push(e.file_name().to_string_lossy().into_owned())
+                                }
+                                Err(e) => {
+                                    return Err(werr(format!(
+                                        "warp remove: cannot list etc/ddr/warp: {e}"
+                                    )))
+                                }
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(werr(format!("warp remove: cannot list etc/ddr/warp: {e}")))
+                    }
+                }
+                leftovers.sort();
+                if leftovers.is_empty() {
+                    let _ = std::fs::remove_dir(&warp_dir);
+                    notes.push(format!(
+                        "WARP removed: rules+warp-out outbound spliced out of live configs, {removed_files} wgcf profile file(s) deleted"
+                    ));
+                } else {
+                    notes.push(format!(
+                        "WARP removed: rules+warp-out outbound spliced out of live configs, {removed_files} wgcf profile file(s) deleted; leftover in etc/ddr/warp not removed: {}",
+                        leftovers.join(", ")
+                    ));
+                }
                 return Ok(notes);
             }
             let (pairs, owner): (Vec<(String, String)>, String) = match sub {
@@ -7283,7 +7362,7 @@ fn wired_cmd(
                             root.join(rel),
                             crate::safe_open::CAP_CONFIG_BYTES,
                         ) {
-                            Ok(t) if t.lines().any(|l| l.trim().starts_with("listen:")) => (
+                            Ok(t) if !health::hy2_listen_ports(&t).is_empty() => (
                                 health::CheckStatus::Pass,
                                 format!("{rel} present with listen"),
                             ),
@@ -7495,12 +7574,34 @@ fn wired_cmd(
                         }
                     }
                 }
-                // Native shadowsocks-rust config: server_port, TCP+UDP.
-                if let Ok(cfg) = wcfg(root, "etc/shadowsocks/config.json", false) {
-                    if let Some(p) = cfg.get("server_port").and_then(|v| v.as_u64()) {
-                        if (1..=65535).contains(&p) {
-                            ports.push((p as u16, health::Proto::Tcp, None));
-                            ports.push((p as u16, health::Proto::Udp, None));
+                // Native shadowsocks-rust config: server_port,
+                // TCP+UDP. Deployed-but-invalid server_port is a
+                // config failure, never a silent skip (shard-80);
+                // undeployed SS is gated by is_file first because
+                // wcfg defaults a missing file to an empty object.
+                if root.join("etc/shadowsocks/config.json").is_file() {
+                    if let Ok(cfg) = wcfg(root, "etc/shadowsocks/config.json", false) {
+                        match cfg.get("server_port") {
+                            Some(raw) => match parse_port_value(raw) {
+                                Ok(list) => {
+                                    for p in list {
+                                        ports.push((p, health::Proto::Tcp, None));
+                                        ports.push((p, health::Proto::Udp, None));
+                                    }
+                                }
+                                Err(e) => rep.items.push(health::DiagItem {
+                                    section: "config".into(),
+                                    name: "server_port".into(),
+                                    status: health::CheckStatus::Fail,
+                                    detail: format!("etc/shadowsocks/config.json: server_port {e}"),
+                                }),
+                            },
+                            None => rep.items.push(health::DiagItem {
+                                section: "config".into(),
+                                name: "server_port".into(),
+                                status: health::CheckStatus::Fail,
+                                detail: "etc/shadowsocks/config.json: server_port missing".into(),
+                            }),
                         }
                     }
                 }
@@ -7516,21 +7617,26 @@ fn wired_cmd(
                         ports.push((p, health::Proto::Udp, None));
                     }
                 }
-                ports.sort_by_key(|(p, proto, _)| (*p, format!("{proto:?}")));
+                // Sort key must include listen, else identical
+                // triples separated by a different listen survive
+                // dedup (shard-80).
+                ports.sort_by(|a, b| {
+                    (a.0, format!("{:?}", a.1), a.2).cmp(&(b.0, format!("{:?}", b.1), b.2))
+                });
                 ports.dedup();
                 // Live UDP evidence from `ss -uln` (whitelisted
                 // shape); absence of the tool = unknown, not down.
                 // Only the Local column counts (N-33: `-uln` has
                 // no Netid column, Local is field 4; field 5 is
                 // Peer and must not fake a listener).
-                let udp_listening: Option<std::collections::HashSet<u16>> = if live_allowed(g) {
+                let udp_addrs: Option<Vec<(Option<std::net::IpAddr>, u16)>> = if live_allowed(g) {
                     exec.run_status(&["ss", "-uln"], b"")
                         .ok()
                         .and_then(|(ok, out)| {
                             if !ok {
                                 return None;
                             }
-                            Some(health::ss_local_ports(&out).into_iter().collect())
+                            Some(health::ss_local_addrs(&out))
                         })
                 } else {
                     None
@@ -7562,9 +7668,9 @@ fn wired_cmd(
                                     .is_ok()
                                 }))
                             }
-                            health::Proto::Udp => {
-                                udp_listening.as_ref().map(|set| set.contains(&p))
-                            }
+                            health::Proto::Udp => udp_addrs
+                                .as_ref()
+                                .map(|a| health::udp_socket_listening(a, p, listen)),
                         }
                     };
                     rep.ports.push(health::PortCheck {
@@ -7659,19 +7765,22 @@ fn wired_cmd(
                                 return Some(false);
                             }
                             if live_allowed(g) {
-                                // Real config leg: core's own checker
-                                // (Hysteria: binary+config existence).
+                                // Real config leg: core's own checker;
+                                // cores without one (Hysteria/SS)
+                                // need binary + content validity,
+                                // never existence alone (shard-80).
                                 return match kind.config_check_argv() {
                                     Some(argv) => {
                                         exec.run_status(&argv, b"").map(|(ok, _)| ok).ok()
                                     }
                                     None => Some(
                                         root.join(kind.binary_path().trim_start_matches('/'))
-                                            .is_file(),
+                                            .is_file()
+                                            && core_config_content_ok(root, rel),
                                     ),
                                 };
                             }
-                            Some(rel.ends_with(".yaml") || wcfg(root, rel, rel == sb).is_ok())
+                            Some(core_config_content_ok(root, rel))
                         }),
                         service_running: flag("--service").or_else(|| {
                             if live_allowed(g) {

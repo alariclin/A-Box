@@ -1689,9 +1689,9 @@ pub fn all_cores_green(verdicts: &[HealthVerdict]) -> bool {
 /// column by the `Local` token position; headerless output falls
 /// back to the first token shape (Netid word = shifted columns).
 /// Only the Local column counts, never Peer.
-pub fn ss_local_ports(text: &str) -> Vec<u16> {
+pub fn ss_local_addrs(text: &str) -> Vec<(Option<std::net::IpAddr>, u16)> {
     let mut local_idx: Option<usize> = None;
-    let mut ports: Vec<u16> = Vec::new();
+    let mut out: Vec<(Option<std::net::IpAddr>, u16)> = Vec::new();
     for line in text.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.is_empty() {
@@ -1706,8 +1706,6 @@ pub fn ss_local_ports(text: &str) -> Vec<u16> {
         let idx = match local_idx {
             Some(i) => i,
             None => {
-                // Headerless: `udp UNCONN ...` / `tcp LISTEN ...`
-                // carry Netid; `UNCONN ...` / `LISTEN ...` do not.
                 if matches!(
                     fields[0],
                     "udp" | "tcp" | "udp6" | "tcp6" | "u_dgr" | "u_str"
@@ -1719,18 +1717,53 @@ pub fn ss_local_ports(text: &str) -> Vec<u16> {
             }
         };
         if let Some(local) = fields.get(idx) {
-            if let Some(p) = local
-                .rsplit(':')
-                .next()
-                .and_then(|v| v.trim_end_matches(']').parse::<u16>().ok())
-            {
-                if p > 0 && !ports.contains(&p) {
-                    ports.push(p);
+            if let Some((addr, port)) = local.rsplit_once(':') {
+                if let Ok(port) = port.trim_end_matches(']').parse::<u16>() {
+                    if port > 0 {
+                        let ip = addr
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .ok();
+                        let e = (ip, port);
+                        if !out.contains(&e) {
+                            out.push(e);
+                        }
+                    }
                 }
             }
         }
     }
+    out
+}
+
+pub fn ss_local_ports(text: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    for (_, p) in ss_local_addrs(text) {
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
     ports
+}
+
+/// UDP listener evidence for one expected socket (shard-80):
+/// a configured specific listen IP is only proved by that exact
+/// address or a wildcard bind; another address (or an unrelated
+/// process) on the same port proves nothing. No configured
+/// listen = any local address counts.
+pub fn udp_socket_listening(
+    addrs: &[(Option<std::net::IpAddr>, u16)],
+    port: u16,
+    listen: Option<std::net::IpAddr>,
+) -> bool {
+    addrs.iter().any(|(ip, p)| {
+        *p == port
+            && match (listen, ip) {
+                (None, _) => true,
+                (Some(want), Some(got)) => *got == want || got.is_unspecified(),
+                (Some(_), None) => true,
+            }
+    })
 }
 
 /// Anchor ports of the top-level `listen:` values in a hysteria
@@ -2480,6 +2513,24 @@ mod tests {
             vec![8443]
         );
         assert!(hy2_listen_ports("trafficStats:\n  listen: 127.0.0.1:29173\n").is_empty());
+    }
+
+    #[test]
+    fn ds80_udp_listening_respects_configured_listen_addr() {
+        let want: std::net::IpAddr = "203.0.113.1".parse().unwrap();
+        let other = ss_local_addrs(
+            "State Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
+             UNCONN 0 0 127.0.0.1:443 0.0.0.0:*\n",
+        );
+        assert!(!udp_socket_listening(&other, 443, Some(want)));
+        assert!(udp_socket_listening(&other, 443, None));
+        let wild = ss_local_addrs("UNCONN 0 0 0.0.0.0:443 0.0.0.0:*\n");
+        assert!(udp_socket_listening(&wild, 443, Some(want)));
+        let exact = ss_local_addrs("UNCONN 0 0 203.0.113.1:443 0.0.0.0:*\n");
+        assert!(udp_socket_listening(&exact, 443, Some(want)));
+        let v6wild = ss_local_addrs("udp UNCONN 0 0 [::]:443 [::]:*\n");
+        assert!(udp_socket_listening(&v6wild, 443, Some(want)));
+        assert!(!udp_socket_listening(&exact, 8443, Some(want)));
     }
 
     #[test]

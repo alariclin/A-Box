@@ -12131,6 +12131,19 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
     }
 }
 
+/// "Not installed" means the state dir genuinely does not exist.
+/// A path occupied by a regular file, or a metadata error other
+/// than NotFound (permission, I/O, a non-directory ancestor), is a
+/// true load error: `Path::is_dir()` returns false for all of
+/// those and used to misreport them as not-installed ok:true rc0
+/// (ds84).
+fn state_not_installed(state_dir: &std::path::Path) -> bool {
+    matches!(
+        std::fs::metadata(state_dir),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
 fn status(g: &Global) -> i32 {
     // Bash --status always exits 0 and prints a fixed shape. The shadow
     // prints the same headline fields from the sample state root; service
@@ -12183,7 +12196,7 @@ fn status(g: &Global) -> i32 {
             } else {
                 g.state_dir.clone()
             };
-            let not_installed = !state_dir.is_dir();
+            let not_installed = state_not_installed(&state_dir);
             if g.json {
                 return if not_installed {
                     emit_payload(
@@ -12388,8 +12401,9 @@ fn restart_plan(cores: &[&str], init: schema::Init) -> Vec<Vec<String>> {
 /// enable/restart, or a core not active afterwards, is an error --
 /// configs are already committed, so the message says so instead
 /// of claiming a rollback that did not happen. A Skipped outcome
-/// (unit/binary/systemctl missing) is noted, not fatal, matching
-/// live::systemctl discipline.
+/// (unit/binary/systemctl missing) is fatal here, matching the
+/// svc/service legs: the deploy must not claim success while the
+/// core was never restarted ("not claimed done", ds84).
 fn restart_deployed_services(
     g: &Global,
     cores: &[&str],
@@ -12522,6 +12536,39 @@ pub fn sanitize_menu_input(s: &str) -> String {
         .collect()
 }
 
+/// Sentinel ask_plain returns for invalid UTF-8. The control
+/// character makes choice/port/domain validators reject it on the
+/// ask_plain paths (main/toolbox/choose). On the ask() path it
+/// must be recognised BEFORE sanitize_menu_input strips the
+/// control character, which used to leave the ordinary string
+/// "invalid-utf8" that free-text fields could store as a real
+/// answer (ds84); ask() therefore maps it to None (abort/back,
+/// like EOF) after the invalid-UTF-8 message already printed.
+const INVALID_UTF8_SENTINEL: &str = "\u{1}invalid-utf8";
+
+fn menu_answer(raw: String) -> Option<String> {
+    if raw.trim() == INVALID_UTF8_SENTINEL {
+        None
+    } else {
+        Some(sanitize_menu_input(raw.trim()))
+    }
+}
+
+/// Truncate an over-long menu line to MENU_LINE_CAP without
+/// splitting a multi-byte UTF-8 character: a cut through a
+/// character used to make valid input read as invalid UTF-8
+/// (ds84). A genuinely invalid sequence earlier in the line is
+/// left untouched so it is still reported as invalid.
+fn truncate_menu_line(buf: &mut Vec<u8>) {
+    buf.truncate(MENU_LINE_CAP);
+    if let Err(e) = std::str::from_utf8(buf) {
+        if e.error_len().is_none() {
+            // Incomplete multi-byte character at the cut point.
+            buf.truncate(e.valid_up_to());
+        }
+    }
+}
+
 use menu::Theme;
 
 impl MenuCtx<'_> {
@@ -12559,7 +12606,7 @@ impl MenuCtx<'_> {
         let mut truncated = false;
         if !buf.ends_with(b"\n") && buf.len() > MENU_LINE_CAP {
             truncated = true;
-            buf.truncate(MENU_LINE_CAP);
+            truncate_menu_line(&mut buf);
             // Drain the rest of the over-long line.
             loop {
                 let mut chunk: Vec<u8> = Vec::new();
@@ -12595,7 +12642,7 @@ impl MenuCtx<'_> {
                         menu_pages::trx(&self.lang, "invalid_input")
                     ))
                 );
-                Some("\u{1}invalid-utf8".to_string())
+                Some(INVALID_UTF8_SENTINEL.to_string())
             }
         }
     }
@@ -12604,7 +12651,7 @@ impl MenuCtx<'_> {
         let p = self.theme.cyan(prompt);
         // E3: non-secret answers never legitimately contain
         // terminal controls; strip them before storage/echo.
-        self.ask_plain(&p).map(|l| sanitize_menu_input(l.trim()))
+        self.ask_plain(&p).and_then(menu_answer)
     }
 
     fn ask_secret(&mut self, prompt: &str) -> Option<String> {
@@ -18059,29 +18106,768 @@ mod n22_29_tests {
     }
 
     #[test]
-    fn ds81_swap_delete_preserves_swapfile_old_entry() {
-        // DS81-6: /swapfile.old is a different swap entry; the
-        // prefix match deleted it from fstab too.
-        let r = root("ds81swapold");
-        write(&r, "swapfile", b"swap");
-        write(&r, "etc/ddr/.swapfile.managed", b"A-Box managed swap v1\n");
-        write(
-            &r,
-            "etc/fstab",
-            b"/dev/sda1 / ext4 defaults 0 1\n/swapfile.old none swap sw 0 0\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n",
+    fn n29_users_validation_rejects_illegal() {
+        assert_eq!(parse_quota_gb("zh", "0").unwrap(), 0.0);
+        assert_eq!(parse_quota_gb("zh", "1.5").unwrap(), 1.5);
+        for bad in ["", "abc", "-1", "inf", "NaN", "1,5"] {
+            assert!(parse_quota_gb("zh", bad).is_err(), "quota {bad:?}");
+        }
+        assert_eq!(parse_valid_days("zh", "0", 1000).unwrap(), 0);
+        assert_eq!(
+            parse_valid_days("zh", "30", 1000).unwrap(),
+            1000 + 30 * 86400
         );
+        for bad in ["", "abc", "-1", "36501", "1.5", "999999999999999999"] {
+            assert!(parse_valid_days("zh", bad, 1000).is_err(), "days {bad:?}");
+        }
+        assert_eq!(parse_user_window("zh", "").unwrap(), "");
+        assert_eq!(
+            parse_user_window("zh", "09:00-18:00").unwrap(),
+            "09:00-18:00"
+        );
+        assert_eq!(
+            parse_user_window("zh", "22:00-06:00").unwrap(),
+            "22:00-06:00"
+        );
+        for bad in [
+            "abc",
+            "9:00-18:00",
+            "24:00-18:00",
+            "09:60-18:00",
+            "09:00-09:00",
+            "09:00",
+            "09:00-18:00-20:00",
+        ] {
+            assert!(parse_user_window("zh", bad).is_err(), "window {bad:?}");
+        }
+        // Restart argv the users page runs after a change.
+        assert_eq!(
+            core_restart_argv(schema::Init::Systemd, "xray"),
+            vec!["systemctl", "restart", "xray"]
+        );
+        assert_eq!(
+            core_restart_argv(schema::Init::OpenRc, "hysteria"),
+            vec!["rc-service", "hysteria", "restart"]
+        );
+        assert_eq!(service::unit_name("hy2"), Some("hysteria"));
+    }
+}
+
+#[cfg(test)]
+mod wcfg_tests {
+    use super::*;
+
+    #[test]
+    fn wcfg_non_object_config_errors_not_panics() {
+        let root = std::env::temp_dir().join(format!(
+            "abox-wcfg-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        for bad in ["[]", "\"x\"", "42", "null", "true"] {
+            std::fs::write(root.join("config.json"), bad).unwrap();
+            for singbox in [false, true] {
+                let err = wcfg(&root, "config.json", singbox).unwrap_err();
+                assert_eq!(err.kind(), std::io::ErrorKind::InvalidData, "{bad}");
+                assert!(
+                    err.to_string().contains("not a JSON object"),
+                    "{bad}: {err}"
+                );
+            }
+        }
+        std::fs::write(root.join("config.json"), "{\"inbounds\":[]}").unwrap();
+        assert!(wcfg(&root, "config.json", false).unwrap().is_object());
+        // Missing file still yields the default object config.
+        assert!(wcfg(&root, "absent.json", true).unwrap().is_object());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod neon_v198_fix2_tests {
+    use super::*;
+
+    #[test]
+    fn n21_prod_root_spellings_normalize_to_slash() {
+        for spelling in ["//", "/tmp/../", "/./"] {
+            assert_eq!(
+                normalize_root_path(std::path::Path::new(spelling)),
+                PathBuf::from("/"),
+                "{spelling}"
+            );
+        }
+        let (g, _rest) = extract_globals(&[
+            "--root".to_string(),
+            "//".to_string(),
+            "lang".to_string(),
+            "set".to_string(),
+            "en".to_string(),
+        ]);
+        assert_eq!(g.root, PathBuf::from("/"));
+    }
+
+    #[test]
+    fn n21_globals_after_unknown_flag_are_data() {
+        let (_g, rest) = extract_globals(&[
+            "users".to_string(),
+            "list".to_string(),
+            "--bogus".to_string(),
+            "--root".to_string(),
+            "/nonexistent-xyz".to_string(),
+        ]);
+        assert!(rest.iter().any(|a| a == "--root"), "{rest:?}");
+        // Established trailing form still works.
+        let (g, _rest) = extract_globals(&[
+            "health".to_string(),
+            "traffic".to_string(),
+            "--period".to_string(),
+            "2026-12".to_string(),
+            "--live".to_string(),
+        ]);
+        assert!(g.live);
+    }
+
+    #[test]
+    fn three_level_command_trailing_live_honoured() {
+        for argv in [
+            vec!["ops", "cron", "apply", "--live"],
+            vec!["ops", "swap", "apply", "--live"],
+            vec!["ops", "swap", "remove", "--live"],
+            vec!["guard", "autoupdate", "on", "--live"],
+        ] {
+            let args: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let (g, rest) = extract_globals(&args);
+            assert!(g.live, "{argv:?} rest={rest:?}");
+            assert!(!rest.iter().any(|a| a == "--live"), "{rest:?}");
+        }
+        // A fourth positional is data again.
+        let args: Vec<String> = ["ops", "cron", "apply", "extra", "--live"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (g, _rest) = extract_globals(&args);
+        assert!(!g.live);
+    }
+
+    #[test]
+    fn n21_has_flag_value_aware() {
+        let args: Vec<String> = ["--family", "--dry-run"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(!has_flag(&args, "--dry-run"));
+        let args: Vec<String> = ["--family", "xray", "--dry-run"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(has_flag(&args, "--dry-run"));
+    }
+
+    fn root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-v198fix2-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(r.join("etc/sing-box")).unwrap();
+        r
+    }
+
+    // N-11: sing-box UDP-only inbound (hy2 exclusive port) must
+    // be probed via `ss -uln`, never TCP connect (false red ->
+    // rollback of a good upgrade).
+    #[test]
+    fn n11_singbox_udp_inbound_health_via_ss() {
+        let r = root("n11");
+        std::fs::write(
+            r.join("etc/sing-box/config.json"),
+            r#"{"inbounds":[{"type":"hysteria2","tag":"hy2-in","listen":"::","listen_port":18443}],"outbounds":[]}"#,
+        )
+        .unwrap();
+        let mut exec = apply::RecordExecutor::new()
+            .respond("ss -uln", "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:18443 0.0.0.0:*");
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::SingBox,
+        );
+        assert_eq!(input.ports_listening, Some(true), "{input:?}");
+        assert!(
+            apply::Executor::log(&exec).iter().any(|l| l == "ss -uln"),
+            "{:?}",
+            apply::Executor::log(&exec)
+        );
+        // UDP port absent from ss output = genuinely down.
+        let mut exec = apply::RecordExecutor::new()
+            .respond("ss -uln", "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:9999 0.0.0.0:*");
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::SingBox,
+        );
+        assert_eq!(input.ports_listening, Some(false), "{input:?}");
+        // N-34: a Peer token carrying the target port must not
+        // fake a listener (Local is 9999, Peer is 203.0.113.7:18443).
+        let mut exec = apply::RecordExecutor::new().respond(
+            "ss -uln",
+            "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:9999 203.0.113.7:18443",
+        );
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::SingBox,
+        );
+        assert_eq!(input.ports_listening, Some(false), "{input:?}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod ds84_tests {
+    use super::*;
+
+    #[test]
+    fn ds84_state_not_installed_only_on_not_found() {
+        let base = std::env::temp_dir().join(format!("ds84-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(base.join("etc")).unwrap();
+        // Missing state dir: genuinely not installed.
+        assert!(state_not_installed(&base.join("etc/ddr")));
+        // Regular file occupying the state-dir path: load error,
+        // not "not installed" (was ok:true rc0 before ds84).
+        std::fs::write(base.join("etc/ddr"), b"x").unwrap();
+        assert!(!state_not_installed(&base.join("etc/ddr")));
+        // Non-directory ancestor: also a load error.
+        assert!(!state_not_installed(&base.join("etc/ddr/sub")));
+        // Existing directory: installed (load may still fail).
+        std::fs::remove_file(base.join("etc/ddr")).unwrap();
+        std::fs::create_dir(base.join("etc/ddr")).unwrap();
+        assert!(!state_not_installed(&base.join("etc/ddr")));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ds84_menu_answer_rejects_invalid_utf8_sentinel() {
+        // The sentinel must not degrade into the storable string
+        // "invalid-utf8" once sanitize strips its control char.
+        assert_eq!(menu_answer(INVALID_UTF8_SENTINEL.to_string()), None);
+        assert_eq!(
+            menu_answer("  example.com\u{1b}[31m ".to_string()),
+            Some("example.com[31m".to_string())
+        );
+        assert_eq!(
+            menu_answer("invalid-utf8".to_string()),
+            Some("invalid-utf8".into())
+        );
+    }
+
+    #[test]
+    fn ds84_truncate_menu_line_keeps_utf8_boundary() {
+        // 3-byte character straddling the cap: valid input must
+        // stay valid UTF-8 after truncation.
+        let mut buf = vec![b'a'; MENU_LINE_CAP - 1];
+        buf.extend_from_slice("€".as_bytes());
+        buf.extend_from_slice(b"tail");
+        truncate_menu_line(&mut buf);
+        assert_eq!(buf.len(), MENU_LINE_CAP - 1);
+        assert!(std::str::from_utf8(&buf).is_ok());
+        // Genuinely invalid bytes before the cut stay invalid.
+        let mut bad = vec![0xffu8; MENU_LINE_CAP + 10];
+        truncate_menu_line(&mut bad);
+        assert_eq!(bad.len(), MENU_LINE_CAP);
+        assert!(std::str::from_utf8(&bad).is_err());
+    }
+}
+
+#[cfg(test)]
+mod n22_29_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn root(name: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let r = std::env::temp_dir().join(format!("abox-n22-29-{name}-{}-{n}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        r
+    }
+    fn elf(tag: &str) -> Vec<u8> {
+        let mut b = b"\x7fELF".to_vec();
+        b.extend_from_slice(tag.as_bytes());
+        b
+    }
+    fn write(r: &std::path::Path, rel: &str, data: &[u8]) {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+
+    // N22: cleanup reset must not resurrect legacy.
+    #[test]
+    fn n22_cleanup_has_no_rollback_legacy() {
+        let src = crate::safe_open::read_capped_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .unwrap();
+        let start = src.index_of("fn page_cleanup(");
+        let seg = &src[start..src.index_of("fn page_cleanup_single(")];
+        assert!(!seg.contains("run_domain(\"rollback-legacy\""), "{seg}");
+        // The standalone CLI command itself stays.
+        assert!(src.contains("\"rollback-legacy\" => rollback_legacy_guarded"));
+    }
+
+    trait IndexOf {
+        fn index_of(&self, needle: &str) -> usize;
+    }
+    impl IndexOf for String {
+        fn index_of(&self, needle: &str) -> usize {
+            self.find(needle)
+                .unwrap_or_else(|| panic!("{needle} not found"))
+        }
+    }
+
+    fn hy2_fixture(name: &str) -> (PathBuf, PathBuf, String) {
+        let r = root(name);
+        write(&r, "usr/local/bin/hysteria", &elf("old-hy2"));
+        write(&r, "etc/hysteria/config.yaml", b"listen: :18443\n");
+        let new_bin = elf("new-hy2");
+        let archive = r.join("hysteria-linux-amd64");
+        std::fs::write(&archive, &new_bin).unwrap();
+        let sha = tx::sha256_hex(&new_bin);
+        (r, archive, sha)
+    }
+
+    #[test]
+    fn n23_core_upgrade_digest_restart_health_green() {
+        let (r, archive, sha) = hy2_fixture("n23green");
+        let mut exec = apply::RecordExecutor::new()
+            .respond("ss -uln", "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:18443 0.0.0.0:*");
+        let notes = core_upgrade_guarded(
+            &r,
+            &mut exec,
+            true,
+            schema::Init::Systemd,
+            "hysteria",
+            "2.9.2",
+            &sha,
+            Some(&archive),
+        )
+        .unwrap();
+        assert!(notes.join(" ").contains("health gate green"), "{notes:?}");
+        assert_eq!(
+            crate::safe_open::read_capped(
+                r.join("usr/local/bin/hysteria"),
+                crate::safe_open::CAP_LARGE_BYTES
+            )
+            .unwrap(),
+            elf("new-hy2")
+        );
+        let log = apply::Executor::log(&exec);
+        assert!(
+            log.iter().any(|l| l == "systemctl restart hysteria"),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l == "systemctl is-active hysteria"),
+            "{log:?}"
+        );
+    }
+
+    #[test]
+    fn n23_core_upgrade_health_red_rolls_back() {
+        let (r, archive, sha) = hy2_fixture("n23red");
+        // Port never listening -> health gate red -> rollback.
+        let mut exec = apply::RecordExecutor::new()
+            .respond("ss -uln", "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:9999 0.0.0.0:*");
+        let err = core_upgrade_guarded(
+            &r,
+            &mut exec,
+            true,
+            schema::Init::Systemd,
+            "hysteria",
+            "2.9.2",
+            &sha,
+            Some(&archive),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("health gate") && err.contains("rolled back"),
+            "{err}"
+        );
+        assert_eq!(
+            crate::safe_open::read_capped(
+                r.join("usr/local/bin/hysteria"),
+                crate::safe_open::CAP_LARGE_BYTES
+            )
+            .unwrap(),
+            elf("old-hy2")
+        );
+        let log = apply::Executor::log(&exec);
+        assert_eq!(
+            log.iter()
+                .filter(|l| *l == "systemctl restart hysteria")
+                .count(),
+            2,
+            "upgrade restart + rollback restart: {log:?}"
+        );
+    }
+
+    #[test]
+    fn n23_core_upgrade_digest_and_live_gates() {
+        let (r, archive, sha) = hy2_fixture("n23gates");
+        // Wrong digest: refused before write/restart.
         let mut exec = apply::RecordExecutor::new();
-        swap_delete("zh", &r, &mut exec, false).unwrap();
+        let err = core_upgrade_guarded(
+            &r,
+            &mut exec,
+            true,
+            schema::Init::Systemd,
+            "hysteria",
+            "2.9.2",
+            &"0".repeat(64),
+            Some(&archive),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("sha256 mismatch"), "{err}");
+        // Missing/malformed digest: refused outright.
+        for bad in ["", "xyz", "abcd"] {
+            let mut exec = apply::RecordExecutor::new();
+            assert!(core_upgrade_guarded(
+                &r,
+                &mut exec,
+                true,
+                schema::Init::Systemd,
+                "hysteria",
+                "2.9.2",
+                bad,
+                Some(&archive),
+            )
+            .is_err());
+        }
+        // Offline: no fake upgrade.
+        let mut exec = apply::RecordExecutor::new();
+        assert!(core_upgrade_guarded(
+            &r,
+            &mut exec,
+            false,
+            schema::Init::Systemd,
+            "hysteria",
+            "2.9.2",
+            &sha,
+            Some(&archive),
+        )
+        .is_err());
+        assert_eq!(
+            crate::safe_open::read_capped(
+                r.join("usr/local/bin/hysteria"),
+                crate::safe_open::CAP_LARGE_BYTES
+            )
+            .unwrap(),
+            elf("old-hy2")
+        );
+    }
+
+    #[test]
+    fn n24_specip_prevalidate_and_env_rollback() {
+        let r = root("n24");
+        write(&r, "etc/ddr/.env", b"SS_WHITELIST_IP=10.0.0.1\nOTHER=1\n");
+        let env = || {
+            crate::safe_open::read_capped_string(
+                r.join("etc/ddr/.env"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .unwrap()
+        };
+        // Bad CIDR: FwSpec pre-validation, .env untouched, fw never run.
+        let mut calls = 0;
+        let err = specip_commit(
+            "zh",
+            &r,
+            443,
+            &["10.0.0.1".into()],
+            &["1.2.3.4/99".into()],
+            true,
+            true,
+            &mut |_| {
+                calls += 1;
+                0
+            },
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("不合法"), "{err}");
+        assert_eq!(calls, 0);
+        assert!(env().contains("10.0.0.1"));
+        // Firewall failure: .env rolled back, not fake success.
+        let err = specip_commit(
+            "zh",
+            &r,
+            443,
+            &["10.0.0.1".into()],
+            &["203.0.113.7/32".into()],
+            true,
+            true,
+            &mut |_| 4,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("回滚"), "{err}");
+        assert!(env().contains("SS_WHITELIST_IP=10.0.0.1"), "{}", env());
+        assert!(!env().contains("203.0.113.7"));
+        // Success: env + firewall argv agree.
+        let mut seen: Vec<String> = Vec::new();
+        let notes = specip_commit(
+            "zh",
+            &r,
+            443,
+            &["10.0.0.1".into()],
+            &["203.0.113.7/32".into()],
+            true,
+            true,
+            &mut |argv| {
+                seen = argv.to_vec();
+                0
+            },
+        )
+        .unwrap();
+        assert!(notes.join(" ").contains("下发"), "{notes:?}");
+        assert_eq!(seen, vec!["--ports", "443", "--allow", "203.0.113.7/32"]);
+        assert!(env().contains("203.0.113.7/32"));
+        // Disable: --remove leg for the old list, env cleared.
+        let mut seen: Vec<String> = Vec::new();
+        specip_commit(
+            "zh",
+            &r,
+            443,
+            &["203.0.113.7/32".into()],
+            &[],
+            false,
+            true,
+            &mut |argv| {
+                seen = argv.to_vec();
+                0
+            },
+        )
+        .unwrap();
+        assert!(seen.iter().any(|a| a == "--remove"), "{seen:?}");
+        assert!(!env().contains("203.0.113.7"));
+        // Enabled with empty list refused.
+        assert!(specip_commit("zh", &r, 443, &[], &[], true, true, &mut |_| 0).is_err());
+    }
+
+    /// Records argv without the live.rs whitelist, so the test
+    /// proves main.rs calls `sysctl --system` exactly; the
+    /// whitelist shape itself is live.rs integration work.
+    struct Rec {
+        log: Vec<String>,
+        fail: bool,
+    }
+    impl apply::Executor for Rec {
+        fn run_stdin(&mut self, argv: &[&str], _stdin: &[u8]) -> std::io::Result<String> {
+            self.log.push(argv.join(" "));
+            if self.fail {
+                Err(std::io::Error::other("rec fail"))
+            } else {
+                Ok(String::new())
+            }
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+    }
+
+    #[test]
+    fn n25_optimize_snapshot_once_and_sysctl() {
+        let r = root("n25opt");
+        write(&r, TUNE_REL, b"orig=1\n");
+        let mut exec = Rec {
+            log: vec![],
+            fail: false,
+        };
+        // Offline apply twice: snapshot keeps the ORIGINAL.
+        optimize_apply("zh", &r, &mut exec, false).unwrap();
+        optimize_apply("zh", &r, &mut exec, false).unwrap();
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                r.join(TUNE_SNAP_REL),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            "orig=1\n"
+        );
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                r.join(TUNE_REL),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            TUNE_BODY
+        );
+        assert!(exec.log.is_empty(), "offline must not run sysctl");
+        // Restore brings the original back.
+        optimize_restore("zh", &r, &mut exec, false).unwrap();
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                r.join(TUNE_REL),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            "orig=1\n"
+        );
+        // Live apply runs exactly sysctl --system.
+        let mut exec = Rec {
+            log: vec![],
+            fail: false,
+        };
+        let notes = optimize_apply("zh", &r, &mut exec, true).unwrap();
+        assert_eq!(exec.log, vec!["sysctl --system"]);
+        assert!(
+            notes.join(" ").contains("已执行 sysctl --system"),
+            "{notes:?}"
+        );
+        // Live sysctl failure: file rolled back, error surfaced.
+        let mut exec = Rec {
+            log: vec![],
+            fail: true,
+        };
+        // current file is TUNE_BODY; restore first (offline)
+        optimize_restore(
+            "zh",
+            &r,
+            &mut Rec {
+                log: vec![],
+                fail: false,
+            },
+            false,
+        )
+        .unwrap();
+        let err = optimize_apply("zh", &r, &mut exec, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sysctl --system 失败"), "{err}");
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                r.join(TUNE_REL),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            "orig=1\n"
+        );
+        assert_eq!(
+            crate::safe_open::read_capped_string(
+                r.join(TUNE_SNAP_REL),
+                crate::safe_open::CAP_CONFIG_BYTES
+            )
+            .unwrap(),
+            "orig=1\n",
+            "snapshot still not overwritten"
+        );
+        // Restore with live sysctl failure is an error too.
+        optimize_apply(
+            "zh",
+            &r,
+            &mut Rec {
+                log: vec![],
+                fail: false,
+            },
+            false,
+        )
+        .unwrap();
+        let err = optimize_restore(
+            "zh",
+            &r,
+            &mut Rec {
+                log: vec![],
+                fail: true,
+            },
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("sysctl --system 失败"), "{err}");
+        // No snapshot -> honest error.
+        let r2 = root("n25opt2");
+        assert!(optimize_restore(
+            "zh",
+            &r2,
+            &mut Rec {
+                log: vec![],
+                fail: false
+            },
+            false
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn n25_swap_delete_swapoff_first_and_marker_cleared() {
+        let setup = |name: &str| {
+            let r = root(name);
+            write(&r, "swapfile", b"swap");
+            write(&r, "etc/ddr/.swapfile.managed", b"A-Box managed swap v1\n");
+            write(
+                &r,
+                "etc/fstab",
+                b"/dev/sda1 / ext4 defaults 0 1\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n",
+            );
+            r
+        };
+        // Live: swapoff first, then file/fstab/marker gone.
+        let r = setup("n25swap");
+        let mut exec = apply::RecordExecutor::new();
+        let notes = swap_delete("zh", &r, &mut exec, true).unwrap();
+        assert!(notes.join(" ").contains("swapoff"), "{notes:?}");
+        assert_eq!(apply::Executor::log(&exec), vec!["swapoff /swapfile"]);
+        assert!(!r.join("swapfile").exists());
+        assert!(
+            !r.join("etc/ddr/.swapfile.managed").exists(),
+            "marker cleared"
+        );
         let fstab = crate::safe_open::read_capped_string(
             r.join("etc/fstab"),
             crate::safe_open::CAP_CONFIG_BYTES,
         )
         .unwrap();
-        assert!(fstab.contains("/swapfile.old"), "{fstab}");
-        assert!(!fstab.contains("\n/swapfile "), "{fstab}");
-        assert!(first_field_is("/swapfile none swap sw 0 0", "/swapfile"));
-        assert!(!first_field_is("/swapfile2 none swap sw 0 0", "/swapfile"));
-        assert!(!first_field_is("# /swapfile none", "/swapfile"));
+        assert!(
+            fstab.contains("/dev/sda1") && !fstab.contains("swapfile"),
+            "{fstab}"
+        );
+        // swapoff failure: nothing deleted.
+        let r = setup("n25swapfail");
+        let mut exec = apply::RecordExecutor::new().fail_on("swapoff", "busy");
+        assert!(swap_delete("zh", &r, &mut exec, true).is_err());
+        assert!(r.join("swapfile").exists());
+        assert!(r.join("etc/ddr/.swapfile.managed").exists());
+        assert!(crate::safe_open::read_capped_string(
+            r.join("etc/fstab"),
+            crate::safe_open::CAP_CONFIG_BYTES
+        )
+        .unwrap()
+        .contains("/swapfile"));
+        // Offline: files+marker cleared, host swap honestly not stopped.
+        let r = setup("n25swapoff");
+        let mut exec = apply::RecordExecutor::new();
+        let notes = swap_delete("zh", &r, &mut exec, false).unwrap();
+        assert!(notes.join(" ").contains("离线"), "{notes:?}");
+        assert!(apply::Executor::log(&exec).is_empty());
+        assert!(!r.join("swapfile").exists());
+        assert!(!r.join("etc/ddr/.swapfile.managed").exists());
     }
 
     #[test]
@@ -18163,6 +18949,152 @@ mod wcfg_tests {
         // Missing file still yields the default object config.
         assert!(wcfg(&root, "absent.json", true).unwrap().is_object());
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod neon_v198_fix2_tests {
+    use super::*;
+
+    #[test]
+    fn n21_prod_root_spellings_normalize_to_slash() {
+        for spelling in ["//", "/tmp/../", "/./"] {
+            assert_eq!(
+                normalize_root_path(std::path::Path::new(spelling)),
+                PathBuf::from("/"),
+                "{spelling}"
+            );
+        }
+        let (g, _rest) = extract_globals(&[
+            "--root".to_string(),
+            "//".to_string(),
+            "lang".to_string(),
+            "set".to_string(),
+            "en".to_string(),
+        ]);
+        assert_eq!(g.root, PathBuf::from("/"));
+    }
+
+    #[test]
+    fn n21_globals_after_unknown_flag_are_data() {
+        let (_g, rest) = extract_globals(&[
+            "users".to_string(),
+            "list".to_string(),
+            "--bogus".to_string(),
+            "--root".to_string(),
+            "/nonexistent-xyz".to_string(),
+        ]);
+        assert!(rest.iter().any(|a| a == "--root"), "{rest:?}");
+        // Established trailing form still works.
+        let (g, _rest) = extract_globals(&[
+            "health".to_string(),
+            "traffic".to_string(),
+            "--period".to_string(),
+            "2026-12".to_string(),
+            "--live".to_string(),
+        ]);
+        assert!(g.live);
+    }
+
+    #[test]
+    fn three_level_command_trailing_live_honoured() {
+        for argv in [
+            vec!["ops", "cron", "apply", "--live"],
+            vec!["ops", "swap", "apply", "--live"],
+            vec!["ops", "swap", "remove", "--live"],
+            vec!["guard", "autoupdate", "on", "--live"],
+        ] {
+            let args: Vec<String> = argv.iter().map(|s| s.to_string()).collect();
+            let (g, rest) = extract_globals(&args);
+            assert!(g.live, "{argv:?} rest={rest:?}");
+            assert!(!rest.iter().any(|a| a == "--live"), "{rest:?}");
+        }
+        // A fourth positional is data again.
+        let args: Vec<String> = ["ops", "cron", "apply", "extra", "--live"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let (g, _rest) = extract_globals(&args);
+        assert!(!g.live);
+    }
+
+    #[test]
+    fn n21_has_flag_value_aware() {
+        let args: Vec<String> = ["--family", "--dry-run"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(!has_flag(&args, "--dry-run"));
+        let args: Vec<String> = ["--family", "xray", "--dry-run"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert!(has_flag(&args, "--dry-run"));
+    }
+
+    fn root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-v198fix2-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(r.join("etc/sing-box")).unwrap();
+        r
+    }
+
+    // N-11: sing-box UDP-only inbound (hy2 exclusive port) must
+    // be probed via `ss -uln`, never TCP connect (false red ->
+    // rollback of a good upgrade).
+    #[test]
+    fn n11_singbox_udp_inbound_health_via_ss() {
+        let r = root("n11");
+        std::fs::write(
+            r.join("etc/sing-box/config.json"),
+            r#"{"inbounds":[{"type":"hysteria2","tag":"hy2-in","listen":"::","listen_port":18443}],"outbounds":[]}"#,
+        )
+        .unwrap();
+        let mut exec = apply::RecordExecutor::new()
+            .respond("ss -uln", "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:18443 0.0.0.0:*");
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::SingBox,
+        );
+        assert_eq!(input.ports_listening, Some(true), "{input:?}");
+        assert!(
+            apply::Executor::log(&exec).iter().any(|l| l == "ss -uln"),
+            "{:?}",
+            apply::Executor::log(&exec)
+        );
+        // UDP port absent from ss output = genuinely down.
+        let mut exec = apply::RecordExecutor::new()
+            .respond("ss -uln", "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:9999 0.0.0.0:*");
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::SingBox,
+        );
+        assert_eq!(input.ports_listening, Some(false), "{input:?}");
+        // N-34: a Peer token carrying the target port must not
+        // fake a listener (Local is 9999, Peer is 203.0.113.7:18443).
+        let mut exec = apply::RecordExecutor::new().respond(
+            "ss -uln",
+            "State Recv-Q Send-Q Local Address:Port Peer Address:Port\nUNCONN 0 0 0.0.0.0:9999 203.0.113.7:18443",
+        );
+        let input = core_health_input(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            core::CoreKind::SingBox,
+        );
+        assert_eq!(input.ports_listening, Some(false), "{input:?}");
+        let _ = std::fs::remove_dir_all(&r);
     }
 }
 

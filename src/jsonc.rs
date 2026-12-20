@@ -33,7 +33,7 @@ pub fn strip_comments(input: &str) -> Result<String, String> {
             continue;
         }
         if c == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -94,5 +94,22 @@ pub fn unknown_keys(v: &serde_json::Value, known: &[&str]) -> Vec<String> {
             out
         }
         None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ds70_line_comment_ends_at_cr() {
+        // CR-only line endings: the comment must end at '\r', not swallow
+        // the rest of the file looking for '\n'.
+        let v = parse_jsonc("// comment\r{\"a\":1}\r").expect("CR-only JSONC must parse");
+        assert_eq!(v["a"], 1);
+        // CRLF: both terminator bytes survive stripping.
+        assert_eq!(strip_comments("// c\r\n{\"a\":1}").unwrap(), "\r\n{\"a\":1}");
+        // LF behaviour unchanged; '//' inside a string untouched.
+        assert_eq!(strip_comments("// c\n{\"a\":\"//x\"}").unwrap(), "\n{\"a\":\"//x\"}");
     }
 }

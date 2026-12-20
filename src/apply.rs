@@ -1340,6 +1340,113 @@ fn stage_backup(src: &Path) -> io::Result<StagedBackup> {
     })
 }
 
+/// ds15: an existing backup dest may be replaced only when every
+/// entry in it is bundle-shaped (manifest/sidecars, BACKUP_FILES,
+/// users.d registries, legacy bundle names, or their ancestor
+/// dirs). Anything else -- operator files, symlinks, non-regular
+/// objects -- refuses the rebuild instead of being deleted by the
+/// staging swap or mixed into a half-new bundle.
+fn bundle_dest_replaceable(dest: &Path) -> io::Result<()> {
+    fn allowed_file(rel: &str) -> bool {
+        matches!(
+            rel,
+            "manifest.json"
+                | "manifest.json.sha256"
+                | "manifest.json.hmac"
+                | "etc/ddr/.secrets.json"
+                | "etc/ddr/subscription.txt"
+                | "etc/ddr/dns-state.json"
+                | "etc/ddr/dns-snapshot.json"
+        ) || BACKUP_FILES.contains(&rel)
+            || rel
+                .strip_prefix("etc/ddr/users.d/")
+                .is_some_and(|n| n.ends_with(".json") && !n.contains('/'))
+    }
+    fn allowed_dir(rel: &str) -> bool {
+        BACKUP_FILES
+            .iter()
+            .any(|f| f.strip_prefix(rel).is_some_and(|r| r.starts_with('/')))
+            || "etc/ddr/users.d"
+                .strip_prefix(rel)
+                .is_some_and(|r| r.starts_with('/'))
+            || rel == "etc/ddr/users.d"
+    }
+    let mut stack: Vec<String> = vec![String::new()];
+    while let Some(rel) = stack.pop() {
+        let dir = if rel.is_empty() {
+            dest.to_path_buf()
+        } else {
+            dest.join(&rel)
+        };
+        for e in fs::read_dir(&dir)? {
+            let e = e?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let child = if rel.is_empty() {
+                name
+            } else {
+                format!("{rel}/{name}")
+            };
+            let m = fs::symlink_metadata(e.path())?;
+            if m.file_type().is_symlink() || (!m.is_dir() && !m.is_file()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "backup destination contains a symlink/non-regular entry ({child}); refusing to replace it"
+                    ),
+                ));
+            }
+            if m.is_dir() {
+                if !allowed_dir(&child) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "backup destination contains non-bundle directory ({child}); refusing to replace it"
+                        ),
+                    ));
+                }
+                stack.push(child);
+            } else if !allowed_file(&child) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "backup destination contains non-bundle file ({child}); refusing to replace it (choose a fresh --dest)"
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// ds15: create a fresh sibling staging/old dir next to `dest`
+/// (same filesystem, so the final rename is atomic). O_EXCL via
+/// create_dir; a planted name is never removed or reused.
+fn unique_sibling_dir(parent: &Path, name: &str, tag: &str) -> io::Result<std::path::PathBuf> {
+    use std::os::unix::fs::PermissionsExt;
+    for n in 0..64u32 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let cand = parent.join(format!(
+            ".{name}.{tag}-{}-{nanos:x}-{n}",
+            std::process::id()
+        ));
+        match fs::create_dir(&cand) {
+            Ok(()) => {
+                fs::set_permissions(&cand, fs::Permissions::from_mode(0o700))?;
+                return Ok(cand);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "could not create unique backup staging directory",
+    ))
+}
+
 /// Domain 2a: backup bundle = dir with files + manifest.json,
 /// authenticated by manifest.json.sha256 + manifest.json.hmac
 /// sidecars; the recovery key is written separated under
@@ -1399,15 +1506,14 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    // Preflight the destination tree: a pre-planted symlink at any
-    // component under dest (etc/, etc/ddr/, manifest, sidecars)
-    // refuses before writing, not midway through the bundle.
-    // H-15: a dest inside the root first ensures its managed
-    // ancestors (root/A-Box-backups 0700, etc/ddr 0711, ancestor
-    // symlinks refused -- a symlinked backup home must not
-    // redirect the bundle outside). The bundle dir itself is
-    // 0700 when we create it (it holds credential files); a
-    // pre-existing operator dest keeps its mode.
+    // ds15: build the whole bundle in a staging sibling and swap
+    // it into place only once complete. Writing file-by-file into
+    // an existing dest left "old manifest + part-new files" (the
+    // previous valid bundle destroyed) on any mid-write failure
+    // or interruption. The swap is rename(dest->old),
+    // rename(staging->dest), remove(old); a crash between the
+    // renames leaves the old bundle intact under its .old- name,
+    // never a mixed bundle at dest.
     if let Ok(rel) = dest.strip_prefix(root) {
         if let Some(rel) = rel.to_str() {
             if !rel.is_empty() {
@@ -1415,78 +1521,115 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
             }
         }
     }
-    match (dest.parent(), dest.file_name()) {
-        (Some(parent), Some(name)) => {
-            crate::safe_open::ensure_dir_mode(
-                parent,
-                &name.to_string_lossy(),
-                &crate::safe_open::EnsureDir {
-                    mode: 0o700,
-                    chmod_existing: false,
-                    chown_root: false,
-                },
-            )?;
+    let (parent, name) = match (dest.parent(), dest.file_name()) {
+        (Some(p), Some(n)) => (
+            if p.as_os_str().is_empty() {
+                std::path::PathBuf::from(".")
+            } else {
+                p.to_path_buf()
+            },
+            n.to_string_lossy().into_owned(),
+        ),
+        _ => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("backup destination has no parent/name: {}", dest.display()),
+            ))
         }
-        _ => fs::create_dir_all(dest)?,
-    }
-    for (rel, _) in &staged {
-        refuse_symlink_under(dest, &dest.join(rel))?;
-    }
-    for name in [
-        "manifest.json",
-        "manifest.json.sha256",
-        "manifest.json.hmac",
-    ] {
-        refuse_symlink_under(dest, &dest.join(name))?;
-    }
-    let mut entries = Vec::new();
-    for (rel, data) in &staged {
-        let dst = dest.join(rel);
-        // H-15: bundle-internal dirs are 0700 at every level, so
-        // the credential files stay private even inside a
-        // pre-existing loose operator dest.
-        let parts: Vec<&str> = rel.split('/').collect();
-        for i in 1..parts.len() {
-            crate::safe_open::ensure_private_dir(dest, &parts[..i].join("/"))?;
+    };
+    let dest_exists = match fs::symlink_metadata(dest) {
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+            bundle_dest_replaceable(dest)?;
+            true
         }
-        refuse_symlink_under(dest, &dst)?;
-        tx::atomic_write(&dst, data, 0o600)?;
-        entries.push(json!({"path": rel, "sha256": tx::sha256_hex(data), "size": data.len()}));
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "backup destination exists and is not a directory: {}",
+                    dest.display()
+                ),
+            ))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    let staging = unique_sibling_dir(&parent, &name, "tmp")?;
+    let build = (|| -> io::Result<Vec<Value>> {
+        for (rel, _) in &staged {
+            refuse_symlink_under(&staging, &staging.join(rel))?;
+        }
+        let mut entries = Vec::new();
+        for (rel, data) in &staged {
+            let dst = staging.join(rel);
+            // H-15: bundle-internal dirs are 0700 at every level.
+            let parts: Vec<&str> = rel.split('/').collect();
+            for i in 1..parts.len() {
+                crate::safe_open::ensure_private_dir(&staging, &parts[..i].join("/"))?;
+            }
+            refuse_symlink_under(&staging, &dst)?;
+            tx::atomic_write(&dst, data, 0o600)?;
+            entries.push(json!({"path": rel, "sha256": tx::sha256_hex(data), "size": data.len()}));
+        }
+        let manifest = json!({"version": 4, "files": entries});
+        let manifest_bytes = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&manifest).map_err(io::Error::other)?
+        )
+        .into_bytes();
+        tx::atomic_write(&staging.join("manifest.json"), &manifest_bytes, 0o600)?;
+        tx::atomic_write(
+            &staging.join("manifest.json.sha256"),
+            format!("{}  manifest.json\n", tx::sha256_hex(&manifest_bytes)).as_bytes(),
+            0o600,
+        )?;
+        tx::atomic_write(
+            &staging.join("manifest.json.hmac"),
+            format!(
+                "{}  manifest.json\n",
+                hmac_sha256_hex(&key, &manifest_bytes)
+            )
+            .as_bytes(),
+            0o600,
+        )?;
+        for fname in [
+            "manifest.json",
+            "manifest.json.sha256",
+            "manifest.json.hmac",
+        ] {
+            chown_root_sidecar(&staging.join(fname))?;
+        }
+        Ok(entries)
+    })();
+    let entries = match build {
+        Ok(e) => e,
+        Err(e) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    };
+    if dest_exists {
+        // Park the old bundle, swap the new one in, then drop the
+        // old. On swap failure the old bundle goes back.
+        let old = unique_sibling_dir(&parent, &name, "old")?;
+        // unique_sibling_dir created it; rename needs it gone.
+        fs::remove_dir(&old)?;
+        if let Err(e) = fs::rename(dest, &old) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&staging, dest) {
+            let _ = fs::rename(&old, dest);
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        let _ = fs::remove_dir_all(&old);
+    } else if let Err(e) = fs::rename(&staging, dest) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
     }
-    let manifest = json!({"version": 4, "files": entries});
-    let manifest_bytes = format!(
-        "{}
-",
-        serde_json::to_string_pretty(&manifest).map_err(io::Error::other)?
-    )
-    .into_bytes();
-    tx::atomic_write(&dest.join("manifest.json"), &manifest_bytes, 0o600)?;
-    tx::atomic_write(
-        &dest.join("manifest.json.sha256"),
-        format!(
-            "{}  manifest.json
-",
-            tx::sha256_hex(&manifest_bytes)
-        )
-        .as_bytes(),
-        0o600,
-    )?;
-    tx::atomic_write(
-        &dest.join("manifest.json.hmac"),
-        format!(
-            "{}  manifest.json
-",
-            hmac_sha256_hex(&key, &manifest_bytes)
-        )
-        .as_bytes(),
-        0o600,
-    )?;
-    for name in [
-        "manifest.json",
-        "manifest.json.sha256",
-        "manifest.json.hmac",
-    ] {
-        chown_root_sidecar(&dest.join(name))?;
+    if let Ok(d) = fs::File::open(&parent) {
+        let _ = d.sync_all();
     }
     // Separated recovery key (Bash external-backup rule). Same
     // value on re-create; atomic_write keeps it 0600. The keys
@@ -1534,11 +1677,38 @@ pub fn backup_restore_with_auth(
     if staged.version == 4 {
         backup_authenticate(root, src, &staged.manifest_bytes, opts)?;
     }
+    // ds15: ownership is decided BEFORE the tx and applied by
+    // write_owned (fchown on the tmp fd, pre-rename), so a chown
+    // failure aborts inside the tx and rolls back. The former
+    // post-commit chown loop returned Err with content already
+    // committed and only some files handed to their service
+    // account (the rest root:root 0600, unreadable by the core).
+    // The active core comes from the staged .env when the bundle
+    // carries one, else the live .env.
+    let core = staged
+        .files
+        .iter()
+        .find(|(rel, _)| rel == "etc/ddr/.env")
+        .and_then(|(_, d)| String::from_utf8(d.clone()).ok())
+        .or_else(|| {
+            crate::safe_open::read_capped_string(
+                root.join("etc/ddr/.env"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .ok()
+        })
+        .and_then(|t| {
+            t.lines()
+                .filter_map(|l| l.trim().strip_prefix("CORE="))
+                .next_back()
+                .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
+        })
+        .unwrap_or_default();
     let mut tx = Tx::begin(root)?;
     let mut changed = Vec::new();
     let r = (|| -> io::Result<()> {
         for (rel, data) in &staged.files {
-            tx.write(rel, data, 0o600)?;
+            tx.write_owned(rel, data, 0o600, restored_owner(root, rel, &core))?;
             changed.push(rel.clone());
         }
         Ok(())
@@ -1546,17 +1716,6 @@ pub fn backup_restore_with_auth(
     match r {
         Ok(()) => {
             tx.commit()?;
-            // Restored 0600 configs/keys are root-owned by the Tx
-            // write; hand them to their abox-* service account or
-            // the core cannot read its own config after restore.
-            for rel in &changed {
-                chown_restored_file(root, rel).map_err(|e| {
-                    io::Error::new(
-                        e.kind(),
-                        format!("restore committed but chown {rel} failed: {e}"),
-                    )
-                })?;
-            }
             Ok(changed)
         }
         Err(e) => {
@@ -1594,11 +1753,23 @@ pub fn restore_owner_user(rel: &str) -> Option<&'static str> {
     restore_owner_user_for_core(rel, "")
 }
 
+/// ds15: (uid,gid) a restored file must land with, production
+/// root only; None = preserve-existing semantics of write_owned
+/// (sandbox roots / missing accounts / unmapped files).
+fn restored_owner(root: &Path, rel: &str, core: &str) -> Option<(u32, u32)> {
+    if root != Path::new("/") {
+        return None;
+    }
+    tx::service_account(restore_owner_user_for_core(rel, core)?)
+}
+
 /// Production-only (root == "/") chown of one restored file to
 /// its service account, mirroring tx::chown_service_config but
 /// covering the cert pair too. Sandbox roots / missing accounts
 /// are a no-op; a failed chown as root is an error (the service
 /// would be locked out of its own 0600 config/key).
+#[allow(dead_code)] // ds15: restore now chowns pre-commit via
+                    // write_owned; kept for standalone test harnesses mounting apply.rs
 pub fn chown_restored_file(root: &Path, rel: &str) -> io::Result<bool> {
     if root != Path::new("/") {
         return Ok(false);
@@ -1627,9 +1798,27 @@ pub fn chown_restored_file(root: &Path, rel: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Verify against a root's trust key (CLI list|verify): v4 must
-/// authenticate, v3 reports legacy sha-only.
+/// Verify against a root's trust key (CLI list): v4 authenticates
+/// against the installed trust key when present; with no trust
+/// key the auth state is reported explicitly
+/// (hmac-present-unverified / hmac-recovery-uninstalled) so a
+/// listing never silently claims authentication. v3 reports
+/// legacy sha-only.
 pub fn backup_verify_with_root(root: &Path, src: &Path) -> io::Result<Vec<String>> {
+    backup_verify_inner(root, src, false)
+}
+
+/// ds15: strict verify (CLI `backup verify`): a v4 bundle that
+/// cannot authenticate against the INSTALLED trust key is an
+/// error, never an Ok with an unverified note -- the exit code
+/// is the verdict scripts consume. A recovery key that merely
+/// self-consistently verifies the bundle proves nothing about
+/// trust until it is imported (restore --import-recovery-key).
+pub fn backup_verify_strict(root: &Path, src: &Path) -> io::Result<Vec<String>> {
+    backup_verify_inner(root, src, true)
+}
+
+fn backup_verify_inner(root: &Path, src: &Path, strict: bool) -> io::Result<Vec<String>> {
     let staged = stage_backup(src)?;
     let auth = if staged.version == 4 {
         // Verify must not import a recovery key as a side effect:
@@ -1705,11 +1894,24 @@ pub fn backup_verify_with_root(root: &Path, src: &Path) -> io::Result<Vec<String
             if !recovery.exists() && fs::symlink_metadata(&recovery).is_err() {
                 // Listing a foreign bundle with no key anywhere:
                 // structure/sha verified, auth explicitly not.
-                // Restore still refuses in this state.
+                // Restore still refuses in this state, and strict
+                // verify refuses too (ds15).
+                if strict {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "backup not authenticated: no trust key installed and no recovery key present (hmac-present-unverified)",
+                    ));
+                }
                 "hmac-present-unverified"
             } else {
                 let (key, _hex) = read_backup_key(&recovery)?;
                 verify_hmac_with_key(&staged.manifest_bytes, &sidecar, &key)?;
+                if strict {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "backup not authenticated against an installed trust key: recovery key verifies the bundle but is not installed/trusted (restore --import-recovery-key to trust it)",
+                    ));
+                }
                 "hmac-recovery-uninstalled"
             }
         }
@@ -1895,11 +2097,23 @@ pub fn acme_live_steps(
                     );
                 }
             }
-            crate::schema::Init::OpenRc => notes.push(
-                "acme renew periodic installed at etc/periodic/daily/abox-acme-renew \
-                 (OpenRC daily cron; needs a running cron daemon)"
-                    .into(),
-            ),
+            // ds15: mirror the systemd branch -- only claim
+            // installed when the periodic script actually exists.
+            crate::schema::Init::OpenRc => {
+                if root.join("etc/periodic/daily/abox-acme-renew").is_file() {
+                    notes.push(
+                        "acme renew periodic installed at etc/periodic/daily/abox-acme-renew \
+                         (OpenRC daily cron; needs a running cron daemon)"
+                            .into(),
+                    );
+                } else {
+                    notes.push(
+                        "acme renew periodic skipped: script not installed \
+                         (etc/periodic/daily/abox-acme-renew absent)"
+                            .into(),
+                    );
+                }
+            }
         }
     }
     if restart_hysteria {
@@ -2155,6 +2369,48 @@ pub fn ota_current(root: &Path) -> io::Result<(i64, String)> {
     Ok((cur_seq, cur_version))
 }
 
+/// ds15: rollback blocklist, fail-closed. Only a MISSING
+/// .ota-blocked reads as empty; a present-but-unreadable/corrupt
+/// one (permission, oversize, invalid UTF-8) is an error, never
+/// a silent empty list -- treating it as empty re-admits a
+/// rolled-back bad package (verify_ota_meta), lets rollback
+/// restore it, and the rollback rewrite would erase the record.
+/// Same policy as .ota-seq/.ota-version (ota_current).
+pub fn ota_blocked_hashes(root: &Path) -> io::Result<Vec<String>> {
+    match crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.ota-blocked"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) => Ok(t
+            .lines()
+            .map(|l| l.trim().to_ascii_lowercase())
+            .filter(|l| !l.is_empty())
+            .collect()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(ota_invalid(format!(
+            ".ota-blocked unreadable ({e}); refusing until it is fixed or removed manually"
+        ))),
+    }
+}
+
+/// ds15: current OTA target bytes for history retention /
+/// blocklisting. Only NotFound (never installed) reads as None;
+/// any other read error refuses -- silently skipping retention
+/// destroys the only rollback generation, and silently skipping
+/// the blocklist hash re-admits the bad binary.
+fn ota_current_binary(root: &Path) -> io::Result<Option<Vec<u8>>> {
+    match crate::safe_open::read_capped(
+        root.join(OTA_TARGET_REL),
+        crate::safe_open::CAP_LARGE_BYTES,
+    ) {
+        Ok(b) => Ok(Some(b)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ota_invalid(format!(
+            "current OTA target {OTA_TARGET_REL} unreadable ({e}); refusing rather than overwrite it without retaining/blocklisting it"
+        ))),
+    }
+}
+
 /// Full meta verification shared by `ota check` / `ota update`
 /// (downloader, before any package bytes are fetched) and
 /// apply_ota (which additionally checks the package sha256 and
@@ -2230,15 +2486,8 @@ pub fn verify_ota_meta(root: &Path, meta: &Value, now_epoch: i64) -> io::Result<
     // A generation the operator rolled back from is blocklisted by
     // content hash: re-applying the same bad binary is refused even
     // if repackaged with a higher seq (rollback_to_legacy writes it).
-    let blocked = crate::safe_open::read_capped_string(
-        root.join("etc/ddr/.ota-blocked"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .unwrap_or_default();
-    if blocked
-        .lines()
-        .any(|l| l.trim().eq_ignore_ascii_case(&want_sha))
-    {
+    let blocked = ota_blocked_hashes(root)?;
+    if blocked.iter().any(|l| l.eq_ignore_ascii_case(&want_sha)) {
         return Err(ota_invalid(
             "ota package was rolled back from before (blocked sha256)",
         ));
@@ -2281,10 +2530,7 @@ pub fn apply_ota(root: &Path, pkg: &Path, meta: &Value, now_epoch: i64) -> io::R
     let r = (|| -> io::Result<()> {
         // Retain current binary + its version as a generation
         // before swap, so rollback can restore .ota-version too.
-        if let Ok(cur) = crate::safe_open::read_capped(
-            root.join(OTA_TARGET_REL),
-            crate::safe_open::CAP_LARGE_BYTES,
-        ) {
+        if let Some(cur) = ota_current_binary(root)? {
             let hist = root.join("etc/ddr/core-history/abox");
             let slot = ota_history_slot(root, cur_seq, seq, &cur, cur_version)?;
             let rel = format!("etc/ddr/core-history/abox/{slot}/binary");
@@ -2381,23 +2627,38 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
             )))
         }
     };
+    // ds15: blocklist is read fail-closed BEFORE selection, and
+    // a retained generation whose content hash is blocklisted
+    // (rolled back from before) is never re-selected -- after a
+    // fresh OTA resets the cursor, the newest retained gen can
+    // be exactly that known-bad binary.
+    let blocked_hashes = ota_blocked_hashes(root)?;
     // Candidates: strictly older than the cursor (continuous
     // rollback), and older than the live seq when one is recorded
     // (a generation == cur_seq is the live/bad binary itself).
     // With no seq recorded, gen 0 is the retained pre-OTA binary
     // and stays eligible.
-    let gen = gens
-        .iter()
-        .rev()
-        .find(|&&g| cursor.is_none_or(|c| g < c) && (cur_seq == 0 || g < cur_seq))
-        .copied();
-    let Some(gen) = gen else {
+    let mut chosen: Option<(i64, Vec<u8>)> = None;
+    for &g in gens.iter().rev() {
+        if !(cursor.is_none_or(|c| g < c) && (cur_seq == 0 || g < cur_seq)) {
+            continue;
+        }
+        let data = read_regular_no_symlink(&hist.join(g.to_string()).join("binary"))?;
+        if blocked_hashes
+            .iter()
+            .any(|h| h.eq_ignore_ascii_case(&tx::sha256_hex(&data)))
+        {
+            continue;
+        }
+        chosen = Some((g, data));
+        break;
+    }
+    let Some((gen, data)) = chosen else {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "no earlier retained generation",
+            "no earlier retained generation (blocklisted generations are never restored)",
         ));
     };
-    let data = read_regular_no_symlink(&hist.join(gen.to_string()).join("binary"))?;
     let gen_version = crate::safe_open::read_capped_string(
         hist.join(gen.to_string()).join("version"),
         crate::safe_open::CAP_LARGE_BYTES,
@@ -2405,24 +2666,23 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
     .ok()
     .map(|t| t.trim().to_string())
     .filter(|v| !v.is_empty());
-    let current =
-        crate::safe_open::read_capped(root.join(OTA_TARGET_REL), crate::safe_open::CAP_LARGE_BYTES)
-            .ok();
-    let mut blocked = crate::safe_open::read_capped_string(
-        root.join("etc/ddr/.ota-blocked"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .unwrap_or_default();
+    // ds15: both reads fail closed (see ota_current_binary /
+    // ota_blocked_hashes): an unreadable current binary must not
+    // escape blocklisting, and an unreadable blocklist must not
+    // be overwritten with only the new hash.
+    let current = ota_current_binary(root)?;
+    let mut blocked_list = blocked_hashes;
     if let Some(cur) = &current {
         let sha = tx::sha256_hex(cur);
-        if !blocked.lines().any(|l| l.trim() == sha) {
-            if !blocked.is_empty() && !blocked.ends_with('\n') {
-                blocked.push('\n');
-            }
-            blocked.push_str(&sha);
-            blocked.push('\n');
+        if !blocked_list.iter().any(|l| l == &sha) {
+            blocked_list.push(sha);
         }
     }
+    let blocked = if blocked_list.is_empty() {
+        String::new()
+    } else {
+        format!("{}\n", blocked_list.join("\n"))
+    };
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
         tx.write(OTA_TARGET_REL, &data, 0o755)?;
@@ -3047,6 +3307,208 @@ mod ds14_tests {
                 .unwrap()
                 .unwrap(),
             b"CORE='xray'\n"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod ds15_tests {
+    use super::*;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn root(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds15-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(d.join("etc/ddr")).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, data: &[u8]) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    }
+    fn read(root: &Path, rel: &str) -> Vec<u8> {
+        crate::safe_open::read_capped(root.join(rel), crate::safe_open::CAP_LARGE_BYTES).unwrap()
+    }
+
+    #[test]
+    fn ds15_rollback_skips_blocked_generation() {
+        let r = root("rb-blocked");
+        write(&r, OTA_TARGET_REL, b"cur-binary");
+        write(&r, "etc/ddr/.ota-seq", b"10\n");
+        write(&r, "etc/ddr/core-history/abox/3/binary", b"good-binary");
+        write(&r, "etc/ddr/core-history/abox/5/binary", b"bad-binary");
+        write(
+            &r,
+            "etc/ddr/.ota-blocked",
+            format!("{}\n", tx::sha256_hex(b"bad-binary")).as_bytes(),
+        );
+        rollback_to_legacy(&r).unwrap();
+        assert_eq!(read(&r, OTA_TARGET_REL), b"good-binary");
+        assert_eq!(read(&r, "etc/ddr/.ota-rollback-gen"), b"3\n");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds15_rollback_corrupt_blocked_fails_closed() {
+        let r = root("rb-corrupt");
+        write(&r, OTA_TARGET_REL, b"cur-binary");
+        write(&r, "etc/ddr/.ota-seq", b"10\n");
+        write(&r, "etc/ddr/core-history/abox/3/binary", b"good-binary");
+        // Invalid UTF-8: read_capped_string errors; must not be
+        // treated as an empty blocklist and overwritten.
+        write(&r, "etc/ddr/.ota-blocked", b"\xff\xfe\n");
+        assert!(rollback_to_legacy(&r).is_err());
+        assert_eq!(read(&r, OTA_TARGET_REL), b"cur-binary");
+        assert_eq!(read(&r, "etc/ddr/.ota-blocked"), b"\xff\xfe\n");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds15_backup_rebuild_refuses_unrelated_dest_files() {
+        let r = root("bk-unrelated");
+        write(&r, "etc/ddr/.env", b"CORE='xray'\n");
+        let dest = r.join("bundle");
+        backup_create(&r, &dest).unwrap();
+        let manifest_before = read(&dest, "manifest.json");
+        write(&dest, "operator-notes.txt", b"keep me");
+        write(&r, "etc/ddr/.env", b"CORE='singbox'\n");
+        assert!(backup_create(&r, &dest).is_err());
+        assert_eq!(read(&dest, "manifest.json"), manifest_before);
+        assert_eq!(read(&dest, "operator-notes.txt"), b"keep me");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds15_backup_rebuild_over_bundle_swaps_cleanly() {
+        let r = root("bk-swap");
+        write(&r, "etc/ddr/.env", b"CORE='xray'\n");
+        let dest = r.join("bundle");
+        backup_create(&r, &dest).unwrap();
+        write(&r, "etc/ddr/.env", b"CORE='singbox'\n");
+        backup_create(&r, &dest).unwrap();
+        assert_eq!(read(&dest, "etc/ddr/.env"), b"CORE='singbox'\n");
+        assert!(backup_verify_with_root(&r, &dest).is_ok());
+        // No staging/old siblings left behind.
+        let names: Vec<String> = fs::read_dir(&r)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(
+            !names
+                .iter()
+                .any(|n| n.contains(".tmp-") || n.contains(".old-")),
+            "{names:?}"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds15_acme_openrc_missing_periodic_not_installed() {
+        let r = root("acme-openrc");
+        fs::create_dir_all(r.join("etc/init.d")).unwrap();
+        let mut exec = RecordExecutor::new();
+        let notes = acme_live_steps(&r, &mut exec, false, true, false).unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("skipped") || n.contains("absent")),
+            "{notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("periodic installed")),
+            "{notes:?}"
+        );
+        // Present file reports installed.
+        write(&r, "etc/periodic/daily/abox-acme-renew", b"#!/bin/sh\n");
+        let notes = acme_live_steps(&r, &mut exec, false, true, false).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("periodic installed")),
+            "{notes:?}"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds15_blocked_and_current_binary_fail_closed() {
+        let r = root("failclosed");
+        // Missing blocklist = empty; corrupt = error, never empty.
+        assert!(ota_blocked_hashes(&r).unwrap().is_empty());
+        write(&r, "etc/ddr/.ota-blocked", b"\xff\xfe\n");
+        assert!(ota_blocked_hashes(&r).is_err());
+        fs::remove_file(r.join("etc/ddr/.ota-blocked")).unwrap();
+        fs::create_dir_all(r.join("etc/ddr/.ota-blocked")).unwrap();
+        assert!(ota_blocked_hashes(&r).is_err());
+        // Missing current binary = None; unreadable (directory
+        // at the target path) = error, never a silent skip.
+        assert!(ota_current_binary(&r).unwrap().is_none());
+        fs::create_dir_all(r.join(OTA_TARGET_REL)).unwrap();
+        assert!(ota_current_binary(&r).is_err());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds15_verify_strict_refuses_untrusted_v4() {
+        let r = root("verify-src");
+        write(&r, "etc/ddr/.env", b"CORE='xray'\n");
+        let dest = r.join("bundle");
+        backup_create(&r, &dest).unwrap();
+        // Fresh root: no trust key, no separated recovery key
+        // (it lives under r), no adjacent .key.
+        let r2 = root("verify-foreign");
+        let listed = backup_verify_with_root(&r2, &dest).unwrap();
+        assert!(
+            listed[0].contains("auth=hmac-present-unverified"),
+            "{listed:?}"
+        );
+        assert!(backup_verify_strict(&r2, &dest).is_err());
+        // Adjacent recovery key self-consistently verifies, but
+        // strict still refuses until the key is installed/trusted.
+        let key = read(&r, &format!("{RECOVERY_KEYS_REL}/bundle.key"));
+        let adjacent = {
+            let mut p = dest.as_os_str().to_owned();
+            p.push(".key");
+            std::path::PathBuf::from(p)
+        };
+        fs::write(&adjacent, &key).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&adjacent, fs::Permissions::from_mode(0o600)).unwrap();
+            chown_root_sidecar(&adjacent).unwrap();
+        }
+        let listed = backup_verify_with_root(&r2, &dest).unwrap();
+        assert!(
+            listed[0].contains("auth=hmac-recovery-uninstalled"),
+            "{listed:?}"
+        );
+        assert!(backup_verify_strict(&r2, &dest).is_err());
+        // The creating root (trust key installed) passes strict.
+        assert!(backup_verify_strict(&r, &dest).is_ok());
+        let _ = fs::remove_dir_all(&r);
+        let _ = fs::remove_dir_all(&r2);
+    }
+
+    #[test]
+    fn ds15_restored_owner_sandbox_is_none() {
+        // Production chown itself needs root=="/" + abox-* accounts
+        // (unavailable in unit tests); the sandbox contract is
+        // preserve-existing (None), and the mapping stays the
+        // core-aware one chown_restored_file used.
+        let r = root("owner");
+        assert!(restored_owner(&r, "etc/hysteria/server.key", "singbox").is_none());
+        assert_eq!(
+            restore_owner_user_for_core("etc/hysteria/server.key", "singbox"),
+            Some("abox-singbox")
         );
         let _ = fs::remove_dir_all(&r);
     }

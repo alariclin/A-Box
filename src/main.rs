@@ -1774,10 +1774,29 @@ fn rollback_legacy_guarded(root: &std::path::Path) -> std::io::Result<Vec<String
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
+    // ds15: mirror apply::rollback_to_legacy exactly, including
+    // skipping blocklisted generations (fail-closed blocklist
+    // read); otherwise the ELF guard could refuse on a blocked
+    // non-ELF gen while an older good gen exists, or bless the
+    // blocked gen apply would skip.
+    let blocked = apply::ota_blocked_hashes(root)?;
     let gen = gens
         .iter()
         .rev()
-        .find(|&&g| cursor.is_none_or(|c| g < c) && (cur_seq == 0 || g < cur_seq))
+        .find(|&&g| {
+            cursor.is_none_or(|c| g < c)
+                && (cur_seq == 0 || g < cur_seq)
+                && !crate::safe_open::read_capped(
+                    hist.join(g.to_string()).join("binary"),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                )
+                .map(|b| {
+                    blocked
+                        .iter()
+                        .any(|h| h.eq_ignore_ascii_case(&crate::tx::sha256_hex(&b)))
+                })
+                .unwrap_or(false)
+        })
         .copied();
     if let Some(gen) = gen {
         let bin = hist.join(gen.to_string()).join("binary");
@@ -1897,7 +1916,12 @@ fn domain_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
         // the default + legacy homes; verify needs an explicit
         // bundle.
         "backup" => match arg("--dest") {
-            Some(d) if matches!(args.first().map(|s| s.as_str()), Some("list" | "verify")) => {
+            // ds15: `verify` is strict (unauthenticated v4 = error
+            // exit); `list --dest` keeps the explicit auth= note.
+            Some(d) if matches!(args.first().map(|s| s.as_str()), Some("verify")) => {
+                apply::backup_verify_strict(&g.root, &PathBuf::from(d))
+            }
+            Some(d) if matches!(args.first().map(|s| s.as_str()), Some("list")) => {
                 apply::backup_verify_with_root(&g.root, &PathBuf::from(d))
             }
             Some(d) => backup_create_nonempty(&g.root, &PathBuf::from(d)),

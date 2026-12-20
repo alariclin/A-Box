@@ -5553,29 +5553,42 @@ pub fn expected_sockets(root: &Path) -> Vec<(String, String, u16)> {
                 } else {
                     "tcp"
                 };
+                // Port may be a number, a single string, a comma
+                // list, or a range ("9000-9002"): enumerate every
+                // port, not just the range start (ds24).
+                let mut ports: Vec<u16> = Vec::new();
                 match ib.get("port") {
                     Some(Value::Number(n)) => {
                         if let Some(p) = n.as_u64().and_then(|p| u16::try_from(p).ok()) {
-                            push("xray", proto, p);
+                            ports.push(p);
                         }
                     }
                     Some(Value::String(s)) => {
                         for part in s.split(',') {
-                            if let Ok(p) = part.split('-').next().unwrap_or("").parse::<u16>() {
-                                push("xray", proto, p);
+                            let part = part.trim();
+                            if let Some((a, b)) = part.split_once('-') {
+                                if let (Ok(a), Ok(b)) =
+                                    (a.trim().parse::<u16>(), b.trim().parse::<u16>())
+                                {
+                                    if a <= b {
+                                        ports.extend(a..=b);
+                                    }
+                                }
+                            } else if let Ok(p) = part.parse::<u16>() {
+                                ports.push(p);
                             }
                         }
                     }
                     _ => {}
                 }
-                // SS inbounds serve tcp+udp on the same port.
+                for p in &ports {
+                    push("xray", proto, *p);
+                }
+                // SS inbounds serve tcp+udp on the same port(s),
+                // string/range ports included (ds24).
                 if ib.get("protocol").and_then(|v| v.as_str()) == Some("shadowsocks") {
-                    if let Some(p) = ib
-                        .get("port")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|p| u16::try_from(p).ok())
-                    {
-                        push("xray", "udp", p);
+                    for p in &ports {
+                        push("xray", "udp", *p);
                     }
                 }
             }
@@ -5760,20 +5773,51 @@ pub fn refresh_argo_temp_domains(root: &Path, exec: &mut dyn Executor, live: boo
                 return notes;
             }
             notes.push("probe: argo temp domains refreshed in state".into());
-            if let (Some(vm), Some(vl)) = (&cfg.vmess_domain, &cfg.vless_domain) {
-                if let Ok((a, b)) = crate::argo_cdn::build_argo_links(vm, vl, &cfg.uuid) {
-                    let link = root.join("etc/ddr/standalone-links.d/argo.link");
-                    let _ = crate::safe_open::ensure_state_dir(root);
-                    let _ =
-                        crate::safe_open::ensure_private_dir(root, "etc/ddr/standalone-links.d");
-                    if write_state(&link, format!("{a}\n{b}\n").as_bytes(), 0o600).is_ok() {
-                        notes.push("probe: argo link rebuilt".into());
+            // ds24: a failed link rebuild must be reported and
+            // must block the subscription refresh -- publishing
+            // would ship the stale argo.link domains as fresh.
+            let link_ok = match (&cfg.vmess_domain, &cfg.vless_domain) {
+                (Some(vm), Some(vl)) => {
+                    match crate::argo_cdn::build_argo_links(vm, vl, &cfg.uuid) {
+                        Ok((a, b)) => {
+                            let link = root.join("etc/ddr/standalone-links.d/argo.link");
+                            let dirs = crate::safe_open::ensure_state_dir(root).and_then(|_| {
+                                crate::safe_open::ensure_private_dir(
+                                    root,
+                                    "etc/ddr/standalone-links.d",
+                                )
+                            });
+                            match dirs.and_then(|_| {
+                                write_state(&link, format!("{a}\n{b}\n").as_bytes(), 0o600)
+                            }) {
+                                Ok(()) => {
+                                    notes.push("probe: argo link rebuilt".into());
+                                    true
+                                }
+                                Err(e) => {
+                                    notes.push(format!("probe: argo link rebuild FAILED ({e})"));
+                                    false
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            notes.push(format!("probe: argo link build FAILED ({e})"));
+                            false
+                        }
                     }
                 }
-            }
-            match crate::toolbox::rebuild_subscription(root, "") {
-                Ok(_) => notes.push("probe: subscription refreshed after argo drift".into()),
-                Err(e) => notes.push(format!("probe: subscription refresh skipped ({e})")),
+                _ => {
+                    notes.push("probe: argo link rebuild FAILED (incomplete temp domains)".into());
+                    false
+                }
+            };
+            if link_ok {
+                match crate::toolbox::rebuild_subscription(root, "") {
+                    Ok(_) => notes.push("probe: subscription refreshed after argo drift".into()),
+                    Err(e) => notes.push(format!("probe: subscription refresh skipped ({e})")),
+                }
+            } else {
+                notes.push("probe: subscription refresh deferred (argo link not updated)".into());
             }
         }
         Err(e) => notes.push(format!("probe: argo state render failed: {e}")),
@@ -5897,12 +5941,20 @@ pub fn probe_tick(
             }
             if present(unit) {
                 if live {
-                    let _ = if systemd {
+                    // ds24: never claim stopped when stop failed.
+                    let stopped = if systemd {
                         exec.run(&["systemctl", "stop", unit])
                     } else {
                         exec.run(&["rc-service", unit, "stop"])
                     };
-                    notes.push(format!("probe: MANUAL_STOPPED, stopped ghost {unit}"));
+                    match stopped {
+                        Ok(()) => {
+                            notes.push(format!("probe: MANUAL_STOPPED, stopped ghost {unit}"))
+                        }
+                        Err(e) => notes.push(format!(
+                            "probe: MANUAL_STOPPED, stopping ghost {unit} FAILED ({e})"
+                        )),
+                    }
                 } else {
                     notes.push(format!(
                         "probe: MANUAL_STOPPED, ghost {unit} stop skipped offline"
@@ -6063,7 +6115,9 @@ pub fn probe_tick(
         }
     }
     if restart_state_dirty {
-        let _ = write_state(
+        // ds24: losing the restart history silently voids the
+        // cooldown/budget; surface the failure.
+        if let Err(e) = write_state(
             &restart_state_path,
             format!(
                 "{}\n",
@@ -6072,7 +6126,11 @@ pub fn probe_tick(
             )
             .as_bytes(),
             0o600,
-        );
+        ) {
+            notes.push(format!(
+                "probe: restart state persist FAILED ({e}); cooldown/budget history may be lost"
+            ));
+        }
     }
     if notes.is_empty() {
         notes.push("probe: no managed units".into());
@@ -6118,11 +6176,66 @@ pub fn geo_tick(root: &Path, exec: &mut dyn Executor, live: bool) -> io::Result<
     };
     let before = geo_bytes(root);
     let mut notes = crate::toolbox::geo_update(root, exec)?;
-    if geo_bytes(root) == before {
+    // ds24: a previous tick whose restart failed left a pending
+    // marker; unchanged bytes must still retry those restarts,
+    // or the cores keep old geo data forever.
+    let pending = root.join("etc/ddr/.geo-restart-pending");
+    if geo_bytes(root) == before && !pending.exists() {
         notes.push("geo: data unchanged; restart not needed".into());
         return Ok(notes);
     }
     let init = crate::schema::Init::detect(root);
+    let (restart_notes, failures) = geo_restart_cores(root, exec, init);
+    notes.extend(restart_notes);
+    if failures.is_empty() {
+        let _ = fs::remove_file(&pending);
+        Ok(notes)
+    } else {
+        // Persist the retry obligation before reporting failure.
+        if let Err(e) = write_state(&pending, b"pending\n", 0o600) {
+            notes.push(format!(
+                "geo: restart-pending marker write FAILED ({e}); retry not guaranteed"
+            ));
+        }
+        Err(invalid_data(format!(
+            "{} | geo data updated but restarting {} failed (running cores still use old geo data); will retry next geo tick",
+            notes.join(" | "),
+            failures.join(", ")
+        )))
+    }
+}
+
+/// Restart deployed cores for new geo data (ds24). Only
+/// A-Box-owned units of the active init family that are
+/// currently active are restarted: a foreign same-named unit is
+/// never driven, and a stopped core (MANUAL_STOPPED /
+/// TRAFFIC_BLOCKED / MAINTENANCE, or simply inactive) is never
+/// resurrected -- it reads the new data on its next start.
+/// Every core is attempted; failures are collected, not fatal
+/// to the remaining cores.
+fn geo_restart_cores(
+    root: &Path,
+    exec: &mut dyn Executor,
+    init: crate::schema::Init,
+) -> (Vec<String>, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    let systemd = matches!(init, crate::schema::Init::Systemd);
+    let desired = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.desired_state"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .map(|t| t.trim().to_string())
+    .unwrap_or_default();
+    if matches!(
+        desired.as_str(),
+        "MANUAL_STOPPED" | "TRAFFIC_BLOCKED" | "MAINTENANCE"
+    ) {
+        notes.push(format!(
+            "geo: desired={desired}; cores not restarted (new geo data loads on next start)"
+        ));
+        return (notes, failures);
+    }
     for (unit, rel) in [
         ("xray", "usr/local/etc/xray/config.json"),
         ("hysteria", "etc/hysteria/config.yaml"),
@@ -6132,6 +6245,31 @@ pub fn geo_tick(root: &Path, exec: &mut dyn Executor, live: bool) -> io::Result<
         if !root.join(rel).is_file() {
             continue;
         }
+        if !owns_service(root, unit, systemd) {
+            if unit_file_present(root, unit, systemd) {
+                notes.push(format!(
+                    "geo: {unit} unit present but not A-Box managed; skipped"
+                ));
+            } else {
+                notes.push(format!("geo: {unit} config present but no unit; skipped"));
+            }
+            continue;
+        }
+        let active = if systemd {
+            exec.run_status(&["systemctl", "is-active", unit], b"")
+                .map(|(ok, out)| ok && out.trim() == "active")
+                .unwrap_or(false)
+        } else {
+            exec.run_status(&["rc-service", unit, "status"], b"")
+                .map(|(ok, _)| ok)
+                .unwrap_or(false)
+        };
+        if !active {
+            notes.push(format!(
+                "geo: {unit} not active; restart skipped (new geo data loads on next start)"
+            ));
+            continue;
+        }
         let argv: Vec<&str> = match init {
             crate::schema::Init::Systemd => vec!["systemctl", "restart", unit],
             crate::schema::Init::OpenRc => vec!["rc-service", unit, "restart"],
@@ -6139,13 +6277,12 @@ pub fn geo_tick(root: &Path, exec: &mut dyn Executor, live: bool) -> io::Result<
         match exec.run(&argv) {
             Ok(()) => notes.push(format!("geo: {unit} restarted for new geo data")),
             Err(e) => {
-                return Err(invalid_data(format!(
-                    "geo data updated but restarting {unit} failed (running core still uses old geo data): {e}"
-                )))
+                notes.push(format!("geo: {unit} restart FAILED ({e})"));
+                failures.push(unit.to_string());
             }
         }
     }
-    Ok(notes)
+    (notes, failures)
 }
 
 /// TRAFFIC tick: monthly cap enforcement. Bash truth: limit in
@@ -6297,12 +6434,31 @@ pub fn traffic_tick(
     };
     match act {
         Act::Resume => {
-            let _ = fs::remove_file(&state_path);
-            notes.push(format!("traffic: new period {period}; resuming services"));
+            // ds24: clear the desired-state interlock FIRST and
+            // check both removals. If the block-state went first
+            // and desired removal failed (or the process died
+            // between), blocked_period reads empty next tick,
+            // Act::None never reconciles, and TRAFFIC_BLOCKED
+            // sticks forever. Desired-first is self-healing: a
+            // surviving block-state re-enters Resume next tick.
+            let mut desired_cleared = true;
             if desired_now == "TRAFFIC_BLOCKED" {
-                let _ = fs::remove_file(&desired_path);
+                if let Err(e) = fs::remove_file(&desired_path) {
+                    desired_cleared = false;
+                    notes.push(format!(
+                        "traffic: clearing TRAFFIC_BLOCKED desired state FAILED ({e}); block state kept for retry"
+                    ));
+                }
             }
-            if traffic_owned_desired {
+            if desired_cleared {
+                if let Err(e) = fs::remove_file(&state_path) {
+                    notes.push(format!(
+                        "traffic: clearing block state FAILED ({e}); will retry next tick"
+                    ));
+                }
+            }
+            notes.push(format!("traffic: new period {period}; resuming services"));
+            if traffic_owned_desired && desired_cleared {
                 if live {
                     drive_units(exec, "start", &mut notes);
                 } else {
@@ -6362,6 +6518,21 @@ pub fn traffic_tick(
             }
         }
         Act::None => {
+            // ds24: orphan interlock -- no block-state and not
+            // over limit, yet desired still says TRAFFIC_BLOCKED
+            // (interrupted resume / failed removal). Reconcile
+            // instead of leaving probe skipping services forever.
+            if desired_now == "TRAFFIC_BLOCKED" {
+                match fs::remove_file(&desired_path) {
+                    Ok(()) => notes.push(
+                        "traffic: orphan TRAFFIC_BLOCKED desired state cleared (no active block)"
+                            .into(),
+                    ),
+                    Err(e) => notes.push(format!(
+                        "traffic: clearing orphan TRAFFIC_BLOCKED desired state FAILED ({e})"
+                    )),
+                }
+            }
             notes.push(match used_gb {
                 Some(u) => format!("traffic: used {u:.2} GiB / {limit_gb} GiB"),
                 None => "traffic: usage unknown (offline or vnstat unavailable)".into(),
@@ -7937,6 +8108,229 @@ mod ds23_tests {
         assert!(window_contains("09:00-17:00", "10:00"));
         assert!(!window_contains("09:00-17:00", "08:00"));
         assert!(window_contains("22:00-06:00", "23:30"));
+    }
+}
+
+#[cfg(test)]
+mod ds24_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds24-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn ds24_expected_sockets_string_range_and_ss_udp() {
+        let root = tempdir("sockets");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"ss-in","protocol":"shadowsocks","port":"8388, 9000-9002"}]}"#,
+        );
+        let got = expected_sockets(&root);
+        for p in [8388u16, 9000, 9001, 9002] {
+            for proto in ["tcp", "udp"] {
+                assert!(
+                    got.contains(&("xray".into(), proto.into(), p)),
+                    "missing {p}/{proto} in {got:?}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds24_manual_stopped_stop_failure_reported() {
+        let root = tempdir("ghost");
+        write(&root, "etc/ddr/.desired_state", "MANUAL_STOPPED\n");
+        write(
+            &root,
+            "etc/systemd/system/xray.service",
+            "# Managed by A-Box\n[Unit]\n",
+        );
+        let mut exec = crate::apply::RecordExecutor::new().fail_on("systemctl stop xray", "boom");
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        let joined = notes.join(" ");
+        assert!(joined.contains("FAILED"), "{notes:?}");
+        assert!(!joined.contains("stopped ghost"), "{notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds24_restart_state_write_failure_reported() {
+        let root = tempdir("restart-state");
+        write(
+            &root,
+            "etc/systemd/system/xray.service",
+            "# Managed by A-Box\n[Unit]\n",
+        );
+        let dir = root.join(OPT_STATE_REL);
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", dir.join(".probe-restarts.json")).unwrap();
+        let mut exec =
+            crate::apply::RecordExecutor::new().respond("systemctl is-active", "inactive\n");
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        let joined = notes.join(" ");
+        assert!(
+            joined.contains("restart") && joined.contains("FAILED") && joined.contains("state"),
+            "{notes:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds24_traffic_orphan_blocked_desired_reconciled() {
+        let root = tempdir("orphan");
+        write(&root, "etc/ddr/.env", "TRAFFIC_LIMIT_GB=100\n");
+        write(&root, "etc/ddr/.desired_state", "TRAFFIC_BLOCKED\n");
+        let fixture = root.join("traffic.json");
+        fs::write(&fixture, r#"{"used_gb": 1.0}"#).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes =
+            traffic_tick(&root, &mut exec, false, 1_797_292_800, true, Some(&fixture)).unwrap();
+        assert!(
+            !root.join("etc/ddr/.desired_state").exists(),
+            "orphan TRAFFIC_BLOCKED kept: {notes:?}"
+        );
+        assert!(notes.join(" ").contains("TRAFFIC_BLOCKED"), "{notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds24_geo_restart_gates_and_continues_on_failure() {
+        // Foreign unit + config: never restarted.
+        let root = tempdir("geo-foreign");
+        write(&root, "usr/local/etc/xray/config.json", "{}");
+        write(
+            &root,
+            "etc/systemd/system/xray.service",
+            "[Unit]\nforeign\n",
+        );
+        let mut exec =
+            crate::apply::RecordExecutor::new().respond("systemctl is-active", "active\n");
+        let (notes, failures) = geo_restart_cores(&root, &mut exec, crate::schema::Init::Systemd);
+        assert!(failures.is_empty(), "{notes:?}");
+        assert!(
+            !crate::apply::Executor::log(&exec)
+                .iter()
+                .any(|l| l.contains("restart")),
+            "{:?}",
+            crate::apply::Executor::log(&exec)
+        );
+        // MANUAL_STOPPED: owned+active cores are not resurrected.
+        write(&root, "etc/ddr/.desired_state", "MANUAL_STOPPED\n");
+        write(
+            &root,
+            "etc/systemd/system/xray.service",
+            "# Managed by A-Box\n[Unit]\n",
+        );
+        let mut exec =
+            crate::apply::RecordExecutor::new().respond("systemctl is-active", "active\n");
+        let (notes, failures) = geo_restart_cores(&root, &mut exec, crate::schema::Init::Systemd);
+        assert!(
+            failures.is_empty() && notes.join(" ").contains("MANUAL_STOPPED"),
+            "{notes:?}"
+        );
+        assert!(
+            !crate::apply::Executor::log(&exec)
+                .iter()
+                .any(|l| l.contains("restart")),
+            "{:?}",
+            crate::apply::Executor::log(&exec)
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // First core restart fails: remaining cores still tried,
+        // failure collected (pending-marker retry in geo_tick).
+        let root = tempdir("geo-continue");
+        for (rel, unit) in [
+            ("usr/local/etc/xray/config.json", "xray"),
+            ("etc/sing-box/config.json", "sing-box"),
+        ] {
+            write(&root, rel, "{}");
+            write(
+                &root,
+                &format!("etc/systemd/system/{unit}.service"),
+                "# Managed by A-Box\n[Unit]\n",
+            );
+        }
+        let mut exec = crate::apply::RecordExecutor::new()
+            .respond("systemctl is-active", "active\n")
+            .fail_on("systemctl restart xray", "boom");
+        let (notes, failures) = geo_restart_cores(&root, &mut exec, crate::schema::Init::Systemd);
+        assert_eq!(failures, vec!["xray".to_string()], "{notes:?}");
+        assert!(
+            notes.join(" ").contains("sing-box restarted"),
+            "later core not restarted after xray failure: {notes:?}"
+        );
+        // Inactive owned core: skipped, not started.
+        let mut exec =
+            crate::apply::RecordExecutor::new().respond("systemctl is-active", "inactive\n");
+        let (notes, failures) = geo_restart_cores(&root, &mut exec, crate::schema::Init::Systemd);
+        assert!(failures.is_empty(), "{notes:?}");
+        assert!(
+            !crate::apply::Executor::log(&exec)
+                .iter()
+                .any(|l| l.contains("restart")),
+            "{:?}",
+            crate::apply::Executor::log(&exec)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds24_argo_link_write_failure_blocks_subscription() {
+        let root = tempdir("argo-link");
+        write(
+            &root,
+            "etc/ddr/.argo-state",
+            "mode=temp\nuuid=11111111-1111-4111-8111-111111111111\nvmess_port=10001\nvless_port=10002\nvmess_domain=old-lake-1111.trycloudflare.com\nvless_domain=old-lake-2222.trycloudflare.com\n",
+        );
+        let state = root.join("etc/ddr/.argo-state");
+        let f = fs::File::options().write(true).open(&state).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        drop(f);
+        write(
+            &root,
+            "etc/ddr/argo-vmess.log",
+            "2026-12-14T00:00:00Z INF https://new-lake-3333.trycloudflare.com\n",
+        );
+        fs::create_dir_all(root.join("etc/ddr/standalone-links.d")).unwrap();
+        std::os::unix::fs::symlink(
+            "/etc/hostname",
+            root.join("etc/ddr/standalone-links.d/argo.link"),
+        )
+        .unwrap();
+        let mut exec = crate::apply::RecordExecutor::new().respond("curl", "200");
+        let notes = refresh_argo_temp_domains(&root, &mut exec, true);
+        let joined = notes.join(" ");
+        assert!(
+            joined.contains("argo link") && joined.contains("FAILED"),
+            "{notes:?}"
+        );
+        assert!(
+            !joined.contains("subscription refreshed")
+                && !joined.contains("subscription refresh skipped"),
+            "subscription must not publish stale argo link: {notes:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

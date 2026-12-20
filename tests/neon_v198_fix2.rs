@@ -25,6 +25,8 @@ fn run_env(r: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
     let mut c = Command::new(env!("CARGO_BIN_EXE_abox-rs"));
     c.arg("--root").arg(r).args(args);
     c.env_remove("ABOX_RS_ALLOW_LIVE");
+    c.env_remove("ABOX_RS_ALLOW_SANDBOX_LIVE");
+    c.env_remove("ABOX_RS_ALLOW_PROD_APPLY");
     for (k, v) in env {
         c.env(k, v);
     }
@@ -163,8 +165,8 @@ fn n12_argo_remove_order_and_restart() {
     assert!(!o.status.success(), "{}", out(&o));
     let cfg = fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
     assert!(
-        cfg.contains("vmess-ws-in"),
-        "inbound must survive a failed token delete: {cfg}"
+        cfg.contains("vmess-ws-in") && cfg.contains("vless-ws-in"),
+        "inbounds must survive a failed token delete: {cfg}"
     );
     assert!(r.join("etc/ddr/.argo-state").exists());
 
@@ -181,7 +183,10 @@ fn n12_argo_remove_order_and_restart() {
     assert!(!r.join("etc/ddr/.argo-state").exists());
     assert!(!r.join("etc/ddr/.argo-token").exists());
     let cfg = fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
-    assert!(!cfg.contains("vmess-ws-in"), "{cfg}");
+    assert!(
+        !cfg.contains("vmess-ws-in") && !cfg.contains("vless-ws-in"),
+        "{cfg}"
+    );
 }
 
 // ---------------------------------------------------------------- N-13
@@ -268,7 +273,11 @@ fn n14_wallos_install_removes_same_name_container_first() {
 
 // ---------------------------------------------------------------- N-15
 #[test]
-fn n15_live_writes_restart_affected_cores() {
+fn n15_offline_writes_plan_restart_affected_cores() {
+    // ds125: this leg is OFFLINE (run_env strips the live gate);
+    // it proves the would-run restart plan. The actual live
+    // executor calls + order are proven by the main.rs unit
+    // test ds125_live_restart_executor_order (RecordExecutor).
     // users add/remove/disable: restart xray (revocation must
     // take effect in the running process).
     let r = root("n15users");
@@ -408,6 +417,11 @@ fn n15_live_writes_restart_affected_cores() {
     assert!(
         out(&o).contains("unchanged; restart not needed"),
         "cn sync unchanged: {}",
+        out(&o)
+    );
+    assert!(
+        !out(&o).contains("restart xray"),
+        "unchanged sync must not plan a restart: {}",
         out(&o)
     );
 
@@ -551,7 +565,10 @@ fn v202_argo_remove_temp_only_skips_missing_unit() {
     assert!(o.status.success(), "temp-only remove: {}", out(&o));
     assert!(!r.join("etc/ddr/.argo-state").exists(), "state left");
     let cfg = fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
-    assert!(!cfg.contains("vmess-ws-in"), "inbounds left: {cfg}");
+    assert!(
+        !cfg.contains("vmess-ws-in") && !cfg.contains("vless-ws-in"),
+        "inbounds left: {cfg}"
+    );
     let s = out(&o);
     assert!(s.contains("disable-now argo-vmess"), "{s}");
     assert!(s.contains("disable-now argo-vless"), "{s}");
@@ -567,42 +584,13 @@ fn v202_argo_remove_temp_only_skips_missing_unit() {
     let o = run(&r, &["argo", "remove", "--json"]);
     assert!(o.status.success(), "re-run remove: {}", out(&o));
 
-    // Genuine failure still aborts before any deletion: all three
-    // units installed under root, live disable against the host
-    // systemctl fails (no such unit on the host / no systemctl),
-    // so state and inbounds must survive untouched.
-    setup(&r);
-    write(
-        &r,
-        "etc/systemd/system/argo.service",
-        "# Managed by A-Box\n[Service]\nUser=abox-argo\n",
-    );
-    let o = run_env(
-        &r,
-        &["argo", "remove", "--live", "--json"],
-        &[
-            ("ABOX_RS_ALLOW_LIVE", "1"),
-            ("ABOX_RS_ALLOW_SANDBOX_LIVE", "1"),
-        ],
-    );
-    assert!(
-        !o.status.success(),
-        "genuine disable failure must error: {}",
-        out(&o)
-    );
-    assert!(
-        out(&o).contains("disabling argo-vmess failed"),
-        "{}",
-        out(&o)
-    );
-    assert!(
-        r.join("etc/ddr/.argo-state").exists(),
-        "state deleted on failure"
-    );
-    let cfg = fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
-    assert!(
-        cfg.contains("vmess-ws-in"),
-        "inbounds deleted on failure: {cfg}"
-    );
+    // ds125: the genuine-disable-failure leg used to run
+    // `argo remove --live` with both live gates open, i.e. real
+    // `systemctl disable --now argo-vmess` on the HOST (a PATH
+    // stub cannot intercept it: hardened_command resolves only
+    // trusted dirs). That abort-before-delete behaviour is now
+    // proven without host side effects by the main.rs unit test
+    // ds125_argo_remove_disable_failure_aborts (RecordExecutor
+    // fail_on), so no live leg remains in this file.
     let _ = fs::remove_dir_all(&r);
 }

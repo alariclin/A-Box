@@ -2907,6 +2907,19 @@ fn wlive_live(
     what: &str,
     notes: &mut Vec<String>,
 ) -> std::io::Result<()> {
+    wlive_bool(live, exec, argv, what, notes)
+}
+
+/// Executor-injected core of wlive (ds125): `live` is explicit
+/// so unit tests can prove the live argv/order with a
+/// RecordExecutor instead of opening the host live gates.
+fn wlive_bool(
+    live: bool,
+    exec: &mut dyn apply::Executor,
+    argv: &[&str],
+    what: &str,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
     if live {
         exec.run(argv)?;
         notes.push(format!("live: {what} done"));
@@ -3028,6 +3041,7 @@ fn wsvc(
 ) -> std::io::Result<()> {
     wsvc_live(live_allowed(g), exec, init, action, unit, notes)
 }
+
 fn wsvc_live(
     live: bool,
     exec: &mut dyn apply::Executor,
@@ -3044,7 +3058,7 @@ fn wsvc_live(
             "{unit} is a systemd timer; OpenRC renewal runs via etc/periodic/daily/abox-acme-renew (installed by acme apply/deploy)"
         ));
         if live {
-            return Err(wop(format!(
+            return Err(werr(format!(
                 "{unit}: systemd timer cannot be enabled on OpenRC; renewal not armed"
             )));
         }
@@ -3138,6 +3152,7 @@ fn wsvc_live(
     for argv in &argvs {
         let refs: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
         wlive_live(live, exec, &refs, &format!("{action} {unit}"), notes)?;
+        wlive_bool(live, exec, &refs, &format!("{action} {unit}"), notes)?;
     }
     Ok(())
 }
@@ -3168,6 +3183,17 @@ fn restart_cores_present(
     units: &[&str],
     notes: &mut Vec<String>,
 ) -> std::io::Result<()> {
+    restart_cores_present_live(&g.root, live_allowed(g), exec, init, units, notes)
+}
+
+fn restart_cores_present_live(
+    root: &std::path::Path,
+    live: bool,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    units: &[&str],
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
     let mut seen: Vec<&str> = Vec::new();
     for unit in units {
         if seen.contains(unit) {
@@ -3175,9 +3201,9 @@ fn restart_cores_present(
         }
         seen.push(unit);
         match core_unit_config_rel(unit) {
-            Some(rel) if g.root.join(rel).is_file() => {
-                wsvc(g, exec, init, "restart", unit, notes).map_err(|e| {
-                    wop(format!(
+            Some(rel) if root.join(rel).is_file() => {
+                wsvc_live(live, exec, init, "restart", unit, notes).map_err(|e| {
+                    werr(format!(
                         "config written but restarting {unit} failed (running core still uses the old config): {e}"
                     ))
                 })?;
@@ -3362,6 +3388,84 @@ fn users_add_sync_error(
             ),
         ),
     }
+/// Argo tunnel removal (N-12), executor-injected (ds125) so
+/// the genuine-disable-failure abort is unit-provable with a
+/// RecordExecutor -- the integration leg used to open the host
+/// live gates and run real systemctl on the test host.
+fn argo_remove(
+    root: &std::path::Path,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    live: bool,
+) -> std::io::Result<Vec<String>> {
+    // N-12 order: stop the tunnels first (a failure
+    // here leaves a coherent still-configured
+    // tunnel), then delete the WS inbounds and
+    // restart sing-box so the running process drops
+    // them (N-15), and delete state/token LAST --
+    // the fixed-tunnel token is unrecoverable, so
+    // it must survive every earlier failure and a
+    // re-run can finish the removal.
+    // Preflight: state/token must be deletable
+    // (regular files) before anything changes, so
+    // a malformed token path cannot strand a
+    // half-removed tunnel.
+    for rel in ["etc/ddr/.argo-state", "etc/ddr/.argo-token"] {
+        match std::fs::symlink_metadata(root.join(rel)) {
+            Ok(m) if m.file_type().is_file() => {}
+            Ok(_) => {
+                return Err(werr(format!(
+                    "argo remove: {rel} is not a regular file; refusing before any change (fix or remove it manually, then re-run)"
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut notes = Vec::new();
+    for u in ["argo-vmess", "argo-vless", "argo"] {
+        // Temp mode never creates argo.service (fixed
+        // mode never creates the temp pair): disabling
+        // a unit that was never installed fails live
+        // ("Unit file argo.service does not exist")
+        // and used to abort remove with state/inbounds
+        // stranded and every re-run stuck. Missing
+        // unit file = Skipped, same semantics as
+        // uninstall / live::systemctl; a genuine
+        // disable failure on an installed unit still
+        // aborts before anything is deleted.
+        let rel = match init {
+            schema::Init::Systemd => format!("etc/systemd/system/{u}.service"),
+            schema::Init::OpenRc => format!("etc/init.d/{u}"),
+        };
+        match std::fs::symlink_metadata(root.join(&rel)) {
+            Ok(_) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                notes.push(format!("{u} unit not installed; disable skipped"));
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        wsvc_live(live, exec, init, "disable-now", u, &mut notes).map_err(|e| {
+            werr(format!(
+                "argo remove: disabling {u} failed ({e}); tunnel may still be running, nothing deleted yet -- fix and re-run remove"
+            ))
+        })?;
+    }
+    notes.extend(winbounds(
+        root,
+        "etc/sing-box/config.json",
+        true,
+        vec![],
+        &["vmess-ws-in", "vless-ws-in"],
+        &[("vmess", "VMess-Argo"), ("vless", "VLESS-Argo")],
+        &[],
+        &[],
+    )?);
+    restart_cores_present_live(root, live, exec, init, &["sing-box"], &mut notes)?;
+    wdelete(root, &["etc/ddr/.argo-state", "etc/ddr/.argo-token"])?;
+    notes.push("argo removed (units kept on disk, disabled live)".into());
+    Ok(notes)
 }
 
 // ---- N23/N24/N25/N29 guarded menu legs (main.rs only) ----
@@ -7095,76 +7199,7 @@ fn wired_cmd(
                 }
                 Ok(notes)
             }
-            "remove" => {
-                // N-12 order: stop the tunnels first (a failure
-                // here leaves a coherent still-configured
-                // tunnel), then delete the WS inbounds and
-                // restart sing-box so the running process drops
-                // them (N-15), and delete state/token LAST --
-                // the fixed-tunnel token is unrecoverable, so
-                // it must survive every earlier failure and a
-                // re-run can finish the removal.
-                // Preflight: state/token must be deletable
-                // (regular files) before anything changes, so
-                // a malformed token path cannot strand a
-                // half-removed tunnel.
-                for rel in ["etc/ddr/.argo-state", "etc/ddr/.argo-token"] {
-                    match std::fs::symlink_metadata(root.join(rel)) {
-                        Ok(m) if m.file_type().is_file() => {}
-                        Ok(_) => {
-                            return Err(werr(format!(
-                                "argo remove: {rel} is not a regular file; refusing before any change (fix or remove it manually, then re-run)"
-                            )))
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(e) => return Err(e),
-                    }
-                }
-                let mut notes = Vec::new();
-                for u in ["argo-vmess", "argo-vless", "argo"] {
-                    // Temp mode never creates argo.service (fixed
-                    // mode never creates the temp pair): disabling
-                    // a unit that was never installed fails live
-                    // ("Unit file argo.service does not exist")
-                    // and used to abort remove with state/inbounds
-                    // stranded and every re-run stuck. Missing
-                    // unit file = Skipped, same semantics as
-                    // uninstall / live::systemctl; a genuine
-                    // disable failure on an installed unit still
-                    // aborts before anything is deleted.
-                    let rel = match init {
-                        schema::Init::Systemd => format!("etc/systemd/system/{u}.service"),
-                        schema::Init::OpenRc => format!("etc/init.d/{u}"),
-                    };
-                    match std::fs::symlink_metadata(root.join(&rel)) {
-                        Ok(_) => {}
-                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                            notes.push(format!("{u} unit not installed; disable skipped"));
-                            continue;
-                        }
-                        Err(e) => return Err(e),
-                    }
-                    wsvc(g, exec, init, "disable-now", u, &mut notes).map_err(|e| {
-                        werr(format!(
-                            "argo remove: disabling {u} failed ({e}); tunnel may still be running, nothing deleted yet -- fix and re-run remove"
-                        ))
-                    })?;
-                }
-                notes.extend(winbounds(
-                    root,
-                    sb,
-                    true,
-                    vec![],
-                    &["vmess-ws-in", "vless-ws-in"],
-                    &[("vmess", "VMess-Argo"), ("vless", "VLESS-Argo")],
-                    &[],
-                    &[],
-                )?);
-                restart_cores_present(g, exec, init, &["sing-box"], &mut notes)?;
-                wdelete(root, &["etc/ddr/.argo-state", "etc/ddr/.argo-token"])?;
-                notes.push("argo removed (units kept on disk, disabled live)".into());
-                Ok(notes)
-            }
+            "remove" => argo_remove(root, exec, init, live_allowed(g)),
             "cfproto" => {
                 // Persist the Cloudflare protocol and, when a
                 // tunnel already exists, rewrite its units with
@@ -19087,6 +19122,128 @@ mod n22_29_tests {
             .unwrap(),
             elf("old-hy2")
         );
+    }
+
+    // ds125: live restart leg actually reaches the executor, in
+    // order, only for deployed cores; offline it records nothing.
+    #[test]
+    fn ds125_live_restart_executor_order() {
+        let r = root("ds125restart");
+        write(&r, "usr/local/etc/xray/config.json", b"{}");
+        write(&r, "etc/sing-box/config.json", b"{}");
+        let mut exec = apply::RecordExecutor::new();
+        let mut notes = Vec::new();
+        restart_cores_present_live(
+            &r,
+            true,
+            &mut exec,
+            schema::Init::Systemd,
+            &["xray", "sing-box", "hysteria"],
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(
+            apply::Executor::log(&exec),
+            vec![
+                "systemctl restart xray".to_string(),
+                "systemctl restart sing-box".to_string()
+            ],
+            "live restarts must hit the executor in order, absent core skipped"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("hysteria config absent")),
+            "{notes:?}"
+        );
+        // Offline: plan only, executor untouched.
+        let mut exec = apply::RecordExecutor::new();
+        let mut notes = Vec::new();
+        restart_cores_present_live(
+            &r,
+            false,
+            &mut exec,
+            schema::Init::Systemd,
+            &["xray"],
+            &mut notes,
+        )
+        .unwrap();
+        assert!(apply::Executor::log(&exec).is_empty());
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("would run: systemctl restart xray")),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    fn ds125_argo_fixture(name: &str) -> PathBuf {
+        let r = root(name);
+        write(
+            &r,
+            "etc/sing-box/config.json",
+            br#"{"inbounds":[{"type":"vmess","tag":"vmess-ws-in","listen_port":10001},{"type":"vless","tag":"vless-ws-in","listen_port":10002}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}"#,
+        );
+        write(&r, "etc/ddr/.argo-state", b"mode=fixed\n");
+        write(&r, "etc/ddr/.argo-token", b"TOKEN=x\n");
+        for u in ["argo-vmess", "argo-vless", "argo"] {
+            write(
+                &r,
+                &format!("etc/systemd/system/{u}.service"),
+                b"# Managed by A-Box\n[Service]\nUser=abox-argo\n",
+            );
+        }
+        r
+    }
+
+    // ds125: genuine disable failure aborts before any deletion,
+    // proven on a RecordExecutor -- no host systemctl involved.
+    #[test]
+    fn ds125_argo_remove_disable_failure_aborts() {
+        let r = ds125_argo_fixture("ds125argofail");
+        let mut exec =
+            apply::RecordExecutor::new().fail_on("systemctl disable --now argo-vmess", "boom");
+        let err = argo_remove(&r, &mut exec, schema::Init::Systemd, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("disabling argo-vmess failed"), "{err}");
+        assert_eq!(
+            apply::Executor::log(&exec),
+            vec!["systemctl disable --now argo-vmess".to_string()],
+            "no further service action after the failure"
+        );
+        assert!(r.join("etc/ddr/.argo-state").exists(), "state deleted");
+        assert!(r.join("etc/ddr/.argo-token").exists(), "token deleted");
+        let cfg = std::fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
+        assert!(
+            cfg.contains("vmess-ws-in") && cfg.contains("vless-ws-in"),
+            "inbounds deleted on failure: {cfg}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds125_argo_remove_live_order() {
+        let r = ds125_argo_fixture("ds125argook");
+        let mut exec = apply::RecordExecutor::new();
+        argo_remove(&r, &mut exec, schema::Init::Systemd, true).unwrap();
+        assert_eq!(
+            apply::Executor::log(&exec),
+            vec![
+                "systemctl disable --now argo-vmess".to_string(),
+                "systemctl disable --now argo-vless".to_string(),
+                "systemctl disable --now argo".to_string(),
+                "systemctl restart sing-box".to_string()
+            ],
+            "disable all tunnels before restarting sing-box"
+        );
+        assert!(!r.join("etc/ddr/.argo-state").exists());
+        assert!(!r.join("etc/ddr/.argo-token").exists());
+        let cfg = std::fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
+        assert!(
+            !cfg.contains("vmess-ws-in") && !cfg.contains("vless-ws-in"),
+            "{cfg}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
     }
 
     #[test]

@@ -81,12 +81,36 @@ fn bin() -> PathBuf {
 }
 
 fn run(root: &Path, args: &[&str]) -> Output {
+    // ds125: never inherit live gates from the caller/CI env --
+    // a preset ABOX_RS_ALLOW_LIVE would flip cn-block/guard
+    // legs into host-side live execution.
     Command::new(bin())
         .arg("--root")
         .arg(root)
         .args(args)
+        .env_remove("ABOX_RS_ALLOW_LIVE")
+        .env_remove("ABOX_RS_ALLOW_SANDBOX_LIVE")
+        .env_remove("ABOX_RS_ALLOW_PROD_APPLY")
         .output()
         .unwrap()
+}
+
+/// Exactly one JSON envelope line on stdout, nothing on stderr
+/// (same shape as neon_v198_fix2::envelope).
+fn envelope(o: &Output) -> serde_json::Value {
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    let lines: Vec<&str> = stdout.lines().filter(|l| !l.trim().is_empty()).collect();
+    assert_eq!(
+        lines.len(),
+        1,
+        "stdout must be one envelope line: {stdout:?}"
+    );
+    assert!(
+        o.stderr.is_empty(),
+        "stderr must stay empty with --json: {}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    serde_json::from_str(lines[0]).unwrap_or_else(|e| panic!("bad envelope {e}: {}", lines[0]))
 }
 
 fn out(o: &Output) -> String {
@@ -141,6 +165,19 @@ fn n01_notify_config_cannot_be_injected_by_payload() {
         1,
         "{stdin}"
     );
+    // ds125: positive leg -- title and body must actually ride
+    // the stdin as escaped data directives, not be silently
+    // dropped (the negative asserts above pass on an empty body).
+    assert!(
+        stdin.lines().any(|l| l == "header = \"Title: A-Box t\""),
+        "title missing from stdin: {stdin}"
+    );
+    assert!(
+        stdin
+            .lines()
+            .any(|l| l == "data-raw = \"hello\\noutput = /tmp/pwned\\nurl = file:///etc/passwd\""),
+        "escaped body missing from stdin: {stdin}"
+    );
     assert!(
         !argv
             .iter()
@@ -185,6 +222,10 @@ fn n02_firewalld_drop_before_add_port_and_registry_merge() {
     .unwrap();
     live::apply_firewall_live(&r, FwBackend::Firewalld, &spec1, &mut rec).unwrap();
     let spec2 = FwSpec::new(&[8443], &["198.51.100.9/32".into()]).unwrap();
+    // ds125: fresh recorder for the second apply -- reusing `rec`
+    // made the merged-replay assert below pass on the FIRST
+    // apply's log lines alone.
+    let mut rec = RecordExecutor::new();
     live::apply_firewall_live(&r, FwBackend::Firewalld, &spec2, &mut rec).unwrap();
     let reg = fs::read_to_string(r.join(live::REGISTRY_REL)).unwrap();
     assert!(
@@ -382,11 +423,21 @@ fn n04_hy2_acl_private_geo_direct_all_and_fail_closed() {
     ] {
         assert!(cfg.contains(needle), "missing {needle}: {cfg}");
     }
-    // Private reject precedes any whitelist direct.
-    assert!(
-        cfg.find("reject(127.0.0.0/8)").unwrap() < cfg.find("direct(").unwrap(),
-        "{cfg}"
-    );
+    // Private reject precedes any whitelist direct -- ALL five
+    // private ranges, not just 127.0.0.0/8 (ds125).
+    let first_direct = cfg.find("direct(").unwrap();
+    for needle in [
+        "reject(127.0.0.0/8)",
+        "reject(10.0.0.0/8)",
+        "reject(169.254.0.0/16)",
+        "reject(::1/128)",
+        "reject(fe80::/10)",
+    ] {
+        assert!(
+            cfg.find(needle).unwrap() < first_direct,
+            "{needle} after first direct: {cfg}"
+        );
+    }
     // Idempotent re-sync + clean strip on off.
     let o = run(&r, &["cn-block", "sync", "--json"]);
     assert!(o.status.success(), "{}", out(&o));
@@ -598,7 +649,7 @@ fn n07_probe_ignores_traffic_stats_and_quota_cross_month() {
     .unwrap();
     fs::write(
         r2.join("etc/ddr/users.d/xray__vless-in.json"),
-        "{\"core\":\"xray\",\"tag\":\"vless-in\",\"protocol\":\"vless\",\"users\":[{\"name\":\"bob\",\"email\":\"bob@x\",\"uuid\":\"11111111-1111-1111-1111-111111111111\",\"quota_gb\":1,\"period\":\"2026-11\",\"used_up\":2147483648,\"used_down\":0,\"last_up\":2147483648,\"last_down\":0,\"blocked\":\"quota\",\"disabled\":false,\"expire_at\":0,\"window\":\"\"}]}",
+        "{\"core\":\"xray\",\"tag\":\"vless-in\",\"protocol\":\"vless\",\"users\":[{\"name\":\"bob\",\"email\":\"bob@x\",\"uuid\":\"11111111-1111-1111-1111-111111111111\",\"quota_gb\":1,\"period\":\"2026-11\",\"used_up\":2147483648,\"used_down\":1073741824,\"last_up\":2147483648,\"last_down\":1073741824,\"blocked\":\"quota\",\"disabled\":false,\"expire_at\":0,\"window\":\"\"}]}",
     )
     .unwrap();
     let stats = r2.join("stats.json");
@@ -624,6 +675,13 @@ fn n07_probe_ignores_traffic_stats_and_quota_cross_month() {
         "still quota-locked: {reg}"
     );
     assert!(reg.contains("\"used_up\": 0"), "{reg}");
+    // ds125: down usage resets too; last_* are KEPT as the
+    // baseline (stats absent at roll => baseline_stale), never
+    // zeroed -- zeroing would bill the whole counter next tick.
+    assert!(reg.contains("\"used_down\": 0"), "{reg}");
+    assert!(reg.contains("\"last_up\": 2147483648"), "{reg}");
+    assert!(reg.contains("\"last_down\": 1073741824"), "{reg}");
+    assert!(reg.contains("\"baseline_stale\": true"), "{reg}");
 }
 
 // ---------------------------------------------------------------- N-08
@@ -641,14 +699,34 @@ fn n08_json_flag_any_position() {
     ] {
         let o = run(&r, &args);
         assert!(o.status.success(), "{args:?}: {}", out(&o));
+        // ds125: exit 0 alone does not prove --json took effect
+        // in that position -- parse the single envelope.
+        let v = envelope(&o);
+        assert_eq!(v["ok"], true, "{args:?}: {v}");
+        assert_eq!(v["exit_code"], 0, "{args:?}: {v}");
+        assert!(
+            v["action"].as_str().is_some_and(|a| !a.is_empty()),
+            "{args:?}: {v}"
+        );
     }
     // --json as a flag VALUE is not stripped: --title --json keeps
-    // the value, so ops notify sees title="--json" (offline error
-    // mentions channels, not an argv/unknown-command error).
+    // the value, so ops notify sees title="--json" and reaches
+    // the no-channel refusal. If the value were stripped as a
+    // global flag, --title would swallow --body instead and the
+    // error would differ (ds125: assert the exact refusal).
     let o = run(&r, &["ops", "notify", "--title", "--json", "--body", "x"]);
+    assert!(!o.status.success(), "{}", out(&o));
     assert!(
-        !out(&o).contains("unknown command"),
+        out(&o).contains("notify: no channel configured"),
         "value --json stripped: {}",
         out(&o)
+    );
+    // Stripping it as a global flag would also switch output to
+    // the JSON envelope; plain "[ops] ..." proves json stayed off
+    // because --json was consumed as the --title value.
+    let stdout = String::from_utf8_lossy(&o.stdout);
+    assert!(
+        stdout.trim_start().starts_with("[ops]"),
+        "json mode leaked on (value stripped?): {stdout}"
     );
 }

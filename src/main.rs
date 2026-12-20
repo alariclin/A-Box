@@ -2760,6 +2760,122 @@ fn core_config_content_ok(root: &std::path::Path, rel: &str) -> bool {
     }
     true
 }
+/// DS81-7: strict config read for ops clash. Missing file is
+/// None (MODE fallback); a present-but-unreadable/empty/corrupt/
+/// non-object config is an error, never silently "no config"
+/// (which generated nodes for a deployment that does not exist).
+/// `wcfg` keeps its default-config semantics for other callers.
+fn wcfg_strict_opt(root: &std::path::Path, rel: &str) -> std::io::Result<Option<Value>> {
+    let text = match crate::safe_open::read_capped_string(
+        root.join(rel),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(werr(format!("ops clash: cannot read {rel}: {e}"))),
+    };
+    if text.trim().is_empty() {
+        return Err(werr(format!(
+            "ops clash: {rel} is empty; refusing MODE fallback over a present config"
+        )));
+    }
+    let cfg =
+        jsonc::parse_jsonc(&text).map_err(|e| werr(format!("ops clash: {rel} is corrupt: {e}")))?;
+    if !cfg.is_object() {
+        return Err(werr(format!(
+            "ops clash: {rel} is not a JSON object; refusing MODE fallback"
+        )));
+    }
+    Ok(Some(cfg))
+}
+
+/// DS81-6: exact first-field match for fstab/proc-swaps lines.
+/// Prefix matching mistook /swapfile.old and /swapfile2 for
+/// /swapfile; comment lines have "#" as first field and never
+/// match a path.
+fn first_field_is(line: &str, path: &str) -> bool {
+    line.split_whitespace().next() == Some(path)
+}
+
+/// DS81-1: read etc/fstab distinguishing missing from unreadable,
+/// and compute fstab_safe (regular file, root-owned, not
+/// group/other-writable) instead of hardcoding true. A read
+/// error aborts before any swap action: treating it as an empty
+/// fstab would let apply overwrite every mount entry with just
+/// the swap block. Missing fstab has no entries to lose: safe.
+fn read_fstab(root: &std::path::Path) -> std::io::Result<(String, bool)> {
+    use std::os::unix::fs::MetadataExt;
+    let path = root.join("etc/fstab");
+    let text = match crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
+    {
+        Ok(t) => t,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok((String::new(), true)),
+        Err(e) => {
+            return Err(werr(format!(
+                "ops swap: cannot read etc/fstab ({e}); refusing to treat it as empty"
+            )))
+        }
+    };
+    let safe = match std::fs::symlink_metadata(&path) {
+        Ok(m) => m.is_file() && m.uid() == 0 && m.gid() == 0 && m.mode() & 0o022 == 0,
+        Err(_) => false,
+    };
+    Ok((text, safe))
+}
+
+/// DS81-2: collect real zram facts from proc/swaps + sysfs
+/// instead of planning Create from fabricated facts. No zram
+/// state writer exists in-tree, so any active zram device is
+/// foreign (refuse) rather than ours; unreadable proc/swaps
+/// (other than missing) refuses via kernel_support=false,
+/// since inactivity could not be proven.
+fn collect_zram_facts(root: &std::path::Path, mem_kb: u64) -> ops::ZramFacts {
+    let mut active_zram_devs: Vec<String> = Vec::new();
+    let mut swaps_readable = true;
+    match crate::safe_open::read_capped_string(
+        root.join("proc/swaps"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(text) => {
+            for line in text.lines().skip(1) {
+                if let Some(dev) = line.split_whitespace().next() {
+                    if dev.starts_with("/dev/zram")
+                        && dev["/dev/zram".len()..].bytes().all(|b| b.is_ascii_digit())
+                        && dev.len() > "/dev/zram".len()
+                    {
+                        active_zram_devs.push(dev.to_string());
+                    }
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => swaps_readable = false,
+    }
+    let kernel_support = swaps_readable
+        && (root.join("sys/module/zram").exists()
+            || root.join("sys/block/zram0").exists()
+            || root.join("sys/class/zram-control").exists());
+    let supported_algos: Vec<String> = crate::safe_open::read_capped_string(
+        root.join("sys/block/zram0/comp_algorithm"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .map(|t| {
+        t.split_whitespace()
+            .map(|a| a.trim_matches(|c| c == '[' || c == ']').to_string())
+            .collect()
+    })
+    .unwrap_or_default();
+    ops::ZramFacts {
+        active_zram_devs,
+        recorded_dev: None,
+        recorded_boot: None,
+        current_boot: None,
+        kernel_support,
+        mem_kb,
+        supported_algos,
+    }
+}
+
 /// Subscription text with only the named link identities
 /// (scheme, fragment) stripped/replaced; every other protocol's
 /// and every registry user's link is preserved verbatim.
@@ -3835,6 +3951,7 @@ fn swap_delete(
                     && t != "# A-Box swap END"
                     && !(t.split_whitespace().next() == Some("/swapfile") && !t.starts_with('#'))
             })
+            .filter(|l| !first_field_is(l, ops::SWAPFILE_PATH) && !l.contains("A-Box swap"))
             .collect();
         let body = if kept.is_empty() {
             String::new()
@@ -7949,10 +8066,25 @@ fn wired_cmd(
                 }
             }
             "probe-ssh" => {
-                let host: std::net::IpAddr = arg("--host")
-                    .and_then(|v| v.parse().ok())
-                    .unwrap_or_else(|| std::net::IpAddr::from([127, 0, 0, 1]));
-                let ports: Vec<u16> = match arg("--port").and_then(|v| v.parse().ok()) {
+                // DS81-3: explicit illegal --host/--port errors
+                // (same rule as probe-sni --ip/--timeout); probing
+                // 127.0.0.1:22 instead is a false verdict.
+                let host: std::net::IpAddr = match arg("--host") {
+                    Some(v) => v
+                        .parse()
+                        .map_err(|_| werr(format!("--host {v:?} is not an IP address")))?,
+                    None => std::net::IpAddr::from([127, 0, 0, 1]),
+                };
+                let explicit_port: Option<u16> = match arg("--port") {
+                    Some(v) => Some(
+                        v.parse::<u16>()
+                            .ok()
+                            .filter(|p| *p >= 1)
+                            .ok_or_else(|| werr(format!("--port {v:?} must be 1..=65535")))?,
+                    ),
+                    None => None,
+                };
+                let ports: Vec<u16> = match explicit_port {
                     Some(p) => vec![p],
                     None if live_allowed(g) => {
                         let ss = exec
@@ -8008,6 +8140,15 @@ fn wired_cmd(
                 };
                 let targets = probe::tls_smoke_all(core, &cfg, std::time::Duration::from_secs(5))
                     .map_err(|e| werr(e.to_string()))?;
+                // DS81-4: empty target list is not success here
+                // (tls_smoke_all's empty-passes semantics stay for
+                // health-gate callers); no TCP TLS inbound in the
+                // config means nothing was probed.
+                if targets.is_empty() {
+                    return Err(werr(format!(
+                        "health probe-tls: {core_name} config has no TLS inbound to probe; refusing empty-target pass"
+                    )));
+                }
                 Ok(vec![format!(
                     "tls smoke {core_name}: {} target(s) alive",
                     targets.len()
@@ -8185,25 +8326,40 @@ fn wired_cmd(
                         .lines()
                 {
                     let f: Vec<&str> = line.split(',').map(|s| s.trim()).collect();
-                    if f.len() < 2 || f[0].is_empty() || f[0] == "domain" {
+                    if line.trim().is_empty() || f[0] == "domain" {
                         continue;
                     }
-                    let get = |i: usize| f.get(i).copied().unwrap_or("");
+                    // DS81-5: malformed rows error instead of
+                    // favourable defaults (empty alpn became "h2",
+                    // bad cdn_penalty became 0, negative raw was
+                    // accepted) that inflated a row to tier A.
+                    if f.len() != 8 || f[0].is_empty() {
+                        return Err(werr(format!("bad sni-rank row (want 8 fields): {line:?}")));
+                    }
+                    let raw_score: i64 = f[1]
+                        .parse()
+                        .map_err(|_| werr(format!("bad raw score in {line:?}")))?;
+                    if raw_score < 0 {
+                        return Err(werr(format!("negative raw score in {line:?}")));
+                    }
+                    if f[3].is_empty() {
+                        return Err(werr(format!("empty alpn in {line:?}")));
+                    }
+                    let cdn_penalty: i64 = f[7]
+                        .parse()
+                        .map_err(|_| werr(format!("bad cdn_penalty in {line:?}")))?;
+                    if cdn_penalty < 0 {
+                        return Err(werr(format!("negative cdn_penalty in {line:?}")));
+                    }
                     cands.push(health::SniCandidate {
                         domain: f[0].into(),
-                        raw_score: get(1)
-                            .parse()
-                            .map_err(|_| werr(format!("bad raw score in {line:?}")))?,
-                        tls13: health::Check::parse(get(2)),
-                        alpn: if get(3).is_empty() {
-                            "h2".into()
-                        } else {
-                            get(3).into()
-                        },
-                        san: health::Check::parse(get(4)),
-                        asn_match: matches!(get(5), "1" | "true"),
-                        same_country: matches!(get(6), "1" | "true"),
-                        cdn_penalty: get(7).parse().unwrap_or(0),
+                        raw_score,
+                        tls13: health::Check::parse(f[2]),
+                        alpn: f[3].into(),
+                        san: health::Check::parse(f[4]),
+                        asn_match: matches!(f[5], "1" | "true"),
+                        same_country: matches!(f[6], "1" | "true"),
+                        cdn_penalty,
                     });
                 }
                 let ranked = health::rank_sni_candidates(cands);
@@ -8396,10 +8552,12 @@ fn wired_cmd(
                         "www.microsoft.com".into()
                     };
                     // Deployed inbound tags are ground truth; MODE
-                    // is the fallback when no config is present.
-                    let xcfg = wcfg(root, xr, false).unwrap_or_else(|_| json!({}));
+                    // is the fallback only when no config is
+                    // present (DS81-7: present-but-corrupt errors).
+                    let xcfg = wcfg_strict_opt(root, xr)?;
                     let mut tags: Vec<String> = xcfg
-                        .get("inbounds")
+                        .as_ref()
+                        .and_then(|c| c.get("inbounds"))
                         .and_then(|v| v.as_array())
                         .map(|a| {
                             a.iter()
@@ -8411,7 +8569,7 @@ fn wired_cmd(
                         .unwrap_or_default();
                     // sing-box inbounds count too (its hy2/ss legs
                     // have no xray config / hysteria yaml).
-                    if let Ok(scfg) = wcfg(root, "etc/sing-box/config.json", false) {
+                    if let Some(scfg) = wcfg_strict_opt(root, sb)? {
                         if let Some(a) = scfg.get("inbounds").and_then(|v| v.as_array()) {
                             tags.extend(
                                 a.iter()
@@ -8456,14 +8614,15 @@ fn wired_cmd(
                         // Path/mode from the live inbound when present.
                         let (mut path, mut xmode) =
                             ("/xhttp".to_string(), "stream-one".to_string());
-                        if let Some(ib) =
-                            xcfg.get("inbounds")
-                                .and_then(|v| v.as_array())
-                                .and_then(|a| {
-                                    a.iter().find(|ib| {
-                                        ib.get("tag").and_then(|v| v.as_str()) == Some("xhttp")
-                                    })
+                        if let Some(ib) = xcfg
+                            .as_ref()
+                            .and_then(|c| c.get("inbounds"))
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| {
+                                a.iter().find(|ib| {
+                                    ib.get("tag").and_then(|v| v.as_str()) == Some("xhttp")
                                 })
+                            })
                         {
                             if let Some(xs) = ib
                                 .get("streamSettings")
@@ -8585,11 +8744,9 @@ fn wired_cmd(
                 "swap" => {
                     let action = args.get(1).map(|s| s.as_str()).unwrap_or("plan");
                     let (mem_kb, swap_kb) = wmeminfo(root);
-                    let fstab = crate::safe_open::read_capped_string(
-                        root.join("etc/fstab"),
-                        crate::safe_open::CAP_CONFIG_BYTES,
-                    )
-                    .unwrap_or_default();
+                    // DS81-1: unreadable fstab aborts; only a
+                    // missing fstab reads as empty.
+                    let (fstab, fstab_safe) = read_fstab(root)?;
                     let swapfile = match std::fs::symlink_metadata(
                         root.join(ops::SWAPFILE_PATH.trim_start_matches('/')),
                     ) {
@@ -8606,7 +8763,7 @@ fn wired_cmd(
                         }
                     };
                     let facts = ops::SwapFacts {
-                        fstab_safe: true,
+                        fstab_safe,
                         swapfile,
                         root_free_kib: wdisk(root).map(|(_, free)| free / 1024),
                         root_fs_type: arg("--fs").unwrap_or_else(|| "ext4".into()),
@@ -8621,18 +8778,15 @@ fn wired_cmd(
                             ops::ActiveState::Inactive
                         },
                         fstab_has_abox_block: fstab.contains("# A-Box swap BEGIN"),
-                        fstab_has_swapfile_entry: fstab.lines().any(|l| l.starts_with("/swapfile")),
+                        fstab_has_swapfile_entry: fstab
+                            .lines()
+                            .any(|l| first_field_is(l, ops::SWAPFILE_PATH)),
                     };
                     let plan = ops::plan_swap(&facts);
-                    let zram = ops::plan_zram(&ops::ZramFacts {
-                        active_zram_devs: vec![],
-                        recorded_dev: None,
-                        recorded_boot: None,
-                        current_boot: None,
-                        kernel_support: true,
-                        mem_kb,
-                        supported_algos: ops::ZRAM_ALGOS.iter().map(|s| s.to_string()).collect(),
-                    });
+                    // DS81-2: real proc/swaps + sysfs facts.
+                    let zram_facts = collect_zram_facts(root, mem_kb);
+                    let zram_active = !zram_facts.active_zram_devs.is_empty();
+                    let zram = ops::plan_zram(&zram_facts);
                     // A recorded zram config must parse strictly;
                     // a corrupt one is reported, never ignored.
                     if let Ok(zc) = crate::safe_open::read_capped_string(
@@ -8644,7 +8798,7 @@ fn wired_cmd(
                     let mut notes = vec![
                         format!(
                             "mem_kb={mem_kb} swap_kb={swap_kb} advice={:?}",
-                            ops::swap_advice(mem_kb, swap_kb, false)
+                            ops::swap_advice(mem_kb, swap_kb, zram_active)
                         ),
                         format!("swap plan={plan:?}"),
                         format!("zram plan={zram:?} zram_priority={}", ops::ZRAM_PRIORITY),
@@ -8757,12 +8911,21 @@ fn wired_cmd(
                                     .into(),
                             );
                         } else {
-                            let swaps = crate::safe_open::read_capped_string(
+                            // Unreadable proc/swaps must not read
+                            // as "inactive" before deleting the file.
+                            let swaps = match crate::safe_open::read_capped_string(
                                 root.join("proc/swaps"),
                                 crate::safe_open::CAP_CONFIG_BYTES,
-                            )
-                            .unwrap_or_default();
-                            if swaps.lines().any(|l| l.starts_with("/swapfile")) {
+                            ) {
+                                Ok(t) => t,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                                Err(e) => {
+                                    return Err(werr(format!(
+                                        "swap remove refused: cannot read proc/swaps ({e})"
+                                    )))
+                                }
+                            };
+                            if swaps.lines().any(|l| first_field_is(l, ops::SWAPFILE_PATH)) {
                                 wlive(
                                     g,
                                     exec,
@@ -17001,6 +17164,32 @@ mod n22_29_tests {
         assert!(apply::Executor::log(&exec).is_empty());
         assert!(!r.join("swapfile").exists());
         assert!(!r.join("etc/ddr/.swapfile.managed").exists());
+    }
+
+    #[test]
+    fn ds81_swap_delete_preserves_swapfile_old_entry() {
+        // DS81-6: /swapfile.old is a different swap entry; the
+        // prefix match deleted it from fstab too.
+        let r = root("ds81swapold");
+        write(&r, "swapfile", b"swap");
+        write(&r, "etc/ddr/.swapfile.managed", b"A-Box managed swap v1\n");
+        write(
+            &r,
+            "etc/fstab",
+            b"/dev/sda1 / ext4 defaults 0 1\n/swapfile.old none swap sw 0 0\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n",
+        );
+        let mut exec = apply::RecordExecutor::new();
+        swap_delete("zh", &r, &mut exec, false).unwrap();
+        let fstab = crate::safe_open::read_capped_string(
+            r.join("etc/fstab"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .unwrap();
+        assert!(fstab.contains("/swapfile.old"), "{fstab}");
+        assert!(!fstab.contains("\n/swapfile "), "{fstab}");
+        assert!(first_field_is("/swapfile none swap sw 0 0", "/swapfile"));
+        assert!(!first_field_is("/swapfile2 none swap sw 0 0", "/swapfile"));
+        assert!(!first_field_is("# /swapfile none", "/swapfile"));
     }
 
     #[test]

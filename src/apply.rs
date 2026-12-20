@@ -32,11 +32,40 @@ pub(crate) use crate::ed25519;
 /// file. Single crate-root instance, as above.
 pub(crate) use crate::cnblock;
 
-fn read_json(root: &Path, rel: &str) -> Value {
-    crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
-        .ok()
-        .and_then(|t| crate::jsonc::parse_jsonc(&t).ok())
-        .unwrap_or_else(|| json!({}))
+/// Read a state JSON object that the caller is about to merge
+/// and write back. Only a missing file starts from {} (fresh
+/// install); a present-but-unreadable, oversized, unparseable or
+/// non-object file is an error, never an empty base -- rebuilding
+/// from {} would silently drop custom rules, outbounds, presets
+/// and unknown fields on the write-back. The leaf is read
+/// O_NOFOLLOW: managed state is never a symlink.
+fn read_json(root: &Path, rel: &str) -> io::Result<Value> {
+    let text = match crate::safe_open::read_capped_string_nofollow(
+        root.join(rel),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("refusing to overwrite unreadable state {rel}: {e}"),
+            ))
+        }
+    };
+    let v = crate::jsonc::parse_jsonc(&text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing to overwrite corrupt state {rel}: {e}"),
+        )
+    })?;
+    if !v.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("refusing to overwrite non-object state {rel}"),
+        ));
+    }
+    Ok(v)
 }
 
 /// Convert one manifest match CSV token to the routing-state
@@ -128,7 +157,11 @@ fn routing_rule_norm(r: &Value, id: String, owner: &str, order: usize) -> Value 
     let mut out = r.as_object().cloned().unwrap_or_default();
     out.insert(
         "id".into(),
-        json!(r.get("id").and_then(|v| v.as_str()).unwrap_or(&id)),
+        json!(r
+            .get("id")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&id)),
     );
     out.insert("match".into(), Value::Array(matches));
     out.insert("domains".into(), json!(domains));
@@ -147,7 +180,7 @@ fn routing_rule_norm(r: &Value, id: String, owner: &str, order: usize) -> Value 
 /// start from the current document verbatim (unknown fields and
 /// outbounds preserved), force version:1, normalize rules,
 /// replace manifest-owned rules wholesale (idempotent).
-fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> Value {
+fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> io::Result<Value> {
     // N-55: convergent + collision-free ids. Existing manifest
     // rule ids are reused in order (re-applying the same manifest
     // is byte-identical); fresh ids are allocated above rule_seq
@@ -169,15 +202,32 @@ fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> Value {
             }
         }
     }
-    let alloc = |seq: &mut u64, used: &mut std::collections::HashSet<String>| -> String {
-        loop {
-            *seq = seq.saturating_add(1);
-            let id = format!("r{seq}");
-            if used.insert(id.clone()) {
-                return id;
+    // Checked allocation: saturating_add at u64::MAX spun
+    // forever when r<MAX> was taken (or a second fresh id was
+    // needed). Each iteration either raises seq or, at MAX,
+    // allocates r<MAX> once if free and otherwise errors.
+    let alloc =
+        |seq: &mut u64, used: &mut std::collections::HashSet<String>| -> io::Result<String> {
+            loop {
+                match seq.checked_add(1) {
+                    Some(next) => *seq = next,
+                    None => {
+                        let id = format!("r{seq}");
+                        if used.insert(id.clone()) {
+                            return Ok(id);
+                        }
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "routing rule_seq exhausted (u64::MAX); refusing to allocate rule id",
+                        ));
+                    }
+                }
+                let id = format!("r{seq}");
+                if used.insert(id.clone()) {
+                    return Ok(id);
+                }
             }
-        }
-    };
+        };
     let mut rules: Vec<Value> = Vec::new();
     if let Some(existing) = cur.get("rules").and_then(|v| v.as_array()) {
         for r in existing {
@@ -198,12 +248,12 @@ fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> Value {
                     .any(|x: &Value| x.get("id").and_then(|v| v.as_str()) == Some(id.as_str()))
             });
             let fallback = if keep.is_none() || dup {
-                alloc(&mut seq, &mut used)
+                alloc(&mut seq, &mut used)?
             } else {
                 keep.clone().unwrap()
             };
             let mut r2 = r.clone();
-            if dup {
+            if keep.is_none() || dup {
                 if let Some(o) = r2.as_object_mut() {
                     o.remove("id");
                 }
@@ -221,7 +271,7 @@ fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> Value {
             {
                 id.clone()
             }
-            _ => alloc(&mut seq, &mut used),
+            _ => alloc(&mut seq, &mut used)?,
         };
         let mut r2 = r.clone();
         if let Some(o) = r2.as_object_mut() {
@@ -259,7 +309,7 @@ fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> Value {
     out.insert("rules".into(), Value::Array(rules));
     out.insert("presets".into(), presets);
     out.insert("rule_seq".into(), json!(seq));
-    Value::Object(out)
+    Ok(Value::Object(out))
 }
 
 /// Domain 1 file set, without writing: policy -> .cn-block-policy
@@ -282,7 +332,7 @@ pub fn config_state_files(
         .unwrap_or(0);
     if let Some(pol) = m.get("policy").filter(|v| v.is_object()) {
         let rel = crate::schema::POLICY_REL;
-        let cur = crate::schema::merged_policy(read_json(root, rel), pol, now);
+        let cur = crate::schema::merged_policy(read_json(root, rel)?, pol, now);
         files.push((
             rel.to_string(),
             format!(
@@ -295,7 +345,7 @@ pub fn config_state_files(
         policy_out = Some(cur);
         if let Some(rules) = pol.get("rules").and_then(|v| v.as_array()) {
             let rel2 = "etc/ddr/.routing-state";
-            let st = routing_state_unified(&read_json(root, rel2), rules);
+            let st = routing_state_unified(&read_json(root, rel2)?, rules)?;
             files.push((
                 rel2.to_string(),
                 format!(
@@ -385,7 +435,10 @@ pub fn config_state_files(
                 let rel2 = crate::schema::POLICY_REL;
                 // Merge on top of the policy file set above when both
                 // policy and deploy.cn_block are present.
-                let base = policy_out.clone().unwrap_or_else(|| read_json(root, rel2));
+                let base = match policy_out.clone() {
+                    Some(v) => v,
+                    None => read_json(root, rel2)?,
+                };
                 let curp = crate::schema::merged_policy(base, &json!({"cn_block": cb}), now);
                 files.retain(|(r, _, _)| r != rel2);
                 files.push((
@@ -697,11 +750,36 @@ fn read_regular_no_symlink(path: &Path) -> io::Result<Vec<u8>> {
 /// makes every "regular file" under it read/write outside the
 /// tree while passing the final-component check.
 fn refuse_symlink_under(base: &Path, path: &Path) -> io::Result<()> {
-    let Ok(rel) = path.strip_prefix(base) else {
-        return Ok(());
-    };
+    // Scoped means scoped: a path outside base, or escaping it
+    // lexically via .., is refused, not waved through unchecked
+    // (the old Ok(()) let read_regular_under read through
+    // intermediate symlinks anywhere on disk).
+    let rel = path.strip_prefix(base).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "refusing path outside backup tree {}: {}",
+                base.display(),
+                path.display()
+            ),
+        )
+    })?;
     let mut cur = base.to_path_buf();
     for comp in rel.components() {
+        use std::path::Component;
+        match comp {
+            Component::Normal(_) => {}
+            Component::CurDir => continue,
+            _ => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "refusing non-normal component in backup path: {}",
+                        path.display()
+                    ),
+                ));
+            }
+        }
         cur.push(comp.as_os_str());
         if let Ok(m) = fs::symlink_metadata(&cur) {
             if m.file_type().is_symlink() {
@@ -1074,6 +1152,11 @@ fn backup_authenticate(
 /// does not contain `rel`.
 pub fn backup_verified_file(root: &Path, src: &Path, rel: &str) -> io::Result<Option<Vec<u8>>> {
     let key_path = root.join(BACKUP_KEY_REL);
+    // Ancestor symlink refusal for the trust key in BOTH
+    // branches: the legacy tarball path read the key with only
+    // the leaf O_NOFOLLOW, so a planted etc/ddr link redirected
+    // the HMAC trust key outside root.
+    refuse_symlink_under(root, &key_path)?;
     if fs::symlink_metadata(&key_path).is_err() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1111,7 +1194,11 @@ pub fn backup_verified_file(root: &Path, src: &Path, rel: &str) -> io::Result<Op
             .map(|(_, data)| data));
     }
     // Legacy Bash tarball A-Box-backup-*.tar.gz + sidecars.
-    let bytes = crate::safe_open::read_capped(src, 256 * 1024 * 1024)?;
+    // O_NOFOLLOW same-handle read: the symlink_metadata check
+    // above and a follow-read left a swap window (read_capped
+    // already refuses FIFO/device on the handle via
+    // O_NONBLOCK + is_file).
+    let bytes = crate::safe_open::read_capped_nofollow(src, 256 * 1024 * 1024)?;
     let sha_sidecar = {
         let mut p = src.as_os_str().to_owned();
         p.push(".sha256");
@@ -1575,12 +1662,35 @@ pub fn backup_verify_with_root(root: &Path, src: &Path) -> io::Result<Vec<String
             let separated = root
                 .join(RECOVERY_KEYS_REL)
                 .join(format!("{bundle_name}.key"));
-            let recovery = if separated.exists() || fs::symlink_metadata(&separated).is_ok() {
+            let separated_present = separated.exists() || fs::symlink_metadata(&separated).is_ok();
+            let recovery = if separated_present {
+                // Same ancestor refusal backup_authenticate
+                // applies before trusting a recovery key.
+                refuse_symlink_under(root, &separated)?;
                 separated
             } else {
                 let mut adjacent = src.as_os_str().to_owned();
                 adjacent.push(".key");
-                std::path::PathBuf::from(adjacent)
+                let adjacent = std::path::PathBuf::from(adjacent);
+                if let Some(parent) = adjacent.parent() {
+                    if parent != root
+                        && fs::symlink_metadata(parent)
+                            .map(|m| m.file_type().is_symlink())
+                            .unwrap_or(false)
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "refusing symlink component in backup path: {}",
+                                parent.display()
+                            ),
+                        ));
+                    }
+                    if parent != root {
+                        refuse_symlink_under(parent, &adjacent)?;
+                    }
+                }
+                adjacent
             };
             let sha_sidecar = src.join("manifest.json.sha256");
             if fs::symlink_metadata(&sha_sidecar).is_ok() {
@@ -2712,7 +2822,7 @@ mod fixc_tests {
     fn n55_routing_seq_converges_no_dup_r1() {
         let manifest = vec![serde_json::json!({"match":["domain:example.com"],"action":"direct"})];
         let cur = serde_json::json!({"version":1,"rule_seq":0,"rules":[{"id":"r1","owner":"custom","match":["domain:example.org"],"action":"direct"}]});
-        let once = routing_state_unified(&cur, &manifest);
+        let once = routing_state_unified(&cur, &manifest).unwrap();
         let ids: Vec<&str> = once["rules"]
             .as_array()
             .unwrap()
@@ -2721,9 +2831,9 @@ mod fixc_tests {
             .collect();
         assert_eq!(ids.len(), 2);
         assert_ne!(ids[0], ids[1], "duplicate ids {ids:?}");
-        let twice = routing_state_unified(&once, &manifest);
+        let twice = routing_state_unified(&once, &manifest).unwrap();
         assert_eq!(once, twice, "routing_state_unified must converge");
-        let thrice = routing_state_unified(&twice, &manifest);
+        let thrice = routing_state_unified(&twice, &manifest).unwrap();
         assert_eq!(twice, thrice);
     }
     #[test]
@@ -2737,5 +2847,207 @@ mod fixc_tests {
             "directory binary must not read as empty slot: {r:?}"
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod ds14_tests {
+    use super::*;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+
+    fn root(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds14-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(d.join("etc/ddr")).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, data: &[u8]) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    }
+
+    #[test]
+    fn ds14_corrupt_state_refused_not_overwritten() {
+        let r = root("corrupt-routing");
+        write(
+            &r,
+            "etc/ddr/.routing-state",
+            b"{not json, custom rules here",
+        );
+        let m = json!({"version":1,"policy":{"cn_block":false,
+            "rules":[{"match":"example.com","action":"proxy"}]}});
+        assert!(
+            config_state_files(&r, "policy", &m).is_err(),
+            "corrupt routing-state must refuse"
+        );
+        assert_eq!(
+            fs::read(r.join("etc/ddr/.routing-state")).unwrap(),
+            b"{not json, custom rules here"
+        );
+        let r2 = root("corrupt-policy");
+        write(&r2, crate::schema::POLICY_REL, b"[1,2");
+        assert!(config_state_files(&r2, "policy", &m).is_err());
+        let r3 = root("nonobject");
+        write(&r3, "etc/ddr/.routing-state", b"[1,2,3]");
+        assert!(config_state_files(&r3, "policy", &m).is_err());
+        let r4 = root("fresh");
+        assert!(config_state_files(&r4, "policy", &m).is_ok());
+        for d in [r, r2, r3, r4] {
+            let _ = fs::remove_dir_all(d);
+        }
+    }
+
+    #[test]
+    fn ds14_empty_rule_id_gets_fallback() {
+        let cur = json!({"version":1,"rule_seq":0,"rules":[
+            {"id":"","owner":"custom","match":"a.example.com","action":"direct"},
+            {"id":"","owner":"custom","match":"b.example.com","action":"direct"}]});
+        let out = routing_state_unified(&cur, &[]).unwrap();
+        let ids: Vec<&str> = out["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r["id"].as_str())
+            .collect();
+        assert_eq!(ids.len(), 2, "{out}");
+        assert!(
+            ids.iter().all(|id| !id.is_empty()),
+            "empty id kept: {ids:?}"
+        );
+        assert_ne!(ids[0], ids[1], "duplicate ids {ids:?}");
+    }
+
+    #[test]
+    fn ds14_rule_seq_max_no_hang() {
+        let cur = json!({"version":1,"rule_seq":u64::MAX,"rules":[
+            {"id":"r18446744073709551615","owner":"custom","match":"a.example.com","action":"direct"}]});
+        let manifest = vec![json!({"match":"b.example.com","action":"direct"})];
+        assert!(routing_state_unified(&cur, &manifest).is_err());
+        // r<MAX> still free at rule_seq=MAX: allocates once.
+        let cur2 = json!({"version":1,"rule_seq":u64::MAX,"rules":[]});
+        let out = routing_state_unified(&cur2, &manifest).unwrap();
+        assert_eq!(out["rules"][0]["id"], json!("r18446744073709551615"));
+        // No fresh id needed (reusable manifest id): no error.
+        let cur3 = json!({"version":1,"rule_seq":u64::MAX,"rules":[
+            {"id":"r18446744073709551615","owner":"manifest","match":"b.example.com","action":"direct"}]});
+        assert!(routing_state_unified(&cur3, &manifest).is_ok());
+    }
+
+    #[test]
+    fn ds14_read_regular_under_scoped_to_base() {
+        let base = root("scope-base");
+        let outside = root("scope-outside");
+        write(&outside, "real/file.txt", b"secret");
+        symlink(outside.join("real"), outside.join("link")).unwrap();
+        assert!(
+            read_regular_under(&base, &outside.join("link/file.txt")).is_err(),
+            "outside-base path must refuse"
+        );
+        let escape = base
+            .join("../")
+            .join(outside.file_name().unwrap().to_str().unwrap().to_string() + "/link/file.txt");
+        assert!(
+            read_regular_under(&base, &escape).is_err(),
+            ".. escape must refuse: {}",
+            escape.display()
+        );
+        write(&base, "etc/ddr/file.txt", b"ok");
+        assert_eq!(
+            read_regular_under(&base, &base.join("etc/ddr/file.txt")).unwrap(),
+            b"ok"
+        );
+        let _ = fs::remove_dir_all(&base);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    fn legacy_tarball(dir: &Path, key: &[u8; 32]) -> PathBuf {
+        let stage = dir.join("stage");
+        write(&stage, "root/etc/ddr/.env", b"CORE='xray'\n");
+        let tarball = dir.join("A-Box-backup-test.tar.gz");
+        let st = std::process::Command::new("tar")
+            .args(["-czf"])
+            .arg(&tarball)
+            .arg("-C")
+            .arg(&stage)
+            .arg("root")
+            .status()
+            .unwrap();
+        assert!(st.success(), "tar create failed");
+        let bytes = fs::read(&tarball).unwrap();
+        for (suffix, hex) in [
+            (".sha256", tx::sha256_hex(&bytes)),
+            (".hmac", hmac_sha256_hex(key, &bytes)),
+        ] {
+            let mut p = tarball.as_os_str().to_owned();
+            p.push(suffix);
+            let p = PathBuf::from(p);
+            fs::write(&p, format!("{hex}  A-Box-backup-test.tar.gz\n")).unwrap();
+            // Sidecar gate requires no group/other bits.
+            fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        tarball
+    }
+
+    #[test]
+    fn ds14_legacy_key_ancestor_symlink_refused() {
+        let key = [0xabu8; 32];
+        let key_hex = "ab".repeat(32);
+        let outside = root("legacy-outside");
+        let key_file = outside.join(".backup-hmac.key");
+        fs::write(&key_file, format!("{key_hex}\n")).unwrap();
+        fs::set_permissions(&key_file, fs::Permissions::from_mode(0o600)).unwrap();
+        let r = root("legacy-root");
+        fs::remove_dir_all(r.join("etc/ddr")).unwrap();
+        symlink(&outside, r.join("etc/ddr")).unwrap();
+        let tarball = legacy_tarball(&outside, &key);
+        let got = backup_verified_file(&r, &tarball, "etc/ddr/.env");
+        assert!(
+            got.is_err(),
+            "ancestor-symlinked trust key must refuse, got {got:?}"
+        );
+        let _ = fs::remove_dir_all(&r);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ds14_legacy_fifo_and_symlink_src_refused() {
+        let key = [0xabu8; 32];
+        let r = root("fifo-root");
+        write(
+            &r,
+            BACKUP_KEY_REL,
+            format!("{}\n", "ab".repeat(32)).as_bytes(),
+        );
+        fs::set_permissions(r.join(BACKUP_KEY_REL), fs::Permissions::from_mode(0o600)).unwrap();
+        let fifo = r.join("fifo.tar.gz");
+        let st = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        assert!(backup_verified_file(&r, &fifo, "etc/ddr/.env").is_err());
+        let real = legacy_tarball(&r, &key);
+        let link = r.join("link.tar.gz");
+        symlink(&real, &link).unwrap();
+        assert!(backup_verified_file(&r, &link, "etc/ddr/.env").is_err());
+        assert_eq!(
+            backup_verified_file(&r, &real, "etc/ddr/.env")
+                .unwrap()
+                .unwrap(),
+            b"CORE='xray'\n"
+        );
+        let _ = fs::remove_dir_all(&r);
     }
 }

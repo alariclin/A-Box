@@ -14199,8 +14199,11 @@ impl MenuCtx<'_> {
     /// Persist editor rule list AND splice it into the live core
     /// configs + restart (routing_sync). State-only saves left
     /// the cores routing by deleted/reordered rules.
-    fn save_routing_rules(&self, rules: Vec<Value>) -> std::io::Result<Vec<String>> {
-        let _lock = tx::acquire_lock(self.root())?;
+    /// Caller must already hold the write lock, acquired BEFORE
+    /// reading the rule snapshot it edits: locking only the final
+    /// save let a concurrent CLI/menu edit land between the read
+    /// and the save and be silently overwritten (ds86).
+    fn save_routing_rules_locked(&self, rules: Vec<Value>) -> std::io::Result<Vec<String>> {
         let mut exec = make_executor(self.g);
         routing_sync(
             self.g,
@@ -14257,11 +14260,14 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     let mut rules = self.routing_rules();
                     let i: usize = idx.parse().unwrap_or(0);
                     if i >= 1 && i <= rules.len() {
                         rules.remove(i - 1);
-                        let r = self.save_routing_rules(rules);
+                        let r = self.save_routing_rules_locked(rules);
                         self.report(r.map(|mut notes| {
                             notes.insert(0, menu_pages::trx(&self.lang, "split_rule_done").into());
                             notes
@@ -14304,6 +14310,9 @@ impl MenuCtx<'_> {
                     if self.gate_refused() {
                         continue;
                     }
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
                     let mut rules = self.routing_rules();
                     let i: usize = idx.parse().unwrap_or(0);
                     let j = if n == 3 {
@@ -14313,7 +14322,7 @@ impl MenuCtx<'_> {
                     };
                     if i >= 1 && i <= rules.len() && j >= 1 && j <= rules.len() {
                         rules.swap(i - 1, j - 1);
-                        let r = self.save_routing_rules(rules);
+                        let r = self.save_routing_rules_locked(rules);
                         self.report(r.map(|mut notes| {
                             notes.insert(0, i18n::tr(&self.lang, "v202_rule_reordered").into());
                             notes
@@ -14329,6 +14338,46 @@ impl MenuCtx<'_> {
                 }
             }
         }
+    }
+}
+
+/// Delete BOTH zram configs the menu writes (generator conf +
+/// recorded etc/ddr/zram.conf the swap apply path parses).
+/// Ok(true) = at least one removed, Ok(false) = both absent,
+/// Err = a real removal failure (both still attempted; absent
+/// is never reported as an error and an error never as absent).
+fn delete_zram_configs(root: &std::path::Path) -> std::io::Result<bool> {
+    let mut removed = false;
+    let mut first_err: Option<std::io::Error> = None;
+    for rel in ["etc/systemd/zram-generator.conf", "etc/ddr/zram.conf"] {
+        match std::fs::remove_file(root.join(rel)) {
+            Ok(()) => removed = true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
+        }
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(removed),
+    }
+}
+
+/// Snapshot etc/ddr/.env for a menu edit: Ok(None) only when the
+/// file is genuinely absent. Any other read failure (permission,
+/// oversize, non-UTF-8) is an error the caller must abort on --
+/// treating it as empty and writing back would wipe credentials.
+fn read_env_snapshot(root: &std::path::Path) -> std::io::Result<Option<String>> {
+    match crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.env"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -14389,15 +14438,18 @@ impl MenuCtx<'_> {
                     let Some(_lock) = self.menu_write_lock() else {
                         continue;
                     };
-                    let f = self.root().join("etc/systemd/zram-generator.conf");
-                    match std::fs::remove_file(&f) {
-                        Ok(()) => println!(
+                    match delete_zram_configs(self.root()) {
+                        Ok(true) => println!(
                             "{}",
                             self.theme.green(i18n::tr(&self.lang, "v202_zram_deleted"))
                         ),
-                        Err(_) => println!(
+                        Ok(false) => println!(
                             "{}",
                             self.theme.yellow(i18n::tr(&self.lang, "v202_zram_none"))
+                        ),
+                        Err(e) => println!(
+                            "{}",
+                            self.theme.red(&format!("zram config delete failed: {e}"))
                         ),
                     }
                     self.pause();
@@ -14660,6 +14712,13 @@ impl MenuCtx<'_> {
                 }
                 Flow::Choice(4) => {
                     if live_allowed(self.g) {
+                        // live_allowed already includes the prod
+                        // gate (prod_apply_allowed); take the write
+                        // lock too so rc-update/timedatectl cannot
+                        // race a concurrent deploy/CLI write.
+                        let Some(_lock) = self.menu_write_lock() else {
+                            continue;
+                        };
                         let mut exec = make_executor(self.g);
                         // N-58: ok=false is an error, never a
                         // success report; OpenRC enables ntpd/
@@ -14936,34 +14995,64 @@ impl MenuCtx<'_> {
                             ))
                         })?;
                         let _lock = tx::acquire_lock(self.root())?;
-                        let mut notes =
-                            bootstrap_guard::apply_sni_switch(self.root(), &target, &new_sni)?;
-                        // .env SNI keys must follow the switch
-                        // (apply_sni_switch maps only the legacy
-                        // `vision` tag; real tag is vless-in).
+                        // .env SNI keys must follow the switch.
                         // N-28: same mapping as bootstrap_guard
                         // (xhttp -> XHTTP_SNI only; vision/vless-in
                         // -> VISION_SNI+VLESS_SNI; other tags none).
+                        // ds86: snapshot + prepare + write .env
+                        // BEFORE the config switch, aborting on any
+                        // read failure that is not genuine absence
+                        // (unwrap_or_default + write-back wiped
+                        // credentials on permission/oversize/non-UTF8
+                        // reads, and truncated .env outright for
+                        // tags with no env keys). If the switch then
+                        // fails, restore the snapshot so .env, config
+                        // and links agree on the old SNI.
                         let env_keys: &[&str] = match tag.as_str() {
                             "xhttp" => &["XHTTP_SNI"],
                             "vision" | "vless-in" => &["VISION_SNI", "VLESS_SNI"],
                             _ => &[],
                         };
-                        let cur_env = crate::safe_open::read_capped_string(
-                            self.root().join("etc/ddr/.env"),
-                            crate::safe_open::CAP_CONFIG_BYTES,
-                        )
-                        .unwrap_or_default();
-                        let pairs: Vec<(String, String)> = env_keys
-                            .iter()
-                            .map(|k| (k.to_string(), new_sni.clone()))
-                            .collect();
-                        tx::atomic_write(
-                            &self.root().join("etc/ddr/.env"),
-                            apply::env_lossless_edit_checked(&cur_env, &pairs)?.as_bytes(),
-                            0o600,
-                        )?;
-                        notes.push(format!(".env {} updated", env_keys.join("/")));
+                        let env_path = self.root().join("etc/ddr/.env");
+                        let env_snapshot = if env_keys.is_empty() {
+                            None
+                        } else {
+                            let snap = read_env_snapshot(self.root())?;
+                            let pairs: Vec<(String, String)> = env_keys
+                                .iter()
+                                .map(|k| (k.to_string(), new_sni.clone()))
+                                .collect();
+                            let edited = apply::env_lossless_edit_checked(
+                                snap.as_deref().unwrap_or(""),
+                                &pairs,
+                            )?;
+                            tx::atomic_write(&env_path, edited.as_bytes(), 0o600)?;
+                            Some(snap)
+                        };
+                        let mut notes =
+                            match bootstrap_guard::apply_sni_switch(self.root(), &target, &new_sni)
+                            {
+                                Ok(n) => n,
+                                Err(e) => {
+                                    if let Some(snap) = &env_snapshot {
+                                        let restore = match snap {
+                                            Some(t) => {
+                                                tx::atomic_write(&env_path, t.as_bytes(), 0o600)
+                                            }
+                                            None => std::fs::remove_file(&env_path),
+                                        };
+                                        if let Err(re) = restore {
+                                            return Err(werr(format!(
+                                            "SNI switch failed: {e}; .env restore also failed: {re}"
+                                        )));
+                                        }
+                                    }
+                                    return Err(e);
+                                }
+                            };
+                        if !env_keys.is_empty() {
+                            notes.push(format!(".env {} updated", env_keys.join("/")));
+                        }
                         let mut exec = make_executor(self.g);
                         let unit = if core == "xray" { "xray" } else { "sing-box" };
                         wsvc(
@@ -14973,7 +15062,13 @@ impl MenuCtx<'_> {
                             "restart",
                             unit,
                             &mut notes,
-                        )?;
+                        )
+                        .map_err(|e| {
+                            werr(format!(
+                                "SNI switch written to config/.env but restarting {unit} failed (running core still uses old SNI {}): {e}",
+                                target.sni
+                            ))
+                        })?;
                         notes.push(format!(
                             "{}: {tag} SNI {} -> {new_sni}",
                             menu_pages::trx(&self.lang, "nsni_done"),
@@ -18385,6 +18480,39 @@ mod neon_v198_fix2_tests {
             core::CoreKind::SingBox,
         );
         assert_eq!(input.ports_listening, Some(false), "{input:?}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    // ds86: zram delete removes BOTH configs; absent is not an
+    // error; a real failure (directory in the way) is an error,
+    // never "none".
+    #[test]
+    fn ds86_delete_zram_configs_both_and_errors() {
+        let r = root("ds86zram");
+        std::fs::create_dir_all(r.join("etc/systemd")).unwrap();
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        assert!(!delete_zram_configs(&r).unwrap());
+        std::fs::write(r.join("etc/systemd/zram-generator.conf"), "[zram0]\n").unwrap();
+        std::fs::write(r.join("etc/ddr/zram.conf"), "SIZE_MB=512\nALGO=zstd\n").unwrap();
+        assert!(delete_zram_configs(&r).unwrap());
+        assert!(!r.join("etc/systemd/zram-generator.conf").exists());
+        assert!(!r.join("etc/ddr/zram.conf").exists());
+        std::fs::create_dir_all(r.join("etc/ddr/zram.conf")).unwrap();
+        assert!(delete_zram_configs(&r).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    // ds86: .env snapshot distinguishes absent from unreadable
+    // (non-UTF-8 must abort, never read as empty-and-overwrite).
+    #[test]
+    fn ds86_read_env_snapshot_distinguishes_absent() {
+        let r = root("ds86env");
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        assert_eq!(read_env_snapshot(&r).unwrap(), None);
+        std::fs::write(r.join("etc/ddr/.env"), "A=1\n").unwrap();
+        assert_eq!(read_env_snapshot(&r).unwrap().as_deref(), Some("A=1\n"));
+        std::fs::write(r.join("etc/ddr/.env"), b"HY2_PASSWORD=\xff\xfe\n").unwrap();
+        assert!(read_env_snapshot(&r).is_err());
         let _ = std::fs::remove_dir_all(&r);
     }
 }

@@ -169,6 +169,21 @@ fn sums_for(entries: &[(&str, &[u8])]) -> Vec<u8> {
     s.into_bytes()
 }
 
+/// Full exact test-tools entry set (ds110 gate) around the two
+/// assets a given test actually downloads.
+fn full_sums(manifest: &[u8], acheck: &[u8], script: &[u8]) -> Vec<u8> {
+    let lic = b"license\n".to_vec();
+    sums_for(&[
+        ("bench.sh", script),
+        ("Check.Place.sh", script),
+        ("acheck-rs-x86_64", acheck),
+        ("acheck-rs-aarch64", acheck),
+        ("YABS-LICENSE", &lic),
+        ("IPQuality-LICENSE", &lic),
+        ("test-tools-manifest.txt", manifest),
+    ])
+}
+
 fn mirror_url(asset: &str) -> String {
     format!("{}/{asset}", toolbox::TEST_TOOLS_MIRROR_BASE)
 }
@@ -329,11 +344,8 @@ fn legc_timezone_pure() {
 fn legc_acheck_stage_verify_and_refusals() {
     let r = root("acheck");
     let py = acheck_fixture();
-    let manifest = b"acheck.version=v4.17.1\n".to_vec();
-    let sums = sums_for(&[
-        (acheck_asset(), &py),
-        ("test-tools-manifest.txt", &manifest),
-    ]);
+    let manifest = b"retrieved_at_utc=2026-12-18T00:00:00Z\nacheck.version=v4.17.1\n".to_vec();
+    let sums = full_sums(&manifest, &py, b"#!/bin/bash\necho x\n");
     let keys = test_keys();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
 
@@ -415,11 +427,8 @@ fn legc_mirrored_script_upstream_then_fallback() {
 
     // Upstream dead -> signed mirror fallback (Check.Place, -I arg).
     let r2 = root("ipq-mirror");
-    let manifest = b"asset Check.Place.sh\n".to_vec();
-    let sums = sums_for(&[
-        ("Check.Place.sh", &script),
-        ("test-tools-manifest.txt", &manifest),
-    ]);
+    let manifest = b"retrieved_at_utc=2026-12-18T00:00:00Z\nacheck.version=v4.17.1\n".to_vec();
+    let sums = full_sums(&manifest, &acheck_fixture(), &script);
     let mut exec2 = FakeExec::new();
     exec2.files.insert(mirror_url("SHA256SUMS"), sums.clone());
     exec2
@@ -671,4 +680,60 @@ fn legc_timezone_apply_restore() {
         fs::read_to_string(r.join("etc/timezone")).unwrap().trim(),
         "UTC"
     );
+}
+
+#[test]
+fn ds110_acheck_mirror_replay_refused() {
+    let keys = test_keys();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let py = acheck_fixture();
+    let bench = b"#!/bin/bash\necho bench\n".to_vec();
+    let ipq = b"#!/bin/bash\necho ipq\n".to_vec();
+    let lic = b"license\n".to_vec();
+    let full = |manifest: &[u8], extra: bool| -> Vec<u8> {
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("bench.sh", &bench),
+            ("Check.Place.sh", &ipq),
+            ("acheck-rs-x86_64", &py),
+            ("acheck-rs-aarch64", &py),
+            ("YABS-LICENSE", &lic),
+            ("IPQuality-LICENSE", &lic),
+            ("test-tools-manifest.txt", manifest),
+        ];
+        if extra {
+            entries.push(("evil.sh", &bench));
+        }
+        sums_for(&entries)
+    };
+    let stage_with = |name: &str, manifest: &[u8], sums: Vec<u8>| {
+        let r = root(name);
+        let mut exec = FakeExec::new();
+        exec.files.insert(mirror_url("SHA256SUMS"), sums.clone());
+        exec.files
+            .insert(mirror_url("SHA256SUMS.sig"), sign_b64(&sums).into_bytes());
+        exec.files.insert(mirror_url(acheck_asset()), py.clone());
+        exec.files
+            .insert(mirror_url("test-tools-manifest.txt"), manifest.to_vec());
+        toolbox::stage_acheck_with_keys(&r, &mut exec, &key_refs)
+    };
+    // Current-shape mirror passes.
+    let good = b"retrieved_at_utc=2026-12-18T00:00:00Z\nacheck.version=v4.17.1\n";
+    assert!(stage_with("ds110-good", good, full(good, false)).is_ok());
+    // Replay: old A-Check version, valid signature.
+    let old = b"retrieved_at_utc=2026-12-18T00:00:00Z\nacheck.version=v4.16.0\n";
+    assert!(
+        stage_with("ds110-oldver", old, full(old, false)).is_err(),
+        "downgrade replay accepted"
+    );
+    // Replay: retrieved before the signing floor.
+    let ancient = b"retrieved_at_utc=2020-01-01T00:00:00Z\nacheck.version=v4.17.1\n";
+    assert!(stage_with("ds110-ancient", ancient, full(ancient, false)).is_err());
+    // Extra entry in signed sums: not the exact test-tools set.
+    assert!(
+        stage_with("ds110-extra", good, full(good, true)).is_err(),
+        "extra SHA256SUMS entry accepted"
+    );
+    // Missing retrieved_at / version: not trusted to name itself.
+    let bare = b"acheck.version=v4.17.1\n";
+    assert!(stage_with("ds110-bare", bare, full(bare, false)).is_err());
 }

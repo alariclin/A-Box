@@ -712,8 +712,8 @@ fn run_capture(argv: &[&str]) -> io::Result<String> {
 /// Zip member names via `unzip -Z1`, falling back to parsing
 /// `unzip -l` (BusyBox). -l lines: "<len> <date> <time> <name>"
 /// between dashed separators; names may contain spaces.
-fn zip_member_names(archive_s: &str) -> io::Result<Vec<String>> {
-    if let Ok(listing) = run_capture(&["unzip", "-Z1", archive_s]) {
+fn zip_member_names(archive_s: &str, unzip: &str) -> io::Result<Vec<String>> {
+    if let Ok(listing) = run_capture(&[unzip, "-Z1", archive_s]) {
         let names: Vec<String> = listing
             .lines()
             .map(|l| l.trim().to_string())
@@ -723,7 +723,7 @@ fn zip_member_names(archive_s: &str) -> io::Result<Vec<String>> {
             return Ok(names);
         }
     }
-    let listing = run_capture(&["unzip", "-l", archive_s])?;
+    let listing = run_capture(&[unzip, "-l", archive_s])?;
     let mut names = Vec::new();
     let mut in_body = false;
     for line in listing.lines() {
@@ -914,7 +914,13 @@ pub fn zip_extract_member(zip: &[u8], member: &str) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
+/// `unzip` is the program name/path for the system-unzip fallback.
+/// Production always passes the bare name "unzip", which
+/// hardened_command resolves in trusted dirs only (caller PATH is
+/// never consulted); the parameter exists so tests can point at a
+/// fake BusyBox unzip by absolute path (ds123) -- a PATH-injected
+/// fake could never be reached through the trusted resolution.
+fn extract_binary_with_unzip(spec: &AssetSpec, archive: &Path, unzip: &str) -> io::Result<Vec<u8>> {
     let Some(member) = &spec.member else {
         // Raw asset: the file itself is the binary.
         return cert::read_regular_nofollow_capped(archive, MAX_BINARY_BYTES)
@@ -950,7 +956,7 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
         // -j: list with -Z1 when available, else parse `unzip -l`;
         // extract the one whitelisted member to stdout with -p
         // (supported by both Info-ZIP and BusyBox), never to disk.
-        let names = zip_member_names(&archive_s)?;
+        let names = zip_member_names(&archive_s, unzip)?;
         let actual: Vec<&str> = names
             .iter()
             .map(|l| l.as_str())
@@ -966,7 +972,7 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
         // past the binary cap is refused during the drain, not
         // after buffering the whole expansion (leg2 residual 1).
         let (code, stdout, stderr) = crate::safe_open::run_bounded(
-            "unzip",
+            unzip,
             &["-p", &archive_s, actual[0]],
             None,
             std::time::Duration::from_secs(300),
@@ -1150,7 +1156,7 @@ pub fn install_core(
             "core install refused: expected archive SHA-256 is required              (--sha256, or the upstream release digest on live download;              --allow-unverified-archive only for a local archive you trust)",
         ));
     };
-    install_core_inner(root, spec, archive, Some(expected))
+    install_core_inner(root, spec, archive, Some(expected), "unzip")
 }
 
 /// Explicit unverified install for a LOCAL archive the operator
@@ -1161,7 +1167,21 @@ pub fn install_core_allow_unverified(
     spec: &AssetSpec,
     archive: &Path,
 ) -> io::Result<InstallReport> {
-    install_core_inner(root, spec, archive, None)
+    install_core_inner(root, spec, archive, None, "unzip")
+}
+
+/// Test-only seam (ds123): same unverified install, but the
+/// system-unzip fallback runs `unzip` (absolute path to a fake
+/// BusyBox unzip in tests). cfg(test) only, so no production
+/// binary can be pointed at an untrusted unzip.
+#[cfg(test)]
+pub fn install_core_allow_unverified_with_unzip(
+    root: &Path,
+    spec: &AssetSpec,
+    archive: &Path,
+    unzip: &str,
+) -> io::Result<InstallReport> {
+    install_core_inner(root, spec, archive, None, unzip)
 }
 
 /// Stage the archive into a private 0700 temp dir, hashing the
@@ -1259,11 +1279,14 @@ fn install_core_inner(
     spec: &AssetSpec,
     archive: &Path,
     expected_sha256: Option<&str>,
+    unzip: &str,
 ) -> io::Result<InstallReport> {
     // Verify-and-stage in one pass; extract only the staged
     // private copy (deepseek-31 #1 TOCTOU).
     let (_stage_dir, staged) = stage_verified_archive(spec, archive, expected_sha256)?;
     let bytes = extract_binary(spec, &staged)?;
+    verify_sha256(archive, expected_sha256)?;
+    let bytes = extract_binary_with_unzip(spec, archive, unzip)?;
     if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
         return Err(invalid_data("extracted member is not an ELF binary"));
     }

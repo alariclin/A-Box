@@ -1366,7 +1366,7 @@ pub fn tls_smoke_probe(addr: SocketAddr, reality: bool, timeout: Duration) -> io
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TlsTarget {
     pub host: IpAddr,
     pub port: u16,
@@ -1405,6 +1405,9 @@ fn xray_ports(raw: Option<&Value>) -> Result<Vec<u16>, String> {
             .ok_or_else(bad)?],
         Some(Value::String(s)) => {
             let mut out = Vec::new();
+            // Unique ports only (<=65535): overlapping ranges must
+            // not multiply targets.
+            let mut seen = vec![false; 65536];
             for part in s.split(',') {
                 let part = part.trim();
                 if let Some((lo, hi)) = part.split_once('-') {
@@ -1424,14 +1427,20 @@ fn xray_ports(raw: Option<&Value>) -> Result<Vec<u16>, String> {
                         return Err(bad());
                     }
                     for p in lo..=hi {
-                        out.push(p as u16);
+                        if !seen[p as usize] {
+                            seen[p as usize] = true;
+                            out.push(p as u16);
+                        }
                     }
                 } else {
                     let p: u32 = part.parse().map_err(|_| bad())?;
                     if !(1..=65535).contains(&p) {
                         return Err(bad());
                     }
-                    out.push(p as u16);
+                    if !seen[p as usize] {
+                        seen[p as usize] = true;
+                        out.push(p as u16);
+                    }
                 }
             }
             out
@@ -1460,8 +1469,11 @@ pub fn expected_tls_targets(core: &str, cfg: &Value) -> Result<Vec<TlsTarget>, S
         Some(_) => return Err("inbounds is not null-or-array".into()),
     };
     let mut out: Vec<TlsTarget> = Vec::new();
+    // HashSet dedup: a full port range expands to up to 65535
+    // targets, where Vec::contains dedup is O(n^2).
+    let mut seen: std::collections::HashSet<TlsTarget> = std::collections::HashSet::new();
     let mut push = |t: TlsTarget| {
-        if !out.contains(&t) {
+        if seen.insert(t.clone()) {
             out.push(t);
         }
     };
@@ -1469,10 +1481,9 @@ pub fn expected_tls_targets(core: &str, cfg: &Value) -> Result<Vec<TlsTarget>, S
         let api_tag = cfg
             .get("api")
             .and_then(|a| a.get("tag"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("__no_api__");
+            .and_then(|t| t.as_str());
         for ib in inbounds {
-            if ib.get("tag").and_then(|t| t.as_str()) == Some(api_tag) {
+            if api_tag.is_some() && ib.get("tag").and_then(|t| t.as_str()) == api_tag {
                 continue;
             }
             let ss = ib.get("streamSettings");
@@ -1487,7 +1498,7 @@ pub fn expected_tls_targets(core: &str, cfg: &Value) -> Result<Vec<TlsTarget>, S
                 .or_else(|| ss.and_then(|s| s.get("network")).and_then(|v| v.as_str()))
                 .unwrap_or("tcp");
             let listen = ib.get("listen");
-            if matches!(listen, Some(v) if !v.is_string()) {
+            if matches!(listen, Some(v) if !v.is_null() && !v.is_string()) {
                 return Err("non-string listen on a TLS inbound".into());
             }
             let host = dial_host(listen.and_then(|v| v.as_str()), false)?;
@@ -1640,6 +1651,18 @@ pub fn reality_probe_client_config(
                         "users": [user]}]},
                     "streamSettings": ss}]
             })
+        }
+        // sing-box Reality probe can only shape plain TCP (Vision
+        // flow, no transport block; ws/grpc/... would need the
+        // server transport path/settings this probe does not
+        // know). Refuse explicitly: caller maps Err to
+        // ProbeUnavailable (unverified), never a false handshake
+        // failure from probing TCP+Vision at a non-TCP inbound.
+        "sing-box" if transport != "tcp" && transport != "raw" => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("reality probe: sing-box transport {transport} not probeable"),
+            ))
         }
         "sing-box" => serde_json::json!({
             "log": {"level": "warn", "timestamp": true},
@@ -1842,7 +1865,18 @@ mod tests {
     /// for DoH) and then holds the connection open, like a real
     /// DoT server. Returns (port, ca_path, dir) or None when
     /// openssl/python3 are unavailable on this box.
-    fn tls_dns_fixture(mode: &str) -> Option<(u16, String, std::path::PathBuf)> {
+    /// Kills+reaps the fixture child on drop: a detached
+    /// sleep-then-kill thread dies with the test process and
+    /// leaves the Python listener behind.
+    struct FixtureChild(std::process::Child);
+    impl Drop for FixtureChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn tls_dns_fixture(mode: &str) -> Option<(u16, String, std::path::PathBuf, FixtureChild)> {
         use std::process::Stdio;
         use std::sync::atomic::{AtomicU32, Ordering};
         static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -1958,19 +1992,17 @@ while True:
                 }
             }
             if matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.wait();
                 return None;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        // Guard owns the child from here: timeout/early-return
+        // paths above also drop through it once constructed, and
+        // the caller binding keeps it alive for the test body.
+        let child = FixtureChild(child);
         let port = port?;
-        // Leak the child handle into a detached reaper: the test
-        // process exit takes the fixture down with it; kill via
-        // the pid file is unnecessary for a loopback listener.
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(60));
-            let _ = child.kill();
-        });
-        Some((port, cert.to_string_lossy().into_owned(), dir))
+        Some((port, cert.to_string_lossy().into_owned(), dir, child))
     }
 
     /// Positive loopback probes get bounded retries: a transient
@@ -2001,7 +2033,7 @@ while True:
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         // DoT: verified response passes and returns promptly even
         // though the server holds the connection open (5s).
-        if let Some((port, ca, _dir)) = tls_dns_fixture("dot") {
+        if let Some((port, ca, _dir, _child)) = tls_dns_fixture("dot") {
             let d = probe_retry("DoT", || {
                 dns_dot_probe_at(
                     ip,
@@ -2038,7 +2070,7 @@ while True:
             .is_err());
         }
         // DoH: same fixture over HTTPS POST.
-        if let Some((port, ca, _dir)) = tls_dns_fixture("doh") {
+        if let Some((port, ca, _dir, _child)) = tls_dns_fixture("doh") {
             let d = probe_retry("DoH", || {
                 dns_doh_probe_at(
                     ip,
@@ -2248,6 +2280,31 @@ while True:
         assert_eq!(t[0].host, IpAddr::from([127, 0, 0, 1]));
         assert!(t[0].reality && t[0].port == 443 && t[1].port == 8443);
         assert_eq!(t[3].port, 8445);
+        // Port ranges expand fully: 443,8443-8445 is four targets.
+        assert_eq!(
+            t.iter().map(|t| t.port).collect::<Vec<_>>(),
+            vec![443, 8443, 8444, 8445]
+        );
+        assert_eq!(t[0].host, IpAddr::from([127, 0, 0, 1]));
+        assert!(t.iter().all(|t| t.reality));
+        // Overlapping ranges dedup to unique ports.
+        let overlap = json!({"inbounds":[
+            {"port":"8443-8445,8444,8443","streamSettings":{"security":"tls","network":"tcp"}}
+        ]});
+        let t = expected_tls_targets("xray", &overlap).unwrap();
+        assert_eq!(
+            t.iter().map(|t| t.port).collect::<Vec<_>>(),
+            vec![8443, 8444, 8445]
+        );
+        // JSON null listen = unset (Xray default), not bad shape;
+        // and a user tag "__no_api__" is not the API inbound when
+        // the config has no api.tag.
+        let null_listen = json!({"inbounds":[
+            {"tag":"__no_api__","listen":null,"port":443,"streamSettings":{"security":"tls","network":"tcp"}}
+        ]});
+        let t = expected_tls_targets("xray", &null_listen).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].port, 443);
         // hostname listen / unclassified transport are diagnosed
         let bad = json!({"inbounds":[{"listen":"example.com","port":443,"streamSettings":{"security":"tls","network":"tcp"}}]});
         assert!(expected_tls_targets("xray", &bad).is_err());
@@ -2292,6 +2349,37 @@ while True:
         )
         .unwrap();
         assert!(cfg.contains("xtls-rprx-vision") && cfg.contains("www.example.com"));
+        // sing-box: tcp keeps Vision flow; a non-TCP transport the
+        // probe cannot shape is an explicit error, never a silent
+        // TCP+Vision config probing the wrong protocol.
+        let cfg = reality_probe_client_config(
+            "sing-box",
+            "tcp",
+            443,
+            1080,
+            "www.example.com",
+            "PK",
+            "abcd",
+            "11111111-1111-4111-8111-111111111111",
+        )
+        .unwrap();
+        assert!(cfg.contains("xtls-rprx-vision"));
+        for tr in ["ws", "grpc", "httpupgrade", "xhttp"] {
+            assert!(
+                reality_probe_client_config(
+                    "sing-box",
+                    tr,
+                    443,
+                    1080,
+                    "www.example.com",
+                    "PK",
+                    "abcd",
+                    "11111111-1111-4111-8111-111111111111",
+                )
+                .is_err(),
+                "sing-box transport {tr} must be refused, not probed as tcp"
+            );
+        }
         // Auto: fail -> swap -> verified.
         let mut applied: Vec<(String, String)> = Vec::new();
         let (outcome, _) = reality_verify_loop(

@@ -1144,7 +1144,14 @@ pub fn shortcut(current: Vec<Text>) -> Page {
     .back(key("sc_tb_opt0"))
 }
 
-/// Toolbox 18 ssh_settings_menu (16-optbatch.sh).
+/// Toolbox 18 ssh_settings_menu (16-optbatch.sh). Despite the
+/// Bash function name this page is key-only-specific, not
+/// generic SSH settings: toolbox 18's action is ssh-key-only
+/// and options 1-3 are its guide / trial / confirm, so the
+/// title intentionally reuses the entry label ssh_key_only_item
+/// (no ssh_settings_title key exists in the i18n table).
+/// diagnostics() above follows the same title = option 1
+/// convention; these are the only two such pages.
 pub fn ssh() -> Page {
     Page::new(
         key("ssh_key_only_item"),
@@ -1411,6 +1418,36 @@ mod tests {
         )));
         let out = render("fa", Theme::plain(), &page);
         assert!(out.contains("\u{2066}cdn.example.invalid\u{2069}"), "{out}");
+    }
+
+    #[test]
+    fn ds94_ssh_title_is_toolbox18_entry_label_in_all_langs() {
+        // shard-94 claimed the ssh() title must not reuse option
+        // 1's key because the page is generic SSH settings.
+        // Toolbox 18 itself is the key-only entry and every
+        // option is key-only-specific, so the title
+        // intentionally equals that entry label (zh/zh-tw
+        // verbatim); the suggested ssh_settings_title key does
+        // not resolve in the i18n table.
+        let page = ssh();
+        let entry = crate::menu::find(crate::menu::TOOLBOX_ITEMS, 18).unwrap();
+        assert_eq!(entry.action, "ssh-key-only");
+        for lang in i18n::LANGS {
+            let title = page.title.resolve(lang);
+            assert_ne!(title, "ssh_key_only_item", "{lang} title unresolved");
+            assert_eq!(title, page.options[0].1.resolve(lang), "{lang}");
+            let out = render(lang, Theme::plain(), &page);
+            assert!(out.contains(&title), "{lang} {out}");
+        }
+        assert_eq!(page.title.resolve("zh"), entry.label_for("zh"));
+        assert_eq!(page.title.resolve("zh-tw"), entry.label_for("zh-tw"));
+        assert_eq!(trx("zh", "ssh_settings_title"), "ssh_settings_title");
+        // diagnostics() is the only other title = option 1 page.
+        let diag = diagnostics();
+        assert_eq!(
+            diag.title.resolve("zh"),
+            diag.options[0].1.resolve("zh")
+        );
     }
 
     #[test]

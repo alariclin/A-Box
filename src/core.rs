@@ -430,6 +430,47 @@ pub fn asset_spec_libc(
     })
 }
 
+/// Free-space reserve kept after a core archive download
+/// (deepseek-31 #3): the old gate only required this much free
+/// yet let curl write up to MAX_ARCHIVE_BYTES, so a filesystem
+/// with between-reserve-and-cap free space was filled to zero.
+const DOWNLOAD_RESERVE_BYTES: u64 = 64 << 20;
+
+/// Effective --max-filesize for a download given the destination
+/// filesystem's available bytes (None = statvfs unknown, keep the
+/// archive cap, matching safe_open::check_free_space's
+/// unknown=allow). The cap is lowered so the reserve survives
+/// the transfer; at or below the reserve the download is
+/// refused up front instead of filling the disk.
+fn download_cap(avail: Option<u64>) -> io::Result<u64> {
+    match avail {
+        None => Ok(MAX_ARCHIVE_BYTES),
+        Some(a) if a <= DOWNLOAD_RESERVE_BYTES => Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "insufficient free space for core download: {a} bytes available, \
+                 need more than the {DOWNLOAD_RESERVE_BYTES}-byte reserve"
+            ),
+        )),
+        Some(a) => Ok(MAX_ARCHIVE_BYTES.min(a - DOWNLOAD_RESERVE_BYTES)),
+    }
+}
+
+/// statvfs available bytes for `dir`; None when unknown. Local
+/// copy of safe_open::check_free_space's probe (that API only
+/// answers need-or-refuse; the download cap needs the number).
+fn free_space_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut st) != 0 || st.f_frsize == 0 {
+            return None;
+        }
+        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    }
+}
+
 /// Download the asset to `dest` via Executor argv (no shell anywhere):
 /// `curl -fL --proto =https --proto-redir =https -o <dest> <url>`,
 /// size-capped at MAX_ARCHIVE_BYTES during the transfer (not just
@@ -458,12 +499,15 @@ pub fn download(exec: &mut dyn Executor, spec: &AssetSpec, dest: &Path) -> io::R
     }
     // curl writes to an unpredictable O_EXCL tmp, renamed over
     // dest only after success (leg2 residual 4 swap race).
-    if let Some(parent) = dest.parent() {
-        crate::safe_open::check_free_space(parent, 64 << 20)?;
-    }
+    // Cap the transfer at what the filesystem can hold while
+    // keeping DOWNLOAD_RESERVE_BYTES free (deepseek-31 #3).
+    let cap = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => download_cap(free_space_bytes(parent))?,
+        _ => MAX_ARCHIVE_BYTES,
+    };
     let tmp = crate::safe_open::create_download_tmp(dest)?;
     let tmp_s = tmp.to_string_lossy().into_owned();
-    let max_filesize = MAX_ARCHIVE_BYTES.to_string();
+    let max_filesize = cap.to_string();
     let r = exec.run(&[
         "curl",
         "-fL",
@@ -494,7 +538,7 @@ pub fn download(exec: &mut dyn Executor, spec: &AssetSpec, dest: &Path) -> io::R
     }
     let meta = fs::metadata(dest)
         .map_err(|e| invalid_data(format!("download produced no file {}: {e}", dest.display())))?;
-    if meta.len() == 0 || meta.len() > MAX_ARCHIVE_BYTES {
+    if meta.len() == 0 || meta.len() > cap {
         return Err(invalid_data(format!(
             "download size {} out of bounds",
             meta.len()
@@ -770,12 +814,22 @@ pub fn zip_extract_member(zip: &[u8], member: &str) -> io::Result<Vec<u8>> {
     let tail_start = zip.len().saturating_sub(22 + 65536);
     let mut eocd = None;
     for i in (tail_start..zip.len().saturating_sub(21)).rev() {
-        if zip[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
+        if zip[i..i + 4] != [0x50, 0x4b, 0x05, 0x06] {
+            continue;
+        }
+        // deepseek-31 #5: a signature inside the archive comment
+        // is not an EOCD. Only a candidate whose declared
+        // comment_len lands exactly on EOF is the real record;
+        // keep scanning past embedded signatures instead of
+        // misparsing them and refusing a legitimate archive.
+        let comment_len = u16le(zip, i + 20)? as usize;
+        if i + 22 + comment_len == zip.len() {
             eocd = Some(i);
             break;
         }
     }
-    let eocd = eocd.ok_or_else(|| invalid_data("zip: no end-of-central-directory"))?;
+    let eocd =
+        eocd.ok_or_else(|| invalid_data("zip: no valid end-of-central-directory (unsupported)"))?;
     let count = u16le(zip, eocd + 10)? as usize;
     let cd_size = u32le(zip, eocd + 12)? as usize;
     let cd_off = u32le(zip, eocd + 16)? as usize;
@@ -930,38 +984,119 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
         }
         return Ok(stdout);
     }
-    // Tar extraction is the only path that lands bytes on disk:
-    // private 0700 exclusive temp dir (see make_extract_temp_dir).
+    // Tar member: stream to stdout under the binary cap
+    // (deepseek-31 #2). The old shape extracted to disk first
+    // and size-checked afterwards, so a compressed member far
+    // past MAX_BINARY_BYTES filled the filesystem before the
+    // check ran. run_bounded refuses during the drain; a
+    // symlink/hardlink/dir member streams zero bytes and is
+    // refused by the size check below (GNU tar verified).
+    debug_assert!(matches!(
+        spec.archive,
+        ArchiveKind::TarGz | ArchiveKind::TarXz
+    ));
+    let listing = run_capture(&["tar", "-tf", &archive_s])?;
+    // GNU tar writes ./ssserver for some upstream tarballs;
+    // requesting the bare member then fails "Not found in
+    // archive". Match normalized, extract by actual name.
+    let actual: Vec<&str> = listing
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| l.trim_start_matches("./") == member)
+        .collect();
+    if actual.len() != 1 {
+        return Err(invalid_data(format!(
+            "tar member {member} found {} times, want exactly 1",
+            actual.len()
+        )));
+    }
+    // GNU/BSD/BusyBox tar auto-detect gz/xz from content with
+    // -xf/-xOf (BusyBox via its gzip/unxz applets).
+    let (code, stdout, stderr) = crate::safe_open::run_bounded(
+        "tar",
+        &["-xOf", &archive_s, "--", actual[0]],
+        None,
+        std::time::Duration::from_secs(300),
+        MAX_BINARY_BYTES as usize,
+        1 << 20,
+    )?;
+    if code != 0 {
+        let err = String::from_utf8_lossy(&stderr);
+        if tar_unknown_option(&err) {
+            // Exotic tar without -O: disk extraction, but only
+            // after the verbose listing proves the member is a
+            // regular file within the cap.
+            return extract_tar_member_disk(spec, &archive_s, member, actual[0]);
+        }
+        return Err(invalid_data(format!("tar -xOf failed: {}", err.trim())));
+    }
+    if stdout.is_empty() || stdout.len() as u64 > MAX_BINARY_BYTES {
+        return Err(invalid_data("extracted binary size out of bounds"));
+    }
+    Ok(stdout)
+}
+
+/// True when tar rejected an option outright (no -O support),
+/// as opposed to failing on the archive itself. Only this
+/// shape may fall back to disk extraction; a cap/timeout Err
+/// from run_bounded never reaches here, so a tar bomb cannot
+/// fall through to the unbounded path.
+fn tar_unknown_option(stderr: &str) -> bool {
+    let e = stderr.to_ascii_lowercase();
+    [
+        "unknown option",
+        "invalid option",
+        "unrecognized option",
+        "bad option",
+    ]
+    .iter()
+    .any(|p| e.contains(p))
+}
+
+/// Member size from a `tar -tvf` verbose listing line for
+/// `actual`, when that line describes a regular file. GNU:
+/// "-rwxr-xr-x user/group 123 2024-01-01 00:00 ssserver";
+/// BusyBox keeps the size in the same field. Anything
+/// unparseable is None (caller refuses).
+fn tar_verbose_member_size(listing: &str, actual: &str) -> Option<u64> {
+    for line in listing.lines() {
+        let t = line.trim();
+        if !t.ends_with(actual) || !t.starts_with('-') {
+            continue;
+        }
+        let fields: Vec<&str> = t.split_whitespace().collect();
+        if fields.len() >= 4 {
+            if let Ok(size) = fields[2].parse::<u64>() {
+                return Some(size);
+            }
+        }
+    }
+    None
+}
+
+/// Disk-extraction fallback for tar without -O. The member
+/// size is proven from the verbose listing BEFORE extraction
+/// (deepseek-31 #2), then the extracted file is checked and
+/// read through one O_NOFOLLOW handle as before.
+fn extract_tar_member_disk(
+    spec: &AssetSpec,
+    archive_s: &str,
+    member: &str,
+    actual: &str,
+) -> io::Result<Vec<u8>> {
+    let verbose = run_capture(&["tar", "-tvf", archive_s])?;
+    match tar_verbose_member_size(&verbose, actual) {
+        Some(size) if size > 0 && size <= MAX_BINARY_BYTES => {}
+        _ => {
+            return Err(invalid_data(
+                "tar member size unproven or out of bounds; refusing disk extraction",
+            ))
+        }
+    }
     let dir = make_extract_temp_dir(spec.core.name())?;
     let dir_s = dir.0.to_string_lossy().into_owned();
-    let extracted = match spec.archive {
-        ArchiveKind::Zip => unreachable!("handled above"),
-        ArchiveKind::TarGz | ArchiveKind::TarXz => {
-            let listing = run_capture(&["tar", "-tf", &archive_s])?;
-            // GNU tar writes ./ssserver for some upstream tarballs;
-            // requesting the bare member then fails "Not found in
-            // archive". Match normalized, extract by actual name,
-            // and the file lands at dir/<normalized member>.
-            let actual: Vec<&str> = listing
-                .lines()
-                .map(|l| l.trim())
-                .filter(|l| l.trim_start_matches("./") == member)
-                .collect();
-            if actual.len() != 1 {
-                return Err(invalid_data(format!(
-                    "tar member {member} found {} times, want exactly 1",
-                    actual.len()
-                )));
-            }
-            // GNU/BSD/BusyBox tar auto-detect gz/xz from content
-            // with -xf (BusyBox via its gzip/unxz applets).
-            run_capture(&["tar", "-xf", &archive_s, "-C", &dir_s, "--", actual[0]])?;
-            dir.0.join(member)
-        }
-        ArchiveKind::Raw => unreachable!("member is None for raw"),
-    };
-    // O_NOFOLLOW handle: check and read the same inode (a tar
-    // member swapped for a symlink after listing cannot redirect).
+    run_capture(&["tar", "-xf", archive_s, "-C", &dir_s, "--", actual])?;
+    let extracted = dir.0.join(member);
     let mut f = cert::open_regular_nofollow(&extracted)
         .map_err(|_| invalid_data("extracted member is not a regular file"))?;
     let meta = f.metadata()?;
@@ -1029,14 +1164,106 @@ pub fn install_core_allow_unverified(
     install_core_inner(root, spec, archive, None)
 }
 
+/// Stage the archive into a private 0700 temp dir, hashing the
+/// exact bytes staged, and verify the digest against them
+/// (deepseek-31 #1). The old shape verified by path, then
+/// extract_binary reopened the same path: swapping the archive
+/// between the two opens bypassed the SHA-256 gate. Extraction
+/// now only ever reads the staged copy, which no other uid can
+/// reach or replace. The returned TempDir must outlive
+/// extraction.
+fn stage_verified_archive(
+    spec: &AssetSpec,
+    archive: &Path,
+    expected_sha256: Option<&str>,
+) -> io::Result<(TempDir, PathBuf)> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut src = cert::open_regular_nofollow(archive)
+        .map_err(|e| invalid_data(format!("{}: {e}", archive.display())))?;
+    if src.metadata()?.len() > MAX_ARCHIVE_BYTES {
+        return Err(invalid_data("file too large to verify"));
+    }
+    let dir = make_extract_temp_dir(spec.core.name())?;
+    let staged = dir.0.join("archive");
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)?;
+    let mut h = cert::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_ARCHIVE_BYTES {
+            return Err(invalid_data("file too large to verify"));
+        }
+        h.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+    }
+    dst.sync_all()?;
+    drop(dst);
+    if let Some(want) = expected_sha256 {
+        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let want = want.trim().to_ascii_lowercase();
+        if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid("expected sha256 must be 64 hex chars"));
+        }
+        if got != want {
+            return Err(invalid_data(format!(
+                "sha256 mismatch: got {got}, want {want}"
+            )));
+        }
+    }
+    Ok((dir, staged))
+}
+
+/// Ensure the installed binary is 0755 through an O_NOFOLLOW
+/// handle whose content hash matches the binary just installed
+/// (deepseek-31 #4). The old post-commit fs::set_permissions
+/// followed symlinks, so a path swapped after commit let root
+/// chmod an arbitrary target; tx.write already sets 0755, this
+/// only repairs mode drift on the unchanged path. Best-effort:
+/// a mismatch or error leaves the mode untouched.
+fn ensure_installed_mode(path: &Path, want_sha256: &str) {
+    let Ok(mut f) = cert::open_regular_nofollow(path) else {
+        return;
+    };
+    let Ok(meta) = f.metadata() else { return };
+    if meta.mode() & 0o777 == 0o755 {
+        return;
+    }
+    let mut h = cert::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(_) => return,
+        }
+    }
+    let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got == want_sha256 {
+        // File::set_permissions is fchmod on the opened inode.
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o755));
+    }
+}
+
 fn install_core_inner(
     root: &Path,
     spec: &AssetSpec,
     archive: &Path,
     expected_sha256: Option<&str>,
 ) -> io::Result<InstallReport> {
-    verify_sha256(archive, expected_sha256)?;
-    let bytes = extract_binary(spec, archive)?;
+    // Verify-and-stage in one pass; extract only the staged
+    // private copy (deepseek-31 #1 TOCTOU).
+    let (_stage_dir, staged) = stage_verified_archive(spec, archive, expected_sha256)?;
+    let bytes = extract_binary(spec, &staged)?;
     if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
         return Err(invalid_data("extracted member is not an ELF binary"));
     }
@@ -1092,7 +1319,7 @@ fn install_core_inner(
     match r {
         Ok(()) => {
             tx.commit()?;
-            let _ = fs::set_permissions(root.join(&bin_rel), fs::Permissions::from_mode(0o755));
+            ensure_installed_mode(&root.join(&bin_rel), &new_sha);
             // Phase5A interlock: record real Bash ownership rows
             // (F/D + sha256) for the whole family tree, migrating any
             // legacy Phase4 3-column rows. Failure here leaves the
@@ -3985,5 +4212,250 @@ mod leg_g_tests {
         assert!(ensure_acme_dir(&root2, &s).is_err());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
+    }
+}
+
+#[cfg(test)]
+mod ds31_tests {
+    use super::*;
+
+    fn stored_zip(member: &str, data: &[u8], comment: &[u8]) -> Vec<u8> {
+        let crc = crc32(data);
+        let mut z = Vec::new();
+        let push16 = |z: &mut Vec<u8>, v: u16| z.extend_from_slice(&v.to_le_bytes());
+        let push32 = |z: &mut Vec<u8>, v: u32| z.extend_from_slice(&v.to_le_bytes());
+        // local header
+        push32(&mut z, 0x0403_4b50);
+        push16(&mut z, 20);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push32(&mut z, crc);
+        push32(&mut z, data.len() as u32);
+        push32(&mut z, data.len() as u32);
+        push16(&mut z, member.len() as u16);
+        push16(&mut z, 0);
+        z.extend_from_slice(member.as_bytes());
+        z.extend_from_slice(data);
+        let cd_off = z.len();
+        // central directory
+        push32(&mut z, 0x0201_4b50);
+        push16(&mut z, 20);
+        push16(&mut z, 20);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push32(&mut z, crc);
+        push32(&mut z, data.len() as u32);
+        push32(&mut z, data.len() as u32);
+        push16(&mut z, member.len() as u16);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push32(&mut z, 0);
+        push32(&mut z, 0);
+        z.extend_from_slice(member.as_bytes());
+        let cd_size = z.len() - cd_off;
+        // EOCD + comment
+        push32(&mut z, 0x0605_4b50);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 1);
+        push16(&mut z, 1);
+        push32(&mut z, cd_size as u32);
+        push32(&mut z, cd_off as u32);
+        push16(&mut z, comment.len() as u16);
+        z.extend_from_slice(comment);
+        z
+    }
+
+    #[test]
+    fn ds31_zip_comment_fake_eocd_not_selected() {
+        // Comment embeds PK\x05\x06 + 18 zero bytes + tail: the
+        // embedded signature is not a valid EOCD (its comment_len
+        // does not reach EOF) and must be skipped.
+        let mut comment = b"PK\x05\x06".to_vec();
+        comment.extend_from_slice(&[0u8; 18]);
+        comment.extend_from_slice(b"tail");
+        let z = stored_zip("xray", b"\x7fELFhello", &comment);
+        assert_eq!(zip_extract_member(&z, "xray").unwrap(), b"\x7fELFhello");
+        // Plain comment still works.
+        let z = stored_zip("xray", b"\x7fELFhello", b"release notes");
+        assert_eq!(zip_extract_member(&z, "xray").unwrap(), b"\x7fELFhello");
+    }
+}
+
+#[cfg(test)]
+mod ds31_tests2 {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds31-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn tar_spec() -> AssetSpec {
+        AssetSpec {
+            core: CoreKind::Shadowsocks,
+            version: "1.0.0".into(),
+            tag: "v1.0.0".into(),
+            asset_name: "fixture.tar.gz".into(),
+            url: "https://example.invalid/fixture.tar.gz".into(),
+            archive: ArchiveKind::TarGz,
+            member: Some("ssserver".into()),
+        }
+    }
+
+    /// python3 tarfile fixture: kind reg|sym|bomb, member name.
+    fn make_tar(dir: &Path, kind: &str, member: &str) -> PathBuf {
+        let out = dir.join(format!("{kind}.tar.gz"));
+        let script = r#"
+import sys, tarfile, io
+kind, out, member = sys.argv[1], sys.argv[2], sys.argv[3]
+with tarfile.open(out, "w:gz") as t:
+    if kind == "reg":
+        data = b"\x7fELFhello"
+        ti = tarfile.TarInfo(member); ti.size = len(data); ti.mode = 0o755
+        t.addfile(ti, io.BytesIO(data))
+    elif kind == "sym":
+        ti = tarfile.TarInfo(member); ti.type = tarfile.SYMTYPE
+        ti.linkname = "/etc/passwd"; t.addfile(ti)
+    elif kind == "bomb":
+        ti = tarfile.TarInfo(member); ti.size = 257 * 1024 * 1024; ti.mode = 0o755
+        t.addfile(ti, io.BytesIO(b"\0" * ti.size))
+"#;
+        let st = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(kind)
+            .arg(&out)
+            .arg(member)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        out
+    }
+
+    #[test]
+    fn ds31_download_cap_keeps_reserve() {
+        assert_eq!(download_cap(None).unwrap(), MAX_ARCHIVE_BYTES);
+        assert_eq!(
+            download_cap(Some(MAX_ARCHIVE_BYTES + DOWNLOAD_RESERVE_BYTES)).unwrap(),
+            MAX_ARCHIVE_BYTES
+        );
+        assert_eq!(
+            download_cap(Some(200 << 20)).unwrap(),
+            (200 << 20) - DOWNLOAD_RESERVE_BYTES
+        );
+        assert!(download_cap(Some(DOWNLOAD_RESERVE_BYTES)).is_err());
+        assert!(download_cap(Some(1)).is_err());
+    }
+
+    #[test]
+    fn ds31_tar_streaming_regular_dot_slash_and_symlink() {
+        let dir = tempdir("tar");
+        let spec = tar_spec();
+        let a = make_tar(&dir, "reg", "ssserver");
+        assert_eq!(extract_binary(&spec, &a).unwrap(), b"\x7fELFhello");
+        let a = make_tar(&dir, "reg", "./ssserver");
+        assert_eq!(extract_binary(&spec, &a).unwrap(), b"\x7fELFhello");
+        let a = make_tar(&dir, "sym", "ssserver");
+        assert!(extract_binary(&spec, &a).is_err(), "symlink member refused");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds31_tar_bomb_refused_during_stream() {
+        // 257 MiB of zeros compresses to ~260 KiB; the member
+        // must be refused by the streaming cap, never landed.
+        let dir = tempdir("bomb");
+        let a = make_tar(&dir, "bomb", "ssserver");
+        assert!(fs::metadata(&a).unwrap().len() < (1 << 20));
+        let r = extract_binary(&tar_spec(), &a);
+        assert!(r.is_err(), "bomb member must be refused");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds31_tar_verbose_size_and_unknown_option() {
+        let listing = "-rwxr-xr-x user/group 12345 2024-01-01 00:00 ssserver\n\
+                       lrwxrwxrwx user/group 0 2024-01-01 00:00 link -> /etc/passwd\n";
+        assert_eq!(tar_verbose_member_size(listing, "ssserver"), Some(12345));
+        assert_eq!(tar_verbose_member_size(listing, "link"), None);
+        assert_eq!(tar_verbose_member_size(listing, "missing"), None);
+        assert!(tar_unknown_option("tar: invalid option -- 'O'"));
+        assert!(tar_unknown_option("tar: unknown option -- O"));
+        assert!(!tar_unknown_option("tar: ssserver: Not found in archive"));
+    }
+
+    #[test]
+    fn ds31_stage_verified_archive_immune_to_swap() {
+        let dir = tempdir("stage");
+        let archive = dir.join("a.zip");
+        fs::write(&archive, b"verified-bytes").unwrap();
+        let want = cert::sha256_hex_reader(&b"verified-bytes"[..]).unwrap();
+        let spec = tar_spec();
+        let (_guard, staged) = stage_verified_archive(&spec, &archive, Some(&want)).unwrap();
+        // Swap the original after staging: staged copy is fixed.
+        fs::write(&archive, b"attacker-bytes").unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"verified-bytes");
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Wrong digest refused; symlink archive refused.
+        assert!(stage_verified_archive(&spec, &archive, Some(&want)).is_err());
+        let link = dir.join("link.zip");
+        std::os::unix::fs::symlink(&archive, &link).unwrap();
+        assert!(stage_verified_archive(&spec, &link, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds31_ensure_installed_mode_no_symlink_follow() {
+        let dir = tempdir("mode");
+        let target = dir.join("target");
+        fs::write(&target, b"secret").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let sha = cert::sha256_hex_reader(&b"secret"[..]).unwrap();
+        ensure_installed_mode(&link, &sha);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "symlink target must not be chmodded"
+        );
+        // Real file with matching hash: mode repaired.
+        let bin = dir.join("realbin");
+        fs::write(&bin, b"\x7fELFhello").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o600)).unwrap();
+        let sha = cert::sha256_hex_reader(&b"\x7fELFhello"[..]).unwrap();
+        ensure_installed_mode(&bin, &sha);
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // Hash mismatch: untouched.
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o600)).unwrap();
+        ensure_installed_mode(&bin, &"0".repeat(64));
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }

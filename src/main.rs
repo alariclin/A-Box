@@ -1745,13 +1745,14 @@ fn deploy_converge(
                 }
             }
         } else if !allows.is_empty() {
-            changed.push(format!(
-                "live skipped (firewall allowPort): needs --live + ABOX_RS_ALLOW_LIVE=1; would open {}",
-                allows
+            changed.push(i18n::trf(
+                &g.lang,
+                "v202_live_skipped_firewall",
+                &[&allows
                     .iter()
                     .map(|(s, p)| format!("{s}/{p}"))
                     .collect::<Vec<_>>()
-                    .join(",")
+                    .join(",")],
             ));
         }
     }
@@ -1818,9 +1819,10 @@ fn deploy_converge(
                 )));
             }
         } else {
-            changed.push(format!(
-                "live skipped (reality e2e verification SNI {}): needs --live + ABOX_RS_ALLOW_LIVE=1; not claimed verified",
-                spec.sni
+            changed.push(i18n::trf(
+                &g.lang,
+                "v202_live_skipped_reality",
+                &[&spec.sni],
             ));
         }
     }
@@ -12419,13 +12421,17 @@ fn restart_deployed_services(
 ) -> std::io::Result<()> {
     let plan = restart_plan(cores, init);
     if !live_allowed(g) {
-        notes.push(format!(
-            "live skipped (restart {}): needs --live + ABOX_RS_ALLOW_LIVE=1; would run: {}",
-            cores.join(","),
-            plan.iter()
-                .map(|a| a.join(" "))
-                .collect::<Vec<_>>()
-                .join("; ")
+        notes.push(i18n::trf(
+            &g.lang,
+            "v202_live_skipped_restart",
+            &[
+                &cores.join(","),
+                &plan
+                    .iter()
+                    .map(|a| a.join(" "))
+                    .collect::<Vec<_>>()
+                    .join("; "),
+            ],
         ));
         return Ok(());
     }

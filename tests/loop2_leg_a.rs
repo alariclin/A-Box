@@ -48,6 +48,10 @@ fn deploy_switch_prunes_old_core_and_names_firewall_openings() {
             "--server",
             "203.0.113.7",
             "--json",
+            // ds122: live-skipped notes follow --lang; pin en so
+            // the English diagnostic substrings below stay exact.
+            "--lang",
+            "en",
         ],
     );
     assert!(o.status.success(), "{}", out(&o));

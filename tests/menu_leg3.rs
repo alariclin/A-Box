@@ -246,7 +246,15 @@ fn menu_xhttp_direct_reality_main_mode() {
         "18\n8\n1\n203.0.113.10\n2053\nwww.microsoft.com\ny\n\n0\n0\n0\n",
     );
     assert!(out.contains("部署完成："), "{out}");
-    assert!(out.contains("live skipped (restart xray)"), "{out}");
+    // ds122: live-skipped deploy notes are localized; the zh
+    // menu must not carry the English diagnostic sentence.
+    assert!(out.contains("已跳过真实执行（重启 xray）"), "{out}");
+    assert!(out.contains("已跳过真实执行（防火墙 allowPort）"), "{out}");
+    assert!(
+        out.contains("已跳过真实执行（Reality 端到端验证 SNI www.microsoft.com）"),
+        "{out}"
+    );
+    assert!(!out.contains("live skipped"), "{out}");
     let cfg = fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
     assert!(cfg.contains("\"tag\": \"xhttp\""), "{cfg}");
     assert!(cfg.contains("\"network\": \"xhttp\""), "{cfg}");

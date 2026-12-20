@@ -283,9 +283,19 @@ fn n2_fw_files_survive_any_tx_and_recover_only_tx_journals() {
         "legacy fw dir deleted by recover"
     );
     assert!(r.join("etc/ddr/.tx/foreign/keep.txt").exists());
+    // Legacy counterpart (same basename, pre-N2 location).
+    write(&r, "etc/ddr/.tx/fw/abox.nft", "legacy\n");
     // recover command likewise.
-    let _ = run(&r, &["recover"]);
+    ok(&r, &["recover"]);
     assert!(fw.exists());
+    assert!(
+        r.join("etc/ddr/.tx/fw/abox.nft").exists(),
+        "legacy counterpart deleted by recover command"
+    );
+    assert!(
+        r.join("etc/ddr/.tx/fw/legacy.nft").exists(),
+        "foreign legacy file deleted by recover command"
+    );
     assert!(r.join("etc/ddr/.tx/foreign/keep.txt").exists());
     // Remove deletes the new location (and legacy counterpart).
     ok(
@@ -302,6 +312,12 @@ fn n2_fw_files_survive_any_tx_and_recover_only_tx_journals() {
         ],
     );
     assert!(!fw.exists(), "fw remove left etc/ddr/fw/abox.nft");
+    assert!(
+        !r.join("etc/ddr/.tx/fw/abox.nft").exists(),
+        "fw remove left legacy counterpart etc/ddr/.tx/fw/abox.nft"
+    );
+    // Foreign files in the legacy dir are not ours to delete.
+    assert!(r.join("etc/ddr/.tx/fw/legacy.nft").exists());
 }
 
 // ---------- N3 ----------
@@ -472,7 +488,9 @@ fn q4_atomic_write_parent_symlink_refused() {
     let err = tx::atomic_write(&r.join("etc/ddr-link/evil.txt"), b"x", 0o600);
     assert!(err.is_err(), "parent symlink followed");
     assert!(!outside.join("evil.txt").exists());
-    // Ancestor symlink (not just immediate parent).
+    // Ancestor symlink (not just immediate parent). outside/sub
+    // exists, so ENOENT cannot masquerade as symlink refusal.
+    fs::create_dir_all(outside.join("sub")).unwrap();
     std::os::unix::fs::symlink(&outside, r.join("linkdir")).unwrap();
     let err = tx::atomic_write(&r.join("linkdir/sub/evil.txt"), b"x", 0o600);
     assert!(err.is_err(), "ancestor symlink followed");

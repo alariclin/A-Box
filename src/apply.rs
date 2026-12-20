@@ -2455,13 +2455,12 @@ pub fn verify_ota_meta(root: &Path, meta: &Value, now_epoch: i64) -> io::Result<
     verify_ota_meta_with_keys(root, meta, now_epoch, &keys)
 }
 
-/// verify_ota_meta against an explicit key set. Production
-/// always passes the compiled-in trust root (above); the split
-/// exists so tests can sign metas with a test-only key and
-/// actually reach the seq/expires gates behind the signature
-/// check (ds16: an unsigned meta fails at "no signature" first,
-/// so those gates were never exercised).
-fn verify_ota_meta_with_keys(
+/// verify_ota_meta against an explicit trust root. Production
+/// callers use verify_ota_meta (compiled-in keys only); this
+/// split exists so tests can sign with a test key and exercise
+/// the post-signature gates (seq/expires/blocklist) that an
+/// unsigned meta never reaches.
+pub fn verify_ota_meta_with_keys(
     root: &Path,
     meta: &Value,
     now_epoch: i64,
@@ -2579,7 +2578,21 @@ fn ota_pkg_gate(info: &OtaMetaInfo, data: &[u8]) -> io::Result<()> {
 }
 
 pub fn apply_ota(root: &Path, pkg: &Path, meta: &Value, now_epoch: i64) -> io::Result<Vec<String>> {
-    let info = verify_ota_meta(root, meta, now_epoch)?;
+    let keys = ed25519::parse_pubkey_table(ed25519::ABOX_SIGNING_PUBKEYS)
+        .ok_or_else(|| ota_invalid("signing pubkey table invalid"))?;
+    apply_ota_with_keys(root, pkg, meta, now_epoch, &keys)
+}
+
+/// apply_ota against an explicit trust root (tests only; see
+/// verify_ota_meta_with_keys).
+pub fn apply_ota_with_keys(
+    root: &Path,
+    pkg: &Path,
+    meta: &Value,
+    now_epoch: i64,
+    keys: &[ed25519::SigningKey],
+) -> io::Result<Vec<String>> {
+    let info = verify_ota_meta_with_keys(root, meta, now_epoch, keys)?;
     let (seq, version, cur_seq, cur_version) = (
         info.seq,
         info.version.as_str(),

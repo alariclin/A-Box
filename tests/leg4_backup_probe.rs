@@ -5,6 +5,9 @@
 #[path = "../src/apply.rs"]
 mod apply;
 #[allow(dead_code)]
+#[path = "../src/cert.rs"]
+mod cert;
+#[allow(dead_code)]
 #[path = "../src/cn_whitelist.rs"]
 mod cn_whitelist;
 #[allow(dead_code)]

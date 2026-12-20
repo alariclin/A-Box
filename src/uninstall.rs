@@ -13,8 +13,11 @@
 use crate::apply::{live, Executor};
 use crate::schema::{self, Init, ManagedRow};
 use crate::tx;
+use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::io::AsRawFd;
 use std::path::Path;
 
 #[derive(Debug, Default)]
@@ -72,6 +75,220 @@ fn is_regular_nofollow(path: &Path) -> bool {
 /// check-then-read race swapping in a symlink).
 fn read_regular_nofollow(path: &Path) -> io::Result<Vec<u8>> {
     crate::safe_open::read_capped_nofollow(path, crate::safe_open::CAP_LARGE_BYTES)
+}
+
+/// DS-113: fd-relative helpers. Path-based remove/rename after an
+/// ancestor check leaves a TOCTOU window (ancestor swapped for a
+/// symlink redirects the operation outside root); every deletion
+/// below that has a known rel path goes through an O_NOFOLLOW
+/// parent-directory walk instead, mirroring tx::unlink_rel.
+fn cstring(name: &OsStr) -> io::Result<std::ffi::CString> {
+    std::ffi::CString::new(name.as_bytes()).map_err(|_| invalid("NUL byte in path component"))
+}
+
+fn open_dir_at(parent_fd: i32, name: &OsStr) -> io::Result<fs::File> {
+    let c = cstring(name)?;
+    let fd = unsafe {
+        libc::openat(
+            parent_fd,
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(unsafe { std::os::unix::io::FromRawFd::from_raw_fd(fd) })
+}
+
+/// Open `rel` (a directory) under root walking each component with
+/// O_NOFOLLOW. Root itself is operator-chosen and opened plainly.
+fn open_rel_dir(root: &Path, rel: &str) -> io::Result<fs::File> {
+    let c = cstring(root.as_os_str())?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let mut dir: fs::File = unsafe { std::os::unix::io::FromRawFd::from_raw_fd(fd) };
+    for comp in rel
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|c| !c.is_empty())
+    {
+        dir = open_dir_at(dir.as_raw_fd(), OsStr::new(comp))?;
+    }
+    Ok(dir)
+}
+
+fn split_rel(rel: &str) -> (&str, &str) {
+    let rel = rel.trim_start_matches('/');
+    match rel.rfind('/') {
+        Some(i) => (&rel[..i], &rel[i + 1..]),
+        None => ("", rel),
+    }
+}
+
+fn unlink_at(parent_fd: i32, name: &OsStr, flags: i32) -> io::Result<()> {
+    let c = cstring(name)?;
+    if unsafe { libc::unlinkat(parent_fd, c.as_ptr(), flags) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// rmdir `rel` under root via parent fd (empty dirs only).
+fn rmdir_rel(root: &Path, rel: &str) -> io::Result<()> {
+    let (parent, leaf) = split_rel(rel);
+    let dir = open_rel_dir(root, parent)?;
+    unlink_at(dir.as_raw_fd(), OsStr::new(leaf), libc::AT_REMOVEDIR)
+}
+
+fn remove_tree_at(parent_fd: i32, name: &OsStr, depth: usize) -> io::Result<()> {
+    if depth > 128 {
+        return Err(invalid("tree too deep (>128); refusing recursive delete"));
+    }
+    let c = cstring(name)?;
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstatat(parent_fd, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if st.st_mode & libc::S_IFMT != libc::S_IFDIR {
+        return unlink_at(parent_fd, name, 0);
+    }
+    let dir = open_dir_at(parent_fd, name)?;
+    // Enumerate through the held fd, never re-resolving the path.
+    let proc_path = format!("/proc/self/fd/{}", dir.as_raw_fd());
+    let mut names: Vec<OsString> = Vec::new();
+    for e in fs::read_dir(&proc_path)? {
+        names.push(e?.file_name());
+    }
+    for n in &names {
+        remove_tree_at(dir.as_raw_fd(), n, depth + 1)?;
+    }
+    unlink_at(parent_fd, name, libc::AT_REMOVEDIR)
+}
+
+/// Recursive delete of `rel` under root, fd-relative at every
+/// level (symlinks unlinked, never followed).
+fn remove_tree_rel(root: &Path, rel: &str) -> io::Result<()> {
+    let (parent, leaf) = split_rel(rel);
+    let dir = open_rel_dir(root, parent)?;
+    remove_tree_at(dir.as_raw_fd(), OsStr::new(leaf), 0)
+}
+
+enum HashUnlink {
+    Removed,
+    /// Content no longer matches; file restored to its name (or
+    /// left quarantined if the name was retaken -- see note).
+    Drifted(Option<String>),
+    Gone,
+}
+
+/// DS-113 #6: hash-check-then-unlink by path deletes whatever
+/// regular file sits there at unlink time. Quarantine the leaf
+/// with renameat2(RENAME_NOREPLACE) inside its own parent, hash
+/// the quarantined inode, unlink only on match; on mismatch put
+/// it back. The name the operator sees is never deleted
+/// unverified.
+fn unlink_rel_if_hash(root: &Path, rel: &str, hash: &str) -> io::Result<HashUnlink> {
+    let (parent, leaf) = split_rel(rel);
+    let dir = match open_rel_dir(root, parent) {
+        Ok(d) => d,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashUnlink::Gone),
+        Err(e) => return Err(e),
+    };
+    let leaf_c = cstring(OsStr::new(leaf))?;
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let mut quarantine = String::new();
+    let mut renamed = false;
+    for _ in 0..64 {
+        let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        quarantine = format!(".abox-uninstall-{}-{n}", std::process::id());
+        let q_c = cstring(OsStr::new(&quarantine))?;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir.as_raw_fd(),
+                leaf_c.as_ptr(),
+                dir.as_raw_fd(),
+                q_c.as_ptr(),
+                1u32, // RENAME_NOREPLACE
+            )
+        };
+        if rc == 0 {
+            renamed = true;
+            break;
+        }
+        let e = io::Error::last_os_error();
+        match e.raw_os_error() {
+            Some(libc::ENOENT) => return Ok(HashUnlink::Gone),
+            Some(libc::EEXIST) => continue,
+            _ => return Err(e),
+        }
+    }
+    if !renamed {
+        return Err(invalid("could not quarantine file for hash-checked delete"));
+    }
+    let restore = |dir: &fs::File| -> Option<String> {
+        let q_c = cstring(OsStr::new(&quarantine)).ok()?;
+        let rc = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                dir.as_raw_fd(),
+                q_c.as_ptr(),
+                dir.as_raw_fd(),
+                leaf_c.as_ptr(),
+                1u32,
+            )
+        };
+        if rc == 0 {
+            None
+        } else {
+            Some(quarantine.clone())
+        }
+    };
+    let q_c = cstring(OsStr::new(&quarantine))?;
+    let fd = unsafe {
+        libc::openat(
+            dir.as_raw_fd(),
+            q_c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        let e = io::Error::last_os_error();
+        let _ = restore(&dir);
+        return Err(e);
+    }
+    let mut file: fs::File = unsafe { std::os::unix::io::FromRawFd::from_raw_fd(fd) };
+    let is_file = file.metadata().map(|m| m.is_file()).unwrap_or(false);
+    let mut data = Vec::new();
+    let read = if is_file {
+        file.by_ref()
+            .take(crate::safe_open::CAP_LARGE_BYTES + 1)
+            .read_to_end(&mut data)
+    } else {
+        Ok(0)
+    };
+    drop(file);
+    match read {
+        Ok(_) if is_file && (data.len() as u64) <= crate::safe_open::CAP_LARGE_BYTES => {}
+        Ok(_) => return Ok(HashUnlink::Drifted(restore(&dir))),
+        Err(e) => {
+            let _ = restore(&dir);
+            return Err(e);
+        }
+    }
+    if tx::sha256_hex(&data) != hash {
+        return Ok(HashUnlink::Drifted(restore(&dir)));
+    }
+    unlink_at(dir.as_raw_fd(), OsStr::new(&quarantine), 0)?;
+    Ok(HashUnlink::Removed)
 }
 
 pub struct UninstallOpts {
@@ -172,6 +389,15 @@ pub fn uninstall_family(
             collect_rows(root, srv, logical, &mut adopted)?;
         }
         mine = adopted;
+        if mine.is_empty() {
+            // DS-113 #5: --force-family with no family paths on
+            // disk adopted nothing; stopping the same-name
+            // service would hit a foreign/native install.
+            report
+                .notes
+                .push(format!("{srv}: nothing installed/recorded"));
+            return Ok(report);
+        }
     }
 
     // Ownership proven (or explicitly adopted): now stop+disable
@@ -208,14 +434,29 @@ pub fn uninstall_family(
                     report.kept_drifted.push(row.path.clone());
                     continue;
                 }
-                // Unlink through the O_NOFOLLOW parent walk
-                // (leg2 residual 8): an ancestor swapped for a
-                // symlink after the hash check cannot redirect
-                // the delete outside the root, and a final
-                // component swapped for a symlink unlinks the
-                // link itself, never its target.
-                tx::unlink_rel(root, row.path.trim_start_matches('/'))?;
-                report.removed.push(row.path.clone());
+                if opts.force {
+                    tx::unlink_rel(root, row.path.trim_start_matches('/'))?;
+                    report.removed.push(row.path.clone());
+                } else {
+                    // DS-113 #6: quarantine + re-hash the exact
+                    // inode being deleted; a leaf swapped after
+                    // the check above is restored, not deleted.
+                    match unlink_rel_if_hash(root, row.path.trim_start_matches('/'), &row.hash)? {
+                        HashUnlink::Removed => report.removed.push(row.path.clone()),
+                        HashUnlink::Gone => {
+                            report.notes.push(format!("already gone: {}", row.path))
+                        }
+                        HashUnlink::Drifted(q) => {
+                            if let Some(q) = q {
+                                report.notes.push(format!(
+                                    "{} changed during uninstall; kept quarantined as {q} in its directory",
+                                    row.path
+                                ));
+                            }
+                            report.kept_drifted.push(row.path.clone());
+                        }
+                    }
+                }
             }
         }
     }
@@ -250,7 +491,7 @@ pub fn uninstall_family(
             }
             continue;
         }
-        match fs::remove_dir(&abs) {
+        match rmdir_rel(root, &row.path) {
             Ok(()) => report.removed.push(row.path.clone()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(_) => report.kept_nonempty_dirs.push(row.path.clone()),
@@ -347,11 +588,9 @@ pub fn prune_families_except(
         // or a standalone-installed binary with no stack) has
         // nothing to prune; stopping its service would hit a
         // foreign/native install this deploy never owned.
-        if rows
-            .iter()
-            .filter(|r| r.srv == srv)
-            .all(|r| keep.contains(&r.path))
-        {
+        if rows.iter().filter(|r| r.srv == srv).all(|r| {
+            keep.contains(&r.path) || keep.iter().any(|k| k.starts_with(&format!("{}/", r.path)))
+        }) {
             notes.push(format!(
                 "prune {srv}: all recorded paths preserved for the new stack, skipped"
             ));
@@ -386,7 +625,13 @@ pub fn prune_families_except(
         // Preserved hy2 cert = the new stack still serves hy2
         // (sing-box hy2-in): its user registries and standalone
         // link belong to the live stack, not the pruned native one.
-        let hy2_preserved = srv == "hysteria" && !preserve.is_empty();
+        let hy2_preserved = srv == "hysteria"
+            && preserve.iter().any(|p| {
+                matches!(
+                    *p,
+                    "/etc/hysteria" | "/etc/hysteria/server.crt" | "/etc/hysteria/server.key"
+                )
+            });
         if hy2_preserved {
             notes.push("prune hysteria: hy2 registries/links kept for the new stack".into());
         }
@@ -402,12 +647,19 @@ pub fn prune_families_except(
             && udir.is_dir()
             && !udir.is_symlink()
         {
-            for e in fs::read_dir(&udir)?.flatten() {
+            for e in fs::read_dir(&udir)? {
+                let e = e?;
                 let name = e.file_name().to_string_lossy().into_owned();
-                if prefixes.iter().any(|p| name.starts_with(&format!("{p}__")))
+                // Registry files are <core>__<tag>.json (plus
+                // .sync-pending markers); anything else sharing
+                // the prefix inside users.d is not ours to delete.
+                let registry_shaped =
+                    name.ends_with(".json") || name.ends_with(".json.sync-pending");
+                if registry_shaped
+                    && prefixes.iter().any(|p| name.starts_with(&format!("{p}__")))
                     && is_regular_nofollow(&e.path())
                 {
-                    fs::remove_file(e.path())?;
+                    tx::unlink_rel(root, &format!("etc/ddr/users.d/{name}"))?;
                     notes.push(format!("prune {srv}: removed registry {name}"));
                 }
             }
@@ -419,7 +671,8 @@ pub fn prune_families_except(
             && ldir.is_dir()
             && !ldir.is_symlink()
         {
-            for e in fs::read_dir(&ldir)?.flatten() {
+            for e in fs::read_dir(&ldir)? {
+                let e = e?;
                 let name = e.file_name().to_string_lossy().into_owned();
                 let stem = name.strip_suffix(".link").unwrap_or("");
                 let owned = match srv {
@@ -433,33 +686,61 @@ pub fn prune_families_except(
                     _ => false,
                 };
                 if owned && is_regular_nofollow(&e.path()) {
-                    fs::remove_file(e.path())?;
+                    tx::unlink_rel(root, &format!("etc/ddr/standalone-links.d/{name}"))?;
                     notes.push(format!("prune {srv}: removed link {name}"));
                 }
             }
         }
         if srv == "sing-box" {
             // Argo tunnels serve the sing-box WS inbounds; leaving
-            // them runs cloudflared against dead origins.
+            // them runs cloudflared against dead origins. Units
+            // are marker-gated exactly like uninstall_full: a
+            // foreign same-name unit is neither stopped nor
+            // deleted (DS-113 #2). Stop+disable and a final
+            // daemon-reload keep systemd state consistent (#8).
+            let mut argo_removed = false;
             for unit in ["argo-vless", "argo-vmess", "argo"] {
                 let rel = match init {
                     Init::Systemd => format!("etc/systemd/system/{unit}.service"),
                     Init::OpenRc => format!("etc/init.d/{unit}"),
                 };
                 let p = root.join(&rel);
-                if !ancestor_unsafe(root, &rel) && is_regular_nofollow(&p) {
-                    let _ = match init {
-                        Init::Systemd => live::systemctl(root, exec, "stop", Some(unit)),
-                        Init::OpenRc => live::openrc(root, exec, "stop", unit),
-                    };
-                    fs::remove_file(&p)?;
-                    notes.push(format!("prune sing-box: removed argo unit {unit}"));
+                if ancestor_unsafe(root, &rel) || !is_regular_nofollow(&p) {
+                    continue;
+                }
+                let ours = crate::safe_open::read_capped_string_nofollow(
+                    &p,
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map(|t| t.contains("# Managed by A-Box"))
+                .unwrap_or(false);
+                if !ours {
+                    notes.push(format!(
+                        "prune sing-box: kept /{rel}: no A-Box marker (foreign unit)"
+                    ));
+                    continue;
+                }
+                let mut rep = UninstallReport::default();
+                stop_service(root, unit, init, exec, &mut rep);
+                notes.extend(rep.notes.iter().map(|n| format!("prune sing-box: {n}")));
+                tx::unlink_rel(root, &rel)?;
+                argo_removed = true;
+                notes.push(format!("prune sing-box: removed argo unit {unit}"));
+            }
+            if argo_removed && init == Init::Systemd {
+                match live::systemctl(root, exec, "daemon-reload", None) {
+                    Ok(rep) => {
+                        notes.push(format!("prune sing-box: daemon-reload={:?}", rep.outcome))
+                    }
+                    Err(e) => notes.push(format!("prune sing-box: daemon-reload failed: {e}")),
                 }
             }
+            // .argo-state/.argo-token live inside A-Box-owned
+            // etc/ddr; the fixed names are ours by construction.
             for rel in ["etc/ddr/.argo-state", "etc/ddr/.argo-token"] {
                 let p = root.join(rel);
                 if !ancestor_unsafe(root, rel) && is_regular_nofollow(&p) {
-                    fs::remove_file(&p)?;
+                    tx::unlink_rel(root, rel)?;
                     notes.push(format!("prune sing-box: removed {rel}"));
                 }
             }
@@ -549,22 +830,30 @@ fn collect_rows_depth(
 /// backup note is emitted first. Callers should backup first.
 /// Default-backup entries under etc/ddr/backups (menu/wallos
 /// backups land there), sorted. None = no real backups dir.
-fn default_backup_entries(root: &Path) -> Option<Vec<String>> {
+/// Ok(None) = no real backups dir; Err = enumeration failed and
+/// the caller must fail closed (DS-113 #4: silently dropping
+/// read_dir errors made a non-empty backups dir look empty and
+/// etc/ddr was deleted wholesale). Names stay OsString so
+/// non-UTF8 backups migrate instead of vanishing.
+fn default_backup_entries(root: &Path) -> io::Result<Option<Vec<OsString>>> {
     let dir = root.join("etc/ddr/backups");
     if ancestor_unsafe(root, "etc/ddr/backups") {
-        return None;
+        return Ok(None);
     }
-    let meta = fs::symlink_metadata(&dir).ok()?;
+    let meta = match fs::symlink_metadata(&dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
     if !meta.is_dir() || meta.file_type().is_symlink() {
-        return None;
+        return Ok(None);
     }
-    let mut names: Vec<String> = fs::read_dir(&dir)
-        .ok()?
-        .filter_map(|e| e.ok())
-        .map(|e| e.file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut names: Vec<OsString> = Vec::new();
+    for e in fs::read_dir(&dir)? {
+        names.push(e?.file_name());
+    }
     names.sort();
-    Some(names)
+    Ok(Some(names))
 }
 
 /// N-40: etc/ddr/backups holds the default menu/wallos backups;
@@ -580,12 +869,21 @@ fn migrate_default_backups(root: &Path, total: &mut UninstallReport) -> bool {
     if fs::symlink_metadata(&backups).is_err() {
         return true;
     }
-    let Some(entries) = default_backup_entries(root) else {
-        total.notes.push(
-            "kept etc/ddr/backups: symlinked/non-directory or unsafe ancestor (not followed); backups NOT deleted"
-                .into(),
-        );
-        return false;
+    let entries = match default_backup_entries(root) {
+        Ok(Some(entries)) => entries,
+        Ok(None) => {
+            total.notes.push(
+                "kept etc/ddr/backups: symlinked/non-directory or unsafe ancestor (not followed); backups NOT deleted"
+                    .into(),
+            );
+            return false;
+        }
+        Err(e) => {
+            total.notes.push(format!(
+                "kept etc/ddr/backups: cannot enumerate backups ({e}); backups NOT deleted"
+            ));
+            return false;
+        }
     };
     if entries.is_empty() {
         return true;
@@ -614,25 +912,78 @@ fn migrate_default_backups(root: &Path, total: &mut UninstallReport) -> bool {
     }
     let mut migrated: Vec<String> = Vec::new();
     let mut all = true;
+    // renameat between held parent fds (DS-113 #3): no path
+    // re-resolution, non-UTF8 names preserved.
+    let src_dir = match open_rel_dir(root, "etc/ddr/backups") {
+        Ok(d) => d,
+        Err(e) => {
+            total.notes.push(format!(
+                "kept etc/ddr/backups: cannot open backups dir ({e}); backups NOT deleted"
+            ));
+            return false;
+        }
+    };
+    let dst_dir = match open_rel_dir(root, "root/A-Box-backups") {
+        Ok(d) => d,
+        Err(e) => {
+            total.notes.push(format!(
+                "kept etc/ddr/backups: cannot open root/A-Box-backups ({e}); backups NOT deleted"
+            ));
+            return false;
+        }
+    };
     for name in &entries {
         // Collision: never clobber an existing backup.
-        let mut target = dest.join(name);
+        let mut target_name: OsString = name.clone();
         let mut n = 1;
-        while fs::symlink_metadata(&target).is_ok() {
-            target = dest.join(format!("{name}.migrated-{n}"));
+        while fs::symlink_metadata(dest.join(&target_name)).is_ok() {
+            target_name = name.clone();
+            target_name.push(format!(".migrated-{n}"));
             n += 1;
         }
-        match fs::rename(backups.join(name), &target) {
-            Ok(()) => migrated.push(
-                target
-                    .file_name()
-                    .map(|f| f.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| name.clone()),
-            ),
+        let renamed = (|| -> io::Result<()> {
+            let from = cstring(name)?;
+            let to = cstring(&target_name)?;
+            if unsafe {
+                libc::renameat(
+                    src_dir.as_raw_fd(),
+                    from.as_ptr(),
+                    dst_dir.as_raw_fd(),
+                    to.as_ptr(),
+                )
+            } != 0
+            {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(())
+        })();
+        match renamed {
+            Ok(()) => migrated.push(target_name.to_string_lossy().into_owned()),
             Err(e) => {
                 all = false;
                 total.notes.push(format!(
-                    "kept etc/ddr/backups/{name}: migration to root/A-Box-backups failed ({e}); backup NOT deleted"
+                    "kept etc/ddr/backups/{}: migration to root/A-Box-backups failed ({e}); backup NOT deleted",
+                    name.to_string_lossy()
+                ));
+            }
+        }
+    }
+    if all {
+        // Re-check: only an actually-empty backups dir lets the
+        // caller delete etc/ddr wholesale.
+        match default_backup_entries(root) {
+            Ok(Some(rest)) if rest.is_empty() => {}
+            Ok(_) => {
+                all = false;
+                total.notes.push(
+                    "kept etc/ddr/backups: entries remain after migration; backups NOT deleted"
+                        .into(),
+                );
+            }
+            Err(e) => {
+                all = false;
+                total.notes.push(format!(
+                    "kept etc/ddr/backups: cannot re-check backups after migration ({e}); backups NOT deleted"
                 ));
             }
         }
@@ -792,7 +1143,10 @@ pub fn uninstall_full(
         let cf_rel = "usr/local/bin/cloudflared";
         let cf_abs = root.join(cf_rel);
         if fs::symlink_metadata(&cf_abs).is_ok() {
-            let owned = root.join("etc/ddr/.abox-cloudflared-owned").is_file();
+            // DS-113 #9: is_file() follows symlinks; a planted
+            // link must not forge cloudflared ownership.
+            let owned = !ancestor_unsafe(root, "etc/ddr/.abox-cloudflared-owned")
+                && is_regular_nofollow(&root.join("etc/ddr/.abox-cloudflared-owned"));
             if (owned || argo_ours)
                 && !ancestor_unsafe(root, cf_rel)
                 && is_regular_nofollow(&cf_abs)
@@ -865,7 +1219,7 @@ pub fn uninstall_full(
                     .notes
                     .push(format!("kept /{rel}: symlinked/non-regular (not followed)"));
             }
-        } else if fs::remove_file(&abs).is_ok() {
+        } else if tx::unlink_rel(root, rel).is_ok() {
             total.removed.push(format!("/{rel}"));
         }
     }
@@ -886,9 +1240,16 @@ pub fn uninstall_full(
             ));
             continue;
         }
-        match fs::remove_file(&abs) {
-            Ok(()) => total.removed.push(format!("/{rel_disp}")),
-            Err(e) => total.notes.push(format!("cleanup {rel_disp} failed: {e}")),
+        // fd-relative unlink (ds113): path-based remove after
+        // the ancestor check leaves a TOCTOU window.
+        match rel.to_str() {
+            Some(rel_str) => match tx::unlink_rel(root, rel_str) {
+                Ok(()) => total.removed.push(format!("/{rel_disp}")),
+                Err(e) => total.notes.push(format!("cleanup {rel_disp} failed: {e}")),
+            },
+            None => total
+                .notes
+                .push(format!("kept {rel_disp}: non-UTF8 path (not followed)")),
         }
     }
     let fw_dir = root.join(schema::FW_DIR_REL);
@@ -896,7 +1257,7 @@ pub fn uninstall_full(
         && fs::symlink_metadata(&fw_dir)
             .map(|m| m.is_dir() && !m.file_type().is_symlink())
             .unwrap_or(false)
-        && fs::remove_dir(&fw_dir).is_ok()
+        && rmdir_rel(root, schema::FW_DIR_REL).is_ok()
     {
         total.removed.push(format!("/{}", schema::FW_DIR_REL));
     }
@@ -919,28 +1280,53 @@ pub fn uninstall_full(
                 .map(|m| m.is_dir() && !m.file_type().is_symlink())
                 .unwrap_or(false);
         if real_state && migrate_default_backups(root, &mut total) {
-            fs::remove_dir_all(&state)?;
+            remove_tree_rel(root, "etc/ddr")?;
             total.removed.push("/etc/ddr".into());
         } else if real_state {
             // Backups could not migrate: remove everything else
             // under etc/ddr, keep etc/ddr/backups (N-40).
-            if let Ok(entries) = fs::read_dir(&state) {
-                for e in entries.filter_map(|e| e.ok()) {
-                    if e.file_name().to_string_lossy() == "backups" {
-                        continue;
+            // DS-113 #10: errors are collected and reported;
+            // "/etc/ddr (except backups)" is claimed only when
+            // every other entry actually went away.
+            let mut failures: Vec<String> = Vec::new();
+            match fs::read_dir(&state) {
+                Ok(entries) => {
+                    for e in entries {
+                        let e = match e {
+                            Ok(e) => e,
+                            Err(err) => {
+                                failures.push(format!("read etc/ddr entry: {err}"));
+                                continue;
+                            }
+                        };
+                        let name = e.file_name();
+                        if name == "backups" {
+                            continue;
+                        }
+                        let rel = format!("etc/ddr/{}", name.to_string_lossy());
+                        // Non-UTF8 names go through the fd path
+                        // directly; rel is only for reporting.
+                        let res = if name.to_str().is_some() {
+                            remove_tree_rel(root, &rel)
+                        } else {
+                            open_rel_dir(root, "etc/ddr")
+                                .and_then(|d| remove_tree_at(d.as_raw_fd(), &name, 0))
+                        };
+                        if let Err(err) = res {
+                            failures.push(format!("remove {rel}: {err}"));
+                        }
                     }
-                    let p = e.path();
-                    let is_dir = fs::symlink_metadata(&p)
-                        .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                        .unwrap_or(false);
-                    let _ = if is_dir {
-                        fs::remove_dir_all(&p)
-                    } else {
-                        fs::remove_file(&p)
-                    };
                 }
+                Err(err) => failures.push(format!("read etc/ddr: {err}")),
             }
-            total.removed.push("/etc/ddr (except backups)".into());
+            if failures.is_empty() {
+                total.removed.push("/etc/ddr (except backups)".into());
+            } else {
+                total.notes.push(format!(
+                    "etc/ddr partially kept (except backups): {}",
+                    failures.join("; ")
+                ));
+            }
             total.notes.push(
                 "kept etc/ddr/backups (see migration notes above); delete manually to purge backups"
                     .into(),
@@ -958,7 +1344,11 @@ pub fn uninstall_full(
     // (unlinking it mid-run would let a second process lock a
     // fresh inode concurrently).
     let keys_dir = root.join(crate::apply::RECOVERY_KEYS_REL);
-    if !ancestor_unsafe(root, crate::apply::RECOVERY_KEYS_REL) && keys_dir.is_dir() {
+    if !ancestor_unsafe(root, crate::apply::RECOVERY_KEYS_REL)
+        && fs::symlink_metadata(&keys_dir)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+    {
         let n = fs::read_dir(&keys_dir)
             .map(|rd| {
                 rd.flatten()
@@ -1071,13 +1461,30 @@ pub fn uninstall_plan(
         }
         let drift = schema::verify_family(root, srv, init)?;
         for row in &mine {
-            if row.kind != 'F' {
-                continue;
-            }
-            if drift.changed.contains(&row.path) && !opts.force {
-                lines.push(format!("{srv}: KEPT drifted {}", row.path));
+            // DS-113 #11: mirror the real run's decisions --
+            // preserve, symlinked ancestors, type changes and
+            // directory rows included.
+            if opts.preserve.contains(&row.path)
+                || (row.kind == 'D'
+                    && opts
+                        .preserve
+                        .iter()
+                        .any(|pre| pre.starts_with(&format!("{}/", row.path))))
+            {
+                lines.push(format!("{srv}: kept preserved {}", row.path));
             } else if drift.missing.contains(&row.path) {
                 lines.push(format!("{srv}: already missing {}", row.path));
+            } else if ancestor_unsafe(root, &row.path) {
+                lines.push(format!("{srv}: KEPT symlinked ancestor {}", row.path));
+            } else if drift.type_mismatch.contains(&row.path) {
+                lines.push(format!("{srv}: KEPT type changed {}", row.path));
+            } else if row.kind == 'D' {
+                lines.push(format!(
+                    "{srv}: would remove {} (if empty after file deletion)",
+                    row.path
+                ));
+            } else if drift.changed.contains(&row.path) && !opts.force {
+                lines.push(format!("{srv}: KEPT drifted {}", row.path));
             } else {
                 lines.push(format!("{srv}: would remove {}", row.path));
             }
@@ -1089,6 +1496,12 @@ pub fn uninstall_plan(
     if family == "full" || family == "all" {
         for rel in schema::runtime_cleanup_paths(root) {
             lines.push(format!("full: would remove {}", rel.display()));
+            let abs = root.join(&rel);
+            if ancestor_unsafe(root, &rel) || !is_regular_nofollow(&abs) {
+                lines.push(format!("full: KEPT {rel} (symlinked/non-regular)"));
+            } else {
+                lines.push(format!("full: would remove {rel}"));
+            }
         }
     }
     if family == "full" {
@@ -1102,17 +1515,25 @@ pub fn uninstall_plan(
         // never silently deleted with etc/ddr.
         {
             let home = root.join(crate::apply::BACKUP_HOME_REL);
-            if let Ok(rd) = fs::read_dir(&home) {
-                let n = rd.flatten().count();
-                if n > 0 {
-                    lines.push(format!(
-                        "full: would keep {n} backup(s) in /{} (never deleted by uninstall)",
-                        crate::apply::BACKUP_HOME_REL
-                    ));
+            if !ancestor_unsafe(root, crate::apply::BACKUP_HOME_REL)
+                && fs::symlink_metadata(&home)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
+            {
+                if let Ok(rd) = fs::read_dir(&home) {
+                    let n = rd.flatten().count();
+                    if n > 0 {
+                        lines.push(format!(
+                            "full: would keep {n} backup(s) in /{} (never deleted by uninstall)",
+                            crate::apply::BACKUP_HOME_REL
+                        ));
+                    }
                 }
             }
             let periodic = root.join("etc/periodic/daily/abox-acme-renew");
-            if periodic.is_file() {
+            if !ancestor_unsafe(root, "etc/periodic/daily/abox-acme-renew")
+                && is_regular_nofollow(&periodic)
+            {
                 lines.push(
                     "full: would remove etc/periodic/daily/abox-acme-renew if it carries the A-Box marker (foreign file kept)"
                         .into(),
@@ -1121,12 +1542,19 @@ pub fn uninstall_plan(
         }
         if !opts.keep_state {
             match default_backup_entries(root) {
-                Some(entries) if !entries.is_empty() => lines.push(format!(
+                Ok(Some(entries)) if !entries.is_empty() => lines.push(format!(
                     "full: would migrate {} backup(s) from etc/ddr/backups to root/A-Box-backups: {}",
                     entries.len(),
-                    entries.join(", ")
+                    entries
+                        .iter()
+                        .map(|e| e.to_string_lossy().into_owned())
+                        .collect::<Vec<_>>()
+                        .join(", ")
                 )),
-                _ if root.join("etc/ddr/backups").exists() => lines.push(
+                Err(e) => lines.push(format!(
+                    "full: etc/ddr/backups cannot be enumerated ({e}); would keep it (backups NOT deleted)"
+                )),
+                _ if fs::symlink_metadata(root.join("etc/ddr/backups")).is_ok() => lines.push(
                     "full: etc/ddr/backups present but not a real directory; would keep it (backups NOT deleted)"
                         .into(),
                 ),
@@ -1458,6 +1886,272 @@ mod neon_v198_fix2_tests {
             crate::apply::Executor::log(&exec)
         );
         assert!(dir.join("usr/local/bin/xray").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod ds113_tests {
+    use super::*;
+    use crate::apply::RecordExecutor;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "abox-ds113-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("etc/ddr")).unwrap();
+        dir
+    }
+    fn manifest(dir: &Path, rows: &str) {
+        let m = dir.join("etc/ddr/.managed-core-files.tsv");
+        fs::write(&m, rows).unwrap();
+        fs::set_permissions(&m, fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    fn opts() -> UninstallOpts {
+        UninstallOpts {
+            force: false,
+            force_family: false,
+            keep_state: true,
+            preserve: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ds113_prune_argo_marker_registry_suffix_and_disable() {
+        let dir = root("prune");
+        fs::create_dir_all(dir.join("etc/sing-box")).unwrap();
+        fs::create_dir_all(dir.join("etc/systemd/system")).unwrap();
+        fs::create_dir_all(dir.join("etc/ddr/users.d")).unwrap();
+        fs::write(dir.join("etc/sing-box/config.json"), "{}\n").unwrap();
+        fs::write(
+            dir.join("etc/systemd/system/argo.service"),
+            "[Service]\nExecStart=/bin/true\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("etc/systemd/system/argo-vless.service"),
+            "# Managed by A-Box\n[Service]\n",
+        )
+        .unwrap();
+        fs::write(dir.join("etc/ddr/users.d/sing-box__a.json"), "{}\n").unwrap();
+        fs::write(dir.join("etc/ddr/users.d/sing-box__notes.txt"), "mine\n").unwrap();
+        manifest(
+            &dir,
+            &format!(
+                "F\tsing-box\t/etc/sing-box/config.json\t{}\n",
+                tx::sha256_hex(b"{}\n")
+            ),
+        );
+        let mut exec = RecordExecutor::new();
+        let notes = prune_families_except(&dir, &["xray"], &[], Init::Systemd, &mut exec).unwrap();
+        assert!(
+            dir.join("etc/systemd/system/argo.service").exists(),
+            "foreign argo unit deleted: {notes:?}"
+        );
+        assert!(
+            !dir.join("etc/systemd/system/argo-vless.service").exists(),
+            "marked unit kept: {notes:?}"
+        );
+        assert!(!dir.join("etc/ddr/users.d/sing-box__a.json").exists());
+        assert!(
+            dir.join("etc/ddr/users.d/sing-box__notes.txt").exists(),
+            "non-registry file deleted"
+        );
+        let log = crate::apply::Executor::log(&exec).join("\n");
+        assert!(
+            log.contains("disable") && log.contains("argo-vless"),
+            "no disable: {log}"
+        );
+        assert!(
+            log.contains("daemon-reload"),
+            "no reload after unit removal: {log}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds113_force_family_empty_and_all_preserved_dir_no_service_action() {
+        let dir = root("empty");
+        let mut o = opts();
+        o.force_family = true;
+        let mut exec = RecordExecutor::new();
+        let rep = uninstall_family(&dir, "xray", Init::Systemd, &o, &mut exec).unwrap();
+        assert!(
+            crate::apply::Executor::log(&exec).is_empty(),
+            "empty adoption stopped service: {rep:?}"
+        );
+        // All-preserved: dir row holding preserved cert must skip prune.
+        fs::create_dir_all(dir.join("etc/hysteria")).unwrap();
+        fs::write(dir.join("etc/hysteria/server.crt"), "CRT\n").unwrap();
+        manifest(
+            &dir,
+            &format!(
+                "D\thysteria\t/etc/hysteria\t-\nF\thysteria\t/etc/hysteria/server.crt\t{}\n",
+                tx::sha256_hex(b"CRT\n")
+            ),
+        );
+        let mut exec = RecordExecutor::new();
+        let notes = prune_families_except(
+            &dir,
+            &["sing-box"],
+            &["/etc/hysteria/server.crt"],
+            Init::Systemd,
+            &mut exec,
+        )
+        .unwrap();
+        assert!(
+            crate::apply::Executor::log(&exec).is_empty(),
+            "all-preserved prune stopped service: {notes:?}"
+        );
+        assert!(dir.join("etc/hysteria/server.crt").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds113_symlink_marker_and_keys_dir_not_followed() {
+        let dir = root("links");
+        fs::create_dir_all(dir.join("usr/local/bin")).unwrap();
+        fs::write(dir.join("usr/local/bin/cloudflared"), "BIN\n").unwrap();
+        fs::write(dir.join("victim"), "x\n").unwrap();
+        std::os::unix::fs::symlink(
+            dir.join("victim"),
+            dir.join("etc/ddr/.abox-cloudflared-owned"),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("outside-keys")).unwrap();
+        fs::write(dir.join("outside-keys/a.key"), "k\n").unwrap();
+        fs::create_dir_all(dir.join("root")).unwrap();
+        std::os::unix::fs::symlink(dir.join("outside-keys"), dir.join("root/A-Box-backup-keys"))
+            .unwrap();
+        let mut exec = RecordExecutor::new();
+        let rep = uninstall_full(&dir, Init::Systemd, &opts(), &mut exec).unwrap();
+        assert!(
+            dir.join("usr/local/bin/cloudflared").exists(),
+            "symlink marker authorized delete: {rep:?}"
+        );
+        assert!(
+            !rep.notes.iter().any(|n| n.contains("recovery key")),
+            "symlinked keys dir enumerated: {rep:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds113_plan_mirrors_preserve_runtime_and_dirs() {
+        let dir = root("plan");
+        fs::create_dir_all(dir.join("usr/local/etc/xray")).unwrap();
+        fs::create_dir_all(dir.join("etc/cron.d")).unwrap();
+        fs::write(dir.join("usr/local/etc/xray/config.json"), "{}\n").unwrap();
+        fs::write(dir.join("victim"), "x\n").unwrap();
+        std::os::unix::fs::symlink(dir.join("victim"), dir.join("etc/cron.d/abox-ssh-trial"))
+            .unwrap();
+        manifest(
+            &dir,
+            &format!(
+                "D\txray\t/usr/local/etc/xray\t-\nF\txray\t/usr/local/etc/xray/config.json\t{}\n",
+                tx::sha256_hex(b"{}\n")
+            ),
+        );
+        let mut o = opts();
+        o.preserve = vec!["/usr/local/etc/xray/config.json".into()];
+        let plan = uninstall_plan(&dir, "full", Init::Systemd, &o)
+            .unwrap()
+            .join("\n");
+        assert!(
+            plan.contains("kept preserved /usr/local/etc/xray/config.json"),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("would remove /usr/local/etc/xray/config.json"),
+            "{plan}"
+        );
+        assert!(
+            !plan.contains("full: would remove etc/cron.d/abox-ssh-trial"),
+            "{plan}"
+        );
+        assert!(plan.contains("/usr/local/etc/xray"), "{plan}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds113_hy2_preserve_unrelated_still_prunes_registry() {
+        let dir = root("hy2");
+        fs::create_dir_all(dir.join("etc/hysteria")).unwrap();
+        fs::create_dir_all(dir.join("etc/ddr/users.d")).unwrap();
+        fs::write(dir.join("etc/hysteria/config.yaml"), "listen: :443\n").unwrap();
+        fs::write(dir.join("etc/ddr/users.d/hy2__a.json"), "{}\n").unwrap();
+        manifest(
+            &dir,
+            &format!(
+                "F\thysteria\t/etc/hysteria/config.yaml\t{}\n",
+                tx::sha256_hex(b"listen: :443\n")
+            ),
+        );
+        let mut exec = RecordExecutor::new();
+        prune_families_except(
+            &dir,
+            &["sing-box"],
+            &["/etc/other"],
+            Init::Systemd,
+            &mut exec,
+        )
+        .unwrap();
+        assert!(
+            !dir.join("etc/ddr/users.d/hy2__a.json").exists(),
+            "unrelated preserve kept hy2 registry"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds113_nonutf8_backup_migrated_and_except_backups_deep_tree() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = root("backup");
+        fs::create_dir_all(dir.join("etc/ddr/backups")).unwrap();
+        let name = std::ffi::OsStr::from_bytes(b"bad\xff.tar");
+        fs::write(dir.join("etc/ddr/backups").join(name), "B\n").unwrap();
+        fs::write(dir.join("etc/ddr/.env"), "x\n").unwrap();
+        let mut o = opts();
+        o.keep_state = false;
+        let mut exec = RecordExecutor::new();
+        let rep = uninstall_full(&dir, Init::Systemd, &o, &mut exec).unwrap();
+        assert!(
+            dir.join("root/A-Box-backups").join(name).exists(),
+            "non-UTF8 backup lost: {rep:?}"
+        );
+        assert!(!dir.join("etc/ddr").exists(), "{rep:?}");
+        let _ = fs::remove_dir_all(&dir);
+
+        // backups is a regular file -> except-backups branch; deep
+        // tree beyond PATH_MAX must still be removed (fd-based).
+        let dir = root("deep");
+        fs::write(dir.join("etc/ddr/backups"), "not a dir\n").unwrap();
+        let mut deep = dir.join("etc/ddr/deep");
+        for _ in 0..60 {
+            deep = deep.join("d".repeat(60));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        fs::write(deep.join("f"), "x\n").unwrap();
+        let mut o = opts();
+        o.keep_state = false;
+        let mut exec = RecordExecutor::new();
+        let rep = uninstall_full(&dir, Init::Systemd, &o, &mut exec).unwrap();
+        assert!(dir.join("etc/ddr/backups").exists(), "{rep:?}");
+        assert!(
+            !dir.join("etc/ddr/deep").exists(),
+            "deep tree left: {rep:?}"
+        );
+        assert!(
+            rep.removed.iter().any(|p| p == "/etc/ddr (except backups)"),
+            "{rep:?}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

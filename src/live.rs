@@ -2965,22 +2965,30 @@ pub fn remove_all_firewall_live(root: &Path, exec: &mut dyn Executor) -> io::Res
         return Ok(vec!["firewall: no A-Box registry; nothing removed".into()]);
     };
     let reg = parse_registry(&text);
-    let Some(backend) = reg.backend else {
-        return Ok(vec![
-            "firewall: registry has no backend; rules left (cannot prove ownership)".into(),
-        ]);
-    };
+    // A missing header backend must not abandon the allow rows:
+    // each row names the backend that installed it. Only the
+    // specified-IP set needs one backend for the whole set; if
+    // that is unprovable, warn for those rows and still process
+    // every allow row (ds73).
     let mut notes = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
     if !reg.port_sources.is_empty() {
-        let spec = FwSpec::new(&[], &[])?;
-        notes.extend(remove_firewall_live(root, backend, &spec, exec)?);
-        if backend == FwBackend::Ufw {
-            // The abox-ssh allow is deliberately kept (deleting
-            // it under an active default-deny ufw locks SSH
-            // out); name the residue instead of leaving it
-            // silent (live v199 verification).
+        if let Some(backend) = reg.backend {
+            let spec = FwSpec::new(&[], &[])?;
+            notes.extend(remove_firewall_live(root, backend, &spec, exec)?);
+            if backend == FwBackend::Ufw {
+                // The abox-ssh allow is deliberately kept (deleting
+                // it under an active default-deny ufw locks SSH
+                // out); name the residue instead of leaving it
+                // silent (live v199 verification).
+                notes.push(
+                    "firewall: ufw abox-ssh allow kept (SSH lockout guard); remove manually with `ufw delete allow <ssh-port>/tcp` if unwanted"
+                        .into(),
+                );
+            }
+        } else {
             notes.push(
-                "firewall: ufw abox-ssh allow kept (SSH lockout guard); remove manually with `ufw delete allow <ssh-port>/tcp` if unwanted"
+                "firewall: specified-IP rules left (registry backend unknown; cannot prove ownership)"
                     .into(),
             );
         }
@@ -3000,7 +3008,12 @@ pub fn remove_all_firewall_live(root: &Path, exec: &mut dyn Executor) -> io::Res
         // specified-IP apply (deploy allowPort on iptables-nft,
         // later ufw specified-IP, uninstall then deleted via
         // ufw and left the INPUT ACCEPT rules -- live v199).
-        let row_backend = FwBackend::parse(parts[1]).unwrap_or(backend);
+        let Some(row_backend) = FwBackend::parse(parts[1]).or(reg.backend) else {
+            notes.push(format!(
+                "firewall: skipped allow row {row} (unknown backend; cannot prove ownership)"
+            ));
+            continue;
+        };
         match row_backend {
             FwBackend::Iptables(_) => {
                 let (v4, v6, _, _) = row_backend.iptables_bins();
@@ -3039,13 +3052,20 @@ pub fn remove_all_firewall_live(root: &Path, exec: &mut dyn Executor) -> io::Res
                 ];
                 match exec.run(&argv) {
                     Ok(_) => notes.push(format!("firewall: removed {spec}/{proto} (ufw)")),
-                    Err(e) => {
-                        notes.push(format!("firewall: ufw delete {spec}/{proto} failed: {e}"))
+                    Err(e) if is_not_exist_error(&e) => {
+                        notes.push(format!("firewall: {spec}/{proto} already absent (ufw)"))
                     }
+                    Err(e) => failures.push(format!("ufw delete {spec}/{proto} failed: {e}")),
                 }
             }
             FwBackend::Firewalld => {
+                // Check both removals (ds73): ignoring the result
+                // claimed "removed" while a runtime/permanent
+                // rule stayed open. NOT_ENABLED is the only
+                // idempotent success; anything else is a failure
+                // reported after every row was attempted.
                 let fw_spec = spec.replace(':', "-");
+                let mut removed_any = false;
                 for argv in [
                     vec![
                         "firewall-cmd".to_string(),
@@ -3058,9 +3078,29 @@ pub fn remove_all_firewall_live(root: &Path, exec: &mut dyn Executor) -> io::Res
                     ],
                 ] {
                     let refs: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
-                    let _ = exec.run(&refs);
+                    match exec.run(&refs) {
+                        Ok(()) => removed_any = true,
+                        Err(e) if is_not_exist_error(&e) => {}
+                        Err(e) => failures.push(format!(
+                            "firewalld remove {spec}/{proto} ({}) failed: {e}",
+                            if argv.len() > 2 {
+                                "permanent"
+                            } else {
+                                "runtime"
+                            }
+                        )),
+                    }
                 }
-                notes.push(format!("firewall: removed {spec}/{proto} (firewalld)"));
+                if removed_any {
+                    notes.push(format!("firewall: removed {spec}/{proto} (firewalld)"));
+                } else if failures
+                    .iter()
+                    .all(|f| !f.contains(&format!("remove {spec}/{proto}")))
+                {
+                    notes.push(format!(
+                        "firewall: {spec}/{proto} already absent (firewalld)"
+                    ));
+                }
             }
             FwBackend::Nftables => {
                 notes.push(format!(
@@ -3069,7 +3109,14 @@ pub fn remove_all_firewall_live(root: &Path, exec: &mut dyn Executor) -> io::Res
             }
         }
     }
-    Ok(notes)
+    if failures.is_empty() {
+        Ok(notes)
+    } else {
+        Err(io::Error::other(format!(
+            "firewall cleanup incomplete: {}",
+            failures.join("; ")
+        )))
+    }
 }
 
 // ---------------------------------------------------------------- Detect
@@ -3156,7 +3203,12 @@ fn port_spec_covers(spec: &str, port: u16) -> bool {
 /// comment and a later uninstall would delete the admin's rule).
 /// iptables: check-then-insert INPUT ACCEPT with A-Box comment,
 /// v4 always, v6 when the host has IPv6. firewalld: runtime +
-/// permanent add-port (already-enabled tolerated).
+/// permanent add-port; a pre-existing foreign port (runtime or
+/// permanent list-ports) is likewise never adopted. Ownership
+/// rows persist BEFORE the live steps (ds73, mirroring
+/// apply_firewall_live): a mid-batch failure or crash leaves a
+/// registry record uninstall/retry can act on, never an orphan
+/// open port with no owner.
 pub fn allow_ports_live(
     root: &Path,
     backend: FwBackend,
@@ -3186,24 +3238,93 @@ pub fn allow_ports_live(
             norm.push((s, proto.clone()));
         }
     }
+    let reg = parse_registry(&existing_registry);
     if backend == FwBackend::Ufw && !norm.is_empty() {
-        // Foreign-rule guard: any status line for the spec/proto
-        // without our comment refuses the whole batch pre-mutation.
-        if let Ok((true, status)) = exec.run_status(&["ufw", "status"], b"") {
-            for (spec, proto) in &norm {
-                let needle = format!("{spec}/{proto}");
-                for line in status.lines() {
-                    // Bounded match: plain contains() lets a foreign
-                    // 8443/tcp (or 20000:20443/tcp range) masquerade
-                    // as 443/tcp and block a legitimate open.
-                    if contains_bounded(line, &needle)
-                        && line.to_ascii_uppercase().contains("ALLOW")
-                        && !contains_bounded(line, &format!("A-Box-{spec}-{proto}"))
-                    {
+        // Foreign-rule guard, fail-closed (ds73): any status line
+        // for the spec/proto without our comment refuses the whole
+        // batch pre-mutation -- and so does a status query that
+        // fails or reports inactive (inactive hides existing
+        // rules), because ownership then cannot be proven.
+        let status = match exec.run_status(&["ufw", "status"], b"") {
+            Ok((true, status)) if status.to_ascii_lowercase().contains("status: active") => status,
+            Ok((_, status)) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "ufw: cannot prove rule ownership (status not active: {:?}); refusing allowPort",
+                        status.lines().next().unwrap_or("")
+                    ),
+                ));
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("ufw: status query failed ({e}); refusing allowPort"),
+                ));
+            }
+        };
+        for (spec, proto) in &norm {
+            let needle = format!("{spec}/{proto}");
+            for line in status.lines() {
+                // Bounded match: plain contains() lets a foreign
+                // 8443/tcp (or 20000:20443/tcp range) masquerade
+                // as 443/tcp and block a legitimate open.
+                if contains_bounded(line, &needle)
+                    && line.to_ascii_uppercase().contains("ALLOW")
+                    && !contains_bounded(line, &format!("A-Box-{spec}-{proto}"))
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("ufw: foreign rule already allows {needle}; refusing to adopt it"),
+                    ));
+                }
+            }
+        }
+    }
+    if backend == FwBackend::Firewalld && !norm.is_empty() {
+        // Foreign-rule guard, fail-closed (ds73): tolerated
+        // ALREADY_ENABLED used to adopt an admin's pre-opened
+        // port and uninstall then removed it. A port already in
+        // runtime or permanent list-ports refuses unless our
+        // registry row already owns it (idempotent re-apply /
+        // retry after a partial batch). Query failure refuses.
+        let unowned: Vec<&(String, String)> = norm
+            .iter()
+            .filter(|(spec, proto)| {
+                !reg.allow_rows
+                    .contains(&format!("allow|firewalld|{spec}|{proto}|rule"))
+            })
+            .collect();
+        if !unowned.is_empty() {
+            for argv in [
+                vec!["firewall-cmd", "--list-ports"],
+                vec!["firewall-cmd", "--permanent", "--list-ports"],
+            ] {
+                let listed = match exec.run_status(&argv, b"") {
+                    Ok((true, out)) => out,
+                    Ok((false, out)) => {
+                        return Err(io::Error::other(format!(
+                            "firewalld: {} failed ({out}); refusing allowPort",
+                            argv.join(" ")
+                        )));
+                    }
+                    Err(e) => {
+                        return Err(io::Error::new(
+                            e.kind(),
+                            format!(
+                                "firewalld: {} failed ({e}); refusing allowPort",
+                                argv.join(" ")
+                            ),
+                        ));
+                    }
+                };
+                for (spec, proto) in &unowned {
+                    let needle = format!("{}/{proto}", spec.replace(':', "-"));
+                    if listed.split_whitespace().any(|t| t == needle) {
                         return Err(io::Error::new(
                             io::ErrorKind::InvalidData,
                             format!(
-                                "ufw: foreign rule already allows {needle}; refusing to adopt it"
+                                "firewalld: foreign rule already allows {needle}; refusing to adopt it"
                             ),
                         ));
                     }
@@ -3220,7 +3341,6 @@ pub fn allow_ports_live(
     // the -40 drop exists and revoke legacy +100 drops before
     // --add-port. ufw: the prepended deny already shadows an
     // appended allow.
-    let reg = parse_registry(&existing_registry);
     let restricted_overlap: Vec<u16> = reg
         .port_sources
         .keys()
@@ -3350,9 +3470,13 @@ pub fn allow_ports_live(
             FwBackend::Nftables => unreachable!(),
         }
     }
-    run_steps(exec, &steps, "allowPort")?;
-    // Record ownership, preserving existing registry rows
-    // (validated and read pre-mutation above).
+    // Record ownership BEFORE the live steps (ds73), preserving
+    // existing registry rows (validated and read pre-mutation
+    // above). A registry write failure now refuses before any
+    // firewall mutation; a step failure leaves the ownership
+    // record for uninstall/retry instead of an orphan rule.
+    // The foreign-rule guards above ran first, so this never
+    // claims an admin's pre-existing rule.
     let mut lines: Vec<String> = existing_registry.lines().map(str::to_string).collect();
     if !lines.iter().any(|l| l.starts_with("# backend=")) {
         lines.insert(0, format!("# backend={}", backend.name()));
@@ -3381,6 +3505,7 @@ pub fn allow_ports_live(
             return Err(e);
         }
     }
+    run_steps(exec, &steps, "allowPort")?;
     Ok(notes)
 }
 
@@ -4118,6 +4243,220 @@ mod legf_tests {
         if let Ok(out) = real.run_stdin(&["openssl", "rand", "-hex", "16"], b"") {
             assert_eq!(out.trim().len(), 32);
         }
+    }
+}
+
+#[cfg(test)]
+mod ds73_tests {
+    use super::*;
+
+    fn tmp_root(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("abox-ds73-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc/ddr")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn ds73_firewalld_foreign_port_not_adopted_owned_reapply_ok() {
+        // Admin already opened 443/tcp (runtime): refuse, no
+        // add-port, no ownership row.
+        let r = tmp_root("fwd-foreign");
+        let mut rec = RecordExecutor::new()
+            .respond("firewall-cmd --list-ports", "443/tcp 22/tcp\n")
+            .respond("firewall-cmd --permanent --list-ports", "22/tcp\n");
+        assert!(allow_ports_live(
+            &r,
+            FwBackend::Firewalld,
+            &[("443".into(), "tcp".into())],
+            &mut rec,
+        )
+        .is_err());
+        assert!(
+            !rec.log().iter().any(|l| l.contains("--add-port")),
+            "{:?}",
+            rec.log()
+        );
+        assert!(!r.join(REGISTRY_REL).exists());
+        // Permanent-only foreign rule also refuses.
+        let mut rec = RecordExecutor::new()
+            .respond("firewall-cmd --list-ports", "22/tcp\n")
+            .respond("firewall-cmd --permanent --list-ports", "443/tcp\n");
+        assert!(allow_ports_live(
+            &r,
+            FwBackend::Firewalld,
+            &[("443".into(), "tcp".into())],
+            &mut rec,
+        )
+        .is_err());
+        // Query failure is fail-closed, not a silent skip.
+        let mut rec = RecordExecutor::new().fail_on("firewall-cmd --list-ports", "dbus down");
+        assert!(allow_ports_live(
+            &r,
+            FwBackend::Firewalld,
+            &[("443".into(), "tcp".into())],
+            &mut rec,
+        )
+        .is_err());
+        assert!(!rec.log().iter().any(|l| l.contains("--add-port")));
+        // Already-owned row: re-apply is idempotent, list-ports
+        // showing our own port must not refuse.
+        std::fs::write(
+            r.join(REGISTRY_REL),
+            "# backend=firewalld\nallow|firewalld|443|tcp|rule\n",
+        )
+        .unwrap();
+        let mut rec = RecordExecutor::new()
+            .respond("firewall-cmd --list-ports", "443/tcp\n")
+            .respond("firewall-cmd --permanent --list-ports", "443/tcp\n");
+        allow_ports_live(
+            &r,
+            FwBackend::Firewalld,
+            &[("443".into(), "tcp".into())],
+            &mut rec,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds73_firewalld_remove_failure_not_reported_removed() {
+        let r = tmp_root("fwd-remove-fail");
+        std::fs::write(
+            r.join(REGISTRY_REL),
+            "# backend=firewalld\nallow|firewalld|443|tcp|rule\n",
+        )
+        .unwrap();
+        let mut rec = RecordExecutor::new()
+            .fail_on(
+                "firewall-cmd --remove-port",
+                "Error: COMMAND_FAILED: dbus down",
+            )
+            .fail_on(
+                "firewall-cmd --permanent --remove-port",
+                "Error: COMMAND_FAILED: dbus down",
+            );
+        let err = remove_all_firewall_live(&r, &mut rec).unwrap_err();
+        assert!(err.to_string().contains("443/tcp"), "{err}");
+        // Already-absent (NOT_ENABLED) is idempotent success and
+        // must not claim a removal happened.
+        let mut rec = RecordExecutor::new()
+            .fail_on("firewall-cmd --remove-port", "Error: NOT_ENABLED: 443/tcp")
+            .fail_on(
+                "firewall-cmd --permanent --remove-port",
+                "Error: NOT_ENABLED: 443/tcp",
+            );
+        let notes = remove_all_firewall_live(&r, &mut rec).unwrap();
+        assert!(
+            notes.iter().any(|n| n.contains("already absent")),
+            "{notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("removed 443")),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds73_allow_partial_failure_leaves_ownership_record() {
+        // Registry (intent) persists BEFORE live steps: a failed
+        // step leaves an ownership row uninstall/retry can use,
+        // not an orphan open port.
+        let r = tmp_root("allow-partial");
+        let mut rec = RecordExecutor::new()
+            .respond("ufw status", "Status: active\n")
+            .fail_on("ufw allow", "boom");
+        assert!(allow_ports_live(
+            &r,
+            FwBackend::Ufw,
+            &[("443".into(), "tcp".into())],
+            &mut rec,
+        )
+        .is_err());
+        let reg = std::fs::read_to_string(r.join(REGISTRY_REL)).unwrap();
+        assert!(reg.contains("allow|ufw|443|tcp|rule"), "{reg}");
+        // Retry sees our own comment and succeeds.
+        let mut rec = RecordExecutor::new().respond(
+            "ufw status",
+            "Status: active\n443/tcp ALLOW Anywhere # A-Box-443-tcp\n",
+        );
+        allow_ports_live(
+            &r,
+            FwBackend::Ufw,
+            &[("443".into(), "tcp".into())],
+            &mut rec,
+        )
+        .unwrap();
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds73_ufw_status_failure_or_inactive_refuses() {
+        let r = tmp_root("ufw-status-fail");
+        let mut rec = RecordExecutor::new().fail_on("ufw status", "boom");
+        assert!(allow_ports_live(
+            &r,
+            FwBackend::Ufw,
+            &[("443".into(), "tcp".into())],
+            &mut rec,
+        )
+        .is_err());
+        assert!(
+            !rec.log().iter().any(|l| l.starts_with("ufw allow")),
+            "{:?}",
+            rec.log()
+        );
+        // Inactive ufw hides existing rules in `ufw status`, so
+        // foreign-rule ownership cannot be proven: refuse.
+        let mut rec = RecordExecutor::new().respond("ufw status", "Status: inactive\n");
+        assert!(allow_ports_live(
+            &r,
+            FwBackend::Ufw,
+            &[("443".into(), "tcp".into())],
+            &mut rec,
+        )
+        .is_err());
+        assert!(!rec.log().iter().any(|l| l.starts_with("ufw allow")));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds73_no_header_backend_still_removes_allow_rows() {
+        // Allow-only registry without a header: each row names
+        // its backend, so uninstall must still process it.
+        let r = tmp_root("no-header");
+        std::fs::write(r.join(REGISTRY_REL), "allow|iptables-nft|443|tcp|rule\n").unwrap();
+        let mut rec = RecordExecutor::new();
+        let notes = remove_all_firewall_live(&r, &mut rec).unwrap();
+        assert!(
+            rec.log()
+                .iter()
+                .any(|l| l.starts_with("iptables-nft -D INPUT")),
+            "{:?} {notes:?}",
+            rec.log()
+        );
+        // Specified-IP rows with an unknown backend cannot be
+        // removed, but must warn AND not block the allow rows.
+        std::fs::write(
+            r.join(REGISTRY_REL),
+            "specified-ip|bogus|8443|tcp|203.0.113.7/32\nallow|iptables-nft|443|tcp|rule\n",
+        )
+        .unwrap();
+        let mut rec = RecordExecutor::new();
+        let notes = remove_all_firewall_live(&r, &mut rec).unwrap();
+        assert!(
+            rec.log()
+                .iter()
+                .any(|l| l.starts_with("iptables-nft -D INPUT")),
+            "{:?} {notes:?}",
+            rec.log()
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("specified-IP")),
+            "{notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
     }
 }
 

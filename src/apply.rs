@@ -2421,15 +2421,38 @@ fn ota_current_binary(root: &Path) -> io::Result<Option<Vec<u8>>> {
 /// binary's compiled version (a lost .ota-version must not let
 /// a signed older release install over a newer binary).
 pub fn verify_ota_meta(root: &Path, meta: &Value, now_epoch: i64) -> io::Result<OtaMetaInfo> {
+    // Parse the compiled-in trust root only when a signature is
+    // present, preserving the error ordering below (an unsigned
+    // meta reports "no signature", never a table error).
+    let keys = match meta.get("signature") {
+        Some(Value::String(sig)) if !sig.trim().is_empty() => {
+            ed25519::parse_pubkey_table(ed25519::ABOX_SIGNING_PUBKEYS)
+                .ok_or_else(|| ota_invalid("signing pubkey table invalid"))?
+        }
+        _ => Vec::new(),
+    };
+    verify_ota_meta_with_keys(root, meta, now_epoch, &keys)
+}
+
+/// verify_ota_meta against an explicit key set. Production
+/// always passes the compiled-in trust root (above); the split
+/// exists so tests can sign metas with a test-only key and
+/// actually reach the seq/expires gates behind the signature
+/// check (ds16: an unsigned meta fails at "no signature" first,
+/// so those gates were never exercised).
+fn verify_ota_meta_with_keys(
+    root: &Path,
+    meta: &Value,
+    now_epoch: i64,
+    keys: &[ed25519::SigningKey],
+) -> io::Result<OtaMetaInfo> {
     // Mandatory signature, verified here so no caller flag
     // (--require-sig or its absence) can admit an unsigned or
     // tampered package. The meta signature binds version, seq,
     // expires and sha256 together.
     match meta.get("signature") {
         Some(Value::String(sig)) if !sig.trim().is_empty() => {
-            let keys = ed25519::parse_pubkey_table(ed25519::ABOX_SIGNING_PUBKEYS)
-                .ok_or_else(|| ota_invalid("signing pubkey table invalid"))?;
-            if !ed25519::verify_ota_meta(&keys, meta) {
+            if !ed25519::verify_ota_meta(keys, meta) {
                 return Err(ota_invalid(
                     "ota ed25519 signature verification failed (tampered or untrusted)",
                 ));
@@ -2874,11 +2897,18 @@ mod leg_b_tests {
         // Symlink source refuses the whole backup.
         std::os::unix::fs::symlink("/etc/hostname", r.join("etc/ddr/.lang")).unwrap();
         assert!(backup_create(&r, &r.join("bundle2")).is_err());
-        // Symlink bundle member refuses restore staging.
+        // Symlink bundle member refuses restore staging, even
+        // when the target content matches the manifest exactly
+        // (ds16: pointing at /etc/hostname let the size/sha256
+        // mismatch mask a symlink-following regression -- the
+        // verify errored either way).
+        let outside = r.join("outside-server.crt");
+        fs::write(&outside, b"CRT").unwrap();
         let member = dest.join("etc/hysteria/server.crt");
         fs::remove_file(&member).unwrap();
-        std::os::unix::fs::symlink("/etc/hostname", &member).unwrap();
-        assert!(backup_verify_with_root(&r2, &dest).is_err());
+        std::os::unix::fs::symlink(&outside, &member).unwrap();
+        let e = backup_verify_with_root(&r2, &dest).unwrap_err();
+        assert!(e.to_string().contains("refusing symlink"), "{e}");
     }
 
     #[test]
@@ -2900,13 +2930,34 @@ mod leg_b_tests {
             e.to_string().contains("signature verification failed"),
             "{e}"
         );
-        // seq/expires gates fire even before signature validity
-        // would matter for a signed-but-unsequenced meta: signature
-        // present but seq=0 is refused (here at sig verify, since
-        // the garbage sig cannot validate; the seq check itself is
-        // exercised by the error ordering for signed metas).
-        let meta = json!({"version":"2.0.0","seq":0,"expires":0,"sha256":sha});
-        assert!(apply_ota(&r, &pkg, &meta, 1000).is_err());
+        // seq/expires gates, reached with a validly signed meta
+        // under a test-only key (ds16: the former unsigned
+        // seq=0/expires=0 meta failed at "no signature" above
+        // and never exercised these gates; disabling them left
+        // this test green).
+        let seed = [7u8; 32];
+        let keys = vec![ed25519::SigningKey {
+            name: "test".into(),
+            pubkey: ed25519::public_key(&seed),
+        }];
+        let signed = |seq: i64, expires: i64| {
+            let mut m = json!({"version":"2.0.0","seq":seq,"expires":expires,
+                "arch":std::env::consts::ARCH,"sha256":sha});
+            let sig = ed25519::sign(&seed, &ed25519::ota_meta_signing_bytes(&m).unwrap());
+            m["signature"] = json!(ed25519::base64_encode(&sig));
+            m
+        };
+        // Positive control: the same construction passes, so the
+        // refusals below are the gates, not a bad signature.
+        verify_ota_meta_with_keys(&r, &signed(5, 9999999999), 1000, &keys).unwrap();
+        for (seq, expires, want) in [
+            (0, 9999999999i64, "seq>0"),
+            (5, 0, "expires>0"),
+            (5, 999, "expired"),
+        ] {
+            let e = verify_ota_meta_with_keys(&r, &signed(seq, expires), 1000, &keys).unwrap_err();
+            assert!(e.to_string().contains(want), "{e}");
+        }
         // Target untouched, legacy script never written.
         assert_eq!(
             crate::safe_open::read_capped(

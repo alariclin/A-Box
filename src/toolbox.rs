@@ -680,7 +680,8 @@ pub fn valid_yaml_plain_key(key: &str) -> bool {
 /// SSH key-only drop-in (etc/ssh/sshd_config.d/60-abox-key-only.conf).
 /// Lockout guard reuses bootstrap_guard::ssh_valid_key_users --
 /// the same judgement as the trial path: any login user from
-/// etc/passwd (plus root/ubuntu fallbacks) holding a key sshd
+/// etc/passwd (root/ubuntu fallback only when passwd is absent)
+/// holding a key sshd
 /// would actually accept (valid key blob, StrictModes-safe
 /// .ssh/file modes, ownership on the production root). A stray
 /// non-empty authorized_keys with garbage lines, or a valid key

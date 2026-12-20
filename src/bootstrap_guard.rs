@@ -1766,6 +1766,17 @@ pub fn trial_begin(
         return Err(invalid("trial minutes must be 1-120"));
     }
     let file = root_map(root, file_abs)?;
+    ensure_opt_dir(root)?;
+    // Roll back an expired trial FIRST: it may delete or restore
+    // this very file, so metadata/snapshot taken beforehand would
+    // record the pre-rollback state (ds21: a restored original was
+    // then snapshotted as ABSENT and deleted by the next rollback).
+    let mut notes = trial_check(root, exec, live, now)?;
+    if trial_file(root).exists() || fs::symlink_metadata(trial_file(root)).is_ok() {
+        return Err(denied(
+            "a trial is already pending; confirm it or let it roll back first",
+        ));
+    }
     // N-22 snapshot semantics: a file that does not exist yet
     // snapshots as ABSENT; rollback deletes it again instead of
     // restoring a synthetic empty file.
@@ -1781,13 +1792,6 @@ pub fn trial_begin(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    ensure_opt_dir(root)?;
-    let mut notes = trial_check(root, exec, live, now)?;
-    if trial_file(root).exists() || fs::symlink_metadata(trial_file(root)).is_ok() {
-        return Err(denied(
-            "a trial is already pending; confirm it or let it roll back first",
-        ));
-    }
     let (mode, absent) = match &meta {
         Some(m) => {
             let bytes = crate::safe_open::read_capped(&file, crate::safe_open::CAP_LARGE_BYTES)?;
@@ -1834,10 +1838,11 @@ pub fn trial_confirm(root: &Path) -> io::Result<Vec<String>> {
     let label = v.get("label").and_then(|x| x.as_str()).unwrap_or("");
     let _ = fs::remove_file(&f);
     let _ = fs::remove_file(trial_snapshot(root));
-    remove_trial_timer(root);
+    let mut notes = remove_trial_timer(root);
     // Legacy menu state file, if present.
     let _ = fs::remove_file(root.join("etc/ddr/ssh-trial.state"));
-    Ok(vec![format!("trial '{label}' confirmed; change kept")])
+    notes.push(format!("trial '{label}' confirmed; change kept"));
+    Ok(notes)
 }
 
 fn sshd_reload(exec: &mut dyn Executor) -> bool {
@@ -1852,6 +1857,46 @@ fn sshd_reload(exec: &mut dyn Executor) -> bool {
         }
     }
     false
+}
+
+/// Rollback notification: success once; reload failure under a
+/// distinct dedupe key with an hourly TTL, because the retained
+/// trial retries every minute and must neither stay silent nor
+/// spam every retry (ds21).
+fn trial_rollback_notify(
+    root: &Path,
+    exec: &mut dyn Executor,
+    live: bool,
+    now: i64,
+    deadline: i64,
+    label: &str,
+    reload_failed: bool,
+) -> Vec<String> {
+    if reload_failed {
+        notify_once(
+            root,
+            exec,
+            live,
+            now,
+            &format!("trial-rollback-reload-failed-{deadline}"),
+            3600,
+            "trial rollback sshd reload FAILED",
+            &format!(
+                "trial '{label}' expired and its file was restored, but sshd -t/reload failed; the running sshd may still use the trial config. Trial state and timer are kept and retry every minute."
+            ),
+        )
+    } else {
+        notify_once(
+            root,
+            exec,
+            live,
+            now,
+            &format!("trial-rollback-{deadline}"),
+            0,
+            "trial rolled back",
+            &format!("trial '{label}' expired unconfirmed and was rolled back"),
+        )
+    }
 }
 
 /// opt_trial_check: restore the snapshot once the deadline passes
@@ -1877,8 +1922,9 @@ pub fn trial_check(
                 ]);
             }
         }
-        remove_trial_timer(root);
-        return Ok(vec!["trial: none pending".into()]);
+        let mut notes = remove_trial_timer(root);
+        notes.push("trial: none pending".into());
+        return Ok(notes);
     };
     let v: Value = serde_json::from_slice(&bytes)
         .map_err(|e| invalid_data(format!("trial state malformed: {e}")))?;
@@ -1895,6 +1941,11 @@ pub fn trial_check(
     let snap = trial_snapshot(root);
     let file = root_map(root, file_abs)?;
     let mut notes = Vec::new();
+    // ds21: file restored but sshd not reloaded = rollback NOT
+    // complete. State/snapshot/timer are kept so the per-minute
+    // timer retries instead of the lockout becoming permanent
+    // with no record left.
+    let mut reload_failed = false;
     if v.get("absent").and_then(|x| x.as_bool()) == Some(true) {
         // Snapshot was absence: rollback removes the file.
         if fs::symlink_metadata(&file)
@@ -1905,26 +1956,39 @@ pub fn trial_check(
                 "trial target {file_abs} became a symlink; refusing rollback delete"
             )));
         }
-        let _ = fs::remove_file(&file);
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // ds21: never claim "removed" (and clear state) when
+            // the delete failed, e.g. target became a directory.
+            Err(e) => {
+                return Err(invalid_data(format!(
+                    "trial rollback delete of {file_abs} failed: {e}; trial state kept for retry"
+                )))
+            }
+        }
         notes.push(format!(
             "trial '{label}' expired unconfirmed; {file_abs} restored from snapshot (absent, removed)"
         ));
         if file_abs.starts_with("/etc/ssh/") && live {
-            if exec.run(&["sshd", "-t"]).is_ok() && sshd_reload(exec) {
+            if exec.run(&["sshd", "-t"]).is_err() {
+                reload_failed = true;
+                notes.push("sshd -t failed; sshd not reloaded".into());
+            } else if sshd_reload(exec) {
                 notes.push("sshd reloaded after trial rollback".into());
             } else {
+                reload_failed = true;
                 notes.push("sshd reload failed after trial rollback".into());
             }
         }
-        notes.extend(notify_once(
+        notes.extend(trial_rollback_notify(
             root,
             exec,
             live,
             now,
-            &format!("trial-rollback-{deadline}"),
-            0,
-            "trial rolled back",
-            &format!("trial '{label}' expired unconfirmed and was rolled back"),
+            deadline,
+            label,
+            reload_failed,
         ));
     } else if let Some(snap_bytes) = read_regular(&snap, 64 << 20)? {
         if fs::symlink_metadata(&file)
@@ -1946,15 +2010,30 @@ pub fn trial_check(
                     if sshd_reload(exec) {
                         notes.push("sshd reloaded after trial rollback".into());
                     } else {
+                        reload_failed = true;
                         notes.push("sshd reload failed after trial rollback".into());
                     }
                 } else {
+                    reload_failed = true;
                     notes.push("sshd -t failed; sshd not reloaded".into());
                 }
             } else {
                 notes.push("sshd reload skipped offline".into());
             }
         }
+        notes.extend(trial_rollback_notify(
+            root,
+            exec,
+            live,
+            now,
+            deadline,
+            label,
+            reload_failed,
+        ));
+    } else {
+        notes.push(format!(
+            "trial '{label}' expired but snapshot missing; state cleared, file left as-is"
+        ));
         notes.extend(notify_once(
             root,
             exec,
@@ -1962,17 +2041,21 @@ pub fn trial_check(
             now,
             &format!("trial-rollback-{deadline}"),
             0,
-            "trial rolled back",
-            &format!("trial '{label}' expired unconfirmed and was rolled back"),
+            "trial rollback FAILED",
+            &format!(
+                "trial '{label}' expired but its snapshot is missing; {file_abs} was left as-is and needs manual restore"
+            ),
         ));
-    } else {
-        notes.push(format!(
-            "trial '{label}' expired but snapshot missing; state cleared, file left as-is"
-        ));
+    }
+    if reload_failed {
+        return Err(invalid_data(format!(
+            "trial rollback restored {file_abs} but sshd reload failed; trial state, snapshot and timer kept for retry: {}",
+            notes.join(" | ")
+        )));
     }
     let _ = fs::remove_file(&f);
     let _ = fs::remove_file(&snap);
-    remove_trial_timer(root);
+    notes.extend(remove_trial_timer(root));
     Ok(notes)
 }
 
@@ -1997,6 +2080,8 @@ pub fn trial_rollback_now(
 
 const TRIAL_TIMER_REL: &str = "etc/cron.d/abox-ssh-trial";
 const TRIAL_TIMER_MARKER: &str = "# Managed by A-Box (trial rollback timer)";
+const TRIAL_TIMER_CMD_ALPINE: &str = "* * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1";
+const TRIAL_TIMER_CMD_CRON_D: &str = "* * * * * root ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1";
 
 /// Dedicated per-minute rollback timer, independent of the
 /// USERGUARD cron block (only installed for multi-user hosts):
@@ -2020,17 +2105,37 @@ fn install_trial_timer(root: &Path) -> io::Result<String> {
                 chown_root: false,
             },
         )?;
-        let existing =
-            crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
-                .unwrap_or_default();
-        if !existing.contains(TRIAL_TIMER_MARKER) {
-            let mut body = existing;
-            if !body.is_empty() && !body.ends_with('\n') {
-                body.push('\n');
+        // ds21: only a genuinely absent crontab reads as empty.
+        // Any other read failure (permission, oversize, non-UTF8)
+        // aborts: treating it as empty would overwrite the shared
+        // etc/crontabs/root and delete foreign cron jobs.
+        let existing = match crate::safe_open::read_capped_string(
+            &path,
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(invalid_data(format!(
+                    "etc/crontabs/root unreadable ({e}); refusing to overwrite the shared crontab to install the trial timer"
+                )))
             }
-            body.push_str(&format!(
-                "{TRIAL_TIMER_MARKER}\n* * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1\n"
-            ));
+        };
+        // ds21: the marker alone does not prove the timer exists.
+        // Normalise to exactly one canonical marker+command block,
+        // preserving every foreign line; a marker with a deleted
+        // or corrupted command is repaired, duplicates collapse.
+        let mut kept: Vec<&str> = existing
+            .lines()
+            .filter(|l| {
+                !l.contains(TRIAL_TIMER_MARKER)
+                    && !(l.contains("guard trial-check") && l.contains("abox-rs"))
+            })
+            .collect();
+        kept.push(TRIAL_TIMER_MARKER);
+        kept.push(TRIAL_TIMER_CMD_ALPINE);
+        let body = format!("{}\n", kept.join("\n"));
+        if body != existing {
             write_state(&path, body.as_bytes(), 0o600)?;
         }
         return Ok("trial rollback timer installed (etc/crontabs/root)".into());
@@ -2045,44 +2150,66 @@ fn install_trial_timer(root: &Path) -> io::Result<String> {
             chown_root: false,
         },
     )?;
-    let body = format!(
-        "{TRIAL_TIMER_MARKER}\n* * * * * root ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1\n"
-    );
+    let body = format!("{TRIAL_TIMER_MARKER}\n{TRIAL_TIMER_CMD_CRON_D}\n");
     write_state(&path, body.as_bytes(), 0o644)?;
     Ok("trial rollback timer installed (etc/cron.d/abox-ssh-trial)".into())
 }
 
-fn remove_trial_timer(root: &Path) {
+/// Remove the trial timer; returns warning notes for anything
+/// that could not be removed (ds21 sweep: silently leaving the
+/// per-minute timer behind after confirm/rollback, e.g. an
+/// unreadable shared crontab, must be visible, not swallowed).
+fn remove_trial_timer(root: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
     let path = root.join(TRIAL_TIMER_REL);
-    if let Ok(text) =
-        crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
-    {
-        if text.contains(TRIAL_TIMER_MARKER) {
-            let _ = fs::remove_file(&path);
+    match crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES) {
+        Ok(text) => {
+            if text.contains(TRIAL_TIMER_MARKER) {
+                if let Err(e) = fs::remove_file(&path) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        notes.push(format!(
+                            "trial timer removal failed: {TRIAL_TIMER_REL}: {e}"
+                        ));
+                    }
+                }
+            }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => notes.push(format!(
+            "trial timer removal failed: {TRIAL_TIMER_REL} unreadable ({e})"
+        )),
     }
     // Alpine form: strip our marker + command lines from the
     // shared crontabs/root, preserving every foreign line.
     let crontabs = root.join("etc/crontabs/root");
-    if let Ok(text) =
-        crate::safe_open::read_capped_string(&crontabs, crate::safe_open::CAP_CONFIG_BYTES)
-    {
-        if text.contains(TRIAL_TIMER_MARKER) {
-            let kept: Vec<&str> = text
-                .lines()
-                .filter(|l| {
-                    !l.contains(TRIAL_TIMER_MARKER)
-                        && !(l.contains("guard trial-check") && l.contains("abox-rs"))
-                })
-                .collect();
-            let body = if kept.is_empty() {
-                String::new()
-            } else {
-                format!("{}\n", kept.join("\n"))
-            };
-            let _ = write_state(&crontabs, body.as_bytes(), 0o600);
+    match crate::safe_open::read_capped_string(&crontabs, crate::safe_open::CAP_CONFIG_BYTES) {
+        Ok(text) => {
+            if text.contains(TRIAL_TIMER_MARKER) {
+                let kept: Vec<&str> = text
+                    .lines()
+                    .filter(|l| {
+                        !l.contains(TRIAL_TIMER_MARKER)
+                            && !(l.contains("guard trial-check") && l.contains("abox-rs"))
+                    })
+                    .collect();
+                let body = if kept.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", kept.join("\n"))
+                };
+                if let Err(e) = write_state(&crontabs, body.as_bytes(), 0o600) {
+                    notes.push(format!(
+                        "trial timer removal failed: etc/crontabs/root: {e}"
+                    ));
+                }
+            }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => notes.push(format!(
+            "trial timer removal failed: etc/crontabs/root unreadable ({e})"
+        )),
     }
+    notes
 }
 
 fn ssh_blob_fields(blob: &[u8]) -> Option<Vec<&[u8]>> {
@@ -2126,6 +2253,39 @@ pub fn valid_authorized_key_line(line: &str) -> bool {
     let Some(i) = tokens.iter().position(|t| TYPES.contains(t)) else {
         return false;
     };
+    // ds21: tokens before the key type are authorized_keys
+    // options. `cert-authority <key>` authorises a CA, it does
+    // not let the bare key log in; unknown/invalid options make
+    // sshd reject the line; value options (command=, from=,
+    // expiry-time=, principals=, ...) restrict or replace the
+    // login in ways this guard cannot verify. Fail closed: only
+    // known login-preserving flag options count, in the single
+    // comma-separated options field sshd defines.
+    if i > 1 {
+        return false;
+    }
+    if i == 1 {
+        const SAFE_FLAGS: &[&str] = &[
+            "restrict",
+            "clear",
+            "pty",
+            "no-pty",
+            "agent-forwarding",
+            "no-agent-forwarding",
+            "port-forwarding",
+            "no-port-forwarding",
+            "X11-forwarding",
+            "no-X11-forwarding",
+            "user-rc",
+            "no-user-rc",
+            "touch-required",
+            "no-touch-required",
+            "verify-required",
+        ];
+        if !tokens[0].split(',').all(|o| SAFE_FLAGS.contains(&o)) {
+            return false;
+        }
+    }
     let (key_type, Some(b64)) = (tokens[i], tokens.get(i + 1)) else {
         return false;
     };
@@ -2174,46 +2334,64 @@ pub fn valid_authorized_key_line(line: &str) -> bool {
     }
 }
 
-/// Users (from etc/passwd, plus root/ubuntu fallbacks) holding at
-/// least one valid authorized key sshd would accept: regular
-/// non-symlink file, .ssh/file not group/other-writable
-/// (StrictModes), and on the production root owned by the user
-/// or root. Every login user counts, not just root/ubuntu — a
-/// single-user host whose operator is `admin`/`debian`/`alice`
-/// was previously refused (or, with a stray root file, waved
-/// through on a key nobody can use).
+/// StrictModes judgement for one path (home, .ssh, key file):
+/// not group/other-writable, and on the production root owned by
+/// the user or root (ds21: home was only checked for
+/// other-writable and ownership only on the key file, so sshd
+/// would refuse keys this guard counted as usable).
+fn strict_modes_path_ok(mode: u32, owner: u32, uid: u32, prod: bool) -> bool {
+    mode & 0o022 == 0 && (!prod || owner == uid || owner == 0)
+}
+
+/// Users holding at least one valid authorized key sshd would
+/// accept: regular non-symlink file, home/.ssh/file not
+/// group/other-writable (StrictModes), and on the production
+/// root owned by the user or root. Every login user counts, not
+/// just root/ubuntu -- a single-user host whose operator is
+/// `admin`/`debian`/`alice` was previously refused (or, with a
+/// stray root file, waved through on a key nobody can use).
+///
+/// ds21: when etc/passwd is readable it is authoritative -- a
+/// user absent from it, or present with a nologin/false shell,
+/// is never resurrected through the root/ubuntu fallback (their
+/// stray default-home keys counted as a usable login). The
+/// fallback survives only when passwd is absent entirely
+/// (sandbox fixtures); a present-but-unreadable passwd yields no
+/// candidates (fail closed).
 pub fn ssh_valid_key_users(root: &Path) -> Vec<String> {
     use std::os::unix::fs::MetadataExt;
     let mut candidates: Vec<(String, u32, String)> = Vec::new();
-    if let Ok(passwd) = crate::safe_open::read_capped_string(
+    match crate::safe_open::read_capped_string(
         root.join("etc/passwd"),
         crate::safe_open::CAP_CONFIG_BYTES,
     ) {
-        for line in passwd.lines() {
-            let f: Vec<&str> = line.split(':').collect();
-            if f.len() < 7 {
-                continue;
+        Ok(passwd) => {
+            for line in passwd.lines() {
+                let f: Vec<&str> = line.split(':').collect();
+                if f.len() < 7 {
+                    continue;
+                }
+                let (user, home, shell) = (f[0], f[5], f[6]);
+                if user.is_empty()
+                    || !home.starts_with('/')
+                    || home.split('/').any(|p| p == "..")
+                    || shell.ends_with("nologin")
+                    || shell.ends_with("/false")
+                {
+                    continue;
+                }
+                candidates.push((
+                    user.to_string(),
+                    f[2].parse().unwrap_or(u32::MAX),
+                    home.to_string(),
+                ));
             }
-            let (user, home, shell) = (f[0], f[5], f[6]);
-            if user.is_empty()
-                || !home.starts_with('/')
-                || home.split('/').any(|p| p == "..")
-                || shell.ends_with("nologin")
-                || shell.ends_with("/false")
-            {
-                continue;
-            }
-            candidates.push((
-                user.to_string(),
-                f[2].parse().unwrap_or(u32::MAX),
-                home.to_string(),
-            ));
         }
-    }
-    for (user, uid, home) in [("root", 0, "/root"), ("ubuntu", 1000, "/home/ubuntu")] {
-        if !candidates.iter().any(|(u, _, _)| u == user) {
-            candidates.push((user.to_string(), uid, home.to_string()));
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            candidates.push(("root".to_string(), 0, "/root".to_string()));
+            candidates.push(("ubuntu".to_string(), 1000, "/home/ubuntu".to_string()));
         }
+        Err(_) => {}
     }
     let prod = root == Path::new("/");
     let mut valid = Vec::new();
@@ -2221,13 +2399,13 @@ pub fn ssh_valid_key_users(root: &Path) -> Vec<String> {
         let home_path = root.join(home.trim_start_matches('/'));
         let ssh_dir = home_path.join(".ssh");
         let dir_ok = fs::symlink_metadata(&ssh_dir)
-            .map(|m| m.file_type().is_dir() && m.mode() & 0o022 == 0)
+            .map(|m| m.file_type().is_dir() && strict_modes_path_ok(m.mode(), m.uid(), uid, prod))
             .unwrap_or(false);
         if !dir_ok {
             continue;
         }
         let home_ok = fs::symlink_metadata(&home_path)
-            .map(|m| m.file_type().is_dir() && m.mode() & 0o002 == 0)
+            .map(|m| m.file_type().is_dir() && strict_modes_path_ok(m.mode(), m.uid(), uid, prod))
             .unwrap_or(false);
         if !home_ok {
             continue;
@@ -2238,10 +2416,7 @@ pub fn ssh_valid_key_users(root: &Path) -> Vec<String> {
             let Ok(m) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !m.file_type().is_file() || m.mode() & 0o022 != 0 {
-                continue;
-            }
-            if prod && m.uid() != uid && m.uid() != 0 {
+            if !m.file_type().is_file() || !strict_modes_path_ok(m.mode(), m.uid(), uid, prod) {
                 continue;
             }
             if let Ok(text) =
@@ -2382,7 +2557,7 @@ pub fn ssh_key_only_trial(
         "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
         10,
     )?;
-    let body = "# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n";
+    let body = "# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n";
     if let Err(e) = write_state(&drop, body.as_bytes(), 0o600) {
         return Err(ssh_trial_failure(
             root,
@@ -2394,18 +2569,55 @@ pub fn ssh_key_only_trial(
     }
     if live {
         let eff = exec.run_stdin(&["sshd", "-T"], b"").unwrap_or_default();
-        let eff_l = eff.to_ascii_lowercase();
+        // Exact key/value judgement, not substring search (ds21).
+        let mut eff_map: BTreeMap<String, String> = BTreeMap::new();
+        for line in eff.lines() {
+            let mut it = line.split_whitespace();
+            if let Some(k) = it.next() {
+                eff_map
+                    .entry(k.to_ascii_lowercase())
+                    .or_insert_with(|| it.collect::<Vec<_>>().join(" ").to_ascii_lowercase());
+            }
+        }
+        let get = |k: &str| eff_map.get(k).map(String::as_str);
+        // ds21: pubkey auth must actually be on -- with
+        // PubkeyAuthentication no every authorized_keys file is
+        // useless and disabling passwords is a lockout. Same
+        // class: AuthenticationMethods must offer a publickey-only
+        // alternative (comma = AND, so publickey,password still
+        // needs the password being disabled), and
+        // AuthorizedKeysFile must still read the default files
+        // this guard validated (none/custom = keys ignored).
+        let auth_methods_ok = match get("authenticationmethods") {
+            None => true,
+            Some(v) => v == "any" || v.split_whitespace().any(|alt| alt == "publickey"),
+        };
+        let akf_ok = match get("authorizedkeysfile") {
+            None => true,
+            Some(v) => v.split_whitespace().any(|t| {
+                matches!(
+                    t,
+                    ".ssh/authorized_keys"
+                        | ".ssh/authorized_keys2"
+                        | "%h/.ssh/authorized_keys"
+                        | "%h/.ssh/authorized_keys2"
+                )
+            }),
+        };
         if exec.run(&["sshd", "-t"]).is_err()
-            || !eff_l.contains("passwordauthentication no")
-            || !eff_l.contains("kbdinteractiveauthentication no")
-            || (key_users.iter().all(|u| u == "root") && eff_l.contains("permitrootlogin no"))
+            || get("passwordauthentication") != Some("no")
+            || get("kbdinteractiveauthentication") != Some("no")
+            || get("pubkeyauthentication") != Some("yes")
+            || !auth_methods_ok
+            || !akf_ok
+            || (key_users.iter().all(|u| u == "root") && get("permitrootlogin") == Some("no"))
         {
             return Err(ssh_trial_failure(
                 root,
                 exec,
                 live,
                 now,
-                "sshd effective config does not disable password auth",
+                "sshd effective config does not disable password auth / enable pubkey auth",
             ));
         }
         if !sshd_reload(exec) {
@@ -6714,5 +6926,316 @@ mod ds20_tests {
             "within caller max refused"
         );
         assert!(over.is_err(), "over caller max accepted");
+    }
+}
+
+#[cfg(test)]
+mod ds21_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f fixture\n";
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds21-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn mode(root: &Path, rel: &str, m: u32) {
+        fs::set_permissions(root.join(rel), fs::Permissions::from_mode(m)).unwrap();
+    }
+    fn plant_key(root: &Path, home_rel: &str) {
+        write(root, &format!("{home_rel}/.ssh/authorized_keys"), KEY);
+        mode(root, home_rel, 0o755);
+        mode(root, &format!("{home_rel}/.ssh"), 0o700);
+        mode(root, &format!("{home_rel}/.ssh/authorized_keys"), 0o600);
+    }
+    fn plant_trial(root: &Path, file_abs: &str, absent: bool, snapshot: Option<&str>) {
+        write(
+            root,
+            "etc/ddr/optbatch/trial.json",
+            &format!(
+                "{{\"label\":\"t\",\"file\":\"{file_abs}\",\"mode\":\"600\",\"absent\":{absent},\"deadline\":1600000000}}\n"
+            ),
+        );
+        if let Some(s) = snapshot {
+            write(root, "etc/ddr/optbatch/trial-snapshot", s);
+        }
+    }
+
+    #[test]
+    fn ds21_alpine_crontabs_read_error_not_overwritten() {
+        let root = tempdir("alpine-readerr");
+        write(&root, "etc/alpine-release", "3.20\n");
+        let p = root.join("etc/crontabs/root");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let orig: &[u8] = b"0 3 * * * foreign-job \xff\xfe\n";
+        fs::write(&p, orig).unwrap();
+        let err = install_trial_timer(&root).unwrap_err().to_string();
+        assert!(err.contains("crontabs"), "{err}");
+        assert_eq!(fs::read(&p).unwrap(), orig, "shared crontab overwritten");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_alpine_marker_without_command_repaired() {
+        for (tag, existing) in [
+            ("marker-only", "# Managed by A-Box (trial rollback timer)\n0 3 * * * foreign\n"),
+            (
+                "corrupt-cmd",
+                "# Managed by A-Box (trial rollback timer)\n0 3 * * * /usr/local/bin/abox-rs guard trial-check --root / --live\n0 4 * * * foreign\n",
+            ),
+        ] {
+            let root = tempdir(tag);
+            write(&root, "etc/alpine-release", "3.20\n");
+            write(&root, "etc/crontabs/root", existing);
+            install_trial_timer(&root).unwrap();
+            let body = fs::read_to_string(root.join("etc/crontabs/root")).unwrap();
+            let canonical = "* * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1";
+            assert_eq!(
+                body.lines().filter(|l| *l == canonical).count(),
+                1,
+                "{tag}: {body}"
+            );
+            assert!(body.contains("foreign"), "{tag}: {body}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn ds21_trial_begin_snapshots_after_expired_rollback() {
+        let root = tempdir("begin-after-rollback");
+        // Expired trial whose snapshot is the original file; the
+        // target is currently absent (deleted during the trial).
+        plant_trial(
+            &root,
+            "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
+            false,
+            Some("orig\n"),
+        );
+        let mut exec = crate::apply::RecordExecutor::new();
+        trial_begin(
+            &root,
+            &mut exec,
+            false,
+            1_700_000_000,
+            "next",
+            "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
+            10,
+        )
+        .unwrap();
+        // Rolling back the NEW trial must restore "orig" (the state
+        // after the expired rollback), not delete it as absent.
+        trial_rollback_now(&root, &mut exec, false, 1_700_000_000).unwrap();
+        let drop = root.join("etc/ssh/sshd_config.d/00-a-box-key-only.conf");
+        assert_eq!(fs::read_to_string(&drop).unwrap(), "orig\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_absent_rollback_remove_failure_keeps_state() {
+        let root = tempdir("absent-remove-fail");
+        plant_trial(
+            &root,
+            "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
+            true,
+            None,
+        );
+        // Target became a directory: remove_file must fail loudly.
+        fs::create_dir_all(root.join("etc/ssh/sshd_config.d/00-a-box-key-only.conf")).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        assert!(trial_check(&root, &mut exec, false, 1_700_000_000).is_err());
+        assert!(
+            root.join("etc/ddr/optbatch/trial.json").exists(),
+            "trial state cleared despite failed rollback delete"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_sshd_reload_failure_keeps_trial_state_and_timer() {
+        let root = tempdir("reload-fail");
+        plant_trial(
+            &root,
+            "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
+            false,
+            Some("orig\n"),
+        );
+        write(
+            &root,
+            "etc/ssh/sshd_config.d/00-a-box-key-only.conf",
+            "PasswordAuthentication no\n",
+        );
+        write(
+            &root,
+            "etc/cron.d/abox-ssh-trial",
+            "# Managed by A-Box (trial rollback timer)\n* * * * * root /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1\n",
+        );
+        let mut exec = crate::apply::RecordExecutor::new().fail_on("sshd -t", "bad config");
+        let err = trial_check(&root, &mut exec, true, 1_700_000_000)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sshd"), "{err}");
+        // File restored, but state/snapshot/timer retained for retry.
+        assert_eq!(
+            fs::read_to_string(root.join("etc/ssh/sshd_config.d/00-a-box-key-only.conf")).unwrap(),
+            "orig\n"
+        );
+        for rel in [
+            "etc/ddr/optbatch/trial.json",
+            "etc/ddr/optbatch/trial-snapshot",
+            "etc/cron.d/abox-ssh-trial",
+        ] {
+            assert!(root.join(rel).exists(), "{rel} cleared on reload failure");
+        }
+        // Retry once sshd is healthy: succeeds and clears everything.
+        let mut exec = crate::apply::RecordExecutor::new();
+        trial_check(&root, &mut exec, true, 1_700_000_060).unwrap();
+        for rel in [
+            "etc/ddr/optbatch/trial.json",
+            "etc/ddr/optbatch/trial-snapshot",
+            "etc/cron.d/abox-ssh-trial",
+        ] {
+            assert!(!root.join(rel).exists(), "{rel} not cleared after retry");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_nologin_or_absent_user_not_fallback_counted() {
+        // ubuntu exists in passwd but cannot log in: its key must
+        // not be counted via the fallback path.
+        let root = tempdir("nologin");
+        write(
+            &root,
+            "etc/passwd",
+            "root:x:0:0:root:/root:/usr/sbin/nologin\nubuntu:x:1000:1000::/home/ubuntu:/usr/sbin/nologin\nalice:x:1001:1001::/home/alice:/bin/bash\n",
+        );
+        plant_key(&root, "home/ubuntu");
+        plant_key(&root, "root");
+        assert_eq!(ssh_valid_key_users(&root), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&root);
+        // passwd readable, root/ubuntu absent entirely: stray keys
+        // under their default homes do not count.
+        let root = tempdir("absent-user");
+        write(
+            &root,
+            "etc/passwd",
+            "alice:x:1001:1001::/home/alice:/bin/bash\n",
+        );
+        plant_key(&root, "home/ubuntu");
+        plant_key(&root, "root");
+        assert_eq!(ssh_valid_key_users(&root), Vec::<String>::new());
+        // alice with a key does count (positive control).
+        plant_key(&root, "home/alice");
+        assert_eq!(ssh_valid_key_users(&root), vec!["alice".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+        // passwd absent (sandbox fixture): root fallback preserved.
+        let root = tempdir("no-passwd");
+        plant_key(&root, "root");
+        assert_eq!(ssh_valid_key_users(&root), vec!["root".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_cert_authority_and_unknown_options_rejected() {
+        let blob = KEY.split_whitespace().nth(1).unwrap();
+        assert!(valid_authorized_key_line(KEY.trim()));
+        assert!(!valid_authorized_key_line(&format!(
+            "cert-authority ssh-ed25519 {blob} ca"
+        )));
+        assert!(!valid_authorized_key_line(&format!(
+            "bogus-option ssh-ed25519 {blob} x"
+        )));
+        assert!(!valid_authorized_key_line(&format!(
+            "command=\"id\" ssh-ed25519 {blob} x"
+        )));
+        assert!(!valid_authorized_key_line(&format!(
+            "from=\"10.0.0.0/8\" ssh-ed25519 {blob} x"
+        )));
+        // Known login-preserving flag options still count.
+        assert!(valid_authorized_key_line(&format!(
+            "restrict,pty ssh-ed25519 {blob} x"
+        )));
+    }
+
+    #[test]
+    fn ds21_home_group_writable_rejected() {
+        let root = tempdir("home-gw");
+        plant_key(&root, "root");
+        mode(&root, "root", 0o775); // group-writable home: StrictModes refuses
+        assert_eq!(ssh_valid_key_users(&root), Vec::<String>::new());
+        mode(&root, "root", 0o755);
+        assert_eq!(ssh_valid_key_users(&root), vec!["root".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_pubkey_disabled_effective_config_rolls_back() {
+        for (tag, eff, should_pass) in [
+            (
+                "pubkey-no",
+                "passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication no\npermitrootlogin yes\n",
+                false,
+            ),
+            (
+                "authmethods-and",
+                "passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\npermitrootlogin yes\nauthenticationmethods publickey,password\n",
+                false,
+            ),
+            (
+                "pubkey-yes",
+                "passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\npermitrootlogin yes\nauthenticationmethods any\n",
+                true,
+            ),
+        ] {
+            let root = tempdir(tag);
+            plant_key(&root, "root");
+            let mut exec = crate::apply::RecordExecutor::new().respond("sshd -T", eff);
+            let res = ssh_key_only_trial(&root, &mut exec, true, 1_700_000_000);
+            let drop = root.join("etc/ssh/sshd_config.d/00-a-box-key-only.conf");
+            if should_pass {
+                res.unwrap();
+                let body = fs::read_to_string(&drop).unwrap();
+                assert!(body.contains("PubkeyAuthentication yes"), "{body}");
+            } else {
+                assert!(res.is_err(), "{tag} must refuse/roll back");
+                assert!(!drop.exists(), "{tag}: drop-in left in place");
+                assert!(
+                    !root.join("etc/ddr/optbatch/trial.json").exists(),
+                    "{tag}: trial state left pending after rollback"
+                );
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+}
+
+#[cfg(test)]
+mod ds21_strict_modes_tests {
+    use super::strict_modes_path_ok;
+    #[test]
+    fn ds21_strict_modes_owner_and_group_write() {
+        // Production: owner must be the user or root, no group/other write.
+        assert!(strict_modes_path_ok(0o755, 1000, 1000, true));
+        assert!(strict_modes_path_ok(0o700, 0, 1000, true));
+        assert!(!strict_modes_path_ok(0o755, 1001, 1000, true));
+        assert!(!strict_modes_path_ok(0o775, 1000, 1000, true));
+        assert!(!strict_modes_path_ok(0o757, 1000, 1000, true));
+        // Sandbox: ownership is the fixture runner's, mode still judged.
+        assert!(strict_modes_path_ok(0o755, 1001, 1000, false));
+        assert!(!strict_modes_path_ok(0o775, 1001, 1000, false));
     }
 }

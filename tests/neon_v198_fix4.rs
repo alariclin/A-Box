@@ -143,7 +143,13 @@ fn n27_firewall_ssh_port_discovered_and_overridable() {
     assert!(o.status.success(), "{}", out(&o));
     let nft = read(&r, "etc/ddr/fw/abox.nft");
     assert!(nft.contains("dport 2022 accept"), "{nft}");
+    // DS-126: the override must replace the whole discovered set:
+    // neither configured port nor the hardcoded fallback 22 may
+    // survive, and exactly one SSH accept rule may remain.
     assert!(!nft.contains("dport 2222 accept"), "{nft}");
+    assert!(!nft.contains("dport 2200 accept"), "{nft}");
+    assert!(!nft.contains("dport 22 accept"), "{nft}");
+    assert_eq!(nft.matches("abox-ssh").count(), 1, "{nft}");
     let _ = fs::remove_dir_all(&r);
 }
 
@@ -192,22 +198,42 @@ fn n28_notify_merge_keeps_other_field() {
     // hy2-quota=2, notify=3) -> token only, chat blank, ntfy blank.
     let s = run_menu(&r, "11\n14\n3\nnew-token\n\n\n0\n0\n0\n");
     let cfg = read(&r, "etc/ddr/.notify.json");
-    assert!(cfg.contains("new-token"), "{cfg}\n{s}");
-    assert!(cfg.contains("4242"), "chat_id wiped: {cfg}");
-    assert!(cfg.contains("ntfy.example"), "ntfy wiped: {cfg}");
+    // DS-126: substring checks pass even if old-token is kept or
+    // the file is invalid JSON. Parse and check field paths.
+    let v: serde_json::Value = serde_json::from_str(&cfg)
+        .unwrap_or_else(|e| panic!("notify cfg not JSON ({e}): {cfg}\n{s}"));
+    assert_eq!(v["telegram"]["bot_token"], "new-token", "{cfg}\n{s}");
+    assert_eq!(v["telegram"]["chat_id"], "4242", "chat_id wiped: {cfg}");
+    assert_eq!(v["ntfy_url"], "https://ntfy.example/x", "ntfy wiped: {cfg}");
+    assert!(!cfg.contains("old-token"), "old token kept: {cfg}");
     let _ = fs::remove_dir_all(&r);
 }
 
-// N-31: QR must fit a VLESS-ENC sized URI (>1700 bytes) via v40.
+// N-31: QR must fit a VLESS-ENC sized URI via v40. DS-126: the
+// old 1791-byte payload actually encodes at v35 (161-wide art),
+// so success alone proved neither v40 nor non-truncation. Use a
+// payload at the exact v40-M byte capacity (2331) and assert the
+// rendered geometry: v40 size 177 + 2-module quiet zone each side
+// = 181 cells wide, ceil(181/2) = 91 half-block rows. Any
+// truncation below the v40 threshold shrinks the symbol.
 #[test]
 fn n31_qr_fits_enc_sized_uri() {
     let r = root("n31qr");
     let text = format!(
         "vless://{}@203.0.113.7:443?encryption=mlkem",
-        "A".repeat(1750)
+        "A".repeat(2290)
     );
+    assert_eq!(text.len(), 2331);
     let o = run(&r, &["ops", "qr", "--text", &text]);
     assert!(o.status.success(), "{}", out(&o));
+    let art = String::from_utf8_lossy(&o.stdout);
+    let lines: Vec<&str> = art.lines().collect();
+    assert_eq!(lines.len(), 91, "QR rows != v40 geometry: {}", lines.len());
+    assert!(
+        lines.iter().all(|l| l.chars().count() == 181),
+        "QR width != v40 geometry: {:?}",
+        lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>()
+    );
     let _ = fs::remove_dir_all(&r);
 }
 
@@ -218,7 +244,19 @@ fn n32_cn_block_status_no_space_run() {
     write(&r, "etc/ddr/.cn-block-policy.json", "{broken");
     let o = run(&r, &["cn-block", "status"]);
     assert!(!o.status.success(), "{}", out(&o));
-    assert!(!out(&o).contains("      "), "space run: {:?}", out(&o));
+    // DS-126: forbid exactly the 34-space regression run, not any
+    // 6-space run (legal shorter runs must not fail this test),
+    // and prove the corrupt-policy path was actually exercised.
+    assert!(
+        out(&o).contains(".cn-block-policy.json"),
+        "corrupt-policy path not exercised: {}",
+        out(&o)
+    );
+    assert!(
+        !out(&o).contains(&" ".repeat(34)),
+        "34-space run: {:?}",
+        out(&o)
+    );
     let _ = fs::remove_dir_all(&r);
 }
 
@@ -250,13 +288,11 @@ fn n30_uninstall_full_removes_acme_argo_cloudflared() {
     ] {
         write(&r, rel, "# Managed by A-Box\nx\n");
     }
-    // A foreign cloudflared (no marker) in a second root is kept.
+    // DS-126: rc4 is the rollback-failure code (see
+    // n27_domain_cmd_invalid_input_rc2_no_rollback_claim); a full
+    // uninstall of this fixture must succeed outright.
     let o = run(&r, &["uninstall", "--family", "full"]);
-    assert!(
-        o.status.success() || o.status.code() == Some(4),
-        "{}",
-        out(&o)
-    );
+    assert!(o.status.success(), "{}", out(&o));
     for rel in [
         "etc/systemd/system/abox-acme-renew.timer",
         "etc/systemd/system/abox-acme-renew.service",
@@ -269,6 +305,20 @@ fn n30_uninstall_full_removes_acme_argo_cloudflared() {
         assert!(!r.join(rel).exists(), "{rel} left behind: {}", out(&o));
     }
     let _ = fs::remove_dir_all(&r);
+    // DS-126: a foreign cloudflared (no A-Box ownership marker, no
+    // A-Box argo unit) in a second root must be kept untouched;
+    // the old comment claimed this without any fixture for it.
+    let r2 = root("n30foreign");
+    write(&r2, "usr/local/bin/cloudflared", "foreign-binary\n");
+    let o = run(&r2, &["uninstall", "--family", "full"]);
+    assert!(o.status.success(), "{}", out(&o));
+    assert_eq!(
+        read(&r2, "usr/local/bin/cloudflared"),
+        "foreign-binary\n",
+        "foreign cloudflared removed or altered: {}",
+        out(&o)
+    );
+    let _ = fs::remove_dir_all(&r2);
 }
 
 // N-28: users links --name filters to that user; empty --server

@@ -449,6 +449,20 @@ fn n21_read_only_value_aware() {
         "value-position --dry-run treated as flag: {}",
         out(&o)
     );
+    // DS-126: failure alone cannot distinguish "--dry-run eaten as
+    // a global, --family left valueless" from the fixed behaviour.
+    // The family value must be honoured verbatim: unknown family
+    // named --dry-run, and no dry-run plan may be produced.
+    assert!(
+        out(&o).contains("unknown family --dry-run"),
+        "family value not honoured: {}",
+        out(&o)
+    );
+    assert!(
+        !out(&o).contains("nothing deleted"),
+        "entered the dry-run path: {}",
+        out(&o)
+    );
     let _ = fs::remove_dir_all(&r);
 }
 

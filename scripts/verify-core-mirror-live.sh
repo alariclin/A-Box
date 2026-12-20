@@ -201,8 +201,15 @@ import re
 m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z", ts)
 if not m:
     print(f"[FAIL] metadata: updated_at_utc not strict ISO UTC: {ts}", file=sys.stderr); sys.exit(1)
-compact = "".join(m.groups())
-if compact < floor:
+# DS13-F8: digit shape is not a date -- 2026-99-99T99:99:99Z must not
+# pass as a valid UTC timestamp above the floor.
+from datetime import datetime, timezone
+try:
+    parsed = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    floor_dt = datetime.strptime(floor, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+except ValueError:
+    print(f"[FAIL] metadata: updated_at_utc not a real UTC date/time: {ts}", file=sys.stderr); sys.exit(1)
+if parsed < floor_dt:
     print(f"[FAIL] metadata: updated_at_utc {ts} is older than trust floor {floor}", file=sys.stderr); sys.exit(1)
 print(f"[PASS] metadata: CORE-VERSIONS 24 keys, schema 1, updated_at_utc {ts} >= floor")
 PYEOF

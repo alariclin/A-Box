@@ -24,7 +24,25 @@ VERIFIED="${1:-}"
 
 TRUSTED_PUBKEY_B64="${ABOX_TRUSTED_PUBKEY_B64:-7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ=}"
 
-tag_of() { grep "^$1=" "$VERIFIED/CORE-VERSIONS" | cut -d= -f2; }
+# Strict record parse (DS13-F5): every line exactly one key=value, no
+# duplicate/unknown keys, no extra '=' or whitespace in values. cut -f2
+# used to truncate 'Xray=v25.1.0=evil' to a valid-looking tag.
+python3 -I - "$VERIFIED/CORE-VERSIONS" <<'PYEOF' || { echo "ERROR: CORE-VERSIONS strict parse failed"; exit 1; }
+import re, sys
+required = "schema updated_at_utc Xray Xray-amd64 Xray-arm64 sing-box sing-box-amd64-glibc sing-box-amd64-musl sing-box-arm64-glibc sing-box-arm64-musl Hysteria Hysteria-amd64 Hysteria-arm64 Shadowsocks Shadowsocks-x86_64-gnu Shadowsocks-x86_64-musl Shadowsocks-aarch64-gnu Shadowsocks-aarch64-musl cloudflared cloudflared-amd64 cloudflared-arm64 wgcf wgcf-amd64 wgcf-arm64".split()
+seen = {}
+for line in open(sys.argv[1], encoding="utf-8").read().splitlines():
+    if not re.fullmatch(r"[A-Za-z0-9_-]+=[^=\s]+", line):
+        print(f"ERROR: malformed CORE-VERSIONS line: {line!r}", file=sys.stderr); sys.exit(1)
+    k, v = line.split("=", 1)
+    if k in seen:
+        print(f"ERROR: duplicate CORE-VERSIONS key: {k}", file=sys.stderr); sys.exit(1)
+    seen[k] = v
+unknown = sorted(set(seen) - set(required)); missing = [k for k in required if k not in seen]
+if unknown or missing:
+    print(f"ERROR: CORE-VERSIONS unknown={unknown} missing={missing}", file=sys.stderr); sys.exit(1)
+PYEOF
+tag_of() { grep "^$1=" "$VERIFIED/CORE-VERSIONS" | cut -d= -f2-; }
 
 # --- Tag formats (same regexes as the upload step; before any API use) ---
 XRAY_TAG="$(tag_of Xray)"; SB_TAG="$(tag_of sing-box)"; HY_TAG="$(tag_of Hysteria)"
@@ -69,8 +87,9 @@ echo "Per-arch mapping OK."
 
 # SemVer compare on prefix-stripped versions: echoes -1, 0, or 1.
 semver_cmp() {
-  local a="${1#v}" b="${2#v}" a1 a2 a3 b1 b2 b3
-  a="${a#app/}"; b="${b#app/}"
+  local a="$1" b="$2" a1 a2 a3 b1 b2 b3
+  a="${a#app/}"; b="${b#app/}"; a="${a#v}"; b="${b#v}"
+  [[ "$a" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ && "$b" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo -2; return; }
   IFS=. read -r a1 a2 a3 <<< "$a"; IFS=. read -r b1 b2 b3 <<< "$b"
   for pair in "$a1:$b1" "$a2:$b2" "$a3:$b3"; do
     local x="${pair%%:*}" y="${pair##*:}"
@@ -115,11 +134,26 @@ check_stable_release "ViRb3/wgcf" "v$WG_TAG" "$WG_TAG" || exit 1
 # --- Current Release baseline (for history / monotonicity / no-clobber) ---
 TMPD="$(mktemp -d)"
 trap 'rm -rf "$TMPD"' EXIT
-if ! release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/core-binaries" 2>/dev/null)"; then
-  echo "NOTE: no existing core-binaries Release; history/monotonicity/no-clobber checks skipped (first publish)."
-  echo "Publish gate PASSED (first publish; arch + stable verified)."
-  exit 0
+# DS13-F1: only an explicit HTTP 404 means first publish. Auth, rate
+# limit, 5xx and network failures must fail closed, not skip the gate.
+if ! release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/core-binaries" 2>"$TMPD/gh.err")"; then
+  if grep -q "(HTTP 404)" "$TMPD/gh.err"; then
+    echo "NOTE: no existing core-binaries Release; history/monotonicity/no-clobber checks skipped (first publish)."
+    echo "Publish gate PASSED (first publish; arch + stable verified)."
+    exit 0
+  fi
+  echo "ERROR: cannot read core-binaries Release (not a 404): $(cat "$TMPD/gh.err")"; exit 1
 fi
+rel_id="$(jq -r 'if (.tag_name == "core-binaries" and (.id | type == "number")) then .id else empty end' <<< "$release_json")"
+[[ "$rel_id" =~ ^[0-9]+$ ]] || { echo "ERROR: core-binaries Release response malformed (id/tag_name)"; exit 1; }
+# DS13-F4: embedded .assets is a single unpaginated page; fetch the full
+# asset list via the paginated endpoint (same pattern as prune script).
+gh api "repos/$GITHUB_REPOSITORY/releases/$rel_id/assets?per_page=100" --paginate \
+  --jq '[.[] | {name: .name, digest: (.digest // "")}]' > "$TMPD/assets.json" 2>"$TMPD/gh.err" || {
+  echo "ERROR: cannot list core-binaries assets: $(cat "$TMPD/gh.err")"; exit 1; }
+jq -e 'type == "array" and all(.[]; (.name | type == "string"))' "$TMPD/assets.json" >/dev/null || {
+  echo "ERROR: core-binaries asset list malformed"; exit 1; }
+asset_present() { jq -e --arg n "$1" 'any(.[]; .name == $n)' "$TMPD/assets.json" >/dev/null; }
 
 # R11C19-02: no-clobber -- a same-name binary asset must be byte-identical.
 # (Manifests are excluded: CORE-VERSIONS/SHA256SUMS change every publish by design.)
@@ -130,7 +164,8 @@ for f in "$VERIFIED"/*; do
     Xray-*.zip|sing-box-*.tar.gz|hysteria-*|shadowsocks-*.tar.xz|cloudflared-*|wgcf_*) ;;
     *) continue ;;
   esac
-  gh_digest="$(jq -r --arg n "$name" '[.assets[]? | select(.name == $n)] | if length == 1 then .[0].digest // empty else empty end' <<< "$release_json")"
+  gh_digest="$(jq -r --arg n "$name" '[.[] | select(.name == $n)] | if length == 0 then empty elif length == 1 then .[0].digest // empty else "DUPLICATE" end' "$TMPD/assets.json")"
+  [[ "$gh_digest" != "DUPLICATE" ]] || { echo "ERROR: duplicate existing Release asset name: $name"; exit 1; }
   if [[ -n "$gh_digest" ]]; then
     actual="sha256:$(sha256sum "$f" | awk '{print $1}')"
     [[ "${actual,,}" == "${gh_digest,,}" ]] || {
@@ -140,9 +175,15 @@ for f in "$VERIFIED"/*; do
 done
 
 # Download current manifests for the authenticated-baseline checks.
-gh release download core-binaries -p SHA256SUMS -D "$TMPD" >/dev/null 2>&1 || true
-gh release download core-binaries -p SHA256SUMS.sig -D "$TMPD" >/dev/null 2>&1 || true
-gh release download core-binaries -p CORE-VERSIONS -D "$TMPD" >/dev/null 2>&1 || true
+# DS13-F2: an asset that exists in the Release but fails to download is
+# an error, not "no baseline". Only genuine absence may skip checks.
+for pat in SHA256SUMS SHA256SUMS.sig CORE-VERSIONS; do
+  if asset_present "$pat"; then
+    gh release download core-binaries -p "$pat" -D "$TMPD" >/dev/null 2>"$TMPD/gh.err" || {
+      echo "ERROR: existing Release asset $pat failed to download: $(cat "$TMPD/gh.err")"; exit 1; }
+    [[ -f "$TMPD/$pat" ]] || { echo "ERROR: download of $pat produced no file"; exit 1; }
+  fi
+done
 if [[ ! -f "$TMPD/SHA256SUMS" ]]; then
   echo "NOTE: current Release has no SHA256SUMS asset; history/monotonicity checks skipped."
   echo "Publish gate PASSED (no manifest baseline; arch + stable + no-clobber verified)."
@@ -167,6 +208,17 @@ else
 fi
 
 if [[ "$BASELINE_AUTH" -eq 1 ]]; then
+  # DS13-F3: the signed SHA256SUMS binds CORE-VERSIONS by digest; the
+  # downloaded file must match that record before its pins are trusted,
+  # and it must exist (absence used to skip monotonicity silently).
+  [[ -f "$TMPD/CORE-VERSIONS" ]] || { echo "ERROR: signed baseline present but CORE-VERSIONS asset missing"; exit 1; }
+  cv_rec="$(awk '$2 == "CORE-VERSIONS" {print $1}' "$TMPD/SHA256SUMS")"
+  [[ "$(printf '%s\n' "$cv_rec" | grep -c .)" -eq 1 && "$cv_rec" =~ ^[A-Fa-f0-9]{64}$ ]] || {
+    echo "ERROR: signed SHA256SUMS must contain exactly one CORE-VERSIONS record"; exit 1; }
+  cv_act="$(sha256sum "$TMPD/CORE-VERSIONS" | awk '{print $1}')"
+  [[ "${cv_act,,}" == "${cv_rec,,}" ]] || {
+    echo "ERROR: downloaded CORE-VERSIONS digest does not match signed SHA256SUMS record"; exit 1; }
+  echo "Baseline CORE-VERSIONS digest OK."
   # R14C19-01 (C2): no silent truncation -- but superseded old-version
   # records may be dropped, exactly when the prune script plans to
   # delete them. CORE-VERSIONS is a mutable pointer: exactly one entry
@@ -204,16 +256,15 @@ if [[ "$BASELINE_AUTH" -eq 1 ]]; then
   fi
   echo "History preservation OK (only prune-planned superseded records dropped; CORE-VERSIONS present once)."
   # R9C19-N2: no downgrade vs the authenticated current pins.
-  if [[ -f "$TMPD/CORE-VERSIONS" ]]; then
-    cur() { grep "^$1=" "$TMPD/CORE-VERSIONS" | cut -d= -f2; }
-    for key in Xray sing-box Hysteria Shadowsocks cloudflared wgcf; do
-      old="$(cur "$key")"; new="$(tag_of "$key")"
-      [[ -n "$old" && -n "$new" ]] || continue
-      cmp="$(semver_cmp "$new" "$old")"
-      [[ "$cmp" -ge 0 ]] || { echo "ERROR: downgrade vs current Release: $key $old -> $new"; exit 1; }
-    done
-    echo "Monotonicity OK (no downgrade vs current Release)."
-  fi
+  cur() { grep "^$1=" "$TMPD/CORE-VERSIONS" | cut -d= -f2-; }
+  for key in Xray sing-box Hysteria Shadowsocks cloudflared wgcf; do
+    old="$(cur "$key")"; new="$(tag_of "$key")"
+    [[ -n "$old" && -n "$new" && "$old" != *=* ]] || {
+      echo "ERROR: baseline CORE-VERSIONS missing/malformed pin: $key='$old'"; exit 1; }
+    cmp="$(semver_cmp "$new" "$old")"
+    [[ "$cmp" -ge 0 ]] || { echo "ERROR: downgrade or unparseable pin vs current Release: $key $old -> $new"; exit 1; }
+  done
+  echo "Monotonicity OK (no downgrade vs current Release)."
 fi
 echo "Publish gate PASSED."
 exit 0

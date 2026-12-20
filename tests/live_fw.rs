@@ -250,19 +250,30 @@ fn ufw_generate_order_and_remove_keeps_ssh() {
     let plan = generate(FwBackend::Ufw, &spec());
     assert_eq!(plan.files[0].0, "etc/ddr/fw/ufw.rules");
     let steps = argv_join(&plan.steps);
-    // Execution order is reverse with every rule prepended, so the
-    // final ufw order is SSH, allows, denies (`insert 1` fails on
-    // an empty set / v6, S1 dry-run N21; prepend works).
-    assert!(
-        steps.iter().all(|s| s.starts_with("ufw prepend ")),
-        "{steps:?}"
+    // Execution order (shard-72): SSH allow prepended FIRST, then
+    // allows/denies prepended in reverse, then SSH deleted and
+    // re-prepended so the final ufw order is SSH, allows, denies
+    // (`insert 1` fails on an empty set / v6, S1 dry-run N21;
+    // prepend works).
+    assert_eq!(
+        steps.first().unwrap(),
+        "ufw prepend allow 22/tcp comment abox-ssh"
     );
     assert_eq!(
         steps.last().unwrap(),
         "ufw prepend allow 22/tcp comment abox-ssh"
     );
+    assert!(
+        steps
+            .iter()
+            .all(|s| s.starts_with("ufw prepend ") || s.starts_with("ufw --force delete allow ")),
+        "{steps:?}"
+    );
     let first_deny_exec = steps.iter().position(|s| s.contains(" deny ")).unwrap();
-    let last_allow_exec = steps.iter().rposition(|s| s.contains(" allow ")).unwrap();
+    let last_allow_exec = steps
+        .iter()
+        .rposition(|s| s.contains("prepend allow proto"))
+        .unwrap();
     assert!(first_deny_exec < last_allow_exec, "{steps:?}");
     assert!(steps
         .iter()

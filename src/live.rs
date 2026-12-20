@@ -1793,7 +1793,11 @@ fn read_text_under_root_nofollow(root: &Path, rel: &str, cap: u64) -> io::Result
     let path = root.join(rel);
     let mut f = match std::fs::OpenOptions::new()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        // O_NONBLOCK: a FIFO planted at the final path would
+        // otherwise block the read-only open forever, before the
+        // is_file() check below can refuse it (shard-72). It does
+        // not affect reads from a regular file.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
         .open(&path)
     {
         Ok(f) => f,
@@ -1971,7 +1975,9 @@ fn gen_nftables(spec: &FwSpec) -> FwPlan {
     }
 }
 
-fn ufw_cmds(spec: &FwSpec) -> Vec<Vec<String>> {
+/// UFW rules in FINAL order (SSH, allows, denies), without the
+/// `prepend` verb.
+fn ufw_final_cmds(spec: &FwSpec) -> Vec<Vec<String>> {
     let mut cmds: Vec<Vec<String>> = spec
         .ssh_ports
         .iter()
@@ -2028,34 +2034,71 @@ fn ufw_cmds(spec: &FwSpec) -> Vec<Vec<String>> {
             }
         }
     }
-    // ufw is first-match and plain `allow` APPENDS: a pre-existing
-    // deny would shadow our allows. Prepend every rule in reverse
-    // order so SSH, then allows, then denies land ahead of existing
-    // rules in exactly this order. `insert 1` is NOT equivalent:
-    // S1 dry-run (N21) proved it fails on an empty rule set and for
-    // v6 rules, while `prepend` works in both.
-    cmds.reverse();
-    for cmd in cmds.iter_mut() {
-        cmd.insert(1, "prepend".into());
-    }
     cmds
 }
 
 fn gen_ufw(spec: &FwSpec) -> FwPlan {
-    let cmds = ufw_cmds(spec);
+    let final_cmds = ufw_final_cmds(spec);
+    let prepend = |c: &[String]| -> Vec<String> {
+        let mut v = c.to_vec();
+        v.insert(1, "prepend".into());
+        v
+    };
     let mut text = String::from(
-        "# A-Box specified-IP: ufw final rule order (SSH first); applied reverse with prepend.\n",
+        "# A-Box specified-IP: ufw final rule order (SSH first); applied with prepend.\n",
     );
-    for c in cmds.iter().rev() {
-        text.push_str(&c.join(" "));
+    for c in &final_cmds {
+        text.push_str(&prepend(c).join(" "));
         text.push('\n');
+    }
+    // ufw is first-match and plain `allow` APPENDS: a pre-existing
+    // deny would shadow our allows, so rules are prepended ahead
+    // of existing ones. `insert 1` is NOT equivalent: S1 dry-run
+    // (N21) proved it fails on an empty rule set and for v6 rules,
+    // while `prepend` works in both.
+    //
+    // Execution order (shard-72): the SSH allow is prepended FIRST
+    // so a mid-apply failure never leaves a fresh deny ahead of a
+    // missing SSH accept; allows/denies then prepend in reverse
+    // (final allows-then-denies), which pushes SSH last, so it is
+    // deleted and re-prepended to restore SSH-first final order.
+    // The delete is tolerated-not-exist: if it fails the SSH rule
+    // is still present, merely last.
+    let ssh_count = spec.ssh_ports.len();
+    let mut exec_cmds: Vec<Vec<String>> = Vec::new();
+    for c in &final_cmds[..ssh_count] {
+        exec_cmds.push(prepend(c));
+    }
+    if final_cmds.len() > ssh_count {
+        for c in final_cmds[ssh_count..].iter().rev() {
+            exec_cmds.push(prepend(c));
+        }
+        // Interleaved per port: never delete every SSH allow
+        // before re-prepending the first.
+        for (i, p) in spec.ssh_ports.iter().enumerate() {
+            exec_cmds.push(vec![
+                "ufw".into(),
+                "--force".into(),
+                "delete".into(),
+                "allow".into(),
+                format!("{p}/tcp"),
+            ]);
+            exec_cmds.push(prepend(&final_cmds[i]));
+        }
     }
     FwPlan {
         backend: FwBackend::Ufw,
         files: vec![("etc/ddr/fw/ufw.rules".to_string(), text)],
-        steps: cmds
+        steps: exec_cmds
             .iter()
-            .map(|c| FwStep::new(&c.iter().map(String::as_str).collect::<Vec<_>>()))
+            .map(|c| {
+                let step = FwStep::new(&c.iter().map(String::as_str).collect::<Vec<_>>());
+                if c.get(1).map(String::as_str) == Some("--force") {
+                    step.tolerated_not_exist()
+                } else {
+                    step
+                }
+            })
             .collect(),
     }
 }
@@ -2280,10 +2323,12 @@ fn rooted_steps(root: &Path, steps: &[FwStep]) -> Vec<FwStep> {
 
 /// Does this backend error mean the rule/chain/table was already
 /// absent (the only removal failure that is safe to tolerate)?
-/// Covers iptables ("Bad rule (does a matching rule exist...)",
-/// "No chain/target/match by that name"), nft ("No such file or
-/// directory"), ufw ("Could not delete non-existent rule") and
-/// firewalld (NOT_ENABLED / not enabled).
+/// Precise per-backend phrases only (shard-72): generic absence
+/// substrings ("no such", "does not exist", "not found") also
+/// appear in real backend failures -- a missing shared library,
+/// an uninitialised iptables table, a missing interpreter -- and
+/// tolerating those fakes a successful removal. The error text
+/// carries the argv prefix, which the nft case keys on.
 pub fn is_not_exist_error(e: &io::Error) -> bool {
     // A spawn NotFound (binary missing) is NOT "rule absent"
     // (N-27): tolerating it made removal fake-succeed. Its OS
@@ -2293,23 +2338,47 @@ pub fn is_not_exist_error(e: &io::Error) -> bool {
         return false;
     }
     let m = e.to_string().to_ascii_lowercase();
-    [
-        "no such",
-        "does not exist",
-        "not exist",
-        "non-existent",
-        "nonexistent",
-        "no chain/target/match",
-        "bad rule",
-        "does a matching rule exist",
-        "not found",
-        "not_enabled",
-        "not enabled",
-        "no rule",
-        "rule does not exist",
+    // Real backend failures that must surface even though their
+    // text contains an absence phrase.
+    if [
+        "error while loading shared libraries",
+        "cannot open shared object",
+        "can't initialize iptables table",
+        "cannot initialize iptables table",
+        "operation not permitted",
+        "permission denied",
+        "you must be root",
+        "firewalld is not running",
+        "couldn't load match",
     ]
     .iter()
     .any(|needle| m.contains(needle))
+    {
+        return false;
+    }
+    // iptables/ip6tables: deleting an absent rule or chain, and
+    // deleting the INPUT jump when the ABOX chain itself is gone
+    // ("Couldn't load target `ABOX'"). A couldn't-load for any
+    // other target is a missing module and stays an error.
+    if m.contains("bad rule (does a matching rule exist")
+        || m.contains("no chain/target/match by that name")
+        || m.contains("couldn't load target `abox'")
+        || m.contains("couldn't load target 'abox'")
+        || m.contains("chain 'abox' does not exist")
+        || m.contains("chain abox does not exist")
+    {
+        return true;
+    }
+    // nft: only our own table delete; its absent-table error is
+    // the bare ENOENT text, so key on the argv in the prefix.
+    if m.starts_with("nft delete table inet abox") && m.contains("no such file or directory") {
+        return true;
+    }
+    // ufw / firewalld absent-rule errors.
+    m.contains("could not delete non-existent rule")
+        || m.contains("could not delete nonexistent rule")
+        || m.contains("could not delete non existent rule")
+        || m.contains("not_enabled")
 }
 
 pub fn is_already_enabled_error(e: &io::Error) -> bool {
@@ -2385,6 +2454,101 @@ fn gate_ip6_steps(root: &Path, spec: &FwSpec, steps: Vec<FwStep>) -> Vec<FwStep>
         .collect()
 }
 
+/// Pending-cleanup journal (shard-72): deletion steps an apply
+/// owes (backend-switch removal, revoked/cleared/legacy cleanup)
+/// are persisted as registry rows BEFORE live-apply and cleared
+/// only after every live step succeeds. Without this, a failed
+/// cleanup was unrecoverable: the new registry no longer named
+/// the revoked source or old backend, so a retry never rebuilt
+/// the deletion and the stale allow/drop survived forever.
+/// Phase "post" replays before the new plan (a re-added source
+/// is then re-installed by the plan); phase "pre" (old-backend
+/// teardown) replays after the plan so the new SSH accept lands
+/// before the old one is removed.
+fn is_pending_row(row: &str) -> bool {
+    row.starts_with("pending-pre|") || row.starts_with("pending-post|")
+}
+
+fn pending_row(phase: &str, step: &FwStep) -> Option<String> {
+    if step
+        .argv
+        .iter()
+        .any(|a| a.contains('|') || a.contains('\n'))
+    {
+        return None;
+    }
+    Some(format!("pending-{phase}|{}", step.argv.join("|")))
+}
+
+/// Only the exact cleanup argv shapes this module generates may
+/// replay from the journal; a planted row naming anything else
+/// is dropped, never executed.
+fn valid_pending_argv(argv: &[String]) -> bool {
+    let a: Vec<&str> = argv.iter().map(String::as_str).collect();
+    match a.as_slice() {
+        [bin, "-D", "INPUT", "-j", "ABOX"] | [bin, "-F", "ABOX"] | [bin, "-X", "ABOX"] => matches!(
+            *bin,
+            "iptables"
+                | "ip6tables"
+                | "iptables-legacy"
+                | "ip6tables-legacy"
+                | "iptables-nft"
+                | "ip6tables-nft"
+        ),
+        ["nft", "delete", "table", "inet", "abox"] => true,
+        // Exact generated shape only: a planted
+        // `ufw --force delete allow 22/tcp` must not replay.
+        ["ufw", "--force", "delete", action, "proto", proto, "from", _src, "to", "any", "port", port] => {
+            matches!(*action, "allow" | "deny")
+                && matches!(*proto, "tcp" | "udp")
+                && port.parse::<u16>().is_ok_and(|n| n > 0)
+        }
+        // Never the SSH accept (priority -100): generated
+        // removals always keep it.
+        ["firewall-cmd", arg] => {
+            arg.starts_with("--remove-rich-rule=") && !arg.contains("priority=\"-100\"")
+        }
+        ["firewall-cmd", "--permanent", arg] => {
+            arg.starts_with("--remove-rich-rule=") && !arg.contains("priority=\"-100\"")
+        }
+        _ => false,
+    }
+}
+
+fn pending_steps(rows: &[String], phase: &str) -> Vec<FwStep> {
+    let prefix = format!("pending-{phase}|");
+    rows.iter()
+        .filter_map(|r| r.strip_prefix(&prefix))
+        .map(|rest| rest.split('|').map(str::to_string).collect::<Vec<_>>())
+        .filter(|argv| valid_pending_argv(argv))
+        .map(|argv| {
+            FwStep::new(&argv.iter().map(String::as_str).collect::<Vec<_>>()).tolerated_not_exist()
+        })
+        .collect()
+}
+
+/// Backend family a journal step acts on (iptables variants are
+/// one family), for dropping a teardown obligation that the
+/// current apply has re-adopted by switching back.
+fn pending_step_family(step: &FwStep) -> Option<&'static str> {
+    match step.argv.first().map(String::as_str) {
+        Some("nft") => Some("nftables"),
+        Some("ufw") => Some("ufw"),
+        Some("firewall-cmd") => Some("firewalld"),
+        Some(b) if b.contains("tables") => Some("iptables"),
+        _ => None,
+    }
+}
+
+fn backend_family(backend: FwBackend) -> &'static str {
+    match backend {
+        FwBackend::Iptables(_) => "iptables",
+        FwBackend::Nftables => "nftables",
+        FwBackend::Ufw => "ufw",
+        FwBackend::Firewalld => "firewalld",
+    }
+}
+
 /// Persist generated files + registry in one tx, then live-apply.
 /// Err after commit = partial (caller rc5); SSH-first ordering in
 /// every backend means a mid-apply failure cannot lock out SSH.
@@ -2396,8 +2560,13 @@ fn gate_ip6_steps(root: &Path, spec: &FwSpec, steps: Vec<FwStep>) -> Vec<FwStep>
 /// for ITS ports only; restrictions on other ports and allowPort
 /// rows survive. Revoked sources (same port, old list) are removed
 /// from ufw/firewalld after the new rules land; iptables/nft
-/// flush-replace the whole merged set. A backend switch first
-/// removes the old backend's specified-IP rules.
+/// flush-replace the whole merged set. A backend switch removes
+/// the old backend's specified-IP rules only AFTER the new
+/// backend's rules (SSH accept included) have landed, so a
+/// failed switch cannot lock out SSH (shard-72). Cleanup
+/// obligations are journalled in the registry (pending-* rows)
+/// until every live step succeeds, so a failed cleanup replays
+/// on retry instead of being forgotten.
 pub fn apply_firewall_live(
     root: &Path,
     backend: FwBackend,
@@ -2417,6 +2586,28 @@ pub fn apply_firewall_live(
     let merged = FwSpec::from_port_sources(&merged_map, &spec.ssh_ports)?;
     let plan = generate(backend, &merged);
 
+    // Journal replay from a previous failed apply. A pending
+    // teardown aimed at the backend this apply re-adopts (switch
+    // back) is discharged, not executed against the fresh rules.
+    let pending_post_old = pending_steps(&old.other_rows, "post");
+    let pending_pre_old: Vec<FwStep> = pending_steps(&old.other_rows, "pre")
+        .into_iter()
+        .filter(|st| pending_step_family(st) != Some(backend_family(backend)))
+        .collect();
+    let kept_other: Vec<String> = old
+        .other_rows
+        .iter()
+        .filter(|r| !is_pending_row(r))
+        .cloned()
+        .collect();
+    // old.port_sources were owned by the OLD backend only:
+    // same-backend reconciliation may delete matching rules, a
+    // switch must not delete pre-existing user rules in the
+    // target backend that merely match (shard-72). Legacy-drop
+    // cleanup additionally runs on a first-ever firewalld apply
+    // (no recorded backend: pre-registry A-Box rules).
+    let same_backend = old.backend == Some(backend);
+
     // Reconciliation steps.
     let mut pre_steps: Vec<FwStep> = Vec::new();
     let mut post_steps: Vec<FwStep> = Vec::new();
@@ -2429,7 +2620,7 @@ pub fn apply_firewall_live(
             }
         }
     }
-    if backend == FwBackend::Firewalld {
+    if backend == FwBackend::Firewalld && (same_backend || old.backend.is_none()) {
         // Revoke sources dropped from re-applied ports + legacy
         // priority=100 drops (now superseded by -40).
         let mut revoked_map: std::collections::BTreeMap<u16, Vec<String>> =
@@ -2501,7 +2692,7 @@ pub fn apply_firewall_live(
         }
         post_steps.extend(firewalld_legacy_drop_removes(&merged));
     }
-    if backend == FwBackend::Ufw {
+    if backend == FwBackend::Ufw && same_backend {
         // Revoke old allows for re-applied ports (deny stays: the
         // merged plan re-prepends it ahead of everything).
         for (port, _) in &spec.port_sources {
@@ -2553,6 +2744,29 @@ pub fn apply_firewall_live(
         }
     }
 
+    // Persist every cleanup obligation (replayed + new) with the
+    // registry; cleared below only after all live steps succeed.
+    let mut journal_rows: Vec<String> = Vec::new();
+    for (phase, steps) in [
+        ("post", &pending_post_old),
+        ("post", &post_steps),
+        ("pre", &pending_pre_old),
+        ("pre", &pre_steps),
+    ] {
+        for st in steps {
+            if let Some(row) = pending_row(phase, st) {
+                if !journal_rows.contains(&row) {
+                    journal_rows.push(row);
+                }
+            }
+        }
+    }
+    let journal_other: Vec<String> = kept_other
+        .iter()
+        .cloned()
+        .chain(journal_rows.iter().cloned())
+        .collect();
+
     let mut tx = Tx::begin(root)?;
     let mut changed = Vec::new();
     let r = (|| -> io::Result<()> {
@@ -2569,7 +2783,7 @@ pub fn apply_firewall_live(
         }
         tx.write(
             REGISTRY_REL,
-            registry_text_rows(plan.backend, &merged, &old.allow_rows, &old.other_rows).as_bytes(),
+            registry_text_rows(plan.backend, &merged, &old.allow_rows, &journal_other).as_bytes(),
             0o600,
         )?;
         changed.push(REGISTRY_REL.into());
@@ -2582,11 +2796,32 @@ pub fn apply_firewall_live(
             return Err(e);
         }
     }
-    let mut steps = pre_steps;
+    // Order: replayed post-cleanup, new plan (SSH first), old
+    // backend teardown (replayed + new), new post-cleanup.
+    let mut steps = pending_post_old;
     steps.extend(plan.steps.iter().cloned());
+    steps.extend(pre_steps);
+    steps.extend(pending_pre_old);
     steps.extend(post_steps);
     let steps = gate_ip6_steps(root, &merged, rooted_steps(root, &steps));
     run_steps(exec, &steps, "firewall apply")?;
+    if !journal_rows.is_empty() {
+        // All cleanup landed: clear the journal. A failure here
+        // leaves the rows for an idempotent replay on retry.
+        let mut tx = Tx::begin(root)?;
+        let r = tx.write(
+            REGISTRY_REL,
+            registry_text_rows(plan.backend, &merged, &old.allow_rows, &kept_other).as_bytes(),
+            0o600,
+        );
+        match r {
+            Ok(()) => tx.commit()?,
+            Err(e) => {
+                let _ = tx.rollback();
+                return Err(e);
+            }
+        }
+    }
     Ok(changed)
 }
 
@@ -2636,7 +2871,18 @@ pub fn remove_firewall_live(
             FwSpec::from_port_sources(&retained_map, &spec.ssh_ports)?,
         )
     };
-    let mut steps = generate_remove(backend, &removed);
+    // Journalled cleanup from a failed apply is still owed;
+    // replay it first (retained rules are re-asserted below),
+    // then drop the journal rows from the retained registry.
+    let kept_other: Vec<String> = reg
+        .other_rows
+        .iter()
+        .filter(|r| !is_pending_row(r))
+        .cloned()
+        .collect();
+    let mut steps = pending_steps(&reg.other_rows, "post");
+    steps.extend(pending_steps(&reg.other_rows, "pre"));
+    steps.extend(generate_remove(backend, &removed));
     if backend == FwBackend::Firewalld {
         steps.extend(firewalld_legacy_drop_removes(&removed));
     }
@@ -2683,15 +2929,12 @@ pub fn remove_firewall_live(
                 }
             }
         }
-        if retained.port_sources.is_empty()
-            && reg.allow_rows.is_empty()
-            && reg.other_rows.is_empty()
-        {
+        if retained.port_sources.is_empty() && reg.allow_rows.is_empty() && kept_other.is_empty() {
             tx.delete(REGISTRY_REL)?;
         } else {
             tx.write(
                 REGISTRY_REL,
-                registry_text_rows(backend, &retained, &reg.allow_rows, &reg.other_rows).as_bytes(),
+                registry_text_rows(backend, &retained, &reg.allow_rows, &kept_other).as_bytes(),
                 0o600,
             )?;
         }
@@ -3580,9 +3823,16 @@ mod legf_tests {
         let spec = FwSpec::new(&[443], &["203.0.113.7/32".to_string()]).unwrap();
         let plan = generate(FwBackend::Ufw, &spec);
         let steps: Vec<String> = plan.steps.iter().map(|s| s.argv.join(" ")).collect();
+        // Shard-72: SSH prepend first, delete+re-prepend last;
+        // never `insert 1`.
         assert!(
-            steps.iter().all(|s| s.starts_with("ufw prepend ")),
+            steps.iter().all(|s| s.starts_with("ufw prepend ")
+                || s.starts_with("ufw --force delete allow ")),
             "{steps:?}"
+        );
+        assert_eq!(
+            steps.first().unwrap(),
+            "ufw prepend allow 22/tcp comment abox-ssh"
         );
         assert_eq!(
             steps.last().unwrap(),

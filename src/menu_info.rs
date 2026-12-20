@@ -1647,8 +1647,11 @@ fn cont_pad(label: &str) -> String {
     " ".repeat(display_width_pub(label) + 6)
 }
 
-fn pad_chars(s: &str, w: usize) -> String {
-    let n = s.chars().count();
+/// Pad to `w` terminal cells (display width, not char count):
+/// CJK/fullwidth names occupy 2 cells per char and combining
+/// marks 0, so char-count padding misaligns the panel columns.
+fn pad_display(s: &str, w: usize) -> String {
+    let n = display_width_pub(s);
     if n >= w {
         s.to_string()
     } else {
@@ -1678,7 +1681,7 @@ pub fn render(lang: &str, theme: Theme, d: &PanelData) -> String {
             });
             line.push_str(&format!(
                 "[ {} {} ]",
-                theme.cyan(&pad_chars(CELL_NAMES[i], 11)),
+                theme.cyan(&pad_display(CELL_NAMES[i], 11)),
                 dot
             ));
         }
@@ -1802,7 +1805,7 @@ pub fn render(lang: &str, theme: Theme, d: &PanelData) -> String {
         let w = d
             .nodes
             .iter()
-            .map(|n| n.chars().count())
+            .map(|n| display_width_pub(n))
             .max()
             .unwrap_or(14)
             .clamp(14, 20);
@@ -1811,11 +1814,11 @@ pub fn render(lang: &str, theme: Theme, d: &PanelData) -> String {
             let row = match chunk.len() {
                 3 => format!(
                     "{} | {} | {}",
-                    pad_chars(&chunk[0], w),
-                    pad_chars(&chunk[1], w),
+                    pad_display(&chunk[0], w),
+                    pad_display(&chunk[1], w),
                     chunk[2]
                 ),
-                2 => format!("{} | {}", pad_chars(&chunk[0], w), chunk[1]),
+                2 => format!("{} | {}", pad_display(&chunk[0], w), chunk[1]),
                 _ => chunk[0].clone(),
             };
             rows.push(row);
@@ -1836,7 +1839,7 @@ pub fn render(lang: &str, theme: Theme, d: &PanelData) -> String {
             let sw = d
                 .sni_rows
                 .iter()
-                .map(|(seg, _)| seg.chars().count())
+                .map(|(seg, _)| display_width_pub(seg))
                 .max()
                 .unwrap_or(14)
                 .clamp(14, 22);
@@ -1845,12 +1848,12 @@ pub fn render(lang: &str, theme: Theme, d: &PanelData) -> String {
                     out.push_str(&format!(
                         "  {}   {}\n",
                         theme.cyan("SNI："),
-                        theme.lblw(&format!("{}  {sni}", pad_chars(seg, sw)))
+                        theme.lblw(&format!("{}  {sni}", pad_display(seg, sw)))
                     ));
                 } else {
                     out.push_str(&format!(
                         "          {}\n",
-                        theme.lblw(&format!("{}  {sni}", pad_chars(seg, sw)))
+                        theme.lblw(&format!("{}  {sni}", pad_display(seg, sw)))
                     ));
                 }
             }
@@ -1879,7 +1882,7 @@ fn user_lines(d: &PanelData) -> Vec<String> {
     let usw = d
         .user_segments
         .iter()
-        .map(|(seg, _)| seg.chars().count())
+        .map(|(seg, _)| display_width_pub(seg))
         .max()
         .unwrap_or(10)
         .clamp(10, 22);
@@ -1888,7 +1891,7 @@ fn user_lines(d: &PanelData) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
         for (i, chunk) in tokens.chunks(3).enumerate() {
             let head = if i == 0 {
-                format!("{}  ", pad_chars(seg, usw))
+                format!("{}  ", pad_display(seg, usw))
             } else {
                 " ".repeat(usw + 2)
             };
@@ -1899,8 +1902,8 @@ fn user_lines(d: &PanelData) -> Vec<String> {
     // Fixed-column grid for single-line segments (Bash scheme C).
     let cw = segs
         .iter()
-        .filter(|s| s.len() == 1 && s[0].chars().count() <= 37)
-        .map(|s| s[0].chars().count())
+        .filter(|s| s.len() == 1 && display_width_pub(&s[0]) <= 37)
+        .map(|s| display_width_pub(&s[0]))
         .max()
         .unwrap_or(0);
     let cols = if cw > 24 { 2 } else { 3 };
@@ -1917,7 +1920,7 @@ fn user_lines(d: &PanelData) -> Vec<String> {
                 if i + 1 == row.len() {
                     c.clone()
                 } else {
-                    pad_chars(c, cw)
+                    pad_display(c, cw)
                 }
             })
             .collect::<Vec<_>>()
@@ -1926,7 +1929,7 @@ fn user_lines(d: &PanelData) -> Vec<String> {
         row.clear();
     };
     for seg in segs {
-        if seg.len() > 1 || seg[0].chars().count() > 37 {
+        if seg.len() > 1 || display_width_pub(&seg[0]) > 37 {
             flush(&mut row, &mut out);
             out.extend(seg);
         } else {
@@ -2237,5 +2240,117 @@ mod ds91_tests {
             after <= before + 2,
             "reader threads leaked: before={before} after={after}"
         );
+    }
+}
+
+#[cfg(test)]
+mod ds92_tests {
+    use super::*;
+
+    fn panel() -> PanelData {
+        PanelData::default()
+    }
+
+    #[test]
+    fn ds92_node_column_pads_by_display_width() {
+        // CJK node name: 8 chars but 12 terminal cells; column
+        // width clamps to 14 cells, so 2 pad + " | " separator.
+        let mut d = panel();
+        d.nodes = vec![
+            "中文节点:443".into(),
+            "Vision:443".into(),
+            "Hy2:8443".into(),
+        ];
+        let out = render("en", Theme::plain(), &d);
+        assert!(
+            out.contains("中文节点:443   | Vision:443     | Hy2:8443"),
+            "{out}"
+        );
+        // Fullwidth name: 10 chars, 20 cells; width clamps to 20,
+        // no pad beyond the separator space.
+        d.nodes = vec![
+            "Ｖｉｓｉｏｎ：４４３".into(),
+            "Vision:443".into(),
+            "Hy2:8443".into(),
+        ];
+        let out = render("en", Theme::plain(), &d);
+        assert!(
+            out.contains("Ｖｉｓｉｏｎ：４４３ | Vision:443           | Hy2:8443"),
+            "{out}"
+        );
+        // Combining mark: 11 chars, 10 cells; pad 4 + separator.
+        d.nodes = vec![
+            "e\u{301}clair:443".into(),
+            "Vision:443".into(),
+            "Hy2:8443".into(),
+        ];
+        let out = render("en", Theme::plain(), &d);
+        assert!(
+            out.contains("e\u{301}clair:443     | Vision:443     | Hy2:8443"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn ds92_sni_column_pads_by_display_width() {
+        let mut d = panel();
+        d.nodes = vec!["Vision:443".into()];
+        d.sni_rows = vec![
+            ("中文段:443".into(), "a.example".into()),
+            ("Vision:443".into(), "b.example".into()),
+        ];
+        let out = render("en", Theme::plain(), &d);
+        // Both segment names are 10 cells; sw clamps to 14, so
+        // 4 pad + 2 separator spaces before each SNI.
+        assert!(out.contains("中文段:443      a.example"), "{out}");
+        assert!(out.contains("Vision:443      b.example"), "{out}");
+    }
+
+    #[test]
+    fn ds92_user_segment_pads_by_display_width() {
+        let mut d = panel();
+        d.user_segments = vec![
+            ("中文段".into(), vec!["alice".into()]),
+            ("Vision".into(), vec!["bob".into()]),
+        ];
+        let lines = user_lines(&d);
+        assert_eq!(lines, vec!["中文段      alice | Vision      bob"]);
+    }
+
+    #[test]
+    fn ds92_user_grid_37_threshold_uses_display_width() {
+        // Line is 38 cells (12 head + 13 CJK users) but only 25
+        // chars: too wide for the grid, must stand alone.
+        let mut d = panel();
+        d.user_segments = vec![
+            ("Vision".into(), vec!["中文用户名中文用户名中文用".into()]),
+            ("Hy2".into(), vec!["bob".into()]),
+        ];
+        let lines = user_lines(&d);
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert!(!lines[0].contains(" | "), "{lines:?}");
+        // Line is 32 cells (12 head + 20 combining pairs) but 52
+        // chars: fits the grid, must join the next segment.
+        d.user_segments = vec![
+            ("Vision".into(), vec!["e\u{301}".repeat(20)]),
+            ("Hy2".into(), vec!["bob".into()]),
+        ];
+        let lines = user_lines(&d);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains(" | "), "{lines:?}");
+    }
+
+    #[test]
+    fn ds92_user_grid_24_threshold_uses_display_width() {
+        // Each line is 26 cells (12 head + 7 CJK) but 19 chars:
+        // cw > 24 means 2 columns, so 3 segments take 2 rows.
+        let mut d = panel();
+        d.user_segments = vec![
+            ("Vision".into(), vec!["中文用户名中文".into()]),
+            ("Hy2".into(), vec!["中文用户名中文".into()]),
+            ("SS2022".into(), vec!["中文用户名中文".into()]),
+        ];
+        let lines = user_lines(&d);
+        assert_eq!(lines.len(), 2, "{lines:?}");
     }
 }

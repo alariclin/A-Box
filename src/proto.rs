@@ -48,11 +48,60 @@ const TROJAN_LEGACY_TAG: &str = "trojan-in";
 pub(crate) fn valid_reality_key(v: &str) -> bool {
     // Mirror core::valid_reality_key: 43-char unpadded base64url,
     // or exactly one trailing '=' (ds32).
+    // 43-char unpadded base64url (32 bytes), optionally with
+    // the single canonical '=' pad. trim_end_matches('=')
+    // accepted any number of pads, producing a key the core
+    // cannot load (ds101).
     let core = v.strip_suffix('=').unwrap_or(v);
     core.len() == 43
         && core
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Subscription-link host for `server`: a bare IPv6 literal is
+/// bracketed, an IPv4/domain passes through. Anything else
+/// (control/URI delimiters, host:port, bracketed forms) is
+/// refused: interpolated raw it would break the URI authority
+/// or inject extra subscription lines (ds101).
+fn uri_host(server: &str) -> io::Result<String> {
+    if let Ok(ip) = server.parse::<std::net::IpAddr>() {
+        return Ok(match ip {
+            std::net::IpAddr::V6(_) => format!("[{server}]"),
+            std::net::IpAddr::V4(_) => server.to_string(),
+        });
+    }
+    if crate::domain::valid_domain(server, crate::domain::STATE_SHAPE) {
+        return Ok(server.to_string());
+    }
+    Err(invalid(format!(
+        "server {server:?} is not a valid IP or domain host"
+    )))
+}
+
+fn check_server(server: &str) -> io::Result<()> {
+    if server.is_empty() {
+        return Ok(());
+    }
+    uri_host(server).map(|_| ())
+}
+
+/// Current .env text for a lossless edit: only a genuinely
+/// absent file reads as empty. Any other read error (invalid
+/// UTF-8, permission, oversize) fails closed -- treating it
+/// as empty would overwrite every recorded secret (ds101).
+fn read_env_cur(root: &Path) -> io::Result<String> {
+    match crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.env"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) => Ok(t),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("etc/ddr/.env unreadable ({e}); refusing to overwrite it"),
+        )),
+    }
 }
 
 pub(crate) fn valid_short_id(v: &str) -> bool {
@@ -116,7 +165,7 @@ impl TrojanSpec {
                 self.listen
             )));
         }
-        Ok(())
+        check_server(&self.server)
     }
 
     /// Inbound object byte-equivalent in shape to the Bash jq
@@ -171,11 +220,7 @@ impl TrojanSpec {
         if self.server.is_empty() {
             return Ok(None);
         }
-        let host = if self.server.contains(':') {
-            format!("[{}]", self.server)
-        } else {
-            self.server.clone()
-        };
+        let host = uri_host(&self.server)?;
         // Bash: trojan://<pass>@<host>:<port>?security=reality
         // &sni=<sni>&fp=chrome&pbk=<pbk>&sid=<sid>&type=tcp#Trojan-Reality
         Ok(Some(format!(
@@ -239,7 +284,7 @@ impl SocksSpec {
                  set credentials for a public listen",
             ));
         }
-        Ok(())
+        check_server(&self.server)
     }
 
     pub fn inbound(&self) -> io::Result<Value> {
@@ -282,11 +327,7 @@ impl SocksSpec {
         if self.server.is_empty() {
             return Ok(None);
         }
-        let host = if self.server.contains(':') {
-            format!("[{}]", self.server)
-        } else {
-            self.server.clone()
-        };
+        let host = uri_host(&self.server)?;
         let auth = if self.user.is_empty() {
             String::new()
         } else {
@@ -354,6 +395,24 @@ fn transports(ib: &Value) -> (bool, bool) {
         // as TCP-only missed UDP collisions (N-20).
         Some("shadowsocks" | "socks" | "mixed" | "snell") => (true, true),
         _ => {
+            // Xray stream transport decides the bind first:
+            // kcp/mkcp/quic/hysteria are UDP-only even though
+            // the protocol (vless/trojan/...) looks TCP. An
+            // unknown stream transport is conservatively both
+            // (ds101).
+            if let Some(stream) = ib
+                .pointer("/streamSettings/network")
+                .and_then(|v| v.as_str())
+                .map(|v| v.to_ascii_lowercase())
+                .filter(|v| !v.is_empty())
+            {
+                return match stream.as_str() {
+                    "kcp" | "mkcp" | "quic" | "hysteria" => (false, true),
+                    "tcp" | "raw" | "ws" | "websocket" | "grpc" | "httpupgrade" | "xhttp"
+                    | "splithttp" | "http" => (true, false),
+                    _ => (true, true),
+                };
+            }
             // Explicit network pin (xray settings.network /
             // sing-box network) narrows the bind.
             let net = ib
@@ -364,7 +423,8 @@ fn transports(ib: &Value) -> (bool, bool) {
             match net {
                 "udp" => (false, true),
                 "tcp,udp" | "udp,tcp" => (true, true),
-                _ => (true, false),
+                "" | "tcp" => (true, false),
+                _ => (true, true),
             }
         }
     }
@@ -644,22 +704,22 @@ fn apply_addon(
     let rel = core.config_rel().to_string();
     check_cross_core_collision(root, core, &inbound)?;
     let mut cfg = load_or_skeleton(root, core)?;
-    let replaced = merge_inbound(&mut cfg, inbound)?;
-    // Legacy tags of the same add-on (e.g. pre-alignment trojan-in)
-    // must not survive alongside the aligned inbound.
+    // Legacy tags of the same add-on (e.g. pre-alignment
+    // trojan-in) must not survive alongside the aligned
+    // inbound, and are removed BEFORE the merge so a legacy
+    // inbound on the target port does not trip the merge
+    // collision gate (ds101). Their routing refs die too.
     for tag in also_remove {
         remove_inbound(&mut cfg, tag);
+        strip_routing_refs(&mut cfg, tag);
     }
+    let replaced = merge_inbound(&mut cfg, inbound)?;
     let cfg_text = format!(
         "{}\n",
         serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
     );
 
-    let env_cur = crate::safe_open::read_capped_string(
-        root.join("etc/ddr/.env"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .unwrap_or_default();
+    let env_cur = read_env_cur(root)?;
     let env_text = env_lossless_edit_checked(&env_cur, env_pairs)?;
 
     // Replace only this add-on's main identity; multi-user and
@@ -771,8 +831,63 @@ pub fn apply_trojan(root: &Path, spec: &TrojanSpec) -> io::Result<Vec<String>> {
 }
 
 pub fn apply_socks(root: &Path, spec: &SocksSpec) -> io::Result<Vec<String>> {
-    let inbound = spec.inbound()?;
+    let mut inbound = spec.inbound()?;
     let link = spec.link()?;
+    // Same gate as apply_trojan (ds101): an existing socks-in
+    // must be a single genuine socks/mixed inbound (a foreign
+    // or duplicated tag is refused, never silently replaced
+    // or left duplicated), and accounts[1:] / users[1:]
+    // survive the redeploy.
+    let cfg = load_or_skeleton(root, spec.core)?;
+    let same: Vec<&Value> = cfg
+        .get("inbounds")
+        .and_then(|v| v.as_array())
+        .map(|a| {
+            a.iter()
+                .filter(|i| i.get("tag").and_then(|v| v.as_str()) == Some("socks-in"))
+                .collect()
+        })
+        .unwrap_or_default();
+    if same.len() > 1
+        || same.first().is_some_and(|i| {
+            let kind = match spec.core {
+                CoreKind::Xray => i.get("protocol").and_then(|v| v.as_str()),
+                _ => i.get("type").and_then(|v| v.as_str()),
+            };
+            match spec.core {
+                CoreKind::Xray => kind != Some("socks"),
+                _ => !matches!(kind, Some("socks" | "mixed")),
+            }
+        })
+    {
+        return Err(invalid(
+            "tag 'socks-in' is already used by an independent inbound (not a SOCKS inbound) or appears more than once; refusing to replace it",
+        ));
+    }
+    if let Some(old) = same.first() {
+        let old_users = match spec.core {
+            CoreKind::Xray => old.pointer("/settings/accounts").and_then(|v| v.as_array()),
+            _ => old.get("users").and_then(|v| v.as_array()),
+        };
+        if let Some(old_users) = old_users.filter(|u| u.len() > 1) {
+            if spec.user.is_empty() {
+                return Err(invalid(format!(
+                    "socks-in still has {} extra account(s); a noauth redeploy would drop or silently keep them -- remove them first (users remove --core {} --tag socks-in)",
+                    old_users.len() - 1,
+                    spec.core.name()
+                )));
+            }
+            let slot = match spec.core {
+                CoreKind::Xray => inbound.pointer_mut("/settings/accounts"),
+                _ => inbound.get_mut("users"),
+            };
+            if let Some(Value::Array(new_users)) = slot {
+                if !new_users.is_empty() {
+                    new_users.extend(old_users[1..].iter().cloned());
+                }
+            }
+        }
+    }
     apply_addon(
         root,
         spec.core,
@@ -826,16 +941,33 @@ pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<S
     } else {
         skeleton(core)
     };
+    // Registry users on this core/tag would be orphaned by
+    // the delete (ds101, same gate as remove_main_inbound).
+    for tag in tags {
+        let users = registry_user_count(root, core.name(), tag)?;
+        if users > 0 {
+            return Err(invalid(format!(
+                "{}/{tag} still has {users} registry user(s); remove them first (users remove --core {} --tag {tag})",
+                core.name(),
+                core.name()
+            )));
+        }
+    }
+    let cfg_before = cfg.clone();
     let mut removed = false;
     for tag in tags {
         removed = remove_inbound(&mut cfg, tag) || removed;
+        // Routing refs to a deleted tag must not linger and
+        // resurrect on a later redeploy of the same tag.
+        strip_routing_refs(&mut cfg, tag);
     }
+    let cfg_changed = cfg != cfg_before;
     let other = if core == CoreKind::Xray {
         CoreKind::SingBox
     } else {
         CoreKind::Xray
     };
-    let still_elsewhere = config_tags(root, other)
+    let still_elsewhere = config_tags(root, other)?
         .iter()
         .any(|t| tags.contains(&t.as_str()));
     if !removed && !config_exists && !still_elsewhere {
@@ -851,11 +983,13 @@ pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<S
         "{}\n",
         serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
     );
-    let env_cur = crate::safe_open::read_capped_string(
-        root.join("etc/ddr/.env"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .unwrap_or_default();
+    // .env is only rewritten when the tag is gone everywhere;
+    // only then must it be readable.
+    let env_cur = if still_elsewhere {
+        String::new()
+    } else {
+        read_env_cur(root)?
+    };
     let scheme = if prefix == "Trojan-Reality" {
         "trojan"
     } else {
@@ -863,7 +997,7 @@ pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<S
     };
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
-        if removed {
+        if cfg_changed {
             tx.write_owned(
                 &rel,
                 cfg_text.as_bytes(),
@@ -919,36 +1053,69 @@ fn main_link_identity(tag: &str) -> Option<(&'static str, &'static str)> {
     }
 }
 
-/// Tags present in one JSON core config; missing/unparseable
-/// config contributes none (the delete target itself is loaded
-/// strictly by the caller).
-fn config_tags(root: &Path, core: CoreKind) -> Vec<String> {
+/// Tags present in one JSON core config. Only a missing (or
+/// empty) config contributes none; an unreadable/unparseable
+/// config is an error, never "no inbounds" -- callers decide
+/// .env/link/MODE cleanup from this, so guessing would clear
+/// state for a tag that may still be served (ds101).
+fn config_tags(root: &Path, core: CoreKind) -> io::Result<Vec<String>> {
     let rel = core.config_rel();
-    let Ok(text) =
-        crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
-    else {
-        return Vec::new();
+    let text = match crate::safe_open::read_capped_string(
+        root.join(rel),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("{rel} unreadable ({e}); refusing to guess its inbounds are gone"),
+            ))
+        }
     };
-    let Ok(cfg) = crate::jsonc::parse_jsonc(&text) else {
-        return Vec::new();
-    };
-    cfg.get("inbounds")
+    if text.trim().is_empty() {
+        return Ok(Vec::new());
+    }
+    let cfg = crate::jsonc::parse_jsonc(&text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{rel} unparseable ({e}); refusing to guess its inbounds are gone"),
+        )
+    })?;
+    if !cfg.is_object() || cfg.get("inbounds").map(|v| !v.is_array()).unwrap_or(false) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{rel} inbounds is not an array; refusing to guess its inbounds are gone"),
+        ));
+    }
+    Ok(cfg
+        .get("inbounds")
         .and_then(|v| v.as_array())
         .map(|a| {
             a.iter()
                 .filter_map(|i| i.get("tag").and_then(|v| v.as_str()).map(String::from))
                 .collect()
         })
-        .unwrap_or_default()
+        .unwrap_or_default())
 }
 
-fn hy2_yaml_present(root: &Path) -> bool {
-    crate::safe_open::read_capped_string(
+/// Native hysteria inbound present: a TOP-LEVEL `listen:` line
+/// only (column zero, as generated and as the cross-core gate
+/// reads it). An indented nested key such as
+/// trafficStats.listen is not the main inbound (ds101).
+/// Unreadable yaml is an error, not absence.
+fn hy2_yaml_present(root: &Path) -> io::Result<bool> {
+    match crate::safe_open::read_capped_string(
         root.join("etc/hysteria/config.yaml"),
         crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .map(|y| y.lines().any(|l| l.trim_start().starts_with("listen:")))
-    .unwrap_or(false)
+    ) {
+        Ok(y) => Ok(y.lines().any(|l| l.starts_with("listen:"))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(io::Error::new(
+            e.kind(),
+            format!("etc/hysteria/config.yaml unreadable ({e}); refusing to guess hy2-in is gone"),
+        )),
+    }
 }
 
 /// Drop `tag` from routing-rule inbound references (xray
@@ -1085,25 +1252,36 @@ pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result
     // computed from the pre-delete state minus the target.
     let mut remaining: Vec<String> = Vec::new();
     for c in [CoreKind::Xray, CoreKind::SingBox] {
-        for t in config_tags(root, c) {
+        for t in config_tags(root, c)? {
             if MAIN_INBOUND_TAGS.contains(&t.as_str()) && !remaining.contains(&t) {
                 remaining.push(t);
             }
         }
     }
-    if hy2_yaml_present(root) && !remaining.iter().any(|t| t == "hy2-in") {
+    // hy2-in in a JSON core (sing-box) is distinct from the
+    // native yaml inbound: deleting one must keep the tag
+    // (and its .env keys/link/MODE) while the other serves.
+    let json_hy2 = remaining.iter().any(|t| t == "hy2-in");
+    let yaml_hy2 = hy2_yaml_present(root)?;
+    if yaml_hy2 && !json_hy2 {
         remaining.push("hy2-in".into());
     }
 
     let mut notes: Vec<String> = Vec::new();
     let mut cfg_text: Option<String> = None;
     if core == CoreKind::Hysteria {
-        if !hy2_yaml_present(root) {
+        if !yaml_hy2 {
             return Err(invalid(format!(
                 "hysteria/hy2-in not found ({rel} missing or has no listen:)"
             )));
         }
-        remaining.retain(|t| t != "hy2-in");
+        if json_hy2 {
+            notes.push(
+                "hy2-in still present in another core; its link and .env keys are kept".into(),
+            );
+        } else {
+            remaining.retain(|t| t != "hy2-in");
+        }
         notes.push(format!(
             "hysteria/hy2-in removed ({rel} deleted; certificates kept)"
         ));
@@ -1155,8 +1333,8 @@ pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result
         } else {
             CoreKind::Xray
         };
-        let still_elsewhere = config_tags(root, other).iter().any(|t| t == tag)
-            || (tag == "hy2-in" && hy2_yaml_present(root));
+        let still_elsewhere =
+            config_tags(root, other)?.iter().any(|t| t == tag) || (tag == "hy2-in" && yaml_hy2);
         if !still_elsewhere {
             remaining.retain(|t| t != tag);
         } else {
@@ -1201,11 +1379,7 @@ pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result
     }
     // MODE: only rewritten when one is recorded; the remainder
     // either has a MODE name or MODE is cleared (see doc).
-    let env_cur = crate::safe_open::read_capped_string(
-        root.join("etc/ddr/.env"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .unwrap_or_default();
+    let env_cur = read_env_cur(root)?;
     let cur_mode = env_cur
         .lines()
         .find_map(|l| l.strip_prefix("MODE="))
@@ -1572,5 +1746,443 @@ mod fixc_tests {
         write(&r, "etc/hysteria/config.yaml", "listen: :25400\n");
         assert!(check_cross_core_collision(&r, CoreKind::SingBox, &span).is_ok());
         let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod ds101_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-proto-ds101-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(r: &Path, rel: &str, data: &str) {
+        let p = r.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    }
+    fn read(r: &Path, rel: &str) -> String {
+        fs::read_to_string(r.join(rel)).unwrap()
+    }
+    fn trojan(core: CoreKind) -> TrojanSpec {
+        TrojanSpec {
+            core,
+            port: 8443,
+            password: "pw".into(),
+            sni: "example.com".into(),
+            reality_private_key: "A".repeat(43),
+            reality_public_key: "B".repeat(43),
+            short_id: "0123abcd".into(),
+            listen: "::".into(),
+            server: "203.0.113.7".into(),
+        }
+    }
+    fn socks(core: CoreKind) -> SocksSpec {
+        SocksSpec {
+            core,
+            port: 1080,
+            user: "main".into(),
+            password: "pw".into(),
+            proto: "socks".into(),
+            listen: "::".into(),
+            server: "203.0.113.7".into(),
+        }
+    }
+    const XRAY: &str = "usr/local/etc/xray/config.json";
+    const SING: &str = "etc/sing-box/config.json";
+    const ENV: &str = "etc/ddr/.env";
+
+    #[test]
+    fn ds101_env_read_error_fails_closed() {
+        // Non-UTF8 .env: apply must not treat it as empty and
+        // overwrite every secret it holds.
+        let r = scratch("env-apply");
+        write(&r, XRAY, "{\"inbounds\":[]}");
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        fs::write(r.join(ENV), b"SECRET=\xff\xfe\n").unwrap();
+        assert!(apply_socks(&r, &socks(CoreKind::Xray)).is_err());
+        assert_eq!(fs::read(r.join(ENV)).unwrap(), b"SECRET=\xff\xfe\n");
+        assert_eq!(read(&r, XRAY), "{\"inbounds\":[]}");
+        let _ = fs::remove_dir_all(&r);
+
+        let r = scratch("env-remove-addon");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[{\"tag\":\"socks-in\",\"protocol\":\"socks\",\"port\":1080}]}",
+        );
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        fs::write(r.join(ENV), b"SECRET=\xff\xfe\n").unwrap();
+        assert!(remove_addon(&r, CoreKind::Xray, "socks5").is_err());
+        assert_eq!(fs::read(r.join(ENV)).unwrap(), b"SECRET=\xff\xfe\n");
+        assert!(read(&r, XRAY).contains("socks-in"));
+        let _ = fs::remove_dir_all(&r);
+
+        let r = scratch("env-remove-main");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[{\"tag\":\"ss-in\",\"protocol\":\"shadowsocks\",\"port\":8388}]}",
+        );
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        fs::write(r.join(ENV), b"SECRET=\xff\xfe\n").unwrap();
+        assert!(remove_main_inbound(&r, CoreKind::Xray, "ss-in").is_err());
+        assert_eq!(fs::read(r.join(ENV)).unwrap(), b"SECRET=\xff\xfe\n");
+        assert!(read(&r, XRAY).contains("ss-in"));
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds101_hy2_yaml_delete_keeps_singbox_hy2() {
+        let r = scratch("hy2-keep");
+        write(
+            &r,
+            SING,
+            "{\"inbounds\":[{\"tag\":\"hy2-in\",\"type\":\"hysteria2\",\"listen_port\":443}]}",
+        );
+        write(&r, "etc/hysteria/config.yaml", "listen: :8443\n");
+        write(&r, ENV, "MODE='HY2'\nHY2_BASE_PORT='443'\n");
+        write(
+            &r,
+            "etc/ddr/subscribe/uri-list.txt",
+            "hysteria2://pw@203.0.113.7:443#A-Box-Hy2\n",
+        );
+        remove_main_inbound(&r, CoreKind::Hysteria, "hy2-in").unwrap();
+        assert!(!r.join("etc/hysteria/config.yaml").exists());
+        let env = read(&r, ENV);
+        assert!(env.contains("443"), "{env}");
+        assert!(env.contains("HY2"), "{env}");
+        let sub = read(&r, "etc/ddr/subscribe/uri-list.txt");
+        assert!(sub.contains("A-Box-Hy2"), "{sub}");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds101_unreadable_other_core_fails_closed() {
+        // Other core unparseable: remove_addon must not conclude
+        // the tag is gone everywhere and clear .env/link.
+        let r = scratch("other-bad-addon");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[{\"tag\":\"trojan-landing\",\"protocol\":\"trojan\",\"port\":8443}]}",
+        );
+        write(&r, SING, "{not json");
+        write(&r, ENV, "TROJAN_PORT='8443'\n");
+        assert!(remove_addon(&r, CoreKind::Xray, "trojan").is_err());
+        assert!(read(&r, XRAY).contains("trojan-landing"));
+        assert!(read(&r, ENV).contains("8443"));
+        let _ = fs::remove_dir_all(&r);
+
+        let r = scratch("other-bad-main");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[{\"tag\":\"ss-in\",\"protocol\":\"shadowsocks\",\"port\":8388}]}",
+        );
+        write(&r, SING, "{not json");
+        write(&r, ENV, "MODE='SS'\nSS_PORT='8388'\n");
+        assert!(remove_main_inbound(&r, CoreKind::Xray, "ss-in").is_err());
+        assert!(read(&r, XRAY).contains("ss-in"));
+        let _ = fs::remove_dir_all(&r);
+
+        // Structurally malformed other config: also unknown.
+        let r = scratch("other-shape");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[{\"tag\":\"trojan-landing\",\"protocol\":\"trojan\",\"port\":8443}]}",
+        );
+        write(&r, SING, "{\"inbounds\":{}}");
+        assert!(remove_addon(&r, CoreKind::Xray, "trojan").is_err());
+        assert!(read(&r, XRAY).contains("trojan-landing"));
+        let _ = fs::remove_dir_all(&r);
+
+        // Hy2 yaml unreadable (directory): presence unknown.
+        let r = scratch("hy2-dir");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[{\"tag\":\"ss-in\",\"protocol\":\"shadowsocks\",\"port\":8388}]}",
+        );
+        fs::create_dir_all(r.join("etc/hysteria/config.yaml")).unwrap();
+        write(&r, ENV, "MODE='SS'\nSS_PORT='8388'\n");
+        assert!(remove_main_inbound(&r, CoreKind::Xray, "ss-in").is_err());
+        assert!(read(&r, XRAY).contains("ss-in"));
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds101_socks_foreign_duplicate_and_extra_accounts() {
+        let r = scratch("socks-foreign");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[{\"tag\":\"socks-in\",\"protocol\":\"vless\",\"port\":443}]}",
+        );
+        assert!(apply_socks(&r, &socks(CoreKind::Xray)).is_err());
+        assert!(read(&r, XRAY).contains("vless"));
+        let _ = fs::remove_dir_all(&r);
+
+        let r = scratch("socks-xray-mixed");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[{\"tag\":\"socks-in\",\"protocol\":\"mixed\",\"port\":1080}]}",
+        );
+        assert!(apply_socks(&r, &socks(CoreKind::Xray)).is_err());
+        let _ = fs::remove_dir_all(&r);
+
+        let r = scratch("socks-dup");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[\
+             {\"tag\":\"socks-in\",\"protocol\":\"socks\",\"port\":1080},\
+             {\"tag\":\"socks-in\",\"protocol\":\"socks\",\"port\":1081}]}",
+        );
+        assert!(apply_socks(&r, &socks(CoreKind::Xray)).is_err());
+        let _ = fs::remove_dir_all(&r);
+
+        let r = scratch("socks-extra");
+        write(
+            &r,
+            XRAY,
+            &json!({"inbounds": [{"tag": "socks-in", "protocol": "socks", "port": 1080,
+                "settings": {"auth": "password", "udp": true, "accounts": [
+                    {"user": "main", "pass": "old"},
+                    {"user": "alice", "pass": "alice-pw"}]}}]})
+            .to_string(),
+        );
+        apply_socks(&r, &socks(CoreKind::Xray)).unwrap();
+        let cfg: Value = serde_json::from_str(&read(&r, XRAY)).unwrap();
+        let accounts = &cfg["inbounds"][0]["settings"]["accounts"];
+        assert_eq!(accounts.as_array().unwrap().len(), 2, "{cfg}");
+        assert_eq!(accounts[1]["user"], json!("alice"));
+        // Noauth redeploy must not silently drop/keep extras.
+        let mut noauth = socks(CoreKind::Xray);
+        noauth.user = String::new();
+        noauth.password = String::new();
+        noauth.listen = "127.0.0.1".into();
+        assert!(apply_socks(&r, &noauth).is_err());
+        let _ = fs::remove_dir_all(&r);
+
+        // Sing-box mixed -> socks keeps extra users.
+        let r = scratch("socks-mixed");
+        write(
+            &r,
+            SING,
+            &json!({"inbounds": [{"tag": "socks-in", "type": "mixed", "listen_port": 1080,
+                "users": [{"username": "main", "password": "old"},
+                          {"username": "alice", "password": "alice-pw"}]}]})
+            .to_string(),
+        );
+        apply_socks(&r, &socks(CoreKind::SingBox)).unwrap();
+        let cfg: Value = serde_json::from_str(&read(&r, SING)).unwrap();
+        assert_eq!(cfg["inbounds"][0]["users"].as_array().unwrap().len(), 2);
+        assert_eq!(cfg["inbounds"][0]["users"][1]["username"], json!("alice"));
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds101_remove_addon_registry_users_refused() {
+        let r = scratch("reg-trojan");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[{\"tag\":\"trojan-landing\",\"protocol\":\"trojan\",\"port\":8443}]}",
+        );
+        write(
+            &r,
+            "etc/ddr/users.d/xray__trojan-landing.json",
+            "{\"core\":\"xray\",\"tag\":\"trojan-landing\",\"users\":\
+             [{\"name\":\"main\"},{\"name\":\"alice\"}]}",
+        );
+        assert!(remove_addon(&r, CoreKind::Xray, "trojan").is_err());
+        assert!(read(&r, XRAY).contains("trojan-landing"));
+        let _ = fs::remove_dir_all(&r);
+
+        let r = scratch("reg-socks");
+        write(
+            &r,
+            SING,
+            "{\"inbounds\":[{\"tag\":\"socks-in\",\"type\":\"socks\",\"listen_port\":1080}]}",
+        );
+        write(
+            &r,
+            "etc/ddr/users.d/sing-box__socks-in.json",
+            "{\"core\":\"sing-box\",\"tag\":\"socks-in\",\"users\":\
+             [{\"name\":\"main\"},{\"name\":\"alice\"}]}",
+        );
+        assert!(remove_addon(&r, CoreKind::SingBox, "socks5").is_err());
+        assert!(read(&r, SING).contains("socks-in"));
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds101_legacy_trojan_same_port_migrates() {
+        let r = scratch("legacy-port");
+        write(
+            &r,
+            XRAY,
+            "{\"inbounds\":[{\"tag\":\"trojan-in\",\"protocol\":\"trojan\",\"port\":8443}]}",
+        );
+        apply_trojan(&r, &trojan(CoreKind::Xray)).unwrap();
+        let cfg: Value = serde_json::from_str(&read(&r, XRAY)).unwrap();
+        let tags: Vec<&str> = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|i| i["tag"].as_str())
+            .collect();
+        assert_eq!(tags, vec!["trojan-landing"]);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds101_hy2_nested_listen_is_not_main() {
+        let r = scratch("hy2-nested");
+        write(
+            &r,
+            "etc/hysteria/config.yaml",
+            "trafficStats:\n  listen: 127.0.0.1:29173\n  secret: \"x\"\n",
+        );
+        write(&r, ENV, "MODE='HY2'\nHY2_BASE_PORT='443'\n");
+        assert!(remove_main_inbound(&r, CoreKind::Hysteria, "hy2-in").is_err());
+        assert!(r.join("etc/hysteria/config.yaml").exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn ds101_streamsettings_udp_transports_collide() {
+        let r = scratch("kcp-cross");
+        write(
+            &r,
+            XRAY,
+            &json!({"inbounds": [{"tag": "vless-in", "protocol": "vless", "port": 25301,
+                "streamSettings": {"network": "kcp"}}]})
+            .to_string(),
+        );
+        let tuic = json!({"tag": "tuic-in", "type": "tuic", "listen_port": 25301});
+        assert!(check_cross_core_collision(&r, CoreKind::SingBox, &tuic).is_err());
+        // TCP on a UDP-only kcp port is still allowed.
+        let trojan_ib = json!({"tag": "trojan-landing", "type": "trojan", "listen_port": 25301});
+        assert!(check_cross_core_collision(&r, CoreKind::SingBox, &trojan_ib).is_ok());
+        let _ = fs::remove_dir_all(&r);
+
+        // Same-core merge sees streamSettings quic as UDP.
+        let mut cfg = json!({"inbounds": [{"tag": "vless-in", "protocol": "vless",
+            "port": 25301, "streamSettings": {"network": "quic"}}]});
+        assert!(merge_inbound(&mut cfg, tuic.clone()).is_err());
+        // Unknown stream transport: conservative both.
+        let mut cfg = json!({"inbounds": [{"tag": "vless-in", "protocol": "vless",
+            "port": 25301, "streamSettings": {"network": "weirdnet"}}]});
+        assert!(merge_inbound(&mut cfg, tuic).is_err());
+    }
+
+    #[test]
+    fn ds101_reality_key_padding() {
+        assert!(valid_reality_key(&"A".repeat(43)));
+        assert!(valid_reality_key(&format!("{}=", "A".repeat(43))));
+        assert!(!valid_reality_key(&format!("{}==", "A".repeat(43))));
+        assert!(!valid_reality_key(&format!("{}===", "A".repeat(43))));
+    }
+
+    #[test]
+    fn ds101_server_host_validated() {
+        for bad in [
+            "evil.example\nvless://x",
+            "host.example:8443",
+            "a/b.example",
+            "a?b.example",
+            "a#b.example",
+            "a@b.example",
+            "not a host",
+            "[2001:db8::1]",
+            "2001:db8::g",
+        ] {
+            let mut s = trojan(CoreKind::Xray);
+            s.server = bad.into();
+            assert!(s.link().is_err(), "trojan server {bad:?}");
+            let mut s = socks(CoreKind::Xray);
+            s.server = bad.into();
+            assert!(s.link().is_err(), "socks server {bad:?}");
+        }
+        let mut s = trojan(CoreKind::Xray);
+        s.server = "2001:db8::1".into();
+        assert!(s.link().unwrap().unwrap().contains("@[2001:db8::1]:8443"));
+        let mut s = socks(CoreKind::Xray);
+        s.server = "Example.COM".into();
+        assert!(s.link().unwrap().unwrap().contains("@Example.COM:1080"));
+        let mut s = socks(CoreKind::Xray);
+        s.server = "localhost".into();
+        assert!(s.link().unwrap().unwrap().contains("@localhost:1080"));
+    }
+
+    #[test]
+    fn ds101_routing_refs_stripped_on_addon_paths() {
+        let r = scratch("route-remove");
+        write(
+            &r,
+            XRAY,
+            &json!({"inbounds": [
+                {"tag": "trojan-landing", "protocol": "trojan", "port": 8443},
+                {"tag": "vless-in", "protocol": "vless", "port": 443}],
+                "routing": {"rules": [
+                    {"inboundTag": ["trojan-landing", "vless-in"], "outboundTag": "direct"},
+                    {"inboundTag": "trojan-landing", "outboundTag": "block"}]}})
+            .to_string(),
+        );
+        remove_addon(&r, CoreKind::Xray, "trojan").unwrap();
+        let cfg: Value = serde_json::from_str(&read(&r, XRAY)).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1, "{cfg}");
+        assert_eq!(rules[0]["inboundTag"], json!(["vless-in"]));
+        let _ = fs::remove_dir_all(&r);
+
+        // Routing-only residue (inbound already gone) is cleaned
+        // and the config actually rewritten.
+        let r = scratch("route-only");
+        write(
+            &r,
+            XRAY,
+            &json!({"inbounds": [{"tag": "vless-in", "protocol": "vless", "port": 443}],
+                "routing": {"rules": [
+                    {"inboundTag": "socks-in", "outboundTag": "block"}]}})
+            .to_string(),
+        );
+        write(&r, ENV, "SOCKS_PORT='1080'\n");
+        remove_addon(&r, CoreKind::Xray, "socks5").unwrap();
+        let cfg: Value = serde_json::from_str(&read(&r, XRAY)).unwrap();
+        assert_eq!(
+            cfg["routing"]["rules"].as_array().unwrap().len(),
+            0,
+            "{cfg}"
+        );
+        let _ = fs::remove_dir_all(&r);
+
+        // Legacy trojan-in routing refs die with the migration.
+        let r = scratch("route-legacy");
+        write(
+            &r,
+            XRAY,
+            &json!({"inbounds": [
+                {"tag": "trojan-in", "protocol": "trojan", "port": 9443}],
+                "routing": {"rules": [
+                    {"inboundTag": "trojan-in", "outboundTag": "block"}]}})
+            .to_string(),
+        );
+        apply_trojan(&r, &trojan(CoreKind::Xray)).unwrap();
+        let cfg: Value = serde_json::from_str(&read(&r, XRAY)).unwrap();
+        assert_eq!(
+            cfg["routing"]["rules"].as_array().unwrap().len(),
+            0,
+            "{cfg}"
+        );
+        let _ = fs::remove_dir_all(&r);
     }
 }

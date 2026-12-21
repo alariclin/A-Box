@@ -46,7 +46,7 @@ The stable Release name is `wallos-mirror`; asset names are fixed and contain no
 - `wallos-manifest.txt` and `SHA256SUMS` — upstream tag, image tag, retrieval time, architecture, and checksums.
 - Versioned rollback assets for the two retained generations (the latest two stable upstream releases: current + one rollback): `wallos-versions.txt` lists the retained tags, and each retained version carries `wallos-manifest-vX.Y.Z.txt` plus `wallos-linux-<arch>-vX.Y.Z.tar.gz` archives, all recorded in `SHA256SUMS`. Older published versions are pruned only after the new generation is verified and published.
 
-The Wallos workflow updates this Release with `--clobber`. The current A-Box client installs the Docker Hub image (`bellamy/wallos:latest` by default) directly and does not consume this recovery copy automatically; the mirror is a manually usable recovery store. Wallos data backups are staged and validated before publication; Wallos binds to loopback by default.
+The Wallos workflow updates this Release with `--clobber`. The current A-Box client installs the Docker Hub image (`bellamy/wallos@sha256:2bafb54e0068af7a7841a4d88769c485ae6d155c4b7fcfcf3f1086dfb6621842` by default — the v6.2.0 multi-arch index digest, pinned in `src/wallos_acme.rs`; never the mutable `latest` tag) directly and does not consume this recovery copy automatically; the mirror is a manually usable recovery store. Wallos data backups are staged and validated before publication; Wallos binds to loopback by default.
 
 ## Benchmark and IP-quality tools
 

@@ -9688,6 +9688,12 @@ fn wired_cmd(
                     ..Default::default()
                 };
                 if let Some(v) = arg("--image") {
+                    // A non-pinned image must not inherit the
+                    // pinned release's version claim; an explicit
+                    // --version below may still set one.
+                    if v != wallos_acme::WALLOS_PINNED_IMAGE {
+                        spec.version = None;
+                    }
                     spec.image = v;
                 }
                 spec.port = wport(arg("--port"), spec.port)?;
@@ -9709,7 +9715,9 @@ fn wired_cmd(
                     None => None,
                 };
                 spec.cfhost = arg("--cfhost");
-                spec.version = arg("--version");
+                if let Some(v) = arg("--version") {
+                    spec.version = Some(v);
+                }
                 spec.validate().map_err(|e| werr(e.to_string()))?;
                 // Downgrade guard: installing an older version
                 // over a newer recorded one needs an explicit

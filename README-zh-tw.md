@@ -138,7 +138,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 **DNS 設定。** 自動實測優選會用真實查詢分別測出最快的明文 DNS、DoT 與 DoH；另有自訂填寫、Cloudflare / Quad9 預置、改動前的配置快照還原，以及三模式設定（僅 IPv4 / 僅 IPv6 / 雙棧）。DoT 經 systemd-resolved 生效；DoH 經本地 dnscrypt-proxy 轉發。
 
-**Wallos。** 可選的自託管訂閱管理器（Docker）。選單預設安裝 `bellamy/wallos:latest` 映像並綁定 `127.0.0.1`；資料持久化在 `/opt/wallos`，上一代會快照以便回退，狀態/備份/修復在同一工具箱頁。公網 HTTPS 前端或隧道不內建——請自行在前面加反向代理（例如 Caddy `2.11.9` 或更新版本）或隧道，切勿在明文 HTTP 上輸入個人資料。
+**Wallos。** 可選的自託管訂閱管理器（Docker）。選單預設安裝 `bellamy/wallos@sha256:2bafb54e0068af7a7841a4d88769c485ae6d155c4b7fcfcf3f1086dfb6621842` 映像並綁定 `127.0.0.1`；資料持久化在 `/opt/wallos`，上一代會快照以便回退，狀態/備份/修復在同一工具箱頁。公網 HTTPS 前端或隧道不內建——請自行在前面加反向代理（例如 Caddy `2.11.9` 或更新版本）或隧道，切勿在明文 HTTP 上輸入個人資料。
 
 **主動防禦。** 系統沒有 Fail2ban 時自動安裝。它的 jail 除 SSH 外，還覆蓋從現行 Xray / sing-box 設定裡收割到的全部公網連接埠——不只是最近一次部署的連接埠——封禁時長遞增。Wallos 有盯住其登入入口的專屬 jail。
 

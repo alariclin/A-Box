@@ -140,6 +140,22 @@ fn json_quote(s: &str) -> String {
 
 pub const WALLOS_DIR: &str = "/opt/wallos";
 pub const WALLOS_IMAGE_REPO: &str = "bellamy/wallos";
+/// Pinned Wallos release the runtime installs by default. The
+/// image is referenced by its multi-arch index digest, never by
+/// the mutable `latest` (or version) tag: a tag repoint must not
+/// silently change what a fresh install runs. Verified
+/// 2026-12-21: Docker Hub registry index for
+/// `bellamy/wallos:6.2.0` hashes to this digest, and its
+/// per-arch child digests (amd64/arm64/armv7) match the signed
+/// `wallos-mirror` manifest `wallos-manifest-v6.2.0.txt`
+/// (Ed25519 `wallos-manifest.txt.sig` / `SHA256SUMS.sig`
+/// verified against the release-2026 key). Bump procedure: let
+/// update-mirrors.yml publish + sign the new manifest first,
+/// cross-check the registry index digest and child digests
+/// against it, then update version + digest here together.
+pub const WALLOS_PINNED_VERSION: &str = "6.2.0";
+pub const WALLOS_PINNED_IMAGE: &str = "bellamy/wallos@sha256:\
+    2bafb54e0068af7a7841a4d88769c485ae6d155c4b7fcfcf3f1086dfb6621842";
 pub const WALLOS_CONTAINER: &str = "wallos";
 pub const WALLOS_LABEL: &str = "com.alariclin.abox.managed=true";
 /// Bash `WALLOS_DOCKER_HARDENING` (src/01): deliberately narrow.
@@ -209,7 +225,7 @@ pub struct WallosSpec {
 impl Default for WallosSpec {
     fn default() -> Self {
         WallosSpec {
-            image: format!("{WALLOS_IMAGE_REPO}:latest"),
+            image: WALLOS_PINNED_IMAGE.to_string(),
             port: 8282,
             tz: "UTC".to_string(),
             bind: "127.0.0.1".to_string(),
@@ -217,7 +233,7 @@ impl Default for WallosSpec {
             mode: None,
             pubport: None,
             cfhost: None,
-            version: None,
+            version: Some(WALLOS_PINNED_VERSION.to_string()),
             dir: WALLOS_DIR.to_string(),
         }
     }
@@ -1213,6 +1229,31 @@ mod tests {
             version: Some("4.9.0".into()),
             ..WallosSpec::default()
         }
+    }
+
+    #[test]
+    fn default_image_is_digest_pinned_not_latest() {
+        // Runtime default must be the signed v6.2.0 image pinned by
+        // its multi-arch index digest, never the mutable `latest`
+        // tag: a tag repoint would silently change what a fresh
+        // install runs. Digest verified 2026-12-21 against the
+        // Docker Hub registry (bellamy/wallos:6.2.0 index) and the
+        // signed wallos-mirror manifest (per-arch child digests).
+        let s = WallosSpec::default();
+        assert_eq!(
+            s.image,
+            "bellamy/wallos@sha256:\
+             2bafb54e0068af7a7841a4d88769c485ae6d155c4b7fcfcf3f1086dfb6621842"
+        );
+        assert!(!s.image.contains("latest"));
+        assert_eq!(s.version.as_deref(), Some("6.2.0"));
+        assert!(s.validate().is_ok());
+        let state = wallos_state_text(&s).unwrap();
+        assert!(state.contains(&format!("IMAGE={}\n", s.image)), "{state}");
+        assert!(state.contains("VERSION=6.2.0\n"), "{state}");
+        let compose = wallos_compose_yaml(&s).unwrap();
+        assert!(compose.contains(&s.image), "{compose}");
+        assert!(!compose.contains("latest"), "{compose}");
     }
 
     #[test]

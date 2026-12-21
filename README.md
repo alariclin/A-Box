@@ -138,7 +138,7 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 
 **DNS settings.** Automatic measurement picks the fastest resolver from live queries for plain DNS, DoT and DoH; there are also custom entries, Cloudflare / Quad9 presets, a rollback snapshot of the previous configuration, and a three-mode stack setting (IPv4 only / IPv6 only / dual stack). DoT applies through systemd-resolved; DoH runs through a local dnscrypt-proxy forwarder.
 
-**Wallos.** Optional self-hosted subscription tracker (Docker). The menu installs the `bellamy/wallos:latest` image bound to `127.0.0.1` by default; data persists under `/opt/wallos`, the previous generation is snapshotted for rollback, and status/backup/repair are in the same toolbox page. A public HTTPS frontend or tunnel is not bundled — put your own reverse proxy (for example Caddy `2.11.9` or newer) or tunnel in front, and never enter personal data over plain HTTP.
+**Wallos.** Optional self-hosted subscription tracker (Docker). The menu installs the `bellamy/wallos@sha256:2bafb54e0068af7a7841a4d88769c485ae6d155c4b7fcfcf3f1086dfb6621842` image bound to `127.0.0.1` by default; data persists under `/opt/wallos`, the previous generation is snapshotted for rollback, and status/backup/repair are in the same toolbox page. A public HTTPS frontend or tunnel is not bundled — put your own reverse proxy (for example Caddy `2.11.9` or newer) or tunnel in front, and never enter personal data over plain HTTP.
 
 **Active defense.** Fail2ban is installed automatically when missing. Its jails cover SSH plus every public port found in the live Xray / sing-box configurations — not just the ports of the last deployment — with incremental ban times. Wallos gets its own jail on its login endpoint.
 

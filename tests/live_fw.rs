@@ -97,7 +97,9 @@ fn docker_whitelisted_only_for_wallos_shapes() {
         "/opt/wallos/db:/var/www/html/db",
         "-v",
         "/opt/wallos/logos:/var/www/html/images/uploads/logos",
-        "bellamy/wallos:latest",
+        // Runtime default: v6.2.0 pinned by index digest.
+        "bellamy/wallos@sha256:\
+         2bafb54e0068af7a7841a4d88769c485ae6d155c4b7fcfcf3f1086dfb6621842",
     ];
     assert!(validate_argv(&run).is_ok(), "{run:?}");
     // ...including the IPv6 second publication and remove shape.

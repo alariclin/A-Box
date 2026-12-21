@@ -1132,155 +1132,30 @@ fn sni_normalize_one(line: &str) -> Option<String> {
     Some(s)
 }
 
-const SNI_STRONG_APEX_BASES: &[&str] = &[
-    "github",
-    "cloudflare",
-    "microsoft",
-    "google",
-    "apache",
-    "mozilla",
-    "docker",
-    "kubernetes",
-    "linuxfoundation",
-    "cncf",
-    "python",
-    "rust-lang",
-    "golang",
-    "go",
-    "oracle",
-    "ibm",
-    "redhat",
-    "ubuntu",
-    "debian",
-    "nginx",
-    "postgresql",
-    "mongodb",
-    "elastic",
-    "hashicorp",
-    "terraform",
-    "confluent",
-    "fastly",
-    "akamai",
-    "digitalocean",
-    "linode",
-    "vultr",
-    "hetzner",
-    "ovhcloud",
-    "scaleway",
-    "openai",
-    "anthropic",
-    "huggingface",
-    "pytorch",
-    "tensorflow",
-    "ietf",
-    "w3",
-    "rfc-editor",
-    "openssl",
-    "curl",
-    "gnu",
-    "kernel",
-    "freebsd",
-    "openbsd",
-    "netbsd",
-    "eclipse",
-    "jetbrains",
-    "npmjs",
-    "nodejs",
-    "typescriptlang",
-    "redis",
-    "sqlite",
-    "mysql",
-    "wikimedia",
-    "wikipedia",
-    "archive",
-    "stackoverflow",
-    "stackexchange",
-    "nasa",
-    "nist",
-    "cisa",
-    "stanford",
-    "mit",
-    "berkeley",
-    "cambridge",
-    "ox",
-    "ethz",
-    "epfl",
-    "unimelb",
-    "sydney",
-    "unsw",
-    "monash",
-    "auckland",
-    "cloudfront",
-    "amazonaws",
-];
-const SNI_VARIANT_PREFIXES: &[&str] = &[
-    "www",
-    "docs",
-    "doc",
-    "developer",
-    "developers",
-    "api",
-    "status",
-    "support",
-    "blog",
-    "cdn",
-    "static",
-    "assets",
-    "download",
-    "downloads",
-    "registry",
-    "repo",
-    "packages",
-    "pkg",
-    "files",
-    "raw",
-    "resources",
-    "community",
-    "help",
-    "learn",
-    "training",
-    "security",
-];
-
-/// Bash `write_sni_candidate_library`: normalize the seed, add
-/// conservative subdomain variants for strong apexes, filter
-/// tracking hosts, dedupe (first-seen order), cap at `cap`
-/// (0 = no cap beyond the caller's hard ceiling handling).
+/// Normalize the seed, filter tracking hosts, dedupe
+/// (first-seen order), cap at `cap` (0 = no cap beyond the
+/// caller's hard ceiling handling).
+///
+/// Deliberately NO synthetic subdomain-variant expansion (the
+/// old Bash `write_sni_candidate_library` behaviour): expanding
+/// strong apexes with api./www./docs./... prefixes without
+/// checking existence is what froze the shipped library at
+/// 746 usable of 4088 (2026-12-21 live sweep; 2,706 NXDOMAIN),
+/// and re-expanding the verified 746-host seed at runtime
+/// re-added 1,283 unverified names. New candidates enter only
+/// through scripts/refresh-sni-library.py, which DoH-resolves
+/// and certificate-verifies each name before it is embedded;
+/// an operator seed file is probed exactly as written.
 pub fn sni_candidate_library<'a>(seed: impl Iterator<Item = &'a str>, cap: usize) -> Vec<String> {
-    let base: Vec<String> = seed.filter_map(sni_normalize_one).collect();
-    let mut apexes: Vec<String> = Vec::new();
-    for host in &base {
-        let labels: Vec<&str> = host.split('.').collect();
-        if labels.len() >= 2 {
-            let (b, tld) = (labels[labels.len() - 2], labels[labels.len() - 1]);
-            if SNI_STRONG_APEX_BASES.contains(&b) {
-                let apex = format!("{b}.{tld}");
-                if !apexes.contains(&apex) {
-                    apexes.push(apex);
-                }
-            }
-        }
-    }
     let mut out: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut push = |host: String, out: &mut Vec<String>| {
+    for host in seed.filter_map(sni_normalize_one) {
         if seen.insert(host.clone()) {
             out.push(host);
-        }
-    };
-    for host in base {
-        push(host, &mut out);
-    }
-    for apex in &apexes {
-        for p in SNI_VARIANT_PREFIXES {
-            if let Some(h) = sni_normalize_one(&format!("{p}.{apex}")) {
-                push(h, &mut out);
+            if cap > 0 && out.len() >= cap {
+                break;
             }
         }
-        push(apex.clone(), &mut out);
-    }
-    if cap > 0 && out.len() > cap {
-        out.truncate(cap);
     }
     out
 }
@@ -2202,7 +2077,7 @@ while True:
     }
 
     #[test]
-    fn sni_candidate_library_variants_and_filters() {
+    fn sni_candidate_library_no_synthetic_variants() {
         let seed = [
             "# comment",
             "https://WWW.Apache.ORG:443/path",
@@ -2218,12 +2093,14 @@ while True:
         assert!(!lib
             .iter()
             .any(|h| h.starts_with("ads.") || h.contains(".tracking.")));
-        // Strong apex variants generated, deduped.
-        assert!(lib.contains(&"docs.apache.org".to_string()));
-        assert!(lib.contains(&"apache.org".to_string()));
-        assert_eq!(lib.iter().filter(|h| *h == "www.apache.org").count(), 1);
-        let capped = sni_candidate_library(seed.iter().copied(), 3);
-        assert_eq!(capped.len(), 3);
+        // No synthetic variants: the 2026-12-21 live sweep kept
+        // only 746/4088 of the variant-expanded library (2,706
+        // NXDOMAIN), and re-expanding the verified seed at
+        // runtime re-added 1,283 unverified names. Candidates
+        // are exactly the normalized seed, deduped.
+        assert_eq!(lib, ["www.apache.org", "example.com"]);
+        let capped = sni_candidate_library(seed.iter().copied(), 1);
+        assert_eq!(capped, ["www.apache.org"]);
     }
 
     #[test]

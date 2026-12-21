@@ -2802,8 +2802,9 @@ const SNI_INFRA_PREFIXES: &[&str] = &[
 
 fn sni_library_ranked<'a>(hosts: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    // HashSet dedup: the embedded library alone is 4,088 hosts, so
-    // a linear `out.contains` scan is ~8M string compares.
+    // HashSet dedup: the embedded library is hundreds of hosts
+    // (746 live-verified 2026-12-21), so a linear `out.contains`
+    // scan is quadratic string compares for no benefit.
     let mut seen: HashSet<String> = HashSet::new();
     for h in hosts {
         let cand = h.trim().to_ascii_lowercase();
@@ -6675,7 +6676,10 @@ mod loop3_tests {
 
     #[test]
     fn sni_candidates_embedded_library_ranked_and_filtered() {
-        assert_eq!(crate::sni_library::SNI_LIBRARY.len(), 4088);
+        // Live-verified pool (scripts/refresh-sni-library.py):
+        // size moves with each refresh, so assert the refresh
+        // gate floor, never an exact frozen count.
+        assert!(crate::sni_library::SNI_LIBRARY.len() >= 100);
         let dir = std::env::temp_dir().join(format!("abox-loop3-lib-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -6683,7 +6687,11 @@ mod loop3_tests {
         // Embedded library alone yields a full ranked pool: no
         // infra prefixes, no duplicates, penalties non-decreasing
         // within the library segment.
-        assert!(cands.len() > 3000, "{}", cands.len());
+        assert!(
+            cands.len() * 2 >= crate::sni_library::SNI_LIBRARY.len(),
+            "{}",
+            cands.len()
+        );
         assert!(cands
             .iter()
             .all(|c| { !SNI_INFRA_PREFIXES.contains(&c.split('.').next().unwrap_or("")) }));

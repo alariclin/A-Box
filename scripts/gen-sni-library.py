@@ -1,8 +1,12 @@
 #!/usr/bin/env python3
-"""Compress a plain sni_library.rs (blob+offsets StrTable) into the
-DEFLATE-embedded layout src/sni_library.rs consumes.
+"""Compress the SNI candidate library into the DEFLATE-embedded
+layout src/sni_library.rs consumes.
 
-Usage: gen-sni-library.py PLAIN_SNI_LIBRARY_RS > src/sni_library.rs
+Usage:
+  gen-sni-library.py --from-candidates data/sni-candidates.txt \
+      > src/sni_library.rs
+  gen-sni-library.py PLAIN_SNI_LIBRARY_RS > src/sni_library.rs
+      (legacy: plain blob+offsets StrTable input)
 
 Same front-coding as the i18n key block in
 scripts/gen-i18n-data.py: the sorted hosts are stored as
@@ -12,8 +16,10 @@ memLevel 8). Measured 21,903 -> 3,605 stored bytes: sorted
 hostnames share long prefixes, and the old u32 offsets were
 DEFLATE-hostile. Plain length and FNV-1a64 of the
 transformed bytes are recorded for runtime verification in
-src/inflate.rs. The plain file is generated from
-data/sni-candidates.txt in a-box-repo.
+src/inflate.rs. Candidates come from data/sni-candidates.txt,
+which scripts/refresh-sni-library.py re-verifies live (DoH +
+certificate-checked TLS 1.3/h2) before each regeneration; this
+generator only validates shape, sorting and uniqueness.
 """
 import re
 import sys
@@ -33,8 +39,30 @@ def fnv1a64(data):
     return h
 
 
-def main():
-    text = open(sys.argv[1], encoding="utf-8").read()
+_HOST_RE = re.compile(
+    r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$"
+)
+
+
+def hosts_from_candidates(path):
+    hosts = []
+    for line in open(path, encoding="utf-8"):
+        token = line.split("#", 1)[0].strip()
+        if not token:
+            continue
+        check(_HOST_RE.match(token) is not None,
+              f"invalid candidate hostname {token!r}")
+        hosts.append(token)
+    check(len(hosts) >= 100,
+          f"only {len(hosts)} candidates (<100): refusing to embed")
+    check(hosts == sorted(set(hosts)),
+          "candidates must be sorted and unique "
+          "(run scripts/refresh-sni-library.py)")
+    return hosts
+
+
+def hosts_from_plain_rs(path):
+    text = open(path, encoding="utf-8").read()
     # H-22: start at the blob literal so quoted strings in
     # comments above it are not counted as hosts.
     blob_start = text.find("blob: concat!(")
@@ -57,6 +85,20 @@ def main():
     for i, h in enumerate(hosts):
         check(blob[offsets[i]:offsets[i + 1]].decode() == h,
               f"offset slice mismatch for host {h!r}")
+    return hosts
+
+
+def main():
+    if len(sys.argv) == 3 and sys.argv[1] == "--from-candidates":
+        hosts = hosts_from_candidates(sys.argv[2])
+    elif len(sys.argv) == 2 and not sys.argv[1].startswith("-"):
+        hosts = hosts_from_plain_rs(sys.argv[1])
+    else:
+        raise SystemExit(
+            "usage: gen-sni-library.py --from-candidates "
+            "data/sni-candidates.txt > src/sni_library.rs"
+        )
+
     def varint(n):
         out = bytearray()
         while True:
@@ -86,11 +128,14 @@ def main():
 
     out = []
     out.append("//! GENERATED: DEFLATE-compressed SNI candidate library")
-    out.append(f"//! ({len(hosts)} hosts). Do not hand-edit. Regenerate: first")
-    out.append("//! regenerate the plain blob+offsets table from a-box-repo")
-    out.append("//! data/sni-candidates.txt, then run:")
-    out.append("//!   scripts/gen-sni-library.py PLAIN_SNI_LIBRARY_RS > src/sni_library.rs")
+    out.append(f"//! ({len(hosts)} hosts). Do not hand-edit. Regenerate:")
+    out.append("//!   scripts/refresh-sni-library.py   # live DoH+TLS re-verify")
+    out.append("//!   scripts/gen-sni-library.py --from-candidates \\")
+    out.append("//!       data/sni-candidates.txt > src/sni_library.rs")
     out.append("//!")
+    out.append("//! Every host passed DoH resolution to public addresses plus a")
+    out.append("//! certificate-verified TLS 1.3 / ALPN h2 handshake at refresh")
+    out.append("//! time (see data/sni-candidates.txt header for the date).")
     out.append("//! A hostname here is only a candidate: it enters use after a")
     out.append("//! live tier probe from the current VPS. The block is raw")
     out.append("//! DEFLATE of the front-coded table (per entry: varint")
@@ -210,11 +255,16 @@ def main():
     out.append("        let hosts: Vec<&str> = SNI_LIBRARY.iter().collect();")
     out.append("        assert_eq!(hosts.len(), SNI_LIBRARY_LEN);")
     out.append("        assert!(hosts.iter().all(|h| h.contains('.') && !h.is_empty()));")
+    out.append("        // Refresh output contract: a real pool (>=100), sorted")
+    out.append("        // and unique. A stale synthetic-variant library or a")
+    out.append("        // botched regeneration breaks one of these offline.")
+    out.append("        assert!(hosts.len() >= 100);")
+    out.append("        assert!(hosts.windows(2).all(|w| w[0] < w[1]));")
     out.append("        assert_eq!(SNI_LIBRARY.get(0), hosts.first().copied());")
     out.append("        assert_eq!(SNI_LIBRARY.get(SNI_LIBRARY_LEN - 1), hosts.last().copied());")
     out.append("        assert_eq!(SNI_LIBRARY.get(SNI_LIBRARY_LEN), None);")
-    out.append("        // Compression must stay a clear win (3,605 stored vs")
-    out.append("        // ~45 KB front-coded plain, ~85 KB blob+offsets).")
+    out.append("        // Compression must stay a clear win over the")
+    out.append("        // front-coded plain table.")
     out.append("        assert!(DATA.len() * 2 < PLAIN_LEN as usize);")
     out.append("    }")
     out.append("}")

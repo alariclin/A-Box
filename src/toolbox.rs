@@ -857,8 +857,12 @@ pub fn ssh_key_only_remove(root: &Path) -> io::Result<Vec<String>> {
 // Trust model, unchanged from Bash: A-Check only ever runs from the
 // pinned test-tools-mirror release after the Ed25519-signed
 // SHA256SUMS verifies (fail-closed, no stale-cache execution).
-// bench.sh / Check.Place run latest-upstream-first after structural
-// validation + `bash -n`, falling back to the same signed mirror.
+// bench.sh / Check.Place run upstream-first only when the
+// downloaded bytes match the pinned SHA-256 below (plus structural
+// validation + `bash -n`); any pin mismatch, fetch failure or
+// validation failure falls back to the same signed mirror, and if
+// the mirror also fails nothing runs (111批, user decision
+// 2026-12-21: pin the digest, mismatch falls back to the mirror).
 // Staging and execution are separate functions so the menu leg owns
 // the [y/n] confirmation (Bash confirms 2/3, not 1); execute_staged
 // re-verifies the staged file's SHA256 before running, closing the
@@ -871,6 +875,19 @@ pub const TEST_TOOLS_MIRROR_BASE: &str =
     "https://github.com/alariclin/A-Box/releases/download/test-tools-mirror";
 pub const BENCH_UPSTREAM_URL: &str = "https://bench.sh";
 pub const CHECK_PLACE_UPSTREAM_URL: &str = "https://Check.Place";
+/// Pinned SHA-256 of the upstream bench.sh / Check.Place.sh bytes.
+/// Fetched live from the upstream URLs above on 2026-12-21 and
+/// cross-checked byte-identical against the signed test-tools-mirror
+/// copies (manifest retrieved_at_utc=2026-12-20T21:20:50Z; mirror
+/// SHA256SUMS carries the same two digests). Refresh procedure:
+/// manually review the new upstream script, refresh the mirror with
+/// the same digest as KNOWN_GOOD_SHA256 (update-mirrors.yml), then
+/// update these constants in the same change. Until then an upstream
+/// change simply falls back to the signed mirror copy.
+pub const BENCH_UPSTREAM_SHA256_PIN: &str =
+    "fbc7d7ec27f59939ba798f456ed3d31931c6d3d4604a63e6d563b19a4974ae04";
+pub const CHECK_PLACE_UPSTREAM_SHA256_PIN: &str =
+    "77bc40c1dc1b00af7d809972bf7d3110f5a1d39ef816959cca7283d29c932ed4";
 /// Built-in IP-info provider (toolbox 3 without Check.Place).
 pub const IP_INFO_URL: &str = "https://ipwho.is/";
 /// Built-in download-speed leg target (10 MB, Cloudflare speed test).
@@ -1539,6 +1556,14 @@ impl TestScriptKind {
             TestScriptKind::IpQuality => "Check.Place.sh",
         }
     }
+    /// Pinned upstream SHA-256; upstream bytes that differ are
+    /// never run live (signed-mirror fallback instead).
+    pub fn pinned_sha256(&self) -> &'static str {
+        match self {
+            TestScriptKind::Benchmark => BENCH_UPSTREAM_SHA256_PIN,
+            TestScriptKind::IpQuality => CHECK_PLACE_UPSTREAM_SHA256_PIN,
+        }
+    }
     pub fn requires(&self) -> Vec<&'static str> {
         match self {
             // bench.sh downloads speedtest-cli with wget;
@@ -1568,8 +1593,9 @@ fn bash_syntax_ok(path: &Path) -> io::Result<bool> {
     Ok(rc == 0)
 }
 
-/// Toolbox 2/3: stage bench.sh / Check.Place.sh, upstream latest
-/// first (structural + bash -n), signed pinned mirror as fallback.
+/// Toolbox 2/3: stage bench.sh / Check.Place.sh, upstream first
+/// only on pinned-SHA-256 match (structural + bash -n too), signed
+/// pinned mirror as fallback on any mismatch/failure.
 pub fn stage_test_script(
     root: &Path,
     exec: &mut dyn Executor,
@@ -1584,105 +1610,139 @@ pub fn stage_test_script_with_keys(
     kind: TestScriptKind,
     keys: &[&str],
 ) -> io::Result<StagedTool> {
+    stage_test_script_with_pin(root, exec, kind, keys, kind.pinned_sha256())
+}
+
+/// [`stage_test_script_with_keys`] with an explicit upstream pin
+/// (tests inject the fixture digest; production must use the
+/// hardcoded [`TestScriptKind::pinned_sha256`] table).
+pub fn stage_test_script_with_pin(
+    root: &Path,
+    exec: &mut dyn Executor,
+    kind: TestScriptKind,
+    keys: &[&str],
+    pinned_sha256: &str,
+) -> io::Result<StagedTool> {
     let stage = stage_dir(root, kind.asset())?;
     let result = (|| -> io::Result<StagedTool> {
         let mut notes = Vec::new();
-        // Upstream latest-first (user directive in Bash).
+        // Upstream first, but only the pinned bytes may run live:
+        // structural shape alone never authorises execution
+        // (toolbox-pin supersedes the ds111 unpinned-upstream
+        // design; the mirror leg keeps the ds110 anti-replay
+        // manifest gate below).
         let upstream = stage.join("upstream.sh");
-        let upstream_ok = curl_download(exec, kind.upstream_url(), &upstream, 180, 16 << 20)
-            .and_then(|()| {
-                let data =
-                    crate::safe_open::read_capped(&upstream, crate::safe_open::CAP_LARGE_BYTES)?;
-                health::test_script_structural_ok(&data)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-            })
-            .and_then(|()| bash_syntax_ok(&upstream))
-            .unwrap_or(false);
-        if upstream_ok {
-            notes.push(
-                "upstream latest is NOT digest-pinned (structural + bash -n only); verify the source and SHA-256 above before confirming"
-                    .into(),
-            );
-        }
-        let (path, source) = if upstream_ok {
-            (
+        let upstream_check: Result<(), String> =
+            curl_download(exec, kind.upstream_url(), &upstream, 180, 16 << 20)
+                .map_err(|e| format!("upstream fetch failed: {e}"))
+                .and_then(|()| {
+                    let data = crate::safe_open::read_capped(
+                        &upstream,
+                        crate::safe_open::CAP_LARGE_BYTES,
+                    )
+                    .map_err(|e| format!("upstream read failed: {e}"))?;
+                    health::test_script_structural_ok(&data)?;
+                    let got = tx::sha256_hex(&data);
+                    if got != pinned_sha256 {
+                        return Err(format!(
+                            "upstream {} sha256 {got} does not match pinned SHA-256 {pinned_sha256}; upstream copy not run",
+                            kind.asset()
+                        ));
+                    }
+                    Ok(())
+                })
+                .and_then(|()| match bash_syntax_ok(&upstream) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err("upstream failed bash -n".to_string()),
+                    Err(e) => Err(format!("upstream bash -n could not run: {e}")),
+                });
+        let (path, source) = match upstream_check {
+            Ok(()) => (
                 upstream,
                 format!(
-                    "{} (LIVE latest, structural+bash -n checked)",
+                    "{} (pinned SHA-256 match, structural+bash -n checked)",
                     kind.upstream_url()
                 ),
-            )
-        } else {
-            let _ = fs::remove_file(&upstream);
-            notes.push(
-                "upstream latest unavailable or failed validation; using pinned signed mirror"
-                    .into(),
-            );
-            let sums = fetch_verified_sums(exec, &stage, keys)?;
-            // Manifest is the anti-replay gate (ds110), not an
-            // optional note: digest must match the signed sums
-            // and the generation must clear the floors, exactly
-            // as on the A-Check leg.
-            let manifest = stage.join("manifest.txt");
-            curl_download(
-                exec,
-                &format!("{TEST_TOOLS_MIRROR_BASE}/test-tools-manifest.txt"),
-                &manifest,
-                45,
-                1 << 20,
-            )?;
-            let manifest_bytes = crate::safe_open::read_capped(&manifest, 1 << 20)?;
-            let want = health::sha256sums_entry(&sums, "test-tools-manifest.txt");
-            if want.as_deref() != Some(tx::sha256_hex(&manifest_bytes).as_str()) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "test-tools-manifest.txt sha256 mismatch vs signed SHA256SUMS",
-                ));
-            }
-            verify_test_tools_manifest(&manifest_bytes)?;
-            notes.extend(
-                String::from_utf8_lossy(&manifest_bytes)
-                    .lines()
-                    .take(12)
-                    .map(str::to_string),
-            );
-            let expected = health::sha256sums_entry(&sums, kind.asset()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("no {} entry in signed SHA256SUMS", kind.asset()),
-                )
-            })?;
-            let mirror = stage.join("mirror.sh");
-            curl_download(
-                exec,
-                &format!("{TEST_TOOLS_MIRROR_BASE}/{}", kind.asset()),
-                &mirror,
-                180,
-                16 << 20,
-            )?;
-            let data = crate::safe_open::read_capped(&mirror, crate::safe_open::CAP_LARGE_BYTES)?;
-            let sha = tx::sha256_hex(&data);
-            if sha != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{} sha256 mismatch: got {sha}, signed {expected}",
+            ),
+            Err(reason) => {
+                let _ = fs::remove_file(&upstream);
+                notes.push(format!("{reason}; using pinned signed mirror"));
+                let sums = fetch_verified_sums(exec, &stage, keys)?;
+                // Manifest is the anti-replay gate (ds110), not
+                // an optional note: digest must match the signed
+                // sums and the generation must clear the floors,
+                // exactly as on the A-Check leg.
+                let manifest = stage.join("manifest.txt");
+                curl_download(
+                    exec,
+                    &format!("{TEST_TOOLS_MIRROR_BASE}/test-tools-manifest.txt"),
+                    &manifest,
+                    45,
+                    1 << 20,
+                )?;
+                let manifest_bytes = crate::safe_open::read_capped(&manifest, 1 << 20)?;
+                let want = health::sha256sums_entry(&sums, "test-tools-manifest.txt");
+                if want.as_deref() != Some(tx::sha256_hex(&manifest_bytes).as_str()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "test-tools-manifest.txt sha256 mismatch vs signed SHA256SUMS",
+                    ));
+                }
+                verify_test_tools_manifest(&manifest_bytes)?;
+                notes.extend(
+                    String::from_utf8_lossy(&manifest_bytes)
+                        .lines()
+                        .take(12)
+                        .map(str::to_string),
+                );
+                let expected = health::sha256sums_entry(&sums, kind.asset()).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("no {} entry in signed SHA256SUMS", kind.asset()),
+                    )
+                })?;
+                let mirror = stage.join("mirror.sh");
+                curl_download(
+                    exec,
+                    &format!("{TEST_TOOLS_MIRROR_BASE}/{}", kind.asset()),
+                    &mirror,
+                    180,
+                    16 << 20,
+                )?;
+                let data =
+                    crate::safe_open::read_capped(&mirror, crate::safe_open::CAP_LARGE_BYTES)?;
+                let sha = tx::sha256_hex(&data);
+                if sha != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{} sha256 mismatch: got {sha}, signed {expected}",
+                            kind.asset()
+                        ),
+                    ));
+                }
+                if sha != pinned_sha256 {
+                    // Signed mirror is the fallback trust root: a
+                    // mirror refreshed ahead of this binary's pin
+                    // is still accepted, but say so plainly.
+                    notes.push(format!(
+                        "mirror {} sha256 {sha} differs from pinned SHA-256 {pinned_sha256}; signed mirror copy used",
                         kind.asset()
-                    ),
-                ));
+                    ));
+                }
+                health::test_script_structural_ok(&data)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if !bash_syntax_ok(&mirror)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{} failed bash -n; not run", kind.asset()),
+                    ));
+                }
+                (
+                    mirror,
+                    "A-Box Release test-tools-mirror (Ed25519-signed SHA256SUMS)".into(),
+                )
             }
-            health::test_script_structural_ok(&data)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if !bash_syntax_ok(&mirror)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} failed bash -n; not run", kind.asset()),
-                ));
-            }
-            (
-                mirror,
-                "A-Box Release test-tools-mirror (Ed25519-signed SHA256SUMS)".into(),
-            )
         };
         let sha256 = sha256_of_file(&path)?;
         let mut argv = vec!["bash".to_string(), path.to_string_lossy().into_owned()];
@@ -2043,7 +2103,7 @@ pub fn save_fast_mode(root: &Path, fast: bool) -> io::Result<Vec<String>> {
 pub fn download_source_lines() -> Vec<String> {
     vec![
         "core order: official stable (latest) -> fixed recovery mirror".into(),
-        "test tools (A-Check/bench.sh/Check.Place): upstream latest where applicable, else pinned test-tools-mirror".into(),
+        "test tools (bench.sh/Check.Place): upstream only on pinned SHA-256 match, else signed test-tools-mirror; A-Check: signed mirror only".into(),
         "mirror metadata (SHA256SUMS) is Ed25519-signed; verification is fail-closed".into(),
         "mirror candidates must pass signed SHA-256, structure and syntax checks before they run".into(),
         "upstream latest scripts are NOT digest-pinned: structural + bash -n only, source and SHA-256 shown for confirmation before running".into(),

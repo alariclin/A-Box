@@ -417,19 +417,26 @@ fn legc_mirrored_script_upstream_then_fallback() {
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let script = format!("#!/bin/bash\n{}\n", "echo bench\n".repeat(200)).into_bytes();
 
-    // Upstream latest OK.
+    // Upstream bytes matching the pin run live (fixture pin
+    // injected; production pin is the hardcoded digest table).
     let r = root("bench-up");
     let mut exec = FakeExec::new();
     exec.files
         .insert(toolbox::BENCH_UPSTREAM_URL.into(), script.clone());
-    let tool = toolbox::stage_test_script_with_keys(
+    let tool = toolbox::stage_test_script_with_pin(
         &r,
         &mut exec,
         toolbox::TestScriptKind::Benchmark,
         &key_refs,
+        &tx::sha256_hex(&script),
     )
     .unwrap();
-    assert!(tool.source.contains("LIVE"), "{}", tool.source);
+    assert!(
+        tool.source.contains("pinned SHA-256 match"),
+        "{}",
+        tool.source
+    );
+    assert_eq!(tool.sha256, tx::sha256_hex(&script));
     assert_eq!(tool.requires, vec!["wget"]);
     assert_eq!(tool.argv[0], "bash");
     tool.cleanup();
@@ -478,6 +485,88 @@ fn legc_mirrored_script_upstream_then_fallback() {
 }
 
 #[test]
+fn legc_upstream_pin_mismatch_falls_back_to_mirror() {
+    // 111批: upstream was structural-only. A structurally valid,
+    // bash -n-clean upstream script whose SHA-256 differs from the
+    // pinned digest must NOT run live; the signed mirror copy runs
+    // instead. Fixture bytes cannot match the production pin.
+    let keys = test_keys();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    // Production pins = live upstream bytes fetched 2026-12-21,
+    // byte-identical to the signed mirror copies of the same date.
+    assert_eq!(
+        toolbox::BENCH_UPSTREAM_SHA256_PIN,
+        "fbc7d7ec27f59939ba798f456ed3d31931c6d3d4604a63e6d563b19a4974ae04"
+    );
+    assert_eq!(
+        toolbox::CHECK_PLACE_UPSTREAM_SHA256_PIN,
+        "77bc40c1dc1b00af7d809972bf7d3110f5a1d39ef816959cca7283d29c932ed4"
+    );
+    assert_eq!(
+        toolbox::TestScriptKind::Benchmark.pinned_sha256(),
+        toolbox::BENCH_UPSTREAM_SHA256_PIN
+    );
+    assert_eq!(
+        toolbox::TestScriptKind::IpQuality.pinned_sha256(),
+        toolbox::CHECK_PLACE_UPSTREAM_SHA256_PIN
+    );
+    let upstream = format!("#!/bin/bash\n{}\n", "echo upstream-new\n".repeat(200)).into_bytes();
+    let mirror = format!("#!/bin/bash\n{}\n", "echo mirror-pinned\n".repeat(200)).into_bytes();
+    assert_ne!(tx::sha256_hex(&upstream), tx::sha256_hex(&mirror));
+
+    for (kind, url, asset) in [
+        (
+            toolbox::TestScriptKind::Benchmark,
+            toolbox::BENCH_UPSTREAM_URL,
+            "bench.sh",
+        ),
+        (
+            toolbox::TestScriptKind::IpQuality,
+            toolbox::CHECK_PLACE_UPSTREAM_URL,
+            "Check.Place.sh",
+        ),
+    ] {
+        let r = root("pin-mismatch");
+        let manifest = b"asset fixture\n".to_vec();
+        let sums = sums_for(&[(asset, &mirror), ("test-tools-manifest.txt", &manifest)]);
+        let mut exec = FakeExec::new();
+        exec.files.insert(url.into(), upstream.clone());
+        exec.files.insert(mirror_url("SHA256SUMS"), sums.clone());
+        exec.files
+            .insert(mirror_url("SHA256SUMS.sig"), sign_b64(&sums).into_bytes());
+        exec.files
+            .insert(mirror_url("test-tools-manifest.txt"), manifest);
+        exec.files.insert(mirror_url(asset), mirror.clone());
+        let tool = toolbox::stage_test_script_with_keys(&r, &mut exec, kind, &key_refs).unwrap();
+        assert!(
+            tool.source.contains("test-tools-mirror"),
+            "{kind:?} mismatch must fall back to mirror, got {}",
+            tool.source
+        );
+        assert_eq!(tool.sha256, tx::sha256_hex(&mirror), "{kind:?}");
+        assert!(
+            tool.notes.iter().any(|n| n.contains("pinned SHA-256")),
+            "{kind:?} notes must name the pin mismatch: {:?}",
+            tool.notes
+        );
+        tool.cleanup();
+    }
+
+    // Mismatch + mirror dead -> Err, upstream never staged live.
+    let r = root("pin-mismatch-dead");
+    let mut exec = FakeExec::new();
+    exec.files
+        .insert(toolbox::BENCH_UPSTREAM_URL.into(), upstream);
+    assert!(toolbox::stage_test_script_with_keys(
+        &r,
+        &mut exec,
+        toolbox::TestScriptKind::Benchmark,
+        &key_refs,
+    )
+    .is_err());
+}
+
+#[test]
 fn legc_execute_staged_reverifies_and_runs() {
     let keys = test_keys();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -491,12 +580,13 @@ fn legc_execute_staged_reverifies_and_runs() {
     .into_bytes();
     let mut exec = FakeExec::new();
     exec.files
-        .insert(toolbox::BENCH_UPSTREAM_URL.into(), script);
-    let tool = toolbox::stage_test_script_with_keys(
+        .insert(toolbox::BENCH_UPSTREAM_URL.into(), script.clone());
+    let tool = toolbox::stage_test_script_with_pin(
         &r,
         &mut exec,
         toolbox::TestScriptKind::Benchmark,
         &key_refs,
+        &tx::sha256_hex(&script),
     )
     .unwrap();
     // Tamper after staging: execute must refuse (sha re-verify).
@@ -515,12 +605,13 @@ fn legc_execute_staged_reverifies_and_runs() {
     .into_bytes();
     exec2
         .files
-        .insert(toolbox::BENCH_UPSTREAM_URL.into(), script2);
-    let tool2 = toolbox::stage_test_script_with_keys(
+        .insert(toolbox::BENCH_UPSTREAM_URL.into(), script2.clone());
+    let tool2 = toolbox::stage_test_script_with_pin(
         &r,
         &mut exec2,
         toolbox::TestScriptKind::Benchmark,
         &key_refs,
+        &tx::sha256_hex(&script2),
     )
     .unwrap();
     let rc = toolbox::execute_staged(&tool2, Duration::from_secs(10)).unwrap();

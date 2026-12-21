@@ -58,7 +58,7 @@ The stable Release name is `test-tools-mirror`; asset names also remain fixed:
 - `YABS-LICENSE` and `IPQuality-LICENSE` — upstream license texts.
 - `test-tools-manifest.txt` and `SHA256SUMS` — source URLs, retrieval time, validation results, and digests.
 
-For bench/IP-quality the toolbox tries the upstream script first, checks size, shebang, HTML error-page signatures and Bash syntax, displays SHA-256 and asks for confirmation; the mirror copy is only executed after its digest matches the Ed25519-signed `SHA256SUMS`. A-Check runs only the pinned signed mirror binary for the host architecture (no live fetch, no Python). These checks are not a complete security audit of third-party scripts.
+For bench/IP-quality the toolbox tries the upstream script first and runs it only when its SHA-256 matches the digest pinned in the binary (`BENCH_UPSTREAM_SHA256_PIN` / `CHECK_PLACE_UPSTREAM_SHA256_PIN` in `src/toolbox.rs`, refreshed together with this mirror), after size, shebang, HTML error-page signature and Bash-syntax checks; it displays SHA-256 and asks for confirmation. On any upstream fetch failure or digest mismatch it falls back to the mirror copy, which is only executed after its digest matches the Ed25519-signed `SHA256SUMS`. A-Check runs only the pinned signed mirror binary for the host architecture (no live fetch, no Python). These checks are not a complete security audit of third-party scripts.
 
 ## Geo data mirror
 

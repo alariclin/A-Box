@@ -174,6 +174,7 @@ fn extracted_san_facts_feed_validate_cdn_cert_facts() {
             is_ca: false,
             issuer: f.issuer,
             subject: f.subject,
+            signature_self_signed: cert::cert_cdn_facts(pem).unwrap().signature_self_signed,
             cert_pubkey_sha256: "a".repeat(64),
             key_pubkey_sha256: "a".repeat(64),
         }

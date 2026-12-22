@@ -183,7 +183,15 @@ pub fn load(root_path: &Path, opts: &LoadOpts) -> Result<State, String> {
         opts.force_fallback,
     ) {
         Ok(Some((bytes, _, _))) => {
-            let text = String::from_utf8_lossy(&bytes);
+            // Strict UTF-8 (ds109): lossy replacement silently
+            // rewrites a corrupt registry into a parseable one.
+            let text = match String::from_utf8(bytes) {
+                Ok(t) => t,
+                Err(_) => {
+                    registry_problems.push(".managed-core-files.tsv is not valid UTF-8".into());
+                    String::new()
+                }
+            };
             match crate::schema::parse_managed_lenient(&text) {
                 Ok((rows, legacy)) => {
                     for l in &legacy {
@@ -205,7 +213,18 @@ pub fn load(root_path: &Path, opts: &LoadOpts) -> Result<State, String> {
     // ---- users.d ----
     let mut users = Vec::new();
     let mut users_problems = Vec::new();
-    if let Ok(names) = safe_open::list_under(&root, "users.d", opts.force_fallback) {
+    // ds109: only NotFound means "no users"; a permission/I/O
+    // error must surface, not read as 0 users with no problems.
+    let user_names = match safe_open::list_under(&root, "users.d", opts.force_fallback) {
+        Ok(names) => names,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => {
+            users_problems.push(format!("users.d: {e}"));
+            Vec::new()
+        }
+    };
+    {
+        let names = user_names;
         for name in names {
             if !name.ends_with(".json") {
                 continue;
@@ -217,7 +236,13 @@ pub fn load(root_path: &Path, opts: &LoadOpts) -> Result<State, String> {
                 opts.force_fallback,
             ) {
                 Ok(Some((bytes, _, _))) => {
-                    let text = String::from_utf8_lossy(&bytes);
+                    let text = match String::from_utf8(bytes) {
+                        Ok(t) => t,
+                        Err(_) => {
+                            users_problems.push(format!("users.d/{name} is not valid UTF-8"));
+                            continue;
+                        }
+                    };
                     match jsonc::parse_jsonc(&text) {
                         Ok(v) => users.push(json!({
                             "file": name,
@@ -301,7 +326,21 @@ fn load_json(
     match read_opt(root, rel, 4 << 20, opts.force_fallback) {
         Ok(Some((bytes, m, _))) => {
             *method = m.as_str().to_string();
-            let text = String::from_utf8_lossy(&bytes);
+            // Strict UTF-8 (ds109): a bad byte inside a JSON
+            // string lossy-decodes to U+FFFD and still parses,
+            // so a corrupt policy read as true/false instead of
+            // unknown. Encoding error is a problem, full stop.
+            let text = match String::from_utf8(bytes) {
+                Ok(t) => t,
+                Err(_) => {
+                    return (
+                        true,
+                        Value::Null,
+                        vec![format!("{rel} is not valid UTF-8")],
+                        Vec::new(),
+                    )
+                }
+            };
             match jsonc::parse_jsonc(&text) {
                 Ok(v) => {
                     let unknown = if rel.contains("cn-block") {
@@ -422,94 +461,250 @@ fn inbound_summary(v: &Value, kind: &str) -> Vec<Value> {
 /// a binary printing more than the pipe buffer -- it blocked on
 /// write, we blocked on wait, and the version was lost to the
 /// timeout kill.
-pub(crate) fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Option<String> {
-    use std::io::Read;
-    use std::os::unix::fs::PermissionsExt;
-    let mut dir = fs_root.to_path_buf();
-    for comp in ["usr", "local", "bin"] {
-        dir.push(comp);
-        let m = std::fs::symlink_metadata(&dir).ok()?;
-        if m.file_type().is_symlink() || !m.is_dir() {
+/// Open `<fs_root>/usr/local/bin/<bin>` pinned by fd (ds109):
+/// every ancestor is opened `openat(O_NOFOLLOW|O_DIRECTORY)`
+/// relative to the previous fd and fstat-checked (real dir,
+/// root-owned in production or root/invoking-user in a
+/// sandbox; ancestor writability is not refused -- Debian
+/// ships /usr/local group-writable 2775, and the fd pin plus
+/// the binary owner check already defeat a rename swap: a
+/// planted replacement is not root-owned), and the binary is
+/// opened `O_NOFOLLOW` and fstat/ELF-checked on that same fd.
+/// The caller execs `/proc/self/fd/<fd>`, so a rename/symlink
+/// swap after the checks cannot substitute another file --
+/// the fd pins the exact inode that was validated.
+fn open_pinned_binary(fs_root: &Path, bin: &str) -> Option<File> {
+    use std::ffi::CString;
+    use std::io::{Read as _, Seek as _};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let prod = fs_root == Path::new("/");
+    let euid = unsafe { libc::geteuid() };
+    let owner_ok = |uid: u32| uid == 0 || (!prod && uid == euid);
+    let fstat = |fd: i32| -> Option<libc::stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
             return None;
         }
-    }
-    let path = dir.join(bin);
-    let meta = std::fs::symlink_metadata(&path).ok()?;
-    if meta.file_type().is_symlink() || !meta.is_file() || meta.permissions().mode() & 0o111 == 0 {
+        Some(st)
+    };
+    // fs_root itself is the operator-chosen root ("/" in
+    // production, a sandbox dir in tests) and is not
+    // second-guessed for symlink-ness; everything under it is.
+    let c = CString::new(fs_root.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
         return None;
     }
-    // N-23: a read-only status probe must not execute whatever
-    // was planted at the core path. Only a real ELF binary,
-    // not group/other-writable, owned by root (production) or
-    // root/the invoking user (sandbox root), is executed; a
-    // script or writable/foreign-owned file reports no version.
-    {
-        use std::os::unix::fs::MetadataExt;
-        if meta.mode() & 0o022 != 0 {
+    let mut cur = unsafe { File::from_raw_fd(fd) };
+    for comp in ["usr", "local", "bin"] {
+        let c = CString::new(comp).ok()?;
+        let fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
             return None;
         }
-        let euid = unsafe { libc::geteuid() };
-        let prod = fs_root == Path::new("/");
-        if meta.uid() != 0 && (prod || meta.uid() != euid) {
-            return None;
-        }
-        let mut magic = [0u8; 4];
-        use std::io::Read as _;
-        let mut f = std::fs::File::open(&path).ok()?;
-        f.read_exact(&mut magic).ok()?;
-        if &magic != b"\x7fELF" {
+        cur = unsafe { File::from_raw_fd(fd) };
+        let st = fstat(cur.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || !owner_ok(st.st_uid) {
             return None;
         }
     }
+    let c = CString::new(bin).ok()?;
+    let fd = unsafe {
+        libc::openat(
+            cur.as_raw_fd(),
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let st = fstat(file.as_raw_fd())?;
+    // N-23: only a real ELF binary, executable, not
+    // group/other-writable, acceptably owned, is executed; a
+    // script or writable/foreign-owned file reports no version.
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_mode & 0o111 == 0
+        || st.st_mode & 0o022 != 0
+        || !owner_ok(st.st_uid)
+    {
+        return None;
+    }
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    if &magic != b"\x7fELF" {
+        return None;
+    }
+    file.seek(std::io::SeekFrom::Start(0)).ok()?;
+    Some(file)
+}
+
+/// Reader thread for one probe pipe (ds109): non-blocking reads
+/// so the thread always observes `cancel` and can be joined --
+/// a grandchild inheriting the pipe and staying silent must
+/// not leak the thread/fd. Forwarding is budget-capped across
+/// both streams (`forwarded` never lets more than the retain
+/// cap plus one chunk into the bounded channel), excess output
+/// is read and dropped, and a full channel drops rather than
+/// blocks. Spawn failure is an error, never a panic.
+fn spawn_probe_reader(
+    pipe: Box<dyn std::io::Read + Send>,
+    pipe_fd: i32,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    forwarded: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cap: usize,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use std::sync::atomic::Ordering;
+    // O_NONBLOCK on the read end; the child's write end is a
+    // separate file description and is unaffected.
+    let flags = unsafe { libc::fcntl(pipe_fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(pipe_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    std::thread::Builder::new().spawn(move || {
+        let mut pipe = pipe;
+        let mut buf = [0u8; 8192];
+        let mut pending: Vec<u8> = Vec::new();
+        let mut pending_since = std::time::Instant::now();
+        let flush = |pending: &mut Vec<u8>| {
+            if pending.is_empty() {
+                return;
+            }
+            // Budget: stop forwarding once the retain cap has
+            // been sent; the rest is drained and dropped.
+            if forwarded.fetch_add(pending.len(), Ordering::Relaxed) < cap {
+                // Bounded channel: drop on full instead of
+                // blocking past cancel.
+                let _ = tx.try_send(std::mem::take(pending));
+            } else {
+                pending.clear();
+            }
+        };
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if pending.is_empty() {
+                        pending_since = std::time::Instant::now();
+                    }
+                    pending.extend_from_slice(&buf[..n]);
+                    if pending.len() >= 4096 {
+                        flush(&mut pending);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if !pending.is_empty()
+                        && pending_since.elapsed() >= std::time::Duration::from_millis(50)
+                    {
+                        flush(&mut pending);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if !cancel.load(Ordering::Relaxed) {
+            flush(&mut pending);
+        }
+    })
+}
+
+pub(crate) fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Option<String> {
+    use std::os::unix::io::AsRawFd;
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    // N31/N-23 checks happen on the pinned fd; exec goes
+    // through /proc/self/fd/<fd> (CLOEXEC cleared in the child
+    // via pre_exec) so the validated inode is what runs.
+    let pinned = open_pinned_binary(fs_root, bin)?;
+    let pinned_fd = pinned.as_raw_fd();
+    let prog = format!("/proc/self/fd/{pinned_fd}");
     let arg_sets: &[&[&str]] = if core == "shadowsocks" {
         &[&["--version"], &["-V"], &["version"]]
     } else {
         &[&["version"], &["--version"], &["-version"]]
     };
+    const RETAIN_CAP: usize = 128 * 1024;
     for args in arg_sets {
-        let mut child = crate::safe_open::hardened_command(&path)
-            .args(*args)
+        let mut cmd = crate::safe_open::hardened_command(&prog);
+        cmd.args(*args)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .spawn()
-            .ok()?;
-        // Drain stdout+stderr concurrently from spawn: reader
-        // threads forward chunks as they arrive, so a chatty
-        // binary can never fill a pipe and deadlock against our
-        // wait. Retention is capped; excess is read and dropped.
-        let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+            // Own process group: timeout killpg reaches
+            // grandchildren holding the pipes too (H-04 shape).
+            .process_group(0);
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(pinned_fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(pinned_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().ok()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        let mut spawn_failed = false;
         for pipe in [
-            child
-                .stdout
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-            child
-                .stderr
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
+            child.stdout.take().map(|p| {
+                let fd = p.as_raw_fd();
+                (Box::new(p) as Box<dyn std::io::Read + Send>, fd)
+            }),
+            child.stderr.take().map(|p| {
+                let fd = p.as_raw_fd();
+                (Box::new(p) as Box<dyn std::io::Read + Send>, fd)
+            }),
         ]
         .into_iter()
         .flatten()
         {
-            let tx = tx.clone();
-            std::thread::spawn(move || {
-                let mut pipe = pipe;
-                let mut buf = [0u8; 8192];
-                loop {
-                    match pipe.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if tx.send(buf[..n].to_vec()).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
+            match spawn_probe_reader(
+                pipe.0,
+                pipe.1,
+                tx.clone(),
+                Arc::clone(&forwarded),
+                Arc::clone(&cancel),
+                RETAIN_CAP,
+            ) {
+                Ok(h) => readers.push(h),
+                Err(_) => spawn_failed = true,
+            }
         }
         drop(tx);
-        const RETAIN_CAP: usize = 128 * 1024;
+        if spawn_failed {
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            cancel.store(true, Ordering::Relaxed);
+            for h in readers {
+                let _ = h.join();
+            }
+            return None;
+        }
         let mut retained: Vec<u8> = Vec::new();
         let drain_available = |retained: &mut Vec<u8>| {
             while let Ok(chunk) = rx.try_recv() {
@@ -525,22 +720,28 @@ pub(crate) fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Opt
             match child.try_wait() {
                 Ok(Some(st)) => break Some(st),
                 Ok(None) if std::time::Instant::now() >= deadline => {
+                    // Kill the whole group before reaping: the
+                    // un-reaped child pins the pgid against reuse.
+                    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                     let _ = child.kill();
                     let _ = child.wait();
                     break None;
                 }
                 Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
-                Err(_) => break None,
+                Err(_) => {
+                    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
             }
         };
         // N-60: a non-zero exit (glibc/loader error printing a
         // version-looking string) is not a version.
+        let mut found = None;
         if status.is_some_and(|st| st.success()) {
-            // Collect the tail the readers already pulled from the
-            // pipes. EOF disconnects the channel at once in the
-            // normal case; a grandchild holding a pipe open only
-            // costs one idle grace, never a hang (threads are
-            // detached, not joined).
+            // Collect the tail the readers already pulled from
+            // the pipes; one idle grace at most, never a hang.
             let grace_end = std::time::Instant::now() + std::time::Duration::from_millis(500);
             loop {
                 let remain = grace_end.saturating_duration_since(std::time::Instant::now());
@@ -557,13 +758,81 @@ pub(crate) fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Opt
                     Err(_) => break, // Disconnected or Timeout
                 }
             }
+            // Probe stdout is not a file: lossy decode for the
+            // version grep is intended here.
             let text = String::from_utf8_lossy(&retained);
             if let Some((a, b, c)) = parse_version(&text) {
-                return Some(format!("{a}.{b}.{c}"));
+                found = Some(format!("{a}.{b}.{c}"));
             }
+        }
+        // Always cancel + join: no detached reader threads or
+        // pipe fds survive the probe, even if a grandchild
+        // still holds a pipe open.
+        cancel.store(true, Ordering::Relaxed);
+        for h in readers {
+            let _ = h.join();
+        }
+        if found.is_some() {
+            return found;
         }
     }
     None
+}
+
+/// Anchor port of the top-level `listen:` in a hysteria
+/// config.yaml: `Ok(None)` when absent (caller defaults),
+/// `Err` when present but empty/non-numeric/out of
+/// 1..=65535 or a reversed hopping range (ds109). Quoted
+/// values, trailing comments, `host:port`, `[::]:port`,
+/// `:port,range` and `:start-end` hopping are accepted,
+/// mirroring health::hy2_listen_ports plus range anchors.
+fn hy2_listen_port(text: &str) -> Result<Option<u16>, String> {
+    let mut found: Option<u16> = None;
+    for line in text.lines() {
+        let Some(rest) = line.strip_prefix("listen:") else {
+            continue;
+        };
+        let rest = rest.split('#').next().unwrap_or("").trim();
+        let rest = rest.trim_matches(|c| c == '"' || c == '\'');
+        let bad = || format!("invalid listen value: {rest:?}");
+        // `:443,20000-30000` hopping: every comma segment is a
+        // port or port range; the anchor is the first segment's
+        // first port. An invalid hopping segment is as much a
+        // parse error as an invalid anchor.
+        let mut anchor_port: Option<u16> = None;
+        for (i, seg) in rest.split(',').enumerate() {
+            let seg = seg.trim().trim_matches(|c| c == '"' || c == '\'');
+            let tail = if i == 0 {
+                seg.rsplit(':').next().unwrap_or("").trim()
+            } else {
+                seg
+            };
+            let mut parts = tail.split('-');
+            let first: u32 = parts
+                .next()
+                .unwrap_or("")
+                .trim()
+                .parse()
+                .map_err(|_| bad())?;
+            if !(1..=65535).contains(&first) {
+                return Err(bad());
+            }
+            if let Some(second) = parts.next() {
+                let second: u32 = second.trim().parse().map_err(|_| bad())?;
+                if !(1..=65535).contains(&second) || second < first {
+                    return Err(bad());
+                }
+            }
+            if parts.next().is_some() {
+                return Err(bad());
+            }
+            if anchor_port.is_none() {
+                anchor_port = Some(first as u16);
+            }
+        }
+        found = anchor_port;
+    }
+    Ok(found)
 }
 
 fn core_summaries(
@@ -645,10 +914,15 @@ fn core_summaries(
             opts.force_fallback,
         ) {
             Ok(Some((bytes, _, _))) => {
-                let s = String::from_utf8_lossy(&bytes)
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .collect::<String>();
+                // Strict UTF-8 (ds109 sweep): a corrupt pin is
+                // no pin, not a lossy-rewritten string.
+                let s = match String::from_utf8(bytes) {
+                    Ok(t) => t.chars().filter(|c| !c.is_whitespace()).collect::<String>(),
+                    Err(_) => {
+                        problems.push(format!("core-history/{core}.pin is not valid UTF-8"));
+                        String::new()
+                    }
+                };
                 if s.is_empty() {
                     "-".to_string()
                 } else {
@@ -670,19 +944,33 @@ fn core_summaries(
         match config_read {
             Ok(Some((bytes, _, _))) => {
                 entry.insert("present".into(), json!(true));
-                let text = String::from_utf8_lossy(&bytes);
+                // Strict UTF-8 (ds109): a corrupt core config is
+                // a parse error, not a lossy-rewritten summary.
+                let text = match String::from_utf8(bytes) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        let e = format!("{rel} is not valid UTF-8");
+                        problems.push(e.clone());
+                        entry.insert("parse_error".into(), json!(e));
+                        entry.insert("inbounds".into(), json!([]));
+                        out.push(Value::Object(entry));
+                        continue;
+                    }
+                };
                 if *kind == "yaml" {
-                    // Top-level listen: :PORT (core_expected_listen_ports).
-                    let mut port = json!(443);
-                    for line in text.lines() {
-                        if let Some(rest) = line.strip_prefix("listen:") {
-                            let v = rest.trim().trim_matches('"').trim_matches('\'');
-                            let tail = v.rsplit(':').next().unwrap_or("");
-                            let first = tail.split('-').next().unwrap_or("");
-                            if let Ok(n) = first.parse::<u64>() {
-                                port = json!(n);
-                            }
-                        }
+                    // Top-level listen: :PORT. An explicitly
+                    // present but invalid listen value is a
+                    // parse error (ds109), never silently the
+                    // 443 default or an out-of-range port; only
+                    // an absent listen defaults to 443.
+                    let (port, listen_err) = match hy2_listen_port(&text) {
+                        Ok(Some(n)) => (json!(n), None),
+                        Ok(None) => (json!(443), None),
+                        Err(e) => (Value::Null, Some(e)),
+                    };
+                    if let Some(e) = listen_err {
+                        problems.push(format!("{rel}: {e}"));
+                        entry.insert("parse_error".into(), json!(e));
                     }
                     entry.insert(
                         "inbounds".into(),
@@ -756,6 +1044,14 @@ fn core_summaries(
     out
 }
 
+/// Certificate filename filter shared by the real and
+/// sample-fallback branches (ds109): private keys
+/// (`*key*.pem`, any case) are never parsed as certificates.
+fn is_cert_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (lower.ends_with(".crt") || lower.ends_with(".pem")) && !lower.contains("key")
+}
+
 fn cert_summaries(
     root: &File,
     fs_root_file: Option<&File>,
@@ -766,6 +1062,11 @@ fn cert_summaries(
     // (*key*.pem) are never parsed as certificates.
     let mut out = Vec::new();
     let mut seen: Vec<String> = Vec::new();
+    // ds109: a real cert dir that cannot be enumerated
+    // (permission/I/O, not merely absent) is a problem and
+    // blocks the sample fallback, which would otherwise mask
+    // the unreadable real directory.
+    let mut enum_failed = false;
     if let Some(f) = fs_root_file {
         for dir in [
             "etc/hysteria",
@@ -774,13 +1075,17 @@ fn cert_summaries(
             "etc/shadowsocks",
             "etc/ddr/certs",
         ] {
-            let Ok(names) = safe_open::list_under(f, dir, opts.force_fallback) else {
-                continue;
+            let names = match safe_open::list_under(f, dir, opts.force_fallback) {
+                Ok(names) => names,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    enum_failed = true;
+                    problems.push(format!("/{dir}: {e}"));
+                    continue;
+                }
             };
             for name in names {
-                if !(name.ends_with(".crt") || name.ends_with(".pem"))
-                    || name.to_ascii_lowercase().contains("key")
-                {
+                if !is_cert_name(&name) {
                     continue;
                 }
                 let rel = format!("{dir}/{name}");
@@ -808,10 +1113,19 @@ fn cert_summaries(
     }
     // Legacy shadow-sample layout: non-production only, and only
     // when no real certificate was found.
-    if out.is_empty() && opts.fs_root != Path::new("/") {
-        if let Ok(names) = safe_open::list_under(root, "certs", opts.force_fallback) {
+    if out.is_empty() && !enum_failed && opts.fs_root != Path::new("/") {
+        let sample_names = match safe_open::list_under(root, "certs", opts.force_fallback) {
+            Ok(names) => names,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+            Err(e) => {
+                problems.push(format!("certs: {e}"));
+                Vec::new()
+            }
+        };
+        {
+            let names = sample_names;
             for name in names {
-                if !(name.ends_with(".crt") || name.ends_with(".pem")) {
+                if !is_cert_name(&name) {
                     continue;
                 }
                 match read_opt(root, &format!("certs/{name}"), 1 << 20, opts.force_fallback) {
@@ -968,5 +1282,251 @@ mod n31_tests {
         std::os::unix::fs::symlink(&real_bin, root.join("usr/local/bin")).unwrap();
         assert_eq!(probe_binary_version(&root, "xray", "xray"), None);
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod ds109_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("abox-ds109-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+    fn load_at(root: &Path, fs_root: &Path) -> State {
+        load(
+            root,
+            &LoadOpts {
+                force_fallback: false,
+                allow_nonroot_state: true,
+                now_epoch: 0,
+                fs_root: fs_root.to_path_buf(),
+            },
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn invalid_utf8_policy_is_unknown_not_true() {
+        let root = tmp("policy");
+        let fs = tmp("policy-fs");
+        std::fs::write(
+            root.join(".cn-block-policy.json"),
+            b"{\"version\":1,\"cn_block\":true,\"source\":\"\xff\"}",
+        )
+        .unwrap();
+        let st = load_at(&root, &fs);
+        assert_eq!(st.cn_block_state(), "unknown");
+        assert!(!st.policy_problems.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fs);
+    }
+
+    #[test]
+    fn invalid_utf8_users_registry_and_core_config_reported() {
+        let root = tmp("utf8");
+        let fs = tmp("utf8-fs");
+        std::fs::create_dir_all(root.join("users.d")).unwrap();
+        std::fs::write(root.join("users.d/a.json"), b"{\"core\":\"x\xff\"}").unwrap();
+        std::fs::write(root.join(".managed-core-files.tsv"), b"row\xff\n").unwrap();
+        std::fs::create_dir_all(fs.join("etc/hysteria")).unwrap();
+        std::fs::write(
+            fs.join("etc/hysteria/config.yaml"),
+            b"listen: :8443\nnote: \xff\n",
+        )
+        .unwrap();
+        let st = load_at(&root, &fs);
+        assert!(
+            !st.users_problems.is_empty(),
+            "users: {:?}",
+            st.users_problems
+        );
+        assert!(!st.registry_problems.is_empty());
+        let hy = st.cores.iter().find(|c| c["core"] == "hysteria").unwrap();
+        assert!(hy.get("parse_error").is_some(), "hy: {hy}");
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fs);
+    }
+
+    #[test]
+    fn hy2_invalid_listen_not_silently_443() {
+        for (tag, yaml) in [
+            ("big", "listen: :99999\n"),
+            ("nan", "listen: abc\n"),
+            ("zero", "listen: :0\n"),
+            ("hopbad", "listen: :443,abc\n"),
+            ("hoprev", "listen: :443,25000-20000\n"),
+        ] {
+            let root = tmp(tag);
+            let fs = tmp(&format!("{tag}-fs"));
+            std::fs::create_dir_all(fs.join("etc/hysteria")).unwrap();
+            std::fs::write(fs.join("etc/hysteria/config.yaml"), yaml).unwrap();
+            let st = load_at(&root, &fs);
+            let hy = st.cores.iter().find(|c| c["core"] == "hysteria").unwrap();
+            assert!(hy.get("parse_error").is_some(), "{tag}: {hy}");
+            assert_eq!(hy["inbounds"][0]["port"], Value::Null, "{tag}: {hy}");
+            let _ = std::fs::remove_dir_all(&root);
+            let _ = std::fs::remove_dir_all(&fs);
+        }
+        // Valid hopping range and absent listen keep working.
+        let root = tmp("hop");
+        let fs = tmp("hop-fs");
+        std::fs::create_dir_all(fs.join("etc/hysteria")).unwrap();
+        std::fs::write(
+            fs.join("etc/hysteria/config.yaml"),
+            "listen: :20000-25000\n",
+        )
+        .unwrap();
+        let st = load_at(&root, &fs);
+        let hy = st.cores.iter().find(|c| c["core"] == "hysteria").unwrap();
+        assert_eq!(hy["inbounds"][0]["port"], json!(20000));
+        assert!(hy.get("parse_error").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fs);
+    }
+
+    #[test]
+    fn users_d_not_a_directory_reported() {
+        let root = tmp("usersd");
+        let fs = tmp("usersd-fs");
+        std::fs::write(root.join("users.d"), "not a dir").unwrap();
+        let st = load_at(&root, &fs);
+        assert!(!st.users_problems.is_empty());
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fs);
+    }
+
+    #[test]
+    fn cert_dir_error_blocks_sample_fallback() {
+        let root = tmp("certdir");
+        let fs = tmp("certdir-fs");
+        std::fs::create_dir_all(fs.join("etc")).unwrap();
+        std::fs::write(fs.join("etc/hysteria"), "not a dir").unwrap();
+        std::fs::create_dir_all(root.join("certs")).unwrap();
+        std::fs::write(root.join("certs/sample.pem"), "garbage").unwrap();
+        let st = load_at(&root, &fs);
+        assert!(st.certs.is_empty(), "certs: {:?}", st.certs);
+        assert!(
+            st.problems.iter().any(|p| p.contains("etc/hysteria")),
+            "{:?}",
+            st.problems
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fs);
+    }
+
+    #[test]
+    fn sample_fallback_excludes_private_keys() {
+        let root = tmp("keypem");
+        let fs = tmp("keypem-fs");
+        std::fs::create_dir_all(root.join("certs")).unwrap();
+        std::fs::write(root.join("certs/key.pem"), "garbage").unwrap();
+        std::fs::write(root.join("certs/foo-KEY.pem"), "garbage").unwrap();
+        let st = load_at(&root, &fs);
+        assert!(st.certs.is_empty(), "certs: {:?}", st.certs);
+        assert!(
+            !st.problems.iter().any(|p| p.contains("certs/")),
+            "{:?}",
+            st.problems
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&fs);
+    }
+
+    #[test]
+    fn probe_real_elf_ok_even_with_writable_ancestor() {
+        let curl = Path::new("/usr/bin/curl");
+        if !curl.exists() {
+            return;
+        }
+        let root = tmp("probe");
+        std::fs::create_dir_all(root.join("usr/local/bin")).unwrap();
+        // Ancestors must not be group/other-writable (the test
+        // harness umask may create them 0770).
+        for d in ["usr", "usr/local", "usr/local/bin"] {
+            std::fs::set_permissions(root.join(d), std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let dst = root.join("usr/local/bin/xray");
+        std::fs::copy(curl, &dst).unwrap();
+        std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(probe_binary_version(&root, "xray", "xray").is_some());
+        // Group/other-writable ancestor (Debian /usr/local is
+        // 2775): still probes -- the exec runs the pinned fd,
+        // and a rename-swapped replacement would fail the
+        // binary owner check.
+        std::fs::set_permissions(
+            root.join("usr/local/bin"),
+            std::fs::Permissions::from_mode(0o777),
+        )
+        .unwrap();
+        assert!(probe_binary_version(&root, "xray", "xray").is_some());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn probe_reader_cancel_joins_and_forwarding_is_capped() {
+        use std::os::unix::io::AsRawFd;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        // Grandchild inherits stdout and stays silent: cancel
+        // must let the reader thread exit and join promptly.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "sleep 30 & wait"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = child.stdout.take().unwrap();
+        let fd = pipe.as_raw_fd();
+        let (tx, _rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let h = spawn_probe_reader(
+            Box::new(pipe),
+            fd,
+            tx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&cancel),
+            128 * 1024,
+        )
+        .unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        let t = std::time::Instant::now();
+        cancel.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+        assert!(t.elapsed() < std::time::Duration::from_secs(5));
+        let _ = child.kill();
+        let _ = child.wait();
+
+        // Flood: forwarded bytes into the channel stay within
+        // cap + one chunk however much the child prints.
+        let mut child = std::process::Command::new("sh")
+            .args(["-c", "head -c 2000000 /dev/zero"])
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pipe = child.stdout.take().unwrap();
+        let fd = pipe.as_raw_fd();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let h = spawn_probe_reader(
+            Box::new(pipe),
+            fd,
+            tx,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&cancel),
+            128 * 1024,
+        )
+        .unwrap();
+        // Deliberately do not drain until the child is done:
+        // the queue itself must stay bounded.
+        let _ = child.wait();
+        h.join().unwrap();
+        let mut total = 0usize;
+        while let Ok(chunk) = rx.try_recv() {
+            total += chunk.len();
+        }
+        assert!(total <= 128 * 1024 + 8192, "forwarded {total}");
     }
 }

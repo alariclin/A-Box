@@ -32,15 +32,20 @@ pub const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 pub const FW_DIR_REL: &str = "etc/ddr/fw";
 pub const TRIAL_TIMER_REL: &str = "etc/cron.d/abox-ssh-trial";
 
-/// Existing runtime-cleanup paths under root, sorted: every direct
-/// non-directory entry of etc/ddr/fw/* plus etc/cron.d/abox-ssh-trial
-/// when present. A symlinked fw dir is never enumerated through.
-pub fn runtime_cleanup_paths(root: &Path) -> Vec<String> {
+/// Existing runtime-cleanup paths under root (root-relative,
+/// sorted): every direct non-directory entry of etc/ddr/fw/* plus
+/// etc/cron.d/abox-ssh-trial when present. A symlinked fw dir or
+/// symlinked ancestor above it is never enumerated through.
+/// Names are returned as exact PathBufs: a lossy String conversion
+/// of a non-UTF8 name would name a different file (U+FFFD), so
+/// cleanup could delete the wrong entry and leave the real one.
+pub fn runtime_cleanup_paths(root: &Path) -> Vec<PathBuf> {
     let mut out = Vec::new();
     let fw = root.join(FW_DIR_REL);
-    if fs::symlink_metadata(&fw)
-        .map(|m| m.is_dir() && !m.file_type().is_symlink())
-        .unwrap_or(false)
+    if check_ancestors(root, FW_DIR_REL).unwrap_or(false)
+        && fs::symlink_metadata(&fw)
+            .map(|m| m.is_dir() && !m.file_type().is_symlink())
+            .unwrap_or(false)
     {
         if let Ok(rd) = fs::read_dir(&fw) {
             for e in rd.flatten() {
@@ -49,16 +54,50 @@ pub fn runtime_cleanup_paths(root: &Path) -> Vec<String> {
                     .map(|t| t.is_dir() && !t.is_symlink())
                     .unwrap_or(false);
                 if !is_dir {
-                    out.push(format!("{FW_DIR_REL}/{}", e.file_name().to_string_lossy()));
+                    out.push(Path::new(FW_DIR_REL).join(e.file_name()));
                 }
             }
         }
     }
-    if fs::symlink_metadata(root.join(TRIAL_TIMER_REL)).is_ok() {
-        out.push(TRIAL_TIMER_REL.to_string());
+    if check_ancestors(root, TRIAL_TIMER_REL).unwrap_or(false)
+        && fs::symlink_metadata(root.join(TRIAL_TIMER_REL)).is_ok()
+    {
+        out.push(PathBuf::from(TRIAL_TIMER_REL));
     }
     out.sort();
     out
+}
+
+/// Vet every ancestor component of `logical` (leading `/`
+/// tolerated) under root: each existing ancestor must be a real
+/// directory, never a symlink (symlink_metadata on the full path
+/// follows intermediate components, so checking only the leaf
+/// lets a planted ancestor redirect scans/reads outside root).
+/// Ok(true) = whole chain real; Ok(false) = an ancestor is
+/// absent, so the path itself cannot exist; Err = symlinked /
+/// non-directory / unreadable ancestor.
+fn check_ancestors(root: &Path, logical: &str) -> io::Result<bool> {
+    let parts: Vec<&str> = logical
+        .trim_start_matches('/')
+        .split('/')
+        .filter(|c| !c.is_empty())
+        .collect();
+    let mut cur = root.to_path_buf();
+    for comp in &parts[..parts.len().saturating_sub(1)] {
+        cur.push(comp);
+        match fs::symlink_metadata(&cur) {
+            Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+            Ok(_) => {
+                return Err(invalid_data(format!(
+                    "ancestor is not a real directory: {}",
+                    cur.display()
+                )))
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(true)
 }
 /// Services Bash records ownership for (core_family_paths).
 pub const FAMILIES: &[&str] = &[
@@ -185,7 +224,10 @@ fn valid_logical_path(p: &str) -> bool {
     p.starts_with('/')
         && p.len() > 1
         && !p.contains(['\t', '\n', '\r', '\0'])
-        && !p.split('/').any(|c| c == ".." || c == ".")
+        && !p
+            .split('/')
+            .skip(1)
+            .any(|c| c.is_empty() || c == ".." || c == ".")
         && !p.ends_with('/')
 }
 
@@ -193,7 +235,7 @@ fn valid_logical_path(p: &str) -> bool {
 /// fail-closes on a malformed manifest, Rust must not be laxer.
 pub fn parse_managed(text: &str) -> Result<Vec<ManagedRow>, String> {
     let mut rows = Vec::new();
-    let mut seen = std::collections::HashSet::new();
+    let mut prev: Option<(String, String)> = None;
     for (i, line) in text.lines().enumerate() {
         if line.is_empty() {
             return Err(format!("line {}: empty", i + 1));
@@ -238,10 +280,19 @@ pub fn parse_managed(text: &str) -> Result<Vec<ManagedRow>, String> {
                 }
             }
         }
-        let key = (kind, cols[1].to_string(), cols[2].to_string());
-        if !seen.insert(key) {
-            return Err(format!("line {}: duplicate row", i + 1));
+        // Contract order is strictly increasing (srv, path bytes)
+        // (serialize_managed output, Bash _manifest_rows_valid).
+        // This also rejects duplicate rows and an F+D pair naming
+        // the same path, which no recorder can produce.
+        if let Some((psrv, ppath)) = &prev {
+            if (cols[1], cols[2].as_bytes()) <= (psrv.as_str(), ppath.as_bytes()) {
+                return Err(format!(
+                    "line {}: rows not strictly sorted by (srv, path)",
+                    i + 1
+                ));
+            }
         }
+        prev = Some((cols[1].to_string(), cols[2].to_string()));
         rows.push(ManagedRow {
             kind,
             srv: cols[1].to_string(),
@@ -368,6 +419,9 @@ fn walk_family_depth(
             "path with TSV separator: {logical:?}"
         )));
     }
+    if depth == 0 && !check_ancestors(root, logical)? {
+        return Ok(()); // missing ancestor: family root absent
+    }
     let abs: PathBuf = root.join(logical.trim_start_matches('/'));
     let meta = match fs::symlink_metadata(&abs) {
         Ok(m) => m,
@@ -463,11 +517,25 @@ pub fn record_specific_paths(
     logical_paths: &[&str],
 ) -> io::Result<Vec<String>> {
     let roots = family_paths_union(srv)?;
+    // Dedupe (order-preserving): a repeated input would otherwise
+    // append duplicate rows the parser then refuses, bricking the
+    // manifest this call just wrote.
+    let mut uniq: Vec<&str> = Vec::new();
+    for logical in logical_paths {
+        if !uniq.contains(logical) {
+            uniq.push(logical);
+        }
+    }
+    let logical_paths: &[&str] = &uniq;
     for logical in logical_paths {
         let under = roots
             .iter()
             .any(|r| *logical == *r || logical.starts_with(&format!("{r}/")));
-        if !under || logical.contains(['\t', '\n', '\r']) {
+        // valid_logical_path rejects `..`/`.`/empty components and
+        // trailing `/`: a prefix check alone lets
+        // /etc/hysteria/../outside escape the family root on join
+        // and writes a row parse_managed refuses on next load.
+        if !under || !valid_logical_path(logical) {
             return Err(invalid(format!(
                 "specific path {logical} is not under a {srv} family root"
             )));
@@ -484,6 +552,9 @@ pub fn record_specific_paths(
         .collect();
     let mut recorded = 0usize;
     for logical in logical_paths {
+        if !check_ancestors(root, logical)? {
+            continue; // missing ancestor: path absent, row dropped
+        }
         let abs = root.join(logical.trim_start_matches('/'));
         let meta = match fs::symlink_metadata(&abs) {
             Ok(m) => m,
@@ -592,6 +663,17 @@ pub fn verify_family(root: &Path, srv: &str, init: Init) -> io::Result<Drift> {
     let recorded: Vec<&ManagedRow> = rows.iter().filter(|r| r.srv == srv).collect();
     let mut drift = Drift::default();
     for r in &recorded {
+        match check_ancestors(root, &r.path) {
+            Ok(true) => {}
+            Ok(false) => {
+                drift.missing.push(r.path.clone());
+                continue;
+            }
+            Err(_) => {
+                drift.type_mismatch.push(r.path.clone());
+                continue;
+            }
+        }
         let abs = root.join(r.path.trim_start_matches('/'));
         match fs::symlink_metadata(&abs) {
             // N-67: only NotFound is missing; ELOOP/EACCES/etc are
@@ -600,7 +682,14 @@ pub fn verify_family(root: &Path, srv: &str, init: Init) -> io::Result<Drift> {
             Err(_) => drift.type_mismatch.push(r.path.clone()),
             Ok(m) => {
                 let want_dir = r.kind == 'D';
-                if m.file_type().is_symlink() || m.is_dir() != want_dir {
+                // F must be a regular file: FIFO/socket/device
+                // also have is_dir()==false and must report
+                // type_mismatch, not fall into the hash read
+                // (which errors the whole verify).
+                if m.file_type().is_symlink()
+                    || (want_dir && !m.is_dir())
+                    || (!want_dir && !m.file_type().is_file())
+                {
                     drift.type_mismatch.push(r.path.clone());
                 } else if r.kind == 'F' {
                     let data =
@@ -637,14 +726,42 @@ fn collect_paths(root: &Path, logical: &str, out: &mut Vec<ManagedRow>) {
 }
 
 fn collect_paths_depth(root: &Path, logical: &str, out: &mut Vec<ManagedRow>, depth: usize) {
+    // Unscannable entries are reported as extra markers, never
+    // silently skipped: skipping let a planted non-UTF8 / deep /
+    // unreadable file hide behind a clean verify. Markers are
+    // drift signals only; nothing deletes by marker path.
+    let marker = |out: &mut Vec<ManagedRow>, path: String| {
+        out.push(ManagedRow {
+            kind: 'F',
+            srv: String::new(),
+            path,
+            hash: "-".into(),
+        });
+    };
     // H-09: bounded recursion (a deep planted tree must not
     // stack-overflow the ownership scan).
     if depth > 32 {
+        marker(out, format!("{logical}/<too-deep>"));
         return;
     }
+    if depth == 0 {
+        match check_ancestors(root, logical) {
+            Ok(true) => {}
+            Ok(false) => return, // family root absent
+            Err(_) => {
+                marker(out, logical.to_string());
+                return;
+            }
+        }
+    }
     let abs = root.join(logical.trim_start_matches('/'));
-    let Ok(meta) = fs::symlink_metadata(&abs) else {
-        return;
+    let meta = match fs::symlink_metadata(&abs) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return,
+        Err(_) => {
+            marker(out, logical.to_string());
+            return;
+        }
     };
     let kind = if meta.is_dir() && !meta.file_type().is_symlink() {
         'D'
@@ -658,18 +775,28 @@ fn collect_paths_depth(root: &Path, logical: &str, out: &mut Vec<ManagedRow>, de
         hash: "-".into(),
     });
     if kind == 'D' {
-        if let Ok(rd) = fs::read_dir(&abs) {
-            // Non-UTF8 names cannot round-trip through the TSV
-            // registry; skip them instead of inventing a lossy
-            // path that would never match (H-09).
-            let mut names: Vec<String> = rd
-                .flatten()
-                .filter_map(|e| e.file_name().into_string().ok())
-                .collect();
-            names.sort();
-            for n in names {
-                collect_paths_depth(root, &format!("{logical}/{n}"), out, depth + 1);
+        match fs::read_dir(&abs) {
+            Ok(rd) => {
+                // Non-UTF8 names cannot round-trip through the
+                // TSV registry; report a marker instead of a
+                // lossy path (H-09) or silent skip.
+                let mut names: Vec<String> = Vec::new();
+                for e in rd {
+                    match e {
+                        Ok(e) => match e.file_name().into_string() {
+                            Ok(n) => names.push(n),
+                            Err(_) => marker(out, format!("{logical}/<non-UTF8 name>")),
+                        },
+                        Err(_) => marker(out, format!("{logical}/<unreadable entry>")),
+                    }
+                }
+                names.sort();
+                for n in names {
+                    collect_paths_depth(root, &format!("{logical}/{n}"), out, depth + 1);
+                }
             }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => marker(out, format!("{logical}/<unreadable>")),
         }
     }
 }
@@ -784,21 +911,31 @@ pub fn policy_bool(policy: &Value, field: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
-/// Refresh ownership hashes for families that are ALREADY recorded
+/// Refresh ownership hashes for rows that are ALREADY recorded
 /// (a config-editing sync must not leave recorded hashes stale, or
-/// verify/uninstall see phantom drift). Unrecorded families are
-/// never adopted here. Returns notes; failures are notes, not
-/// errors, so a refresh problem cannot mask the sync result.
+/// verify/uninstall see phantom drift). Exactly the recorded
+/// paths are re-recorded: refreshing via record_family adopted
+/// the whole family whenever any row existed, so a family held
+/// only by specific-path rows (hy2 cert pair under a foreign
+/// hysteria install) silently claimed the native config, unit
+/// and binary. New unrecorded files are never adopted here; they
+/// surface as extra drift instead. Returns notes; failures are
+/// notes, not errors, so a refresh problem cannot mask the sync
+/// result.
 pub fn refresh_recorded_families(root: &Path, families: &[&str]) -> Vec<String> {
     let mut notes = Vec::new();
     let (rows, _legacy) = match load_managed(root) {
         Ok(v) => v,
         Err(e) => return vec![format!("ownership refresh skipped: {e}")],
     };
-    let init = Init::detect(root);
     for fam in families {
-        if rows.iter().any(|r| r.srv == *fam) {
-            match record_family(root, fam, init) {
+        let paths: Vec<&str> = rows
+            .iter()
+            .filter(|r| r.srv == *fam)
+            .map(|r| r.path.as_str())
+            .collect();
+        if !paths.is_empty() {
+            match record_specific_paths(root, fam, &paths) {
                 Ok(n) => notes.extend(n),
                 Err(e) => notes.push(format!("ownership refresh {fam}: {e}")),
             }
@@ -961,9 +1098,9 @@ mod legf_tests {
         assert_eq!(
             runtime_cleanup_paths(&dir),
             vec![
-                "etc/cron.d/abox-ssh-trial".to_string(),
-                "etc/ddr/fw/abox.nft".to_string(),
-                "etc/ddr/fw/ufw.rules".to_string(),
+                PathBuf::from("etc/cron.d/abox-ssh-trial"),
+                PathBuf::from("etc/ddr/fw/abox.nft"),
+                PathBuf::from("etc/ddr/fw/ufw.rules"),
             ]
         );
         // Absent tree -> empty, no panic.
@@ -1016,5 +1153,192 @@ mod fixc_tests {
         std::os::unix::fs::symlink(d.join("elsewhere"), d.join("etc/ddr")).unwrap();
         assert!(load_managed(&d).is_err(), "ancestor symlink must refuse");
         let _ = std::fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod ds106_tests {
+    use super::*;
+    use std::os::unix::ffi::OsStrExt;
+
+    fn root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-ds106-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("etc/ddr")).unwrap();
+        d
+    }
+
+    #[test]
+    fn ds106_refresh_does_not_adopt_whole_family() {
+        let d = root("refresh");
+        fs::create_dir_all(d.join("etc/hysteria")).unwrap();
+        fs::create_dir_all(d.join("usr/local/bin")).unwrap();
+        fs::create_dir_all(d.join("etc/systemd/system")).unwrap();
+        fs::write(d.join("etc/hysteria/server.crt"), "crt").unwrap();
+        fs::write(d.join("etc/hysteria/server.key"), "key").unwrap();
+        fs::write(d.join("etc/hysteria/config.yaml"), "native").unwrap();
+        fs::write(d.join("usr/local/bin/hysteria"), "native-bin").unwrap();
+        fs::write(d.join("etc/systemd/system/hysteria.service"), "native-unit").unwrap();
+        record_specific_paths(
+            &d,
+            "hysteria",
+            &[
+                "/etc/hysteria",
+                "/etc/hysteria/server.crt",
+                "/etc/hysteria/server.key",
+            ],
+        )
+        .unwrap();
+        // Cert rotated by a sync: hash must refresh, scope must not grow.
+        fs::write(d.join("etc/hysteria/server.crt"), "crt2").unwrap();
+        refresh_recorded_families(&d, &["hysteria"]);
+        let (rows, _) = load_managed(&d).unwrap();
+        let mut paths: Vec<&str> = rows.iter().map(|r| r.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(
+            paths,
+            vec![
+                "/etc/hysteria",
+                "/etc/hysteria/server.crt",
+                "/etc/hysteria/server.key"
+            ],
+            "refresh adopted foreign family files: {rows:?}"
+        );
+        assert_eq!(
+            rows.iter()
+                .find(|r| r.path == "/etc/hysteria/server.crt")
+                .unwrap()
+                .hash,
+            tx::sha256_hex(b"crt2")
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ds106_specific_paths_validated_and_deduped() {
+        let d = root("specific");
+        fs::create_dir_all(d.join("etc/hysteria")).unwrap();
+        fs::write(d.join("etc/hysteria/server.crt"), "crt").unwrap();
+        fs::write(d.join("etc/outside"), "x").unwrap();
+        assert!(
+            record_specific_paths(&d, "hysteria", &["/etc/hysteria/../outside"]).is_err(),
+            ".. path must be refused"
+        );
+        assert!(
+            record_specific_paths(&d, "hysteria", &["/etc/hysteria/"]).is_err(),
+            "trailing slash must be refused"
+        );
+        assert!(
+            record_specific_paths(&d, "hysteria", &["/etc/hysteria/./server.crt"]).is_err(),
+            ". component must be refused"
+        );
+        record_specific_paths(
+            &d,
+            "hysteria",
+            &["/etc/hysteria/server.crt", "/etc/hysteria/server.crt"],
+        )
+        .unwrap();
+        let (rows, _) = load_managed(&d).unwrap();
+        assert_eq!(
+            rows.len(),
+            1,
+            "duplicate input wrote duplicate rows: {rows:?}"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ds106_verify_special_file_is_type_mismatch() {
+        let d = root("fifo");
+        fs::create_dir_all(d.join("etc/hysteria")).unwrap();
+        fs::write(d.join("etc/hysteria/config.yaml"), "x").unwrap();
+        record_family(&d, "hysteria", Init::Systemd).unwrap();
+        fs::remove_file(d.join("etc/hysteria/config.yaml")).unwrap();
+        let st = std::process::Command::new("mkfifo")
+            .arg(d.join("etc/hysteria/config.yaml"))
+            .status()
+            .unwrap();
+        assert!(st.success());
+        let drift = verify_family(&d, "hysteria", Init::Systemd).unwrap();
+        assert!(
+            drift
+                .type_mismatch
+                .contains(&"/etc/hysteria/config.yaml".to_string()),
+            "FIFO must be type_mismatch, got {drift:?}"
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ds106_parse_rejects_unsorted_and_conflicting_rows() {
+        let h = "0".repeat(64);
+        let unsorted =
+            format!("F\thysteria\t/etc/hysteria/z\t{h}\nF\thysteria\t/etc/hysteria/a\t{h}\n");
+        assert!(parse_managed(&unsorted).is_err(), "unsorted accepted");
+        let conflict = format!("D\thysteria\t/etc/hysteria\t-\nF\thysteria\t/etc/hysteria\t{h}\n");
+        assert!(parse_managed(&conflict).is_err(), "F+D same path accepted");
+        let sorted = format!("D\thysteria\t/etc/hysteria\t-\nF\thysteria\t/etc/hysteria/a\t{h}\n");
+        assert!(parse_managed(&sorted).is_ok());
+    }
+
+    #[test]
+    fn ds106_verify_reports_nonutf8_extra() {
+        let d = root("nonutf8");
+        fs::create_dir_all(d.join("etc/hysteria")).unwrap();
+        fs::write(d.join("etc/hysteria/config.yaml"), "x").unwrap();
+        record_family(&d, "hysteria", Init::Systemd).unwrap();
+        let bad = d
+            .join("etc/hysteria")
+            .join(std::ffi::OsStr::from_bytes(b"bad-\xff"));
+        fs::write(&bad, "planted").unwrap();
+        let drift = verify_family(&d, "hysteria", Init::Systemd).unwrap();
+        assert!(!drift.is_clean(), "non-UTF8 extra hidden: {drift:?}");
+        assert!(!drift.extra.is_empty(), "{drift:?}");
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ds106_ancestor_symlink_refused() {
+        let d = root("ancestor");
+        let outside = std::env::temp_dir().join(format!("abox-ds106-out-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&outside);
+        fs::create_dir_all(outside.join("hysteria")).unwrap();
+        fs::write(outside.join("hysteria/config.yaml"), "foreign").unwrap();
+        // root/etc -> outside (etc/ddr manifest dir must stay real for
+        // load_managed, so link only etc/hysteria's parent chain via
+        // a dedicated family root: use usr/local symlink instead).
+        fs::create_dir_all(d.join("usr")).unwrap();
+        fs::create_dir_all(outside.join("bin")).unwrap();
+        fs::write(outside.join("bin/hysteria"), "foreign-bin").unwrap();
+        std::os::unix::fs::symlink(&outside, d.join("usr/local")).unwrap();
+        assert!(
+            record_family(&d, "hysteria", Init::Systemd).is_err(),
+            "record_family followed ancestor symlink"
+        );
+        assert!(
+            record_specific_paths(&d, "hysteria", &["/usr/local/bin/hysteria"]).is_err(),
+            "record_specific_paths followed ancestor symlink"
+        );
+        let _ = fs::remove_dir_all(&d);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ds106_runtime_cleanup_exact_nonutf8_name() {
+        let d = root("runtime");
+        fs::create_dir_all(d.join("etc/ddr/fw")).unwrap();
+        let bad_name = std::ffi::OsStr::from_bytes(b"fw-\xff.rules");
+        fs::write(d.join("etc/ddr/fw").join(bad_name), "x").unwrap();
+        fs::write(d.join("etc/ddr/fw/ok.rules"), "x").unwrap();
+        let paths = runtime_cleanup_paths(&d);
+        assert!(
+            paths.contains(&Path::new("etc/ddr/fw").join(bad_name)),
+            "exact non-UTF8 name lost: {paths:?}"
+        );
+        // The returned path must name the real file.
+        for rel in &paths {
+            assert!(d.join(rel).exists(), "cleanup path {rel:?} not real");
+        }
+        let _ = fs::remove_dir_all(&d);
     }
 }

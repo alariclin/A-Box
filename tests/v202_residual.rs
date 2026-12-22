@@ -132,40 +132,337 @@ fn v202_i18n_new_keys_resolve_in_all_six_languages() {
 }
 
 // i18n red on v201: ~180 zh-only string literals in main.rs.
+// Scanner is a small Rust lexer, not line grep: it skips line and
+// (nested) block comments, decodes normal/raw/byte string literals
+// including \u{...} escapes across lines, skips char literals and
+// lifetimes, and skips only the item following each #[cfg(test)]
+// (production code after a test module is still scanned).
+fn is_chinese(c: char) -> bool {
+    matches!(c,
+        '\u{3000}'..='\u{303f}'   // CJK punctuation
+        | '\u{3400}'..='\u{4dbf}' // Ext A
+        | '\u{4e00}'..='\u{9fff}' // Unified
+        | '\u{f900}'..='\u{faff}' // Compatibility
+        | '\u{fe30}'..='\u{fe6f}' // CJK compat forms
+        | '\u{ff00}'..='\u{ff60}' // Fullwidth
+        | '\u{20000}'..='\u{2fa1f}') // Ext B.. compat supplement
+}
+
+struct Lexer {
+    chars: Vec<char>,
+    i: usize,
+    line: usize,
+}
+
+impl Lexer {
+    fn peek(&self, n: usize) -> Option<char> {
+        self.chars.get(self.i + n).copied()
+    }
+    fn bump(&mut self) -> Option<char> {
+        let c = self.peek(0)?;
+        if c == '\n' {
+            self.line += 1;
+        }
+        self.i += 1;
+        Some(c)
+    }
+    fn starts_with(&self, s: &str) -> bool {
+        s.chars().enumerate().all(|(n, c)| self.peek(n) == Some(c))
+    }
+    fn skip_line_comment(&mut self) {
+        while let Some(c) = self.peek(0) {
+            if c == '\n' {
+                break;
+            }
+            self.bump();
+        }
+    }
+    fn skip_block_comment(&mut self) {
+        let mut depth = 0usize;
+        while self.peek(0).is_some() {
+            if self.starts_with("/*") {
+                depth += 1;
+                self.bump();
+                self.bump();
+            } else if self.starts_with("*/") {
+                depth -= 1;
+                self.bump();
+                self.bump();
+                if depth == 0 {
+                    break;
+                }
+            } else {
+                self.bump();
+            }
+        }
+    }
+    /// Consume a "..." literal (opening quote at cursor), return
+    /// decoded contents.
+    fn string_literal(&mut self) -> String {
+        self.bump(); // opening quote
+        let mut out = String::new();
+        while let Some(c) = self.bump() {
+            match c {
+                '"' => break,
+                '\\' => match self.bump() {
+                    Some('u') => {
+                        if self.peek(0) == Some('{') {
+                            self.bump();
+                            let mut hex = String::new();
+                            while let Some(d) = self.bump() {
+                                if d == '}' {
+                                    break;
+                                }
+                                if d != '_' {
+                                    hex.push(d);
+                                }
+                            }
+                            if let Some(ch) =
+                                u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                            {
+                                out.push(ch);
+                            }
+                        }
+                    }
+                    Some('n') => out.push('\n'),
+                    Some('t') => out.push('\t'),
+                    Some('r') => out.push('\r'),
+                    Some('\n') => {
+                        // Line continuation: skip leading whitespace.
+                        while matches!(self.peek(0), Some(' ' | '\t' | '\r' | '\n')) {
+                            self.bump();
+                        }
+                    }
+                    Some(other) => out.push(other),
+                    None => break,
+                },
+                _ => out.push(c),
+            }
+        }
+        out
+    }
+    /// If cursor is at r#*" / br#*" / b" , consume and return
+    /// contents; else None without consuming.
+    fn raw_or_byte_string(&mut self) -> Option<String> {
+        let save = (self.i, self.line);
+        if self.peek(0) == Some('b') {
+            self.bump();
+            if self.peek(0) == Some('"') {
+                return Some(self.string_literal());
+            }
+        }
+        if self.peek(0) == Some('r') {
+            self.bump();
+            let mut hashes = 0usize;
+            while self.peek(0) == Some('#') {
+                hashes += 1;
+                self.bump();
+            }
+            if self.peek(0) == Some('"') {
+                self.bump();
+                let mut out = String::new();
+                loop {
+                    match self.bump() {
+                        None => break,
+                        Some('"') => {
+                            let mut ok = true;
+                            for n in 0..hashes {
+                                if self.peek(n) != Some('#') {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                for _ in 0..hashes {
+                                    self.bump();
+                                }
+                                break;
+                            }
+                            out.push('"');
+                        }
+                        Some(c) => out.push(c),
+                    }
+                }
+                return Some(out);
+            }
+        }
+        self.i = save.0;
+        self.line = save.1;
+        None
+    }
+    /// Consume a char literal if present ('x', '\n', '\u{4e2d}');
+    /// lifetimes ('a, 'static) are left alone.
+    fn char_literal(&mut self) -> Option<char> {
+        if self.peek(0) != Some('\'') {
+            return None;
+        }
+        // '\u{...}' / '\n' etc.
+        if self.peek(1) == Some('\\') {
+            let save = (self.i, self.line);
+            self.bump();
+            self.bump();
+            let decoded = match self.bump() {
+                Some('u') if self.peek(0) == Some('{') => {
+                    self.bump();
+                    let mut hex = String::new();
+                    while let Some(d) = self.bump() {
+                        if d == '}' {
+                            break;
+                        }
+                        if d != '_' {
+                            hex.push(d);
+                        }
+                    }
+                    u32::from_str_radix(&hex, 16).ok().and_then(char::from_u32)
+                }
+                Some('n') => Some('\n'),
+                Some('t') => Some('\t'),
+                Some('r') => Some('\r'),
+                Some(other) => Some(other),
+                None => None,
+            };
+            if self.peek(0) == Some('\'') {
+                self.bump();
+                return decoded;
+            }
+            self.i = save.0;
+            self.line = save.1;
+            return None;
+        }
+        if self.peek(2) == Some('\'') && self.peek(1) != Some('\n') {
+            self.bump();
+            let c = self.bump();
+            self.bump();
+            return c;
+        }
+        None
+    }
+    /// Skip one item (balanced braces, or up to ';').
+    fn skip_item(&mut self) {
+        // Skip whitespace, comments and further attributes.
+        loop {
+            match self.peek(0) {
+                Some(c) if c.is_whitespace() => {
+                    self.bump();
+                }
+                _ if self.starts_with("//") => self.skip_line_comment(),
+                _ if self.starts_with("/*") => self.skip_block_comment(),
+                Some('#') if self.peek(1) == Some('[') => {
+                    let mut depth = 0usize;
+                    while let Some(c) = self.bump() {
+                        match c {
+                            '[' => depth += 1,
+                            ']' => {
+                                depth -= 1;
+                                if depth == 0 {
+                                    break;
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        let mut depth = 0usize;
+        let mut saw_brace = false;
+        while let Some(c) = self.peek(0) {
+            if self.starts_with("//") {
+                self.skip_line_comment();
+            } else if self.starts_with("/*") {
+                self.skip_block_comment();
+            } else if c == '"' {
+                self.string_literal();
+            } else if self.raw_or_byte_string().is_some() || self.char_literal().is_some() {
+            } else {
+                self.bump();
+                match c {
+                    '{' => {
+                        depth += 1;
+                        saw_brace = true;
+                    }
+                    '}' => {
+                        depth -= 1;
+                        if saw_brace && depth == 0 {
+                            break;
+                        }
+                    }
+                    ';' if !saw_brace => break,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn hardcoded_chinese_literals(src: &str) -> Vec<(usize, String)> {
+    let mut lx = Lexer {
+        chars: src.chars().collect(),
+        i: 0,
+        line: 1,
+    };
+    let mut bad = Vec::new();
+    while let Some(c) = lx.peek(0) {
+        if lx.starts_with("#[cfg(test)]") {
+            for _ in 0.."#[cfg(test)]".len() {
+                lx.bump();
+            }
+            lx.skip_item();
+        } else if lx.starts_with("//") {
+            lx.skip_line_comment();
+        } else if lx.starts_with("/*") {
+            lx.skip_block_comment();
+        } else if c == '"' {
+            let line = lx.line;
+            let lit = lx.string_literal();
+            if lit.chars().any(is_chinese) {
+                bad.push((line, lit));
+            }
+        } else if let Some(lit) = lx.raw_or_byte_string() {
+            if lit.chars().any(is_chinese) {
+                bad.push((lx.line, lit));
+            }
+        } else if let Some(ch) = lx.char_literal() {
+            if is_chinese(ch) {
+                bad.push((lx.line, ch.to_string()));
+            }
+        } else {
+            lx.bump();
+        }
+    }
+    bad
+}
+
+#[test]
+fn v202_chinese_scanner_lexer_cases() {
+    // Raw multi-line, \u escape, fullwidth punct: caught.
+    assert_eq!(
+        hardcoded_chinese_literals("let s = r#\"\n中文\"#;").len(),
+        1
+    );
+    assert_eq!(
+        hardcoded_chinese_literals(r#"let s = "\u{4e2d}\u{6587}";"#).len(),
+        1
+    );
+    assert_eq!(hardcoded_chinese_literals("let s = \"ok。\";").len(), 1);
+    assert_eq!(hardcoded_chinese_literals("let c = '中';").len(), 1);
+    // Comments (incl. block with quotes) and test items: ignored,
+    // and production code after a test module is still scanned.
+    assert!(hardcoded_chinese_literals("/* \"中文\" */ let s = \"ok\";").is_empty());
+    assert!(hardcoded_chinese_literals("// \"中文\"\nlet s = \"ok\";").is_empty());
+    let src = "#[cfg(test)]\nmod t { fn f() { let s = \"中文\"; } }\nlet s = \"中文\";";
+    assert_eq!(hardcoded_chinese_literals(src).len(), 1);
+    let src = "#[cfg(test)]\nuse std::fmt;\nlet s = \"ok\";";
+    assert!(hardcoded_chinese_literals(src).is_empty());
+    // Lifetimes and brace char literals do not derail the lexer.
+    let src = "fn f<'a>(x: &'a str) -> &'a str { let c = '{'; x }";
+    assert!(hardcoded_chinese_literals(src).is_empty());
+}
+
 #[test]
 fn v202_main_rs_has_no_hardcoded_chinese_literals() {
     let src = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/main.rs")).unwrap();
-    let mut bad: Vec<(usize, String)> = Vec::new();
-    let mut in_tests = false;
-    for (i, line) in src.lines().enumerate() {
-        if line.starts_with("#[cfg(test)]") {
-            in_tests = true;
-        }
-        if in_tests || line.trim_start().starts_with("//") {
-            continue;
-        }
-        // String literals on this line (crude, same as the audit
-        // scan that found the 180 sites).
-        let mut rest = line;
-        while let Some(start) = rest.find('"') {
-            let tail = &rest[start + 1..];
-            let mut end = None;
-            let mut chars = tail.char_indices();
-            while let Some((j, c)) = chars.next() {
-                if c == '\\' {
-                    chars.next();
-                } else if c == '"' {
-                    end = Some(j);
-                    break;
-                }
-            }
-            let Some(end) = end else { break };
-            let lit = &tail[..end];
-            if lit.chars().any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c)) {
-                bad.push((i + 1, lit.to_string()));
-            }
-            rest = &tail[end + 1..];
-        }
-    }
+    let bad = hardcoded_chinese_literals(&src);
     assert!(bad.is_empty(), "hardcoded zh literals: {bad:?}");
 }

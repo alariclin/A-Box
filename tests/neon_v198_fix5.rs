@@ -74,19 +74,30 @@ fn n33_n34_diag_udp_listener_and_hy2_parse() {
         ],
     );
     let text = out(&o);
-    assert!(
-        text.contains(&format!(
-            "\"listening\":true,\"port\":{port},\"proto\":\"udp\""
-        )) || text.contains(&format!("\"port\":{port}")),
-        "diag missed anchor port {port}: {text}"
+    // DS-126: the old substring check's first branch never matches
+    // the emitted object (owner/status fields sit between the
+    // named keys), so it always fell back to "port appears
+    // anywhere". Parse the envelope and check the typed entry.
+    let v: serde_json::Value = serde_json::from_str(text.trim())
+        .unwrap_or_else(|e| panic!("diag --json not JSON ({e}): {text}"));
+    let ports = v["data"]["diag"]["ports"]
+        .as_array()
+        .unwrap_or_else(|| panic!("diag ports missing: {text}"));
+    let entry = ports
+        .iter()
+        .find(|p| p["port"].as_u64() == Some(port as u64))
+        .unwrap_or_else(|| panic!("diag missed anchor port {port}: {text}"));
+    assert_eq!(entry["proto"], "udp", "anchor proto wrong: {text}");
+    assert_eq!(
+        entry["listening"], true,
+        "real UDP listener judged down: {text}"
     );
     assert!(
-        !text.contains("29173"),
+        ports.iter().all(|p| p["port"].as_u64() != Some(29173)),
         "trafficStats listen counted: {text}"
     );
     assert!(
-        !text.contains(&format!("port_not_listening {port}/udp"))
-            && !text.contains(&format!("\"listening\":false,\"port\":{port}")),
+        !text.contains(&format!("port_not_listening {port}/udp")),
         "real UDP listener judged down: {text}"
     );
     drop(sock);
@@ -107,7 +118,7 @@ fn n35_sync_pending_retried_next_tick() {
     write(
         &r,
         "etc/ddr/users.d/xray__vless-in.json",
-        r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"main","email":"main","blocked":"","period":"2026-12"},{"name":"guest","email":"guest","blocked":"quota","period":"2026-12"}]}"#,
+        r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"main","email":"main","blocked":"","period":"2026-12"},{"name":"guest","email":"guest","blocked":"quota","quota_gb":1,"used_up":2147483648,"used_down":0,"period":"2026-12"}]}"#,
     );
     write(&r, "etc/ddr/users.d/xray__vless-in.json.sync-pending", "");
     let o = run(
@@ -419,6 +430,13 @@ fn n40_uninstall_preserves_default_backups() {
         "dry-run plan silent about backups: {}",
         out(&o)
     );
+    // DS-126: the backup key must survive both legs untouched --
+    // a migrated backup without its key is unrestorable.
+    assert_eq!(
+        read(&r, "root/A-Box-backup-keys/menu-1.key"),
+        "k\n",
+        "dry-run touched the backup key"
+    );
     let o = run(&r, &["uninstall", "--family", "full"]);
     assert!(o.status.success(), "{}", out(&o));
     assert!(
@@ -439,6 +457,12 @@ fn n40_uninstall_preserves_default_backups() {
     assert!(
         out(&o).contains("backup"),
         "migration not reported: {}",
+        out(&o)
+    );
+    assert_eq!(
+        read(&r, "root/A-Box-backup-keys/menu-1.key"),
+        "k\n",
+        "full uninstall deleted or altered the backup key: {}",
         out(&o)
     );
     let _ = fs::remove_dir_all(&r);

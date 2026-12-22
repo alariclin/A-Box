@@ -47,15 +47,89 @@ pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result
         ));
     }
     let dir = "usr/local/share/xray";
-    tx::atomic_write(&root.join(dir).join("geosite.dat"), geosite, 0o644)?;
-    tx::atomic_write(&root.join(dir).join("geoip.dat"), geoip, 0o644)?;
-    let mut notes = vec![format!(
-        "geo pair installed suffix={} full={} cidr={}",
-        cn_site.suffix.len(),
-        cn_site.full.len(),
-        cn_ip.len()
-    )];
-    notes.extend(cnblock::derive_artifacts(root, dir)?);
+    // sing-box geosite/geoip rule-sets derived from this pair
+    // (etc/ddr/cn-block/geosite-*.json / geoip-*.json) refresh
+    // with it, or WARP/split routing keeps matching last
+    // month's categories. Derived from the new bytes in
+    // memory before any write; a category that vanished from
+    // the new pair keeps its existing file (note), it does not
+    // fail the geo install or break the running config.
+    let mut geo_derived: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut geo_notes: Vec<String> = Vec::new();
+    for tag in crate::singbox_geo::geo_tags_to_refresh(root) {
+        match crate::singbox_geo::derive_rule_set_bytes(&tag, geosite, geoip) {
+            Ok(bytes) => geo_derived.push((crate::singbox_geo::rule_set_rel(&tag), bytes)),
+            Err(e) => geo_notes.push(format!(
+                "rule-set {tag}: re-derive from new geo pair failed ({e}); \
+                 keeping existing {}",
+                crate::singbox_geo::rule_set_rel(&tag)
+            )),
+        }
+    }
+    // Pair atomicity (ds110): snapshot the installed pair + derived
+    // artifacts first; any failure after the first write restores
+    // the snapshot, so a failed install never leaves a mixed
+    // new/old pair or stale derived files behind. A snapshot read
+    // error other than NotFound (symlink/dir/oversize target)
+    // aborts before anything is written.
+    let mut target_rels: Vec<String> = vec![
+        format!("{dir}/geosite.dat"),
+        format!("{dir}/geoip.dat"),
+        "etc/ddr/cn-block/abox-cn.json".into(),
+        "etc/ddr/cn-block/abox-hktwmo.json".into(),
+        "etc/ddr/cn-block/ss-cn.acl".into(),
+        "etc/ddr/cn-block/ss-cn-hktwmo.acl".into(),
+        "etc/ddr/cn-block/full.txt".into(),
+    ];
+    target_rels.extend(geo_derived.iter().map(|(rel, _)| rel.clone()));
+    let targets: Vec<PathBuf> = target_rels.iter().map(|rel| root.join(rel)).collect();
+    let mut snapshot: Vec<Option<Vec<u8>>> = Vec::new();
+    for t in &targets {
+        match crate::safe_open::read_capped(t, crate::safe_open::CAP_LARGE_BYTES) {
+            Ok(bytes) => snapshot.push(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => snapshot.push(None),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("geo install snapshot {} unreadable: {e}", t.display()),
+                ))
+            }
+        }
+    }
+    let install = (|| -> io::Result<Vec<String>> {
+        tx::atomic_write(&targets[0], geosite, 0o644)?;
+        tx::atomic_write(&targets[1], geoip, 0o644)?;
+        let mut notes = vec![format!(
+            "geo pair installed suffix={} full={} cidr={}",
+            cn_site.suffix.len(),
+            cn_site.full.len(),
+            cn_ip.len()
+        )];
+        notes.extend(cnblock::derive_artifacts(root, dir)?);
+        for (rel, bytes) in &geo_derived {
+            tx::atomic_write(&root.join(rel), bytes, 0o644)?;
+            notes.push(format!("{rel} re-derived from new geo pair"));
+        }
+        notes.extend(geo_notes.iter().cloned());
+        Ok(notes)
+    })();
+    let mut notes = match install {
+        Ok(notes) => notes,
+        Err(e) => {
+            // Best-effort restore; the original error is the verdict.
+            for (t, old) in targets.iter().zip(snapshot.iter()) {
+                match old {
+                    Some(bytes) => {
+                        let _ = tx::atomic_write(t, bytes, 0o644);
+                    }
+                    None => {
+                        let _ = fs::remove_file(t);
+                    }
+                }
+            }
+            return Err(e);
+        }
+    };
     let init = Init::detect(root);
     match schema::record_family(root, "xray", init) {
         Ok(n) => notes.extend(n),
@@ -69,10 +143,13 @@ pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result
 fn parse_sha256sum(body: &str, name: &str) -> io::Result<String> {
     let mut fields = body.split_whitespace();
     let hash = fields.next().unwrap_or("");
-    let file = fields.next().unwrap_or("").trim_start_matches('*');
+    // Exactly `<64-hex>  <name>` or `<64-hex> *<name>`: a bare
+    // hash or `**name` is not the documented shape (ds110).
+    let file = fields.next().unwrap_or("");
+    let file = file.strip_prefix('*').unwrap_or(file);
     if hash.len() == 64
         && hash.bytes().all(|b| b.is_ascii_hexdigit())
-        && (file.is_empty() || file == name)
+        && file == name
         && fields.next().is_none()
     {
         Ok(hash.to_ascii_lowercase())
@@ -132,7 +209,20 @@ pub fn geo_manifest_epoch(stamp: &str) -> Option<i64> {
     };
     let (y, mo, d) = (num(0, 4)?, num(5, 2)?, num(8, 2)?);
     let (h, mi, sec) = (num(11, 2)?, num(14, 2)?, num(17, 2)?);
-    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || sec > 60 {
+    if !(1..=12).contains(&mo) || h > 23 || mi > 59 || sec > 60 {
+        return None;
+    }
+    // Real calendar day (ds110): 2026-02-31 must not normalize
+    // into March and shift the freshness window. sec=60 stays
+    // legal (leap second).
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let month_days = match mo {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        _ if leap => 29,
+        _ => 28,
+    };
+    if !(1..=month_days).contains(&d) {
         return None;
     }
     // Days from civil (Howard Hinnant's algorithm), proleptic
@@ -163,7 +253,7 @@ fn parse_geo_sums(body: &str) -> Result<(String, String, String), String> {
         if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(format!("geo SHA256SUMS hash malformed for {name}"));
         }
-        let slot = match name.trim_start_matches('*') {
+        let slot = match name.strip_prefix('*').unwrap_or(name) {
             "geoip.dat" => &mut geoip,
             "geosite.dat" => &mut geosite,
             "geo-manifest.txt" => &mut manifest,
@@ -350,11 +440,22 @@ pub fn geo_update_with_keys(
 /// registry-user links are stripped. Server falls back to .env
 /// LINK_IP when not passed.
 pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>> {
-    let env_text = crate::safe_open::read_capped_string(
+    // Only a missing .env means "empty env" (ds110): permission,
+    // I/O, symlink-refusal or non-UTF8 errors must not silently
+    // rebuild the subscription from defaults over the live file.
+    let env_text = match crate::safe_open::read_capped_string(
         root.join("etc/ddr/.env"),
         crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .unwrap_or_default();
+    ) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!("etc/ddr/.env unreadable; refusing subscription rebuild: {e}"),
+            ))
+        }
+    };
     let env = crate::envfile::parse_env(&env_text);
     let server_owned;
     let server = if server.is_empty() {
@@ -435,33 +536,77 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
         let mut present: Vec<String> = Vec::new();
         let mut any_config = false;
         for rel in ["usr/local/etc/xray/config.json", "etc/sing-box/config.json"] {
-            if let Ok(text) = crate::safe_open::read_capped_string(
+            // An existing-but-unreadable/unparseable config is not
+            // "no inbounds" (ds110): treating it as authoritative
+            // with an empty present-set stripped every main link.
+            // Abort before writing; only NotFound means absent.
+            let text = match crate::safe_open::read_capped_string(
                 root.join(rel),
                 crate::safe_open::CAP_CONFIG_BYTES,
             ) {
-                any_config = true;
-                if let Ok(cfg) = crate::jsonc::parse_jsonc(&text) {
-                    if let Some(a) = cfg.get("inbounds").and_then(|v| v.as_array()) {
-                        for ib in a {
-                            if let Some(t) = ib.get("tag").and_then(|v| v.as_str()) {
-                                present.push(if t == "vision" {
-                                    "vless-in".into()
-                                } else {
-                                    t.to_string()
-                                }); // legacy Bash tag alias
-                            }
+                Ok(t) => t,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!("{rel} unreadable; refusing subscription rebuild: {e}"),
+                    ))
+                }
+            };
+            any_config = true;
+            let cfg = crate::jsonc::parse_jsonc(&text).map_err(|e| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{rel} unparseable ({e}); refusing subscription rebuild"),
+                )
+            })?;
+            if !cfg.is_object() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("{rel} is not a JSON object; refusing subscription rebuild"),
+                ));
+            }
+            match cfg.get("inbounds") {
+                None => {}
+                Some(v) => {
+                    let a = v.as_array().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!("{rel} inbounds is not an array; refusing rebuild"),
+                        )
+                    })?;
+                    for ib in a {
+                        if let Some(t) = ib.get("tag").and_then(|v| v.as_str()) {
+                            present.push(if t == "vision" {
+                                "vless-in".into()
+                            } else {
+                                t.to_string()
+                            }); // legacy Bash tag alias
                         }
                     }
                 }
             }
         }
-        if let Ok(y) = crate::safe_open::read_capped_string(
+        match crate::safe_open::read_capped_string(
             root.join("etc/hysteria/config.yaml"),
             crate::safe_open::CAP_CONFIG_BYTES,
         ) {
-            any_config = true;
-            if y.lines().any(|l| l.trim_start().starts_with("listen:")) {
-                present.push("hy2-in".into());
+            Ok(y) => {
+                any_config = true;
+                // Top-level listen only: the nested trafficStats
+                // listen must not resurrect a deleted hy2 inbound.
+                if y.lines().any(|l| l.starts_with("listen:")) {
+                    present.push("hy2-in".into());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "etc/hysteria/config.yaml unreadable; refusing subscription rebuild: {e}"
+                    ),
+                ))
             }
         }
         if any_config {
@@ -543,9 +688,18 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
             &secrets.reality_short_id,
         ) {
             Ok(mut user_links) => links.append(&mut user_links),
-            Err(e) => notes.push(format!(
-                "warning: user links {c}/{t} ({protocol}) skipped: {e}"
-            )),
+            // Abort before writing (ds110): continuing would strip
+            // this registry's existing links as "not regenerated"
+            // and downgrade a working subscription on a transient
+            // error.
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "user links {c}/{t} ({protocol}) failed: {e}; subscription left unchanged"
+                    ),
+                ))
+            }
         }
     }
     // Merge into existing: preserve add-on links, strip stale main
@@ -680,7 +834,8 @@ pub fn valid_yaml_plain_key(key: &str) -> bool {
 /// SSH key-only drop-in (etc/ssh/sshd_config.d/60-abox-key-only.conf).
 /// Lockout guard reuses bootstrap_guard::ssh_valid_key_users --
 /// the same judgement as the trial path: any login user from
-/// etc/passwd (plus root/ubuntu fallbacks) holding a key sshd
+/// etc/passwd (root/ubuntu fallback only when passwd is absent)
+/// holding a key sshd
 /// would actually accept (valid key blob, StrictModes-safe
 /// .ssh/file modes, ownership on the production root). A stray
 /// non-empty authorized_keys with garbage lines, or a valid key
@@ -725,8 +880,12 @@ pub fn ssh_key_only_remove(root: &Path) -> io::Result<Vec<String>> {
 // Trust model, unchanged from Bash: A-Check only ever runs from the
 // pinned test-tools-mirror release after the Ed25519-signed
 // SHA256SUMS verifies (fail-closed, no stale-cache execution).
-// bench.sh / Check.Place run latest-upstream-first after structural
-// validation + `bash -n`, falling back to the same signed mirror.
+// bench.sh / Check.Place run upstream-first only when the
+// downloaded bytes match the pinned SHA-256 below (plus structural
+// validation + `bash -n`); any pin mismatch, fetch failure or
+// validation failure falls back to the same signed mirror, and if
+// the mirror also fails nothing runs (111批, user decision
+// 2026-12-21: pin the digest, mismatch falls back to the mirror).
 // Staging and execution are separate functions so the menu leg owns
 // the [y/n] confirmation (Bash confirms 2/3, not 1); execute_staged
 // re-verifies the staged file's SHA256 before running, closing the
@@ -739,6 +898,19 @@ pub const TEST_TOOLS_MIRROR_BASE: &str =
     "https://github.com/alariclin/A-Box/releases/download/test-tools-mirror";
 pub const BENCH_UPSTREAM_URL: &str = "https://bench.sh";
 pub const CHECK_PLACE_UPSTREAM_URL: &str = "https://Check.Place";
+/// Pinned SHA-256 of the upstream bench.sh / Check.Place.sh bytes.
+/// Fetched live from the upstream URLs above on 2026-12-21 and
+/// cross-checked byte-identical against the signed test-tools-mirror
+/// copies (manifest retrieved_at_utc=2026-12-20T21:20:50Z; mirror
+/// SHA256SUMS carries the same two digests). Refresh procedure:
+/// manually review the new upstream script, refresh the mirror with
+/// the same digest as KNOWN_GOOD_SHA256 (update-mirrors.yml), then
+/// update these constants in the same change. Until then an upstream
+/// change simply falls back to the signed mirror copy.
+pub const BENCH_UPSTREAM_SHA256_PIN: &str =
+    "fbc7d7ec27f59939ba798f456ed3d31931c6d3d4604a63e6d563b19a4974ae04";
+pub const CHECK_PLACE_UPSTREAM_SHA256_PIN: &str =
+    "77bc40c1dc1b00af7d809972bf7d3110f5a1d39ef816959cca7283d29c932ed4";
 /// Built-in IP-info provider (toolbox 3 without Check.Place).
 pub const IP_INFO_URL: &str = "https://ipwho.is/";
 /// Built-in download-speed leg target (10 MB, Cloudflare speed test).
@@ -795,7 +967,11 @@ fn is_executable_file(p: &Path) -> bool {
 
 /// The one controlled runner for toolbox execution. Allowlist:
 /// python3 / bash / timedatectl (bare name or /bin,/usr/bin,
-/// /usr/local/bin). No shell, cleared env (PATH/HOME/LANG/TERM
+/// /usr/local/bin), with argv shapes constrained to script-file
+/// forms (bash [-n] SCRIPT..., python3 SCRIPT...,
+/// timedatectl set-timezone TZ): inline -c/-m code is refused
+/// even though the program name is allowlisted. Cleared env
+/// (PATH/HOME/LANG/TERM
 /// only, mirroring Bash `env -i`), hard timeout with kill.
 /// `inherit=true` gives the child the terminal (interactive
 /// scripts: A-Check, Check.Place whiptail menu) and returns empty
@@ -805,30 +981,75 @@ pub fn run_controlled(
     timeout: Duration,
     inherit: bool,
 ) -> io::Result<(i32, String)> {
+    run_controlled_inner(argv, timeout, inherit, false)
+}
+
+/// `direct=true` is the staged-binary entry (ds110): the caller
+/// (execute_staged) has already pinned argv[0] to the verified
+/// staged acheck-rs inside its stage dir and re-hashed it; the
+/// generic interpreter allowlist must not refuse it, and it must
+/// not become a general "run any path" hole either.
+fn run_controlled_inner(
+    argv: &[String],
+    timeout: Duration,
+    inherit: bool,
+    direct: bool,
+) -> io::Result<(i32, String)> {
     let Some(prog) = argv.first() else {
         return Err(invalid("empty argv"));
     };
-    let base = if prog.starts_with('/') {
-        let (dir, base) = prog.rsplit_once('/').unwrap_or(("", prog.as_str()));
-        if !matches!(dir, "/bin" | "/usr/bin" | "/usr/local/bin") {
-            return Err(invalid(format!("program path refused: {prog}")));
+    let base = if direct {
+        if !prog.starts_with('/') || argv.len() != 1 {
+            return Err(invalid(format!("direct staged argv refused: {argv:?}")));
+        }
+        prog.rsplit('/').next().unwrap_or(prog.as_str())
+    } else {
+        let base = if prog.starts_with('/') {
+            let (dir, base) = prog.rsplit_once('/').unwrap_or(("", prog.as_str()));
+            if !matches!(dir, "/bin" | "/usr/bin" | "/usr/local/bin") {
+                return Err(invalid(format!("program path refused: {prog}")));
+            }
+            base
+        } else if prog.contains('/') {
+            return Err(invalid(format!("relative program path refused: {prog}")));
+        } else {
+            prog.as_str()
+        };
+        if !matches!(base, "python3" | "bash" | "timedatectl") {
+            return Err(invalid(format!(
+                "program not in toolbox allowlist (python3|bash|timedatectl): {prog}"
+            )));
         }
         base
-    } else if prog.contains('/') {
-        return Err(invalid(format!("relative program path refused: {prog}")));
-    } else {
-        prog.as_str()
     };
-    if !matches!(base, "python3" | "bash" | "timedatectl") {
-        return Err(invalid(format!(
-            "program not in toolbox allowlist (python3|bash|timedatectl): {prog}"
-        )));
-    }
     if argv
         .iter()
         .any(|a| a.bytes().any(|b| b == 0 || (b < 0x20 && b != b'\t')))
     {
         return Err(invalid("control character in argv"));
+    }
+    // Argument-shape gate: program-name allowlist alone would let
+    // bash -c / python3 -c run arbitrary inline code.
+    let args = &argv[1..];
+    // Direct staged binary: argv shape was pinned by the caller
+    // (single absolute path, re-hashed); no interpreter shape.
+    let shape_ok = direct
+        || match base {
+            "bash" => match args.first().map(String::as_str) {
+                Some("-n") => args.len() == 2 && !args[1].starts_with('-'),
+                Some(first) => !first.starts_with('-'),
+                None => false,
+            },
+            "python3" => args.first().is_some_and(|f| !f.starts_with('-')),
+            "timedatectl" => {
+                args.len() == 2 && args[0] == "set-timezone" && !args[1].starts_with('-')
+            }
+            _ => false,
+        };
+    if !shape_ok {
+        return Err(invalid(format!(
+            "argv shape refused for {base}: only script-file / set-timezone forms allowed"
+        )));
     }
     let mut cmd = crate::safe_open::hardened_command(prog);
     cmd.args(&argv[1..])
@@ -851,8 +1072,15 @@ pub fn run_controlled(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Own process group (ds110) so the timeout kill reaches
+        // grandchildren; inherit mode keeps the terminal's
+        // foreground group (job control) and relies on the
+        // /proc descendant sweep in kill_tree instead.
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
     }
     let mut child = cmd.spawn()?;
+    let child_pid = child.id();
     // Drain stdout concurrently: waiting for exit before reading
     // deadlocked against any child printing more than the pipe
     // buffer (it blocked on write, we blocked on wait, and the
@@ -889,21 +1117,91 @@ pub fn run_controlled(
                 String::new()
             } else {
                 // Bounded: a grandchild holding stdout must not
-                // hang us after the child exited.
-                orx.recv_timeout(Duration::from_millis(500))
-                    .unwrap_or_default()
+                // hang us after the child exited; kill the group
+                // so the reader thread ends instead of leaking.
+                match orx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(out) => out,
+                    Err(_) => {
+                        kill_tree(child_pid, true);
+                        orx.recv_timeout(Duration::from_millis(500))
+                            .unwrap_or_default()
+                    }
+                }
             };
             return Ok((status.code().unwrap_or(-1), out));
         }
         if Instant::now() >= deadline {
+            // Hard timeout means the whole tree (ds110):
+            // Child::kill alone left bash/python grandchildren
+            // running with our privileges after we returned.
+            kill_tree(child_pid, !inherit);
             let _ = child.kill();
             let _ = child.wait();
+            if !inherit {
+                let _ = orx.recv_timeout(Duration::from_millis(500));
+            }
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("{prog} timed out after {timeout:?}; killed"),
             ));
         }
         std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// SIGKILL a child and everything it spawned. With `group`, the
+/// child leads its own process group and kill(-pid) reaches the
+/// whole group (including reparented grandchildren); the /proc
+/// descendant sweep additionally covers inherit mode, where the
+/// child shares our foreground group and kill(-pid) would kill
+/// us. Best-effort: races with exiting processes are ignored.
+fn kill_tree(pid: u32, group: bool) {
+    if group {
+        unsafe {
+            libc::kill(-(pid as i32), libc::SIGKILL);
+        }
+    }
+    // Descendant sweep via /proc ppid links (snapshot first,
+    // then kill leaves-up so parents cannot respawn mid-sweep
+    // unnoticed -- they are killed in the same pass).
+    let mut ppid_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            let Ok(stat) = fs::read_to_string(format!("/proc/{p}/stat")) else {
+                continue;
+            };
+            // comm may contain spaces/parens; fields after ") "
+            // are state, ppid, ...
+            let Some(rest) = stat.rsplit(") ").next() else {
+                continue;
+            };
+            let mut fields = rest.split_whitespace();
+            let _state = fields.next();
+            if let Some(ppid) = fields.next().and_then(|v| v.parse::<u32>().ok()) {
+                ppid_of.insert(p, ppid);
+            }
+        }
+    }
+    let mut frontier = vec![pid];
+    let mut descendants = Vec::new();
+    while let Some(parent) = frontier.pop() {
+        for (p, ppid) in &ppid_of {
+            if *ppid == parent && *p != pid {
+                descendants.push(*p);
+                frontier.push(*p);
+            }
+        }
+    }
+    for p in descendants.iter().rev() {
+        unsafe {
+            libc::kill(*p as i32, libc::SIGKILL);
+        }
+    }
+    unsafe {
+        libc::kill(pid as i32, libc::SIGKILL);
     }
 }
 
@@ -1021,7 +1319,126 @@ fn fetch_verified_sums(exec: &mut dyn Executor, stage: &Path, keys: &[&str]) -> 
             "SHA256SUMS Ed25519 signature verification failed; refusing download",
         ));
     }
-    Ok(String::from_utf8_lossy(&sums).into_owned())
+    let text = String::from_utf8(sums).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "test-tools SHA256SUMS is not UTF-8; refusing download",
+        )
+    })?;
+    // Purpose binding (ds110): the signature has no domain
+    // prefix, so the exact entry set is what ties it to the
+    // test-tools mirror -- extras/duplicates/missing entries
+    // mean these signed bytes are some other mirror generation
+    // or purpose and must not be trusted here.
+    let mut seen: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(hash), Some(name), None) = (fields.next(), fields.next(), fields.next()) else {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("test-tools SHA256SUMS line malformed: {line:?}"),
+            ));
+        };
+        let name = name.strip_prefix('*').unwrap_or(name);
+        if hash.len() != 64
+            || !hash.bytes().all(|b| b.is_ascii_hexdigit())
+            || !TEST_TOOLS_ENTRIES.contains(&name)
+            || seen.contains(&name)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("test-tools SHA256SUMS has unexpected/duplicate entry {name}"),
+            ));
+        }
+        seen.push(name);
+    }
+    if seen.len() != TEST_TOOLS_ENTRIES.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "test-tools SHA256SUMS entry set incomplete; refusing download",
+        ));
+    }
+    Ok(text)
+}
+
+/// Exact signed entry set of the test-tools mirror (workflow
+/// `sha256sum bench.sh Check.Place.sh acheck-rs-x86_64
+/// acheck-rs-aarch64 YABS-LICENSE IPQuality-LICENSE
+/// test-tools-manifest.txt`).
+const TEST_TOOLS_ENTRIES: [&str; 7] = [
+    "bench.sh",
+    "Check.Place.sh",
+    "acheck-rs-x86_64",
+    "acheck-rs-aarch64",
+    "YABS-LICENSE",
+    "IPQuality-LICENSE",
+    "test-tools-manifest.txt",
+];
+/// Anti-replay floors for the signed test-tools manifest
+/// (ds110): the mirror tag is mutable, so a validly signed but
+/// old generation must not downgrade the executed A-Check.
+/// Retrieved-at floor matches the geo-mirror signing floor;
+/// version floor is the workflow's reviewed A-Check pin.
+/// Raising either floor requires republishing the mirror first.
+const TEST_TOOLS_MIN_RETRIEVED: &str = "2026-10-15T22:59:00Z";
+const TEST_TOOLS_MIN_ACHECK: (u64, u64, u64) = (4, 17, 1);
+
+/// Verify a hash-checked test-tools manifest names a generation
+/// at/above the anti-replay floors; returns the A-Check version.
+fn verify_test_tools_manifest(manifest: &[u8]) -> io::Result<String> {
+    let text = String::from_utf8_lossy(manifest);
+    let field = |key: &str| -> Option<&str> {
+        let mut hits = text
+            .lines()
+            .filter_map(|l| l.strip_prefix(key).and_then(|v| v.strip_prefix('=')));
+        match (hits.next(), hits.next()) {
+            (Some(v), None) => Some(v.trim()),
+            _ => None, // missing or duplicated: refuse to guess
+        }
+    };
+    let retrieved = field("retrieved_at_utc")
+        .and_then(geo_manifest_epoch)
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "test-tools manifest retrieved_at_utc missing/malformed/duplicated",
+            )
+        })?;
+    let floor = geo_manifest_epoch(TEST_TOOLS_MIN_RETRIEVED).unwrap_or(i64::MAX);
+    if retrieved < floor {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "test-tools manifest predates the signing floor; refusing replay",
+        ));
+    }
+    let version = field("acheck.version").ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "test-tools manifest acheck.version missing/duplicated",
+        )
+    })?;
+    let parsed = (|| -> Option<(u64, u64, u64)> {
+        let mut it = version.strip_prefix('v')?.split('.');
+        let v = (
+            it.next()?.parse().ok()?,
+            it.next()?.parse().ok()?,
+            it.next()?.parse().ok()?,
+        );
+        if it.next().is_some() {
+            return None;
+        }
+        Some(v)
+    })();
+    match parsed {
+        Some(v) if v >= TEST_TOOLS_MIN_ACHECK => Ok(version.to_string()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "test-tools manifest acheck.version {version:?} below floor v{}.{}.{}; refusing downgrade replay",
+                TEST_TOOLS_MIN_ACHECK.0, TEST_TOOLS_MIN_ACHECK.1, TEST_TOOLS_MIN_ACHECK.2
+            ),
+        )),
+    }
 }
 
 fn sha256_of_file(path: &Path) -> io::Result<String> {
@@ -1092,17 +1509,7 @@ pub fn stage_acheck_with_keys(
                 "test-tools-manifest.txt sha256 mismatch vs signed SHA256SUMS",
             ));
         }
-        let manifest_text = String::from_utf8_lossy(&manifest);
-        let version = manifest_text
-            .lines()
-            .find_map(|l| l.strip_prefix("acheck.version="))
-            .map(|v| v.trim().to_string())
-            .filter(|v| {
-                !v.is_empty()
-                    && v.chars()
-                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '+'))
-            })
-            .unwrap_or_else(|| "unknown".to_string());
+        let version = verify_test_tools_manifest(&manifest)?;
         let path = stage.join("acheck-rs");
         curl_download(
             exec,
@@ -1179,6 +1586,14 @@ impl TestScriptKind {
             TestScriptKind::IpQuality => "Check.Place.sh",
         }
     }
+    /// Pinned upstream SHA-256; upstream bytes that differ are
+    /// never run live (signed-mirror fallback instead).
+    pub fn pinned_sha256(&self) -> &'static str {
+        match self {
+            TestScriptKind::Benchmark => BENCH_UPSTREAM_SHA256_PIN,
+            TestScriptKind::IpQuality => CHECK_PLACE_UPSTREAM_SHA256_PIN,
+        }
+    }
     pub fn requires(&self) -> Vec<&'static str> {
         match self {
             // bench.sh downloads speedtest-cli with wget;
@@ -1208,8 +1623,9 @@ fn bash_syntax_ok(path: &Path) -> io::Result<bool> {
     Ok(rc == 0)
 }
 
-/// Toolbox 2/3: stage bench.sh / Check.Place.sh, upstream latest
-/// first (structural + bash -n), signed pinned mirror as fallback.
+/// Toolbox 2/3: stage bench.sh / Check.Place.sh, upstream first
+/// only on pinned-SHA-256 match (structural + bash -n too), signed
+/// pinned mirror as fallback on any mismatch/failure.
 pub fn stage_test_script(
     root: &Path,
     exec: &mut dyn Executor,
@@ -1224,96 +1640,139 @@ pub fn stage_test_script_with_keys(
     kind: TestScriptKind,
     keys: &[&str],
 ) -> io::Result<StagedTool> {
+    stage_test_script_with_pin(root, exec, kind, keys, kind.pinned_sha256())
+}
+
+/// [`stage_test_script_with_keys`] with an explicit upstream pin
+/// (tests inject the fixture digest; production must use the
+/// hardcoded [`TestScriptKind::pinned_sha256`] table).
+pub fn stage_test_script_with_pin(
+    root: &Path,
+    exec: &mut dyn Executor,
+    kind: TestScriptKind,
+    keys: &[&str],
+    pinned_sha256: &str,
+) -> io::Result<StagedTool> {
     let stage = stage_dir(root, kind.asset())?;
     let result = (|| -> io::Result<StagedTool> {
         let mut notes = Vec::new();
-        // Upstream latest-first (user directive in Bash).
+        // Upstream first, but only the pinned bytes may run live:
+        // structural shape alone never authorises execution
+        // (toolbox-pin supersedes the ds111 unpinned-upstream
+        // design; the mirror leg keeps the ds110 anti-replay
+        // manifest gate below).
         let upstream = stage.join("upstream.sh");
-        let upstream_ok = curl_download(exec, kind.upstream_url(), &upstream, 180, 16 << 20)
-            .and_then(|()| {
-                let data =
-                    crate::safe_open::read_capped(&upstream, crate::safe_open::CAP_LARGE_BYTES)?;
-                health::test_script_structural_ok(&data)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-            })
-            .and_then(|()| bash_syntax_ok(&upstream))
-            .unwrap_or(false);
-        let (path, source) = if upstream_ok {
-            (
+        let upstream_check: Result<(), String> =
+            curl_download(exec, kind.upstream_url(), &upstream, 180, 16 << 20)
+                .map_err(|e| format!("upstream fetch failed: {e}"))
+                .and_then(|()| {
+                    let data = crate::safe_open::read_capped(
+                        &upstream,
+                        crate::safe_open::CAP_LARGE_BYTES,
+                    )
+                    .map_err(|e| format!("upstream read failed: {e}"))?;
+                    health::test_script_structural_ok(&data)?;
+                    let got = tx::sha256_hex(&data);
+                    if got != pinned_sha256 {
+                        return Err(format!(
+                            "upstream {} sha256 {got} does not match pinned SHA-256 {pinned_sha256}; upstream copy not run",
+                            kind.asset()
+                        ));
+                    }
+                    Ok(())
+                })
+                .and_then(|()| match bash_syntax_ok(&upstream) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => Err("upstream failed bash -n".to_string()),
+                    Err(e) => Err(format!("upstream bash -n could not run: {e}")),
+                });
+        let (path, source) = match upstream_check {
+            Ok(()) => (
                 upstream,
                 format!(
-                    "{} (LIVE latest, structural+bash -n checked)",
+                    "{} (pinned SHA-256 match, structural+bash -n checked)",
                     kind.upstream_url()
                 ),
-            )
-        } else {
-            let _ = fs::remove_file(&upstream);
-            notes.push(
-                "upstream latest unavailable or failed validation; using pinned signed mirror"
-                    .into(),
-            );
-            let sums = fetch_verified_sums(exec, &stage, keys)?;
-            // Manifest is covered by the signed sums; a digest
-            // mismatch drops the manifest, not the asset gate.
-            let manifest = stage.join("manifest.txt");
-            if curl_download(
-                exec,
-                &format!("{TEST_TOOLS_MIRROR_BASE}/test-tools-manifest.txt"),
-                &manifest,
-                45,
-                1 << 20,
-            )
-            .is_ok()
-            {
-                let want = health::sha256sums_entry(&sums, "test-tools-manifest.txt");
-                let got = sha256_of_file(&manifest).ok();
-                if want.is_none() || want != got {
-                    let _ = fs::remove_file(&manifest);
-                    notes.push("mirror manifest digest mismatch; manifest ignored".into());
-                } else if let Ok(text) = crate::safe_open::read_capped_string(
+            ),
+            Err(reason) => {
+                let _ = fs::remove_file(&upstream);
+                notes.push(format!("{reason}; using pinned signed mirror"));
+                let sums = fetch_verified_sums(exec, &stage, keys)?;
+                // Manifest is the anti-replay gate (ds110), not
+                // an optional note: digest must match the signed
+                // sums and the generation must clear the floors,
+                // exactly as on the A-Check leg.
+                let manifest = stage.join("manifest.txt");
+                curl_download(
+                    exec,
+                    &format!("{TEST_TOOLS_MIRROR_BASE}/test-tools-manifest.txt"),
                     &manifest,
-                    crate::safe_open::CAP_CONFIG_BYTES,
-                ) {
-                    notes.extend(text.lines().take(12).map(str::to_string));
+                    45,
+                    1 << 20,
+                )?;
+                let manifest_bytes = crate::safe_open::read_capped(&manifest, 1 << 20)?;
+                let want = health::sha256sums_entry(&sums, "test-tools-manifest.txt");
+                if want.as_deref() != Some(tx::sha256_hex(&manifest_bytes).as_str()) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "test-tools-manifest.txt sha256 mismatch vs signed SHA256SUMS",
+                    ));
                 }
-            }
-            let expected = health::sha256sums_entry(&sums, kind.asset()).ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("no {} entry in signed SHA256SUMS", kind.asset()),
-                )
-            })?;
-            let mirror = stage.join("mirror.sh");
-            curl_download(
-                exec,
-                &format!("{TEST_TOOLS_MIRROR_BASE}/{}", kind.asset()),
-                &mirror,
-                180,
-                16 << 20,
-            )?;
-            let data = crate::safe_open::read_capped(&mirror, crate::safe_open::CAP_LARGE_BYTES)?;
-            let sha = tx::sha256_hex(&data);
-            if sha != expected {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "{} sha256 mismatch: got {sha}, signed {expected}",
+                verify_test_tools_manifest(&manifest_bytes)?;
+                notes.extend(
+                    String::from_utf8_lossy(&manifest_bytes)
+                        .lines()
+                        .take(12)
+                        .map(str::to_string),
+                );
+                let expected = health::sha256sums_entry(&sums, kind.asset()).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("no {} entry in signed SHA256SUMS", kind.asset()),
+                    )
+                })?;
+                let mirror = stage.join("mirror.sh");
+                curl_download(
+                    exec,
+                    &format!("{TEST_TOOLS_MIRROR_BASE}/{}", kind.asset()),
+                    &mirror,
+                    180,
+                    16 << 20,
+                )?;
+                let data =
+                    crate::safe_open::read_capped(&mirror, crate::safe_open::CAP_LARGE_BYTES)?;
+                let sha = tx::sha256_hex(&data);
+                if sha != expected {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{} sha256 mismatch: got {sha}, signed {expected}",
+                            kind.asset()
+                        ),
+                    ));
+                }
+                if sha != pinned_sha256 {
+                    // Signed mirror is the fallback trust root: a
+                    // mirror refreshed ahead of this binary's pin
+                    // is still accepted, but say so plainly.
+                    notes.push(format!(
+                        "mirror {} sha256 {sha} differs from pinned SHA-256 {pinned_sha256}; signed mirror copy used",
                         kind.asset()
-                    ),
-                ));
+                    ));
+                }
+                health::test_script_structural_ok(&data)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                if !bash_syntax_ok(&mirror)? {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("{} failed bash -n; not run", kind.asset()),
+                    ));
+                }
+                (
+                    mirror,
+                    "A-Box Release test-tools-mirror (Ed25519-signed SHA256SUMS)".into(),
+                )
             }
-            health::test_script_structural_ok(&data)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            if !bash_syntax_ok(&mirror)? {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("{} failed bash -n; not run", kind.asset()),
-                ));
-            }
-            (
-                mirror,
-                "A-Box Release test-tools-mirror (Ed25519-signed SHA256SUMS)".into(),
-            )
         };
         let sha256 = sha256_of_file(&path)?;
         let mut argv = vec!["bash".to_string(), path.to_string_lossy().into_owned()];
@@ -1361,8 +1820,44 @@ pub fn execute_staged(tool: &StagedTool, timeout: Duration) -> io::Result<i32> {
             ),
         ));
     }
-    let (rc, _) = run_controlled(&tool.argv, timeout, true)?;
+    // Two argv shapes only (ds110): the staged A-Check binary
+    // itself (argv == [stage/acheck-rs], no extra args), or an
+    // allowlisted interpreter whose script argument is exactly
+    // the re-hashed staged file. Anything else would run bytes
+    // the sha check above never covered.
+    let path_s = tool.path.to_string_lossy().into_owned();
+    let direct = tool.argv.len() == 1 && tool.argv[0] == path_s;
+    if direct {
+        use std::os::unix::fs::PermissionsExt;
+        let md = fs::symlink_metadata(&tool.path)?;
+        if tool.path.file_name().and_then(|n| n.to_str()) != Some("acheck-rs")
+            || tool.path.parent() != Some(tool.stage_dir.as_path())
+            || md.file_type().is_symlink()
+            || !md.is_file()
+            || md.permissions().mode() & 0o111 == 0
+        {
+            return Err(invalid(format!(
+                "staged direct binary refused: {}",
+                tool.path.display()
+            )));
+        }
+    } else if tool.argv.get(1).map(String::as_str) != Some(path_s.as_str()) {
+        return Err(invalid(format!(
+            "staged argv does not name the verified file: {:?}",
+            tool.argv
+        )));
+    }
+    let (rc, _) = run_controlled_inner(&tool.argv, timeout, true, direct)?;
     Ok(rc)
+}
+
+/// Deletes the bench temp file on every exit path (write /
+/// sync / reopen / read failures included), not just success.
+struct RemoveOnDrop(PathBuf);
+impl Drop for RemoveOnDrop {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
 }
 
 /// Toolbox 2 built-in leg: CPU (single-thread integer loop),
@@ -1430,6 +1925,7 @@ pub fn run_builtin_benchmark(
                 io::Error::new(io::ErrorKind::AlreadyExists, "cannot create bench file")
             })?
         };
+        let _bench_guard = RemoveOnDrop(file.clone());
         let chunk = vec![0xa5u8; 1 << 20];
         let t0 = Instant::now();
         {
@@ -1454,7 +1950,6 @@ pub fn run_builtin_benchmark(
             }
         }
         let read_s = t1.elapsed().as_secs_f64();
-        let _ = fs::remove_file(&file);
         if total != 32 * (1 << 20) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1638,9 +2133,10 @@ pub fn save_fast_mode(root: &Path, fast: bool) -> io::Result<Vec<String>> {
 pub fn download_source_lines() -> Vec<String> {
     vec![
         "core order: official stable (latest) -> fixed recovery mirror".into(),
-        "test tools (A-Check/bench.sh/Check.Place): upstream latest where applicable, else pinned test-tools-mirror".into(),
+        "test tools (bench.sh/Check.Place): upstream only on pinned SHA-256 match, else signed test-tools-mirror; A-Check: signed mirror only".into(),
         "mirror metadata (SHA256SUMS) is Ed25519-signed; verification is fail-closed".into(),
-        "every candidate must pass SHA-256, structure and version checks before it runs".into(),
+        "mirror candidates must pass signed SHA-256, structure and syntax checks before they run".into(),
+        "upstream latest scripts are NOT digest-pinned: structural + bash -n only, source and SHA-256 shown for confirmation before running".into(),
     ]
 }
 
@@ -1856,50 +2352,117 @@ pub fn timezone_plan(root: &Path, tz: &str) -> io::Result<Vec<String>> {
 
 const TZ_ROLLBACK_REL: &str = "etc/ddr/.tz-rollback";
 
-fn snapshot_timezone(root: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-    let dir = root.join(TZ_ROLLBACK_REL);
-    // A pre-planted symlink at the fixed rollback path must be
-    // unlinked, never followed into remove_dir_all/write-through.
-    match fs::symlink_metadata(&dir) {
-        Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
-            let _ = fs::remove_file(&dir);
-        }
-        Ok(_) => {
-            let _ = fs::remove_dir_all(&dir);
-        }
-        Err(_) => {}
-    }
-    crate::safe_open::ensure_state_dir(root)?;
-    fs::DirBuilder::new().mode(0o700).create(&dir)?;
+fn write_tz_snapshot(root: &Path, dir: &Path) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
     fs::write(
         dir.join("timezone"),
         format!("{}\n", current_timezone(root)),
     )?;
-    let localtime = root.join("etc/localtime");
-    if let Ok(target) = fs::read_link(&localtime) {
-        fs::write(
-            dir.join("localtime-link"),
-            target.to_string_lossy().as_bytes(),
-        )?;
-    } else if localtime.is_file() {
-        fs::copy(&localtime, dir.join("localtime-copy"))?;
-    } else {
-        fs::write(dir.join("localtime.absent"), b"")?;
-    }
-    let etc_tz = root.join("etc/timezone");
-    if etc_tz.is_file() && !etc_tz.is_symlink() {
-        fs::copy(&etc_tz, dir.join("etc-timezone"))?;
-    } else if etc_tz.is_symlink() {
-        // Apply writes through the link; save target content.
-        let content = crate::safe_open::read_capped(&etc_tz, crate::safe_open::CAP_LARGE_BYTES)
-            .unwrap_or_default();
-        fs::write(dir.join("etc-timezone"), content)?;
-        fs::write(dir.join("etc-timezone.was-symlink"), b"")?;
-    } else {
-        fs::write(dir.join("etc-timezone.absent"), b"")?;
+    // Symlink targets are saved as links (exact bytes), never
+    // read through: a dangling/unreadable target must not turn
+    // into empty saved content. Non-regular non-link entries
+    // fail the snapshot instead of being recorded as absent
+    // (restore would otherwise delete them).
+    for (rel, link_name, copy_name, absent_name) in [
+        (
+            "etc/localtime",
+            "localtime-link",
+            "localtime-copy",
+            "localtime.absent",
+        ),
+        (
+            "etc/timezone",
+            "etc-timezone-link",
+            "etc-timezone",
+            "etc-timezone.absent",
+        ),
+    ] {
+        let src = root.join(rel);
+        match fs::symlink_metadata(&src) {
+            Ok(md) if md.file_type().is_symlink() => {
+                let target = fs::read_link(&src)?;
+                fs::write(dir.join(link_name), target.as_os_str().as_bytes())?;
+                if rel == "etc/timezone" {
+                    // Legacy marker for older restore readers.
+                    fs::write(dir.join("etc-timezone.was-symlink"), b"")?;
+                }
+            }
+            Ok(md) if md.is_file() => {
+                fs::copy(&src, dir.join(copy_name))?;
+            }
+            Ok(_) => {
+                return Err(invalid(format!(
+                    "{rel} is not a regular file or symlink; refusing timezone snapshot"
+                )));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::write(dir.join(absent_name), b"")?;
+            }
+            Err(e) => return Err(e),
+        }
     }
     Ok(())
+}
+
+fn snapshot_timezone(root: &Path) -> io::Result<()> {
+    // Build the new snapshot in a fresh 0700 sibling directory
+    // and swap it in only once complete: a failed build must
+    // leave the previous rollback point intact.
+    let tmp = stage_dir(root, "tz-rollback")?;
+    if let Err(e) = write_tz_snapshot(root, &tmp) {
+        let _ = fs::remove_dir_all(&tmp);
+        return Err(e);
+    }
+    let dir = root.join(TZ_ROLLBACK_REL);
+    match fs::symlink_metadata(&dir) {
+        Ok(md) if md.file_type().is_symlink() || !md.is_dir() => {
+            // Pre-planted symlink/file at the fixed rollback
+            // path: unlink it, never follow it.
+            if let Err(e) = fs::remove_file(&dir) {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp, &dir) {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            Ok(())
+        }
+        Ok(_) => {
+            // Park the old snapshot, swap, then drop the old
+            // one; restore it if the swap rename fails.
+            let park = match stage_dir(root, "tz-rollback-old") {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp);
+                    return Err(e);
+                }
+            };
+            let _ = fs::remove_dir(&park);
+            if let Err(e) = fs::rename(&dir, &park) {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp, &dir) {
+                let _ = fs::rename(&park, &dir);
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            let _ = fs::remove_dir_all(&park);
+            Ok(())
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            if let Err(e) = fs::rename(&tmp, &dir) {
+                let _ = fs::remove_dir_all(&tmp);
+                return Err(e);
+            }
+            Ok(())
+        }
+        Err(e) => {
+            let _ = fs::remove_dir_all(&tmp);
+            Err(e)
+        }
+    }
 }
 
 fn apply_timezone_files(root: &Path, tz: &str) -> io::Result<()> {
@@ -1911,6 +2474,17 @@ fn apply_timezone_files(root: &Path, tz: &str) -> io::Result<()> {
         fs::remove_file(&localtime)?;
     }
     std::os::unix::fs::symlink(format!("/usr/share/zoneinfo/{tz}"), &localtime)?;
+    // etc/timezone may be a symlink (snapshot saved the link):
+    // replace the link itself, never write through it;
+    // atomic_write refuses symlink targets by design.
+    let etc_tz = root.join("etc/timezone");
+    match fs::symlink_metadata(&etc_tz) {
+        Ok(md) if md.file_type().is_symlink() => fs::remove_file(&etc_tz)?,
+        Ok(md) if !md.is_file() => {
+            return Err(invalid("etc/timezone is not a regular file; refusing"));
+        }
+        _ => {}
+    }
     // A failed etc/timezone write must fail the apply (R15-F12-03).
     tx::atomic_write(
         &root.join("etc/timezone"),
@@ -1975,31 +2549,68 @@ pub fn restore_timezone(root: &Path) -> io::Result<Vec<String>> {
     .unwrap_or_default()
     .trim()
     .to_string();
-    let localtime = root.join("etc/localtime");
-    if let Ok(target) = crate::safe_open::read_capped_string(
-        dir.join("localtime-link"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    ) {
-        let _ = fs::remove_file(&localtime);
-        std::os::unix::fs::symlink(target.trim(), &localtime)?;
-    } else if dir.join("localtime-copy").is_file() {
-        let data = crate::safe_open::read_capped(
-            dir.join("localtime-copy"),
-            crate::safe_open::CAP_LARGE_BYTES,
-        )?;
-        let _ = fs::remove_file(&localtime);
-        tx::atomic_write(&localtime, &data, 0o644)?;
-    } else if dir.join("localtime.absent").exists() {
-        let _ = fs::remove_file(&localtime);
-    }
-    if dir.join("etc-timezone").is_file() {
-        let data = crate::safe_open::read_capped(
-            dir.join("etc-timezone"),
-            crate::safe_open::CAP_LARGE_BYTES,
-        )?;
-        tx::atomic_write(&root.join("etc/timezone"), &data, 0o644)?;
-    } else if dir.join("etc-timezone.absent").exists() {
-        let _ = fs::remove_file(root.join("etc/timezone"));
+    // Restore each entry in its saved shape: link -> recreate
+    // the exact symlink, copy -> regular file, absent -> remove.
+    for (rel, link_name, copy_name, absent_name) in [
+        (
+            "etc/localtime",
+            "localtime-link",
+            "localtime-copy",
+            "localtime.absent",
+        ),
+        (
+            "etc/timezone",
+            "etc-timezone-link",
+            "etc-timezone",
+            "etc-timezone.absent",
+        ),
+    ] {
+        let dest = root.join(rel);
+        if dir.join(link_name).is_file() {
+            let target = crate::safe_open::read_capped(
+                dir.join(link_name),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )?;
+            if target.is_empty() {
+                return Err(invalid(format!("saved {link_name} target is empty")));
+            }
+            match fs::symlink_metadata(&dest) {
+                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                    return Err(invalid(format!("{rel} is a directory; refusing")));
+                }
+                Ok(_) => fs::remove_file(&dest)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+            use std::os::unix::ffi::OsStringExt;
+            std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &dest)?;
+        } else if dir.join(copy_name).is_file() {
+            let data = crate::safe_open::read_capped(
+                dir.join(copy_name),
+                crate::safe_open::CAP_LARGE_BYTES,
+            )?;
+            // Legacy snapshots saved symlink target *content*
+            // under etc-timezone (+ was-symlink marker) and the
+            // live path may still be that symlink: replace the
+            // link, never write through it.
+            match fs::symlink_metadata(&dest) {
+                Ok(md) if md.file_type().is_symlink() => fs::remove_file(&dest)?,
+                Ok(md) if !md.is_file() => {
+                    return Err(invalid(format!("{rel} is not a regular file; refusing")));
+                }
+                _ => {}
+            }
+            tx::atomic_write(&dest, &data, 0o644)?;
+        } else if dir.join(absent_name).exists() {
+            match fs::symlink_metadata(&dest) {
+                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                    return Err(invalid(format!("{rel} is a directory; refusing")));
+                }
+                Ok(_) => fs::remove_file(&dest)?,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
     }
     Ok(vec![format!(
         "previous timezone restored ({name}) via zoneinfo files"
@@ -2012,13 +2623,19 @@ mod leg_d_tests {
     fn leg2_run_controlled_large_output_no_deadlock() {
         // >pipe-buffer stdout: old wait-then-read shape deadlocked
         // until the timeout killed a healthy child.
-        let argv = vec![
-            "python3".to_string(),
-            "-c".to_string(),
-            "import sys; sys.stdout.write('x'*300000)".to_string(),
-        ];
+        let script = std::env::temp_dir().join(format!(
+            "abox-leg2-bigout-{}-{}.py",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::write(&script, "import sys; sys.stdout.write('x'*300000)\n").unwrap();
+        let argv = vec!["python3".to_string(), script.to_string_lossy().into_owned()];
         let (rc, out) = super::run_controlled(&argv, std::time::Duration::from_secs(20), false)
             .expect("run_controlled");
+        let _ = std::fs::remove_file(&script);
         assert_eq!(rc, 0);
         assert_eq!(out.len(), 300000);
     }
@@ -2036,6 +2653,45 @@ mod leg_d_tests {
         ));
         fs::create_dir_all(&r).unwrap();
         r
+    }
+
+    #[test]
+    fn ds111_bench_guard_removes_on_early_return() {
+        let root = temp_root("bench-guard");
+        let file = root.join(".bench-disk-test");
+        fs::write(&file, vec![0xa5u8; 1024]).unwrap();
+        let early = || -> io::Result<()> {
+            let _guard = RemoveOnDrop(file.clone());
+            Err(io::Error::other("simulated write failure"))
+        };
+        assert!(early().is_err());
+        assert!(!file.exists(), "bench temp file leaked on error path");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds111_failed_tz_snapshot_keeps_previous_rollback() {
+        let root = temp_root("tz-keep-old");
+        fs::create_dir_all(root.join("etc/ddr/.tz-rollback")).unwrap();
+        fs::write(root.join("etc/ddr/.tz-rollback/timezone"), "UTC\n").unwrap();
+        fs::write(root.join("etc/ddr/.tz-rollback/marker"), b"old").unwrap();
+        // etc/localtime as a directory fails the new snapshot
+        // build; the old rollback point must survive intact.
+        fs::create_dir_all(root.join("etc/localtime")).unwrap();
+        assert!(snapshot_timezone(&root).is_err());
+        assert_eq!(
+            fs::read(root.join("etc/ddr/.tz-rollback/marker")).unwrap(),
+            b"old"
+        );
+        // No half-built tmp snapshot left behind.
+        let leftovers: Vec<_> = fs::read_dir(root.join("etc/ddr"))
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("tz-rollback") && n != ".tz-rollback")
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -2196,5 +2852,211 @@ mod leg_d_tests2 {
         ] {
             assert!(!valid_yaml_plain_key(bad), "{bad:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod ds110_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-ds110-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        r
+    }
+    fn write(root: &Path, rel: &str, data: &[u8]) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    }
+    fn ss_env(root: &Path) {
+        write(
+            root,
+            "etc/ddr/.env",
+            b"CORE='xray'\nMODE='SS'\nSS_PORT='8443'\nUUID='11111111-2222-4333-8444-555555555555'\nSS_PASS='AAAAAAAAAAAAAAAAAAAAAA=='\n",
+        );
+    }
+    const EXISTING: &str =
+        "ss://old@203.0.113.7:8443#A-Box-SS2022\nss://alice@203.0.113.7:8443#A-Box-alice\n";
+
+    // #1 staged A-Check binary argv must actually execute.
+    #[test]
+    fn ds110_execute_staged_direct_binary_runs() {
+        let r = root("exec-bin");
+        let stage = r.join("etc/ddr/.tool-stage-acheck-test");
+        fs::create_dir_all(&stage).unwrap();
+        let marker = r.join("ran.txt");
+        let path = stage.join("acheck-rs");
+        fs::write(
+            &path,
+            format!("#!/bin/sh\necho ran > {}\n", marker.display()),
+        )
+        .unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        let tool = StagedTool {
+            label: "A-Check".into(),
+            source: "test".into(),
+            sha256: sha256_of_file(&path).unwrap(),
+            argv: vec![path.to_string_lossy().into_owned()],
+            path: path.clone(),
+            stage_dir: stage,
+            requires: vec![],
+            notes: vec![],
+        };
+        let rc = execute_staged(&tool, Duration::from_secs(10)).unwrap();
+        assert_eq!(rc, 0);
+        assert!(marker.exists(), "staged binary never ran");
+        // A direct argv that is not the staged acheck-rs is refused.
+        let mut evil = tool.clone();
+        evil.argv = vec!["/bin/true".into()];
+        assert!(execute_staged(&evil, Duration::from_secs(5)).is_err());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    // #2 timeout must kill grandchildren, not just the child.
+    #[test]
+    fn ds110_run_controlled_timeout_kills_grandchild() {
+        let r = root("timeout-gc");
+        let marker = r.join("heartbeat.txt");
+        // Script file, not bash -c: the ds111 argv-shape gate
+        // refuses inline code even for allowlisted bash.
+        let script_path = r.join("gc.sh");
+        fs::write(
+            &script_path,
+            format!(
+                "(while :; do echo x >> {}; sleep 0.1; done) & wait\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let argv = vec!["bash".into(), script_path.to_string_lossy().into_owned()];
+        let err = run_controlled(&argv, Duration::from_millis(400), false).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
+        let size1 = fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
+        std::thread::sleep(Duration::from_millis(600));
+        let size2 = fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);
+        assert_eq!(size1, size2, "grandchild survived timeout kill");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    fn field_bytes(num: u64, data: &[u8]) -> Vec<u8> {
+        let mut v = vec![((num << 3) | 2) as u8, data.len() as u8];
+        v.extend_from_slice(data);
+        v
+    }
+    fn geo_pair(domain: &str) -> (Vec<u8>, Vec<u8>) {
+        let mut d = vec![0x08, 2];
+        d.extend(field_bytes(2, domain.as_bytes()));
+        let mut entry = field_bytes(1, b"CN");
+        entry.extend(field_bytes(2, &d));
+        let geosite = field_bytes(1, &entry);
+        let mut cidr = field_bytes(1, &[203u8, 0, 113, 0]);
+        cidr.extend([0x10, 24]);
+        let mut e = field_bytes(1, b"CN");
+        e.extend(field_bytes(2, &cidr));
+        (geosite, field_bytes(1, &e))
+    }
+
+    // #4 failed derive must not leave the new pair installed.
+    #[test]
+    fn ds110_install_geo_pair_rolls_back_on_derive_failure() {
+        let r = root("geo-rollback");
+        let (site_a, ip_a) = geo_pair("example.cn");
+        install_geo_pair(&r, &site_a, &ip_a).unwrap();
+        // Block derive: derived target is a directory.
+        let blocked = r.join("etc/ddr/cn-block/abox-cn.json");
+        fs::remove_file(&blocked).unwrap();
+        fs::create_dir_all(&blocked).unwrap();
+        let (site_b, ip_b) = geo_pair("other.cn");
+        assert!(install_geo_pair(&r, &site_b, &ip_b).is_err());
+        assert_eq!(
+            fs::read(r.join("usr/local/share/xray/geosite.dat")).unwrap(),
+            site_a,
+            "geosite replaced despite failed install"
+        );
+        assert_eq!(
+            fs::read(r.join("usr/local/share/xray/geoip.dat")).unwrap(),
+            ip_a
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    // #5 corrupt core config must abort, not strip main links.
+    #[test]
+    fn ds110_rebuild_corrupt_config_aborts() {
+        let r = root("corrupt-cfg");
+        ss_env(&r);
+        write(&r, "etc/ddr/subscribe/uri-list.txt", EXISTING.as_bytes());
+        write(&r, "usr/local/etc/xray/config.json", b"{not json");
+        assert!(rebuild_subscription(&r, "203.0.113.7").is_err());
+        assert_eq!(
+            fs::read_to_string(r.join("etc/ddr/subscribe/uri-list.txt")).unwrap(),
+            EXISTING
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    // #6 user_links failure must abort, not strip existing user link.
+    #[test]
+    fn ds110_rebuild_user_links_failure_aborts() {
+        let r = root("user-fail");
+        ss_env(&r);
+        write(&r, "etc/ddr/subscribe/uri-list.txt", EXISTING.as_bytes());
+        // Registry content names xray/vless-in but the file is not
+        // at the canonical registry path: user_links cannot load it.
+        write(
+            &r,
+            "etc/ddr/users.d/other.json",
+            br#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"alice"}]}"#,
+        );
+        assert!(rebuild_subscription(&r, "203.0.113.7").is_err());
+        assert_eq!(
+            fs::read_to_string(r.join("etc/ddr/subscribe/uri-list.txt")).unwrap(),
+            EXISTING
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    // #7 unreadable .env (non-UTF8) must abort naming .env.
+    #[test]
+    fn ds110_rebuild_unreadable_env_aborts() {
+        let r = root("bad-env");
+        write(&r, "etc/ddr/.env", &[0xff, 0xfe, 0x00, 0x01]);
+        write(&r, "etc/ddr/subscribe/uri-list.txt", EXISTING.as_bytes());
+        let err = rebuild_subscription(&r, "203.0.113.7").unwrap_err();
+        assert!(err.to_string().contains(".env"), "{err}");
+        assert_eq!(
+            fs::read_to_string(r.join("etc/ddr/subscribe/uri-list.txt")).unwrap(),
+            EXISTING
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    // #8 bare hash / multiple '*' refused.
+    #[test]
+    fn ds110_parse_sha256sum_requires_name() {
+        let h = "a".repeat(64);
+        assert!(parse_sha256sum(&format!("{h}\n"), "geoip.dat").is_err());
+        assert!(parse_sha256sum(&format!("{h} **geoip.dat\n"), "geoip.dat").is_err());
+        assert!(parse_sha256sum(&format!("{h} *geoip.dat\n"), "geoip.dat").is_ok());
+        assert!(parse_sha256sum(&format!("{h}  geoip.dat\n"), "geoip.dat").is_ok());
+    }
+
+    // #9 impossible calendar dates refused.
+    #[test]
+    fn ds110_geo_manifest_epoch_calendar() {
+        assert!(geo_manifest_epoch("2026-02-31T00:00:00Z").is_none());
+        assert!(geo_manifest_epoch("2026-04-31T00:00:00Z").is_none());
+        assert!(geo_manifest_epoch("2026-02-29T00:00:00Z").is_none()); // 2026 not leap
+        assert!(geo_manifest_epoch("2028-02-29T00:00:00Z").is_some()); // 2028 leap
+        assert!(geo_manifest_epoch("2026-12-31T23:59:59Z").is_some());
     }
 }

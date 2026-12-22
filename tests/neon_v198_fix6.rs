@@ -144,5 +144,11 @@ fn n52_hy2_quota_corrupt_state_fails_visible() {
     let o = run(&r, &["guard", "hy2-quota", "--json"]);
     assert!(!o.status.success(), "{}", out(&o));
     assert!(out(&o).contains("hy2-traffic.json"), "{}", out(&o));
+    // DS-126: the offline leg must also keep the corrupt bytes --
+    // resetting before failing would silently zero the cumulative.
+    assert_eq!(
+        fs::read_to_string(r.join("etc/ddr/optbatch/hy2-traffic.json")).unwrap(),
+        corrupt
+    );
     let _ = fs::remove_dir_all(&r);
 }

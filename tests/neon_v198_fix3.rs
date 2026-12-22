@@ -84,7 +84,7 @@ fn n19_users_default_protocol_from_live_inbound() {
     write(
         &r,
         "etc/sing-box/config.json",
-        r#"{"inbounds":[{"type":"hysteria2","tag":"hy2-in","listen_port":443,"users":[],"tls":{"reality":{"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}]}"#,
+        r#"{"inbounds":[{"type":"hysteria2","tag":"hy2-in","listen_port":443,"users":[]},{"type":"vless","tag":"vless-in","listen_port":443,"users":[],"tls":{"reality":{"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","short_id":["0123abcd"]}}}]}"#,
     );
     let o = run(
         &r,
@@ -447,6 +447,20 @@ fn n21_read_only_value_aware() {
     assert!(
         !o.status.success(),
         "value-position --dry-run treated as flag: {}",
+        out(&o)
+    );
+    // DS-126: failure alone cannot distinguish "--dry-run eaten as
+    // a global, --family left valueless" from the fixed behaviour.
+    // The family value must be honoured verbatim: unknown family
+    // named --dry-run, and no dry-run plan may be produced.
+    assert!(
+        out(&o).contains("unknown family --dry-run"),
+        "family value not honoured: {}",
+        out(&o)
+    );
+    assert!(
+        !out(&o).contains("nothing deleted"),
+        "entered the dry-run path: {}",
         out(&o)
     );
     let _ = fs::remove_dir_all(&r);

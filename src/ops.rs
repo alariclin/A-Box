@@ -77,8 +77,14 @@ pub fn yaml_plain_or_quote(s: &str) -> String {
     let oct_like = (s.starts_with("0o") || s.starts_with("0O"))
         && s.len() > 2
         && s[2..].bytes().all(|b| matches!(b, b'0'..=b'7' | b'_'));
+    // ds95: binary (0b101) re-parses as int in YAML 1.1 parsers
+    // (PyYAML verified); quote it like hex/octal.
+    let bin_like = (s.starts_with("0b") || s.starts_with("0B"))
+        && s.len() > 2
+        && s[2..].bytes().all(|b| matches!(b, b'0' | b'1' | b'_'));
     let numeric_like = hex_like
         || oct_like
+        || bin_like
         || (s.bytes().next().is_some_and(|b| b.is_ascii_digit())
             && s.bytes().all(|b| {
                 b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_' | b'+' | b'e' | b'E')
@@ -174,6 +180,19 @@ pub enum ClashNode {
         fingerprint: Option<String>,
         obfs_password: Option<String>,
     },
+    Tuic {
+        name: String,
+        server: String,
+        port: u16,
+        uuid: String,
+        password: String,
+        sni: String,
+        congestion_control: String,
+        /// Whole-certificate fingerprint of the self-signed
+        /// cert; required (skip-cert-verify without it is
+        /// MITM-open, same gate as self-signed Hy2).
+        fingerprint: String,
+    },
     Ss {
         name: String,
         server: String,
@@ -189,6 +208,7 @@ impl ClashNode {
             ClashNode::Vision { name, .. }
             | ClashNode::Xhttp { name, .. }
             | ClashNode::Hy2 { name, .. }
+            | ClashNode::Tuic { name, .. }
             | ClashNode::Ss { name, .. } => name,
         }
     }
@@ -197,6 +217,7 @@ impl ClashNode {
             ClashNode::Vision { server, port, .. }
             | ClashNode::Xhttp { server, port, .. }
             | ClashNode::Hy2 { server, port, .. }
+            | ClashNode::Tuic { server, port, .. }
             | ClashNode::Ss { server, port, .. } => (server, *port),
         }
     }
@@ -212,6 +233,12 @@ impl ClashNode {
         if self.name().is_empty() {
             return Err("node with empty name".to_string());
         }
+        // ds95: render_clash_yaml always emits a PROXY group whose
+        // members end with the built-in DIRECT; a node carrying
+        // either name is ambiguous / self-referential there.
+        if matches!(self.name(), "DIRECT" | "PROXY") {
+            return Err(format!("node name {} is reserved", self.name()));
+        }
         match self {
             ClashNode::Vision { uuid, .. } | ClashNode::Xhttp { uuid, .. } => {
                 if uuid.is_empty() {
@@ -219,7 +246,11 @@ impl ClashNode {
                 }
             }
             ClashNode::Hy2 {
-                password, ports, ..
+                password,
+                ports,
+                sni,
+                fingerprint,
+                ..
             } => {
                 if password.is_empty() {
                     return Err(format!("node {}: empty password", self.name()));
@@ -228,6 +259,45 @@ impl ClashNode {
                     if !valid_hop_ports(p) {
                         return Err(format!("node {}: invalid hop ports", self.name()));
                     }
+                }
+                // ds95: no SNI renders skip-cert-verify: true, so
+                // the fingerprint pin is the only certificate
+                // anchor; without it the node is MITM-open.
+                // An empty SNI is not a domain node either.
+                match sni {
+                    Some(s) if s.trim().is_empty() => {
+                        return Err(format!("node {}: empty sni", self.name()));
+                    }
+                    Some(_) => {}
+                    None => match fingerprint {
+                        Some(fp) if !fp.trim().is_empty() => {}
+                        _ => {
+                            return Err(format!(
+                                "node {}: self-signed Hy2 node without fingerprint pin",
+                                self.name()
+                            ));
+                        }
+                    },
+                }
+            }
+            ClashNode::Tuic {
+                uuid,
+                password,
+                sni,
+                fingerprint,
+                ..
+            } => {
+                if uuid.is_empty() || password.is_empty() {
+                    return Err(format!("node {}: empty uuid/password", self.name()));
+                }
+                if sni.trim().is_empty() {
+                    return Err(format!("node {}: empty sni", self.name()));
+                }
+                if fingerprint.trim().is_empty() {
+                    return Err(format!(
+                        "node {}: self-signed TUIC node without fingerprint pin",
+                        self.name()
+                    ));
                 }
             }
             ClashNode::Ss {
@@ -315,6 +385,30 @@ impl ClashNode {
                         ));
                     }
                 }
+            }
+            ClashNode::Tuic {
+                name,
+                server,
+                port,
+                uuid,
+                password,
+                sni,
+                congestion_control,
+                fingerprint,
+            } => {
+                // Mihomo TUIC: skip-cert-verify + fingerprint
+                // pins the self-signed cert (verified together,
+                // same shape as its Hy2 node).
+                out.push_str(&format!(
+                    "  - name: {}\n    type: tuic\n    server: {}\n    port: {port}\n    uuid: {}\n    password: {}\n    udp: true\n    sni: {}\n    alpn:\n      - h3\n    congestion-controller: {}\n    skip-cert-verify: true\n    fingerprint: {}\n",
+                    yaml_quote(name),
+                    yaml_quote(server),
+                    yaml_quote(uuid),
+                    yaml_quote(password),
+                    yaml_quote(sni),
+                    yaml_plain_or_quote(congestion_control),
+                    yaml_quote(fingerprint),
+                ));
             }
             ClashNode::Ss {
                 name,
@@ -1054,14 +1148,21 @@ pub fn zram_size_mb(mem_kb: u64) -> u64 {
 
 /// Pick the best supported compression algorithm in Bash preference
 /// order zstd > lz4 > lzo-rle > lzo; blind fallback is lz4 when the
-/// supported list is unreadable (empty).
-pub fn zram_pick_algo(supported: &[&str]) -> &'static str {
+/// supported list is unreadable (empty). ds95: a non-empty list with
+/// no known candidate is known-unsupported, not unreadable -- return
+/// None instead of an lz4 the kernel already said it lacks (and
+/// parse_zram_conf would reject any non-ZRAM_ALGOS name anyway).
+pub fn zram_pick_algo(supported: &[&str]) -> Option<&'static str> {
     for cand in ZRAM_ALGOS {
         if supported.contains(&cand) {
-            return cand;
+            return Some(cand);
         }
     }
-    "lz4"
+    if supported.is_empty() {
+        Some("lz4")
+    } else {
+        None
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1094,18 +1195,32 @@ pub enum ZramPlan {
         dev: String,
     },
     RefuseNoKernelSupport,
+    /// Supported-algorithm list is readable but contains none of
+    /// ZRAM_ALGOS (ds95); creating would write a config the kernel
+    /// (and parse_zram_conf) rejects.
+    RefuseNoSupportedAlgo,
 }
 
 pub fn plan_zram(f: &ZramFacts) -> ZramPlan {
     if !f.active_zram_devs.is_empty() {
-        let ours = match (&f.recorded_dev, &f.recorded_boot, &f.current_boot) {
-            (Some(dev), Some(rb), Some(cb)) => {
-                !rb.is_empty() && rb == cb && f.active_zram_devs.iter().any(|d| d == dev)
+        // ds95: ours only when EVERY active device is the recorded
+        // one; a foreign device alongside ours is still a second
+        // manager and must be refused (named, not masked by ours).
+        let recorded = match (&f.recorded_dev, &f.recorded_boot, &f.current_boot) {
+            (Some(dev), Some(rb), Some(cb)) if !dev.is_empty() && !rb.is_empty() && rb == cb => {
+                Some(dev)
             }
-            _ => false,
+            _ => None,
         };
-        if ours {
-            return ZramPlan::RepairPersistence;
+        if let Some(dev) = recorded {
+            match f.active_zram_devs.iter().find(|d| *d != dev) {
+                None => return ZramPlan::RepairPersistence,
+                Some(foreign) => {
+                    return ZramPlan::RefuseForeignActive {
+                        dev: foreign.clone(),
+                    }
+                }
+            }
         }
         return ZramPlan::RefuseForeignActive {
             dev: f.active_zram_devs[0].clone(),
@@ -1115,9 +1230,12 @@ pub fn plan_zram(f: &ZramFacts) -> ZramPlan {
         return ZramPlan::RefuseNoKernelSupport;
     }
     let supported: Vec<&str> = f.supported_algos.iter().map(|s| s.as_str()).collect();
-    ZramPlan::Create {
-        size_mb: zram_size_mb(f.mem_kb),
-        algo: zram_pick_algo(&supported),
+    match zram_pick_algo(&supported) {
+        Some(algo) => ZramPlan::Create {
+            size_mb: zram_size_mb(f.mem_kb),
+            algo,
+        },
+        None => ZramPlan::RefuseNoSupportedAlgo,
     }
 }
 
@@ -1787,17 +1905,26 @@ fn run_mta(
         }
     };
     // Feed stdin and drain stderr on threads: a full pipe on either
-    // side must not deadlock the wait loop.
+    // side must not deadlock the wait loop. Results come back over
+    // channels so collecting them can be bounded by the same
+    // deadline: a grandchild holding a pipe open must not make
+    // the reap block past the declared timeout.
     let mut stdin = child.stdin.take().expect("stdin piped");
     let payload = payload.to_string();
-    let writer = std::thread::spawn(move || {
-        let _ = stdin.write_all(payload.as_bytes());
+    let (writer_tx, writer_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+    std::thread::spawn(move || {
+        let r = stdin
+            .write_all(payload.as_bytes())
+            .and_then(|()| stdin.flush());
+        drop(stdin);
+        let _ = writer_tx.send(r);
     });
     let mut stderr = child.stderr.take().expect("stderr piped");
-    let reader = std::thread::spawn(move || {
+    let (reader_tx, reader_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
         let mut buf = Vec::new();
         let _ = stderr.by_ref().take(4096).read_to_end(&mut buf);
-        buf
+        let _ = reader_tx.send(buf);
     });
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
@@ -1806,12 +1933,10 @@ fn run_mta(
             None if std::time::Instant::now() >= deadline => {
                 let _ = child.kill();
                 let _ = child.wait();
-                // Do not join writer/reader here: a grandchild of
-                // the killed MTA may hold the pipes open, and
-                // joining would block past the timeout. The
+                // Do not collect writer/reader here: a grandchild
+                // of the killed MTA may hold the pipes open, and
+                // waiting would block past the timeout. The
                 // detached threads exit when the pipes close.
-                drop(writer);
-                drop(reader);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
                     format!(
@@ -1824,10 +1949,56 @@ fn run_mta(
             None => std::thread::sleep(std::time::Duration::from_millis(1)),
         }
     };
-    let _ = writer.join();
-    let err_bytes = reader.join().unwrap_or_default();
+    // Collect both threads, bounded: the child has exited, so the
+    // pipes should close at once unless a grandchild inherited
+    // them. Waiting past the deadline (plus a short grace for a
+    // child that exited right at it) would silently break the
+    // declared timeout, so expiry is a TimedOut, not a hang.
+    let collect_until =
+        deadline.max(std::time::Instant::now() + std::time::Duration::from_millis(250));
+    let collect =
+        |until: std::time::Instant| until.saturating_duration_since(std::time::Instant::now());
+    let writer_result = writer_rx.recv_timeout(collect(collect_until));
+    let reader_result = reader_rx.recv_timeout(collect(collect_until));
+    if matches!(
+        writer_result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ) || matches!(
+        reader_result,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+    ) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "email: {} exited but its pipes stayed open past {}s; message not confirmed sent",
+                mta.kind.program_name(),
+                timeout.as_secs_f64()
+            ),
+        ));
+    }
+    let err_bytes = reader_result.unwrap_or_default();
     if status.success() {
-        return Ok(true);
+        // Exit 0 is not proof of delivery if the payload never
+        // fully reached the MTA (e.g. it closed stdin early and
+        // the writer got EPIPE): report unconfirmed, never Ok.
+        match writer_result {
+            Ok(Ok(())) => return Ok(true),
+            Ok(Err(e)) => {
+                return Err(std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "email: {} exited 0 but the message was not fully written ({e}); message not confirmed sent",
+                        mta.kind.program_name()
+                    ),
+                ));
+            }
+            Err(_) => {
+                return Err(std::io::Error::other(format!(
+                    "email: {} exited 0 but the writer thread died; message not confirmed sent",
+                    mta.kind.program_name()
+                )));
+            }
+        }
     }
     // Stderr is the MTA's own words, capped and control-stripped; it
     // never contains our payload (we do not echo to/subject/body).
@@ -2375,6 +2546,35 @@ pub enum CronBlock {
     UserGuard,
 }
 
+/// Runner token for a cron command line. The canonical dir maps
+/// to /usr/local/bin/abox-rs. A relocated dir is data, not shell
+/// syntax: `%` is escaped for cron itself (an unescaped `%` turns
+/// the rest of the line into stdin), and a path carrying spaces
+/// or shell metacharacters rides as one POSIX single-quoted
+/// token. A dir that cannot be represented on one crontab line
+/// at all (empty, relative, or carrying control characters such
+/// as CR/LF, which would inject extra job lines) falls back to
+/// the canonical runner instead of emitting an unsafe line.
+fn cron_runner_token(abox_dir: &str) -> String {
+    if abox_dir == "/etc/ddr"
+        || !abox_dir.starts_with('/')
+        || abox_dir.chars().any(|c| c.is_control())
+    {
+        return "/usr/local/bin/abox-rs".to_string();
+    }
+    let path = format!("{abox_dir}/abox-rs");
+    let cron_escaped = path.replace('%', "\\%");
+    let shell_safe = path.chars().all(|c| {
+        c.is_ascii_alphanumeric()
+            || matches!(c, '_' | '@' | '%' | '+' | '=' | ':' | ',' | '.' | '/' | '-')
+    });
+    if shell_safe {
+        cron_escaped
+    } else {
+        format!("'{}'", cron_escaped.replace('\'', "'\\''"))
+    }
+}
+
 impl CronBlock {
     pub fn name(&self) -> &'static str {
         match self {
@@ -2399,11 +2599,7 @@ impl CronBlock {
     /// the line so cron runs pass the same prod/live gates as an
     /// operator invocation -- the gates are not weakened.
     pub fn schedule_line(&self, abox_dir: &str) -> String {
-        let runner = if abox_dir == "/etc/ddr" {
-            "/usr/local/bin/abox-rs".to_string()
-        } else {
-            format!("{abox_dir}/abox-rs")
-        };
+        let runner = cron_runner_token(abox_dir);
         let env = "ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1";
         match self {
             CronBlock::Probe => {
@@ -2525,36 +2721,106 @@ pub fn render_cron_d_text(blocks: &[CronBlock], abox_dir: &str) -> String {
 /// Fold a relocated runtime dir back to /etc/ddr at a directory
 /// boundary only (Bash _abox_cron_normalize_line): a bare prefix
 /// fold would corrupt paths when abox_dir prefixes /etc/ddr.
+/// Both boundaries are checked: a match must not be preceded by
+/// a path-component character (so `/backup/opt/abox/...` is not
+/// the relocated dir `/opt/abox`), and already-canonical paths
+/// (`/usr/local/bin/abox-rs`, `/etc/ddr/...`) are copied through
+/// untouched even when abox_dir prefixes them (`/usr`, `/etc`),
+/// so a canonical line is never folded a second time.
 pub fn cron_normalize_line(line: &str, abox_dir: &str) -> String {
-    if abox_dir.is_empty() || abox_dir == "/etc/ddr" || abox_dir == "/" {
+    if abox_dir.is_empty()
+        || abox_dir == "/etc/ddr"
+        || abox_dir == "/"
+        || abox_dir.chars().any(|c| c.is_control())
+    {
         return line.to_string();
     }
-    // Relocated Rust runner folds to the canonical install path.
-    let relocated = format!("{abox_dir}/abox-rs");
-    let line_owned;
-    let line = if line.contains(&relocated) {
-        line_owned = line.replace(&relocated, "/usr/local/bin/abox-rs");
-        &line_owned
-    } else {
-        line
-    };
+    fn path_char(c: char) -> bool {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | '~' | '+' | '%')
+    }
+    // Every spelling of the relocated runner schedule_line may
+    // have installed (current quoted/escaped token, plus the
+    // pre-fix plain and cron-escaped forms), longest first.
+    let mut runner_forms = vec![
+        cron_runner_token(abox_dir),
+        format!("{abox_dir}/abox-rs").replace('%', "\\%"),
+        format!("{abox_dir}/abox-rs"),
+    ];
+    runner_forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    runner_forms.dedup();
+    // Legacy script paths hang directly off the dir, plain or
+    // cron-escaped.
+    let mut dir_forms = vec![abox_dir.replace('%', "\\%"), abox_dir.to_string()];
+    dir_forms.sort_by_key(|f| std::cmp::Reverse(f.len()));
+    dir_forms.dedup();
+
     let mut out = String::with_capacity(line.len());
     let mut rest = line;
+    let mut prev: Option<char> = None;
     while !rest.is_empty() {
-        if let Some(tail) = rest.strip_prefix(abox_dir) {
-            if tail.is_empty() {
-                out.push_str("/etc/ddr");
-                rest = "";
-                continue;
+        let left_boundary = prev.is_none_or(|c| !path_char(c));
+        if left_boundary {
+            // Canonical paths are terminal: never re-fold them.
+            for canon in ["/usr/local/bin/abox-rs", "/etc/ddr"] {
+                if let Some(tail) = rest.strip_prefix(canon) {
+                    if tail.is_empty() || !tail.starts_with(|c: char| path_char(c) && c != '/') {
+                        out.push_str(canon);
+                        prev = canon.chars().last();
+                        rest = tail;
+                        break;
+                    }
+                }
             }
-            if let Some(after) = tail.strip_prefix('/') {
-                out.push_str("/etc/ddr/");
-                rest = after;
-                continue;
+            if rest.is_empty() {
+                break;
+            }
+            if prev == Some('r') && out.ends_with("/etc/ddr") && rest.starts_with('/') {
+                // Just copied the canonical dir; fall through to
+                // copy the remainder verbatim char by char (the
+                // '/' left context blocks any inner fold).
+            } else if out.ends_with("/usr/local/bin/abox-rs") && prev == Some('s') {
+                // Just copied the canonical runner; same.
+            } else {
+                let mut folded = false;
+                for form in &runner_forms {
+                    if form == "/usr/local/bin/abox-rs" {
+                        continue;
+                    }
+                    if let Some(tail) = rest.strip_prefix(form.as_str()) {
+                        let right_boundary =
+                            tail.is_empty() || !tail.starts_with(|c: char| path_char(c));
+                        if right_boundary {
+                            out.push_str("/usr/local/bin/abox-rs");
+                            prev = Some('s');
+                            rest = tail;
+                            folded = true;
+                            break;
+                        }
+                    }
+                }
+                if folded {
+                    continue;
+                }
+                for form in &dir_forms {
+                    if let Some(tail) = rest.strip_prefix(form.as_str()) {
+                        if tail.is_empty() || tail.starts_with('/') {
+                            out.push_str("/etc/ddr");
+                            prev = Some('r');
+                            rest = tail;
+                            folded = true;
+                            break;
+                        }
+                    }
+                }
+                if folded {
+                    continue;
+                }
             }
         }
         let mut chars = rest.chars();
-        out.push(chars.next().expect("while !rest.is_empty()"));
+        let c = chars.next().expect("while !rest.is_empty()");
+        out.push(c);
+        prev = Some(c);
         rest = chars.as_str();
     }
     out
@@ -2833,6 +3099,36 @@ mod tests {
     }
 
     #[test]
+    fn tuic_clash_node_pinned() {
+        let node = ClashNode::Tuic {
+            name: "TUIC".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: "secret".into(),
+            sni: "example.com".into(),
+            congestion_control: "bbr".into(),
+            fingerprint: "AA:BB:CC".into(),
+        };
+        let yaml = render_clash_yaml(&[node], None).unwrap();
+        assert!(yaml.contains("type: tuic"), "{yaml}");
+        assert!(yaml.contains("skip-cert-verify: true"), "{yaml}");
+        assert!(yaml.contains("fingerprint: \"AA:BB:CC\""), "{yaml}");
+        // No fingerprint = refuse, never MITM-open export.
+        let bare = ClashNode::Tuic {
+            name: "TUIC".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: "secret".into(),
+            sni: "example.com".into(),
+            congestion_control: "bbr".into(),
+            fingerprint: String::new(),
+        };
+        assert!(render_clash_yaml(&[bare], None).is_err());
+    }
+
+    #[test]
     fn n22_ntfy_body_at_file_not_uploaded() {
         let msg = NotifyMessage::Ntfy {
             url: "https://ntfy.example.com/topic".into(),
@@ -3074,9 +3370,10 @@ mod tests {
         assert_eq!(zram_size_mb(512 * 1024), 256);
         assert_eq!(zram_size_mb(2 * 1024 * 1024), 1024);
         assert_eq!(zram_size_mb(64 * 1024 * 1024), 2048);
-        assert_eq!(zram_pick_algo(&["lz4", "zstd"]), "zstd");
-        assert_eq!(zram_pick_algo(&["lzo"]), "lzo");
-        assert_eq!(zram_pick_algo(&[]), "lz4");
+        assert_eq!(zram_pick_algo(&["lz4", "zstd"]), Some("zstd"));
+        assert_eq!(zram_pick_algo(&["lzo"]), Some("lzo"));
+        assert_eq!(zram_pick_algo(&[]), Some("lz4"));
+        assert_eq!(zram_pick_algo(&["deflate"]), None);
         let base = ZramFacts {
             active_zram_devs: vec![],
             recorded_dev: None,
@@ -3577,6 +3874,142 @@ mod tests {
     }
 
     #[test]
+    fn ds96_cron_runner_shell_quoted_and_cron_escaped() {
+        // Space + shell metachars in a relocated dir must ride as one
+        // single-quoted runner token, never as extra cron shell syntax.
+        let line = CronBlock::Probe.schedule_line("/opt/my abox;touch${IFS}/tmp/pwn");
+        assert!(
+            line.contains("'/opt/my abox;touch${IFS}/tmp/pwn/abox-rs' guard probe"),
+            "{line}"
+        );
+        // Single quote in the dir is escaped the POSIX way.
+        let line = CronBlock::Probe.schedule_line("/opt/o'clock");
+        assert!(
+            line.contains("'/opt/o'\\''clock/abox-rs' guard probe"),
+            "{line}"
+        );
+        // '%' is cron-special (rest becomes stdin): escaped even quoted.
+        let line = CronBlock::Probe.schedule_line("/opt/100% abox");
+        assert!(
+            line.contains("'/opt/100\\% abox/abox-rs' guard probe"),
+            "{line}"
+        );
+        let line = CronBlock::Probe.schedule_line("/opt/100%abox");
+        assert!(
+            line.contains("/opt/100\\%abox/abox-rs guard probe"),
+            "{line}"
+        );
+        // CR/LF cannot be represented in a crontab line at all: fall
+        // back to the canonical runner instead of injecting a job line.
+        let line = CronBlock::Probe.schedule_line("/opt/abox\n* * * * * evil #");
+        assert!(!line.contains('\n') && !line.contains("evil"), "{line}");
+        assert!(
+            line.contains("/usr/local/bin/abox-rs guard probe"),
+            "{line}"
+        );
+        // Quoted/escaped relocated lines are still recognised as ours.
+        for dir in [
+            "/opt/my abox",
+            "/opt/100%abox",
+            "/opt/100% abox",
+            "/opt/o'clock",
+        ] {
+            assert_eq!(
+                cron_bare_line_owner(&CronBlock::Probe.schedule_line(dir), dir),
+                Some(CronBlock::Probe),
+                "dir={dir:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ds96_cron_normalize_left_boundary_and_no_canonical_refold() {
+        // Mid-path occurrence is not the relocated dir.
+        assert_eq!(
+            cron_normalize_line("/backup/opt/abox/user-guard-runner.sh", "/opt/abox"),
+            "/backup/opt/abox/user-guard-runner.sh"
+        );
+        assert_eq!(
+            cron_normalize_line("/backup/opt/abox/abox-rs", "/opt/abox"),
+            "/backup/opt/abox/abox-rs"
+        );
+        // Canonical lines stay canonical even when abox_dir prefixes
+        // them, so bare-line recognition (and merge dedup) still works.
+        let canon = CronBlock::UserGuard.schedule_line("/etc/ddr");
+        for dir in ["/usr", "/usr/local", "/usr/local/bin"] {
+            assert_eq!(
+                cron_bare_line_owner(&canon, dir),
+                Some(CronBlock::UserGuard),
+                "dir={dir}"
+            );
+        }
+        let legacy =
+            "*/5 * * * * /bin/bash /etc/ddr/user-guard-runner.sh --user-guard-tick >/dev/null 2>&1";
+        assert_eq!(
+            cron_bare_line_owner(legacy, "/etc"),
+            Some(CronBlock::UserGuard)
+        );
+        // Merge with a prefix dir strips the bare canonical line
+        // instead of keeping it and appending a duplicate.
+        let merged = merge_crontab(&format!("{canon}\n"), &[CronBlock::UserGuard], "/usr").unwrap();
+        assert_eq!(merged.matches("guard tick").count(), 1, "{merged}");
+    }
+
+    #[test]
+    fn ds96_email_writer_error_is_not_silent_success() {
+        // MTA exits 0 without reading stdin; payload exceeds the pipe
+        // buffer so the writer must get EPIPE. That is not a sent mail.
+        let d = mta_tmp("ds96-writer");
+        let prog = fake_mta(&d, "sendmail", "#!/bin/sh\nexec </dev/null\nexit 0\n");
+        let body = "x".repeat(200_000);
+        let e = send_email_with(
+            &[Mta {
+                kind: MtaKind::Sendmail,
+                program: prog,
+            }],
+            "ops@example.com",
+            "s",
+            &body,
+            std::time::Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert!(e.to_string().contains("not confirmed"), "{e}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn ds96_email_join_bounded_by_deadline_despite_grandchild() {
+        // Direct child exits 0 at once, but a grandchild inherits the
+        // stderr pipe and holds it open: reaping must not block past the
+        // declared timeout.
+        let d = mta_tmp("ds96-join");
+        let prog = fake_mta(
+            &d,
+            "sendmail",
+            "#!/bin/sh\nsleep 3 &\ncat >/dev/null\nexit 0\n",
+        );
+        let t0 = std::time::Instant::now();
+        let e = send_email_with(
+            &[Mta {
+                kind: MtaKind::Sendmail,
+                program: prog,
+            }],
+            "ops@example.com",
+            "s",
+            "b",
+            std::time::Duration::from_millis(300),
+        )
+        .unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{e}");
+        assert!(
+            t0.elapsed() < std::time::Duration::from_secs(2),
+            "{:?}",
+            t0.elapsed()
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn cron_merge_keeps_foreign_strips_legacy_and_refuses_malformed() {
         let cur = "0 1 * * * /usr/bin/backup\n# A-Box PROBE BEGIN\n* * * * * /bin/bash /etc/ddr/socket_probe.sh >/dev/null 2>&1\n# A-Box PROBE END\n17 3 * * * /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1\n";
         let merged =
@@ -3717,5 +4150,103 @@ mod v199_batch1_tests {
         assert_eq!(compare_versions("1.2.x", "1.2.3"), None);
         assert_eq!(compare_versions("1.2.3-", "1.2.3"), None);
         assert_eq!(compare_versions("", "1.2.3"), None);
+    }
+
+    // ds95 (shard-95 DeepSeek): Hy2 skip-cert-verify needs a pin.
+    fn ds95_hy2(sni: Option<String>, fingerprint: Option<String>) -> ClashNode {
+        ClashNode::Hy2 {
+            name: "Hy2".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            ports: None,
+            password: "pw".into(),
+            sni,
+            fingerprint,
+            obfs_password: None,
+        }
+    }
+
+    #[test]
+    fn ds95_hy2_no_sni_requires_fingerprint() {
+        assert!(render_clash_yaml(&[ds95_hy2(None, None)], None).is_err());
+        assert!(render_clash_yaml(&[ds95_hy2(None, Some(String::new()))], None).is_err());
+        assert!(render_clash_yaml(&[ds95_hy2(None, Some("  ".into()))], None).is_err());
+        assert!(render_clash_yaml(&[ds95_hy2(Some(String::new()), None)], None).is_err());
+        assert!(render_clash_yaml(&[ds95_hy2(None, Some("AB12".into()))], None).is_ok());
+        assert!(render_clash_yaml(&[ds95_hy2(Some("hy2.example.com".into()), None)], None).is_ok());
+    }
+
+    #[test]
+    fn ds95_reserved_node_names_rejected() {
+        for reserved in ["DIRECT", "PROXY"] {
+            let mut node = ds95_hy2(Some("hy2.example.com".into()), None);
+            if let ClashNode::Hy2 { name, .. } = &mut node {
+                *name = reserved.into();
+            }
+            assert!(render_clash_yaml(&[node], None).is_err(), "{reserved}");
+        }
+        let mut node = ds95_hy2(Some("hy2.example.com".into()), None);
+        if let ClashNode::Hy2 { name, .. } = &mut node {
+            *name = "direct".into();
+        }
+        assert!(render_clash_yaml(&[node], None).is_ok());
+    }
+
+    #[test]
+    fn ds95_yaml_binary_like_names_quoted() {
+        for s in ["0b101", "0B101", "0b1_01", "0B1_01"] {
+            assert_eq!(yaml_plain_or_quote(s), format!("\"{s}\""), "{s}");
+        }
+        assert_eq!(yaml_plain_or_quote("0b102"), "0b102");
+        assert_eq!(yaml_plain_or_quote("0b"), "0b");
+    }
+
+    #[test]
+    fn ds95_zram_foreign_alongside_ours_refused() {
+        let f = ZramFacts {
+            active_zram_devs: vec!["/dev/zram0".into(), "/dev/zram1".into()],
+            recorded_dev: Some("/dev/zram0".into()),
+            recorded_boot: Some("boot-1".into()),
+            current_boot: Some("boot-1".into()),
+            kernel_support: true,
+            mem_kb: 2 * 1024 * 1024,
+            supported_algos: vec!["zstd".into()],
+        };
+        assert_eq!(
+            plan_zram(&f),
+            ZramPlan::RefuseForeignActive {
+                dev: "/dev/zram1".into()
+            }
+        );
+        let mut only_ours = f.clone();
+        only_ours.active_zram_devs = vec!["/dev/zram0".into(), "/dev/zram0".into()];
+        assert_eq!(plan_zram(&only_ours), ZramPlan::RepairPersistence);
+    }
+
+    #[test]
+    fn ds95_zram_no_supported_candidate_refused() {
+        let f = ZramFacts {
+            active_zram_devs: vec![],
+            recorded_dev: None,
+            recorded_boot: None,
+            current_boot: Some("boot-1".into()),
+            kernel_support: true,
+            mem_kb: 2 * 1024 * 1024,
+            supported_algos: vec!["deflate".into(), "842".into()],
+        };
+        assert!(
+            !matches!(plan_zram(&f), ZramPlan::Create { .. }),
+            "{:?}",
+            plan_zram(&f)
+        );
+        let mut unreadable = f.clone();
+        unreadable.supported_algos = vec![];
+        assert_eq!(
+            plan_zram(&unreadable),
+            ZramPlan::Create {
+                size_mb: 1024,
+                algo: "lz4"
+            }
+        );
     }
 }

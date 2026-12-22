@@ -46,7 +46,7 @@ REQUIRED_KEYS='schema updated_at_utc Xray Xray-amd64 Xray-arm64 sing-box sing-bo
 
 FULL=0
 if [[ "${1:-}" == "--help" || "${1:-}" == "-h" ]]; then
-  sed -n '2,30p' "$0"
+  sed -n '2,35p' "$0"
   exit 0
 fi
 if [[ "${1:-}" == "--full" ]]; then FULL=1; shift; fi
@@ -201,8 +201,15 @@ import re
 m = re.fullmatch(r"(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})Z", ts)
 if not m:
     print(f"[FAIL] metadata: updated_at_utc not strict ISO UTC: {ts}", file=sys.stderr); sys.exit(1)
-compact = "".join(m.groups())
-if compact < floor:
+# DS13-F8: digit shape is not a date -- 2026-99-99T99:99:99Z must not
+# pass as a valid UTC timestamp above the floor.
+from datetime import datetime, timezone
+try:
+    parsed = datetime.strptime(ts, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+    floor_dt = datetime.strptime(floor, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
+except ValueError:
+    print(f"[FAIL] metadata: updated_at_utc not a real UTC date/time: {ts}", file=sys.stderr); sys.exit(1)
+if parsed < floor_dt:
     print(f"[FAIL] metadata: updated_at_utc {ts} is older than trust floor {floor}", file=sys.stderr); sys.exit(1)
 print(f"[PASS] metadata: CORE-VERSIONS 24 keys, schema 1, updated_at_utc {ts} >= floor")
 PYEOF
@@ -237,7 +244,7 @@ PYEOF
 # --- bind the pair: CORE-VERSIONS bytes must match the signed record -----
 cv_actual="$(sha256sum "$WORK/CORE-VERSIONS" | awk '{print $1}')"
 cv_record="$(awk '$2 == "CORE-VERSIONS" {print $1}' "$WORK/SHA256SUMS")"
-[[ "${cv_actual,,}" == "${cv_record,,}" ]] \
+[[ "$(printf '%s' "$cv_actual" | tr '[:upper:]' '[:lower:]')" == "$(printf '%s' "$cv_record" | tr '[:upper:]' '[:lower:]')" ]] \
   || fail pairing 'CORE-VERSIONS bytes do not match the signed SHA256SUMS record'
 pass pairing 'CORE-VERSIONS bytes match the signed SHA256SUMS record'
 
@@ -252,7 +259,7 @@ if [[ "$FULL" == "1" ]]; then
   cp "$WORK/CORE-VERSIONS" "$WORK/full/CORE-VERSIONS"
   (cd "$WORK/full" && sha256sum -c "$WORK/SHA256SUMS" > "$WORK/full-check.log" 2>&1) \
     || { cat "$WORK/full-check.log" >&2; fail hashes 'full-mode sha256sum -c failed'; }
-  pass hashes "full mode: all $(wc -l < "$WORK/SHA256SUMS") listed files byte-verified"
+  pass hashes "full mode: all $(awk 'END { print NR }' "$WORK/SHA256SUMS") listed files byte-verified"
   printf 'RESULT: PASS (full mode: signatures valid, all listed files byte-verified; unlisted Release assets, if any, were not checked)\n'
   RC=0
   exit 0

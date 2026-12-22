@@ -180,6 +180,9 @@ fn run_probe_process(
             let mut buf = [0u8; 8192];
             loop {
                 match sout.read(&mut buf) {
+                    // ds99: EINTR is not EOF; retrying keeps the
+                    // channel (and the deadline logic) alive.
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
                         if tx.send(buf[..n].to_vec()).is_err() {
@@ -246,8 +249,29 @@ fn run_probe_process(
                 }
             }
             Err(mpsc::RecvTimeoutError::Disconnected) => {
-                let _ = child.wait();
-                return Ok((out, start.elapsed()));
+                // ds99: stdout EOF is not child exit -- a child
+                // that closes stdout and keeps running must not
+                // park the probe in an unbounded wait() past the
+                // deadline. Poll try_wait until the deadline,
+                // then kill exactly like the deadline branch.
+                loop {
+                    if complete(&out) {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Ok((out, start.elapsed()));
+                    }
+                    match child.try_wait() {
+                        Ok(Some(_)) => return Ok((out, start.elapsed())),
+                        Ok(None) => {}
+                        Err(_) => return Ok((out, start.elapsed())),
+                    }
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "probe deadline"));
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
             }
         }
     }
@@ -535,14 +559,29 @@ pub fn ssh_ports_from_config(text: &str) -> Vec<u16> {
         if line.starts_with('#') {
             continue;
         }
-        let mut f = line.split_whitespace();
-        if let (Some(k), Some(v)) = (f.next(), f.next()) {
-            if k.eq_ignore_ascii_case("port") {
-                if let Ok(n) = v.parse::<u32>() {
-                    if (1..=65535).contains(&n) && !ports.contains(&(n as u16)) {
-                        ports.push(n as u16);
-                    }
-                }
+        // ds99: sshd_config separates keyword and argument by
+        // whitespace or optional whitespace + exactly one '='
+        // (Port=2222 / Port = 2222 are legal); the argument may
+        // be double-quoted. "Port==2222" stays invalid: after
+        // stripping one '=', the value still starts with '='.
+        let kw_end = line
+            .find(|c: char| c.is_whitespace() || c == '=')
+            .unwrap_or(line.len());
+        if !line[..kw_end].eq_ignore_ascii_case("port") {
+            continue;
+        }
+        let rest = line[kw_end..].trim_start();
+        let rest = rest.strip_prefix('=').map_or(rest, |r| r.trim_start());
+        let Some(v) = rest.split_whitespace().next() else {
+            continue;
+        };
+        let v = v
+            .strip_prefix('"')
+            .and_then(|t| t.strip_suffix('"'))
+            .unwrap_or(v);
+        if let Ok(n) = v.parse::<u32>() {
+            if (1..=65535).contains(&n) && !ports.contains(&(n as u16)) {
+                ports.push(n as u16);
             }
         }
     }
@@ -567,30 +606,36 @@ pub fn ssh_banner_probe(addr: SocketAddr, timeout: Duration) -> io::Result<Strin
     // H-17: one deadline for connect + read (not 2x timeout).
     let deadline = Instant::now() + timeout;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
-    let remain = deadline.saturating_duration_since(Instant::now());
-    if remain.is_zero() {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "ssh banner"));
-    }
-    stream.set_read_timeout(Some(remain))?;
     let mut buf = Vec::with_capacity(64);
     let mut byte = [0u8; 1];
+    let mut terminated = false;
     while buf.len() < 255 {
-        if Instant::now() >= deadline {
+        // ds99: re-arm the read timeout from the absolute
+        // deadline every round; a timeout set once lets a
+        // trickling peer stretch the probe to ~2x.
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
             return Err(io::Error::new(io::ErrorKind::TimedOut, "ssh banner"));
         }
+        stream.set_read_timeout(Some(remain))?;
         match stream.read(&mut byte) {
             Ok(0) => break,
             Ok(_) => {
                 if byte[0] == b'\n' {
+                    terminated = true;
                     break;
                 }
                 buf.push(byte[0]);
             }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
     let line = String::from_utf8_lossy(&buf).trim_end().to_string();
-    if line.starts_with("SSH-") {
+    // ds99: RFC 4253 identification is CRLF-terminated within
+    // 255 bytes; EOF or a full 255 with no terminator is a
+    // truncated line, not a live banner.
+    if terminated && line.starts_with("SSH-") {
         Ok(line)
     } else {
         Err(io::Error::new(
@@ -649,6 +694,7 @@ pub fn sni_choose_public_ip(
 
 /// curl argv exactly as Bash builds it (pinned --resolve to the
 /// already-validated public IP, no proxy, HEAD, metrics TSV).
+#[allow(dead_code)] // caller is the probe unit tests, not the bin
 pub fn sni_curl_args(
     domain: &str,
     target_ip: IpAddr,
@@ -656,10 +702,25 @@ pub fn sni_curl_args(
     tls13: bool,
     http2: bool,
 ) -> Vec<String> {
+    sni_curl_args_at(domain, target_ip, 443, timeout_s, tls13, http2)
+}
+
+/// `sni_curl_args` against an explicit port. Production always
+/// probes :443 (the wrapper above); the port form exists so the
+/// local-TLS e2e test can bind an ephemeral port instead of the
+/// privileged :443, which non-root CI/sandbox users cannot bind.
+pub fn sni_curl_args_at(
+    domain: &str,
+    target_ip: IpAddr,
+    port: u16,
+    timeout_s: u64,
+    tls13: bool,
+    http2: bool,
+) -> Vec<String> {
     let resolve = if target_ip.is_ipv6() {
-        format!("{domain}:443:[{target_ip}]")
+        format!("{domain}:{port}:[{target_ip}]")
     } else {
-        format!("{domain}:443:{target_ip}")
+        format!("{domain}:{port}:{target_ip}")
     };
     let mut args: Vec<String> = vec![
         "curl".into(),
@@ -684,7 +745,11 @@ pub fn sni_curl_args(
         "/dev/null".into(),
         "-w".into(),
         "%{http_code}\t%{time_connect}\t%{time_appconnect}\t%{time_starttransfer}\t%{time_total}\t%{http_version}\t%{remote_ip}".into(),
-        format!("https://{domain}/"),
+        if port == 443 {
+            format!("https://{domain}/")
+        } else {
+            format!("https://{domain}:{port}/")
+        },
     ]);
     args
 }
@@ -777,30 +842,41 @@ pub fn sni_curl_features() -> (bool, bool) {
     // silently disabling tls1.3/http2. Version output lists
     // feature tokens (TLSv1.3 via the SSL backend line is not
     // guaranteed, so fall back to --help all only when the
-    // version text carries neither marker).
+    // version text carries no TLSv1.3 marker).
     let args: Vec<String> = vec!["curl".into(), "--version".into()];
-    if let Ok((out, _)) = run_probe_process(&args, b"", Duration::from_secs(5), &|_| false) {
-        let text = String::from_utf8_lossy(&out);
-        let tls13 = text.contains("TLSv1.3") || text.contains("tlsv1.3");
-        let http2 = text
-            .split_whitespace()
-            .any(|t| t.eq_ignore_ascii_case("http2"));
-        if tls13 || http2 {
-            // http2 token is authoritative; TLSv1.3 absence in
-            // version text is not, so only trust a positive.
-            if tls13 {
-                return (true, http2);
-            }
+    let version = run_probe_process(&args, b"", Duration::from_secs(5), &|_| false)
+        .ok()
+        .map(|(out, _)| String::from_utf8_lossy(&out).into_owned());
+    if let Some(text) = &version {
+        if text.contains("TLSv1.3") || text.contains("tlsv1.3") {
+            return curl_features_merge(Some(text), None);
         }
     }
     let args: Vec<String> = vec!["curl".into(), "--help".into(), "all".into()];
-    match run_probe_process(&args, b"", Duration::from_secs(5), &|_| false) {
-        Ok((out, _)) => {
-            let text = String::from_utf8_lossy(&out);
-            (text.contains("--tlsv1.3"), text.contains("--http2"))
-        }
-        Err(_) => (false, false),
+    let help = run_probe_process(&args, b"", Duration::from_secs(5), &|_| false)
+        .ok()
+        .map(|(out, _)| String::from_utf8_lossy(&out).into_owned());
+    curl_features_merge(version.as_deref(), help.as_deref())
+}
+
+/// Merge `curl --version` and `curl --help all` evidence.
+/// ds99: a positive already proven by --version (the http2
+/// feature token is authoritative) must survive a failed or
+/// marker-less --help fallback instead of silently downgrading.
+fn curl_features_merge(version: Option<&str>, help: Option<&str>) -> (bool, bool) {
+    let mut tls13 = false;
+    let mut http2 = false;
+    if let Some(text) = version {
+        tls13 |= text.contains("TLSv1.3") || text.contains("tlsv1.3");
+        http2 |= text
+            .split_whitespace()
+            .any(|t| t.eq_ignore_ascii_case("http2"));
     }
+    if let Some(text) = help {
+        tls13 |= text.contains("--tlsv1.3");
+        http2 |= text.contains("--http2");
+    }
+    (tls13, http2)
 }
 
 /// Stage-1 real probe of one candidate (Bash `sni_probe_domain`):
@@ -816,12 +892,32 @@ pub fn sni_stage1_probe(
     pinned_ip: Option<IpAddr>,
     is_public: &dyn Fn(IpAddr) -> bool,
 ) -> Option<(IpAddr, SniMetrics)> {
+    sni_stage1_probe_at(domain, 443, timeout_s, tls13, http2, pinned_ip, is_public)
+}
+
+/// `sni_stage1_probe` against an explicit port (see
+/// `sni_curl_args_at`: production :443, tests ephemeral).
+pub fn sni_stage1_probe_at(
+    domain: &str,
+    port: u16,
+    timeout_s: u64,
+    tls13: bool,
+    http2: bool,
+    pinned_ip: Option<IpAddr>,
+    is_public: &dyn Fn(IpAddr) -> bool,
+) -> Option<(IpAddr, SniMetrics)> {
+    // ds99: the pinned-IP path must not bypass the domain shape
+    // gate -- `domain` lands in the curl URL and --resolve, so
+    // an unshaped name is a URL/host injection surface.
+    if !sni_probe_domain_shape(domain) {
+        return None;
+    }
     let target = match pinned_ip {
         Some(ip) if is_public(ip) => ip,
         Some(_) => return None,
         None => sni_resolve_public_ip(domain, is_public)?,
     };
-    let args = sni_curl_args(domain, target, timeout_s, tls13, http2);
+    let args = sni_curl_args_at(domain, target, port, timeout_s, tls13, http2);
     // curl's own --max-time is timeout+4; the process deadline
     // adds slack for startup so a hung curl cannot stall a batch.
     let (out, _) =
@@ -862,30 +958,26 @@ impl SniStage2 {
 /// Bash `sni_san_matches_domain`: exact SAN match, or a wildcard
 /// covering exactly one label. Names are compared as values,
 /// never assembled into a regex from domain text.
-pub fn sni_san_matches_domain(domain: &str, san_ext_text: &str) -> bool {
+///
+/// ds99: the match runs on dNSName entries parsed from the
+/// certificate DER (`cert::cert_name_facts`), never on openssl's
+/// display text: a URI/otherName SAN containing ", DNS:evil.com"
+/// renders in that text exactly like a real DNS entry, so text
+/// splitting produced SAN false positives (verified against a
+/// locally generated certificate).
+pub fn sni_san_dns_matches_domain(domain: &str, san_dns: &[String]) -> bool {
     let domain = domain.to_ascii_lowercase();
     if !sni_probe_domain_shape(&domain) {
         return false;
     }
-    // H-17/N-53: parse comma-separated SAN entries and require an
-    // exact "DNS:" prefix per entry (URI:DNS:... must not match),
-    // and a wildcard suffix must contain a dot (*.com never
-    // covers example.com).
-    for entry in san_ext_text.split(',') {
-        // A whitespace-delimited token starting exactly "DNS:"
-        // (the openssl header line may precede the first entry;
-        // "URI:DNS:..." is one token not starting with DNS:).
-        let Some(name) = entry
-            .split_whitespace()
-            .find_map(|tok| tok.strip_prefix("DNS:"))
-        else {
-            continue;
-        };
+    for name in san_dns {
         let name = name.trim().to_ascii_lowercase();
         if name == domain {
             return true;
         }
         if let Some(suffix) = name.strip_prefix("*.") {
+            // A wildcard suffix must contain a dot (*.com never
+            // covers example.com) and covers exactly one label.
             if suffix.contains('.') {
                 if let Some((_, parent)) = domain.split_once('.') {
                     if parent == suffix {
@@ -896,6 +988,15 @@ pub fn sni_san_matches_domain(domain: &str, san_ext_text: &str) -> bool {
         }
     }
     false
+}
+
+/// SAN verdict straight from the leaf certificate PEM.
+/// Unparseable certificate = no match (fail-closed).
+pub fn sni_san_matches_pem(domain: &str, pem: &str) -> bool {
+    match crate::cert::cert_name_facts(pem.as_bytes()) {
+        Some(facts) => sni_san_dns_matches_domain(domain, &facts.san_dns),
+        None => false,
+    }
 }
 
 /// Parse `openssl s_client -showcerts` output: (tls13, alpn,
@@ -931,10 +1032,26 @@ pub fn parse_sni_openssl_output(out: &str) -> (bool, String, Option<String>) {
 /// Missing openssl = unknown triple (Bash), any other failure
 /// = failed triple, never a fabricated pass.
 pub fn sni_openssl_check(domain: &str, target_ip: IpAddr, timeout_s: u64) -> SniStage2 {
+    sni_openssl_check_at(domain, target_ip, 443, timeout_s)
+}
+
+/// `sni_openssl_check` against an explicit port (see
+/// `sni_curl_args_at`: production :443, tests ephemeral).
+pub fn sni_openssl_check_at(
+    domain: &str,
+    target_ip: IpAddr,
+    port: u16,
+    timeout_s: u64,
+) -> SniStage2 {
+    // ds99: same shape gate as stage 1 before `domain` becomes
+    // the openssl SNI / SAN comparison name.
+    if !sni_probe_domain_shape(domain) {
+        return SniStage2::failed();
+    }
     let connect = if target_ip.is_ipv6() {
-        format!("[{target_ip}]:443")
+        format!("[{target_ip}]:{port}")
     } else {
-        format!("{target_ip}:443")
+        format!("{target_ip}:{port}")
     };
     let args: Vec<String> = vec![
         "openssl".into(),
@@ -960,26 +1077,7 @@ pub fn sni_openssl_check(domain: &str, target_ip: IpAddr, timeout_s: u64) -> Sni
     }
     let (tls13, alpn, cert) = parse_sni_openssl_output(&out);
     let san = match cert {
-        Some(pem) => {
-            let xargs: Vec<String> = vec![
-                "openssl".into(),
-                "x509".into(),
-                "-noout".into(),
-                "-ext".into(),
-                "subjectAltName".into(),
-            ];
-            match run_probe_process(
-                &xargs,
-                format!("{pem}\n").as_bytes(),
-                Duration::from_secs(5),
-                &|_| false,
-            ) {
-                Ok((san_out, _)) => {
-                    sni_san_matches_domain(domain, &String::from_utf8_lossy(&san_out))
-                }
-                Err(_) => false,
-            }
-        }
+        Some(pem) => sni_san_matches_pem(domain, &pem),
         None => false,
     };
     SniStage2 {
@@ -1079,155 +1177,30 @@ fn sni_normalize_one(line: &str) -> Option<String> {
     Some(s)
 }
 
-const SNI_STRONG_APEX_BASES: &[&str] = &[
-    "github",
-    "cloudflare",
-    "microsoft",
-    "google",
-    "apache",
-    "mozilla",
-    "docker",
-    "kubernetes",
-    "linuxfoundation",
-    "cncf",
-    "python",
-    "rust-lang",
-    "golang",
-    "go",
-    "oracle",
-    "ibm",
-    "redhat",
-    "ubuntu",
-    "debian",
-    "nginx",
-    "postgresql",
-    "mongodb",
-    "elastic",
-    "hashicorp",
-    "terraform",
-    "confluent",
-    "fastly",
-    "akamai",
-    "digitalocean",
-    "linode",
-    "vultr",
-    "hetzner",
-    "ovhcloud",
-    "scaleway",
-    "openai",
-    "anthropic",
-    "huggingface",
-    "pytorch",
-    "tensorflow",
-    "ietf",
-    "w3",
-    "rfc-editor",
-    "openssl",
-    "curl",
-    "gnu",
-    "kernel",
-    "freebsd",
-    "openbsd",
-    "netbsd",
-    "eclipse",
-    "jetbrains",
-    "npmjs",
-    "nodejs",
-    "typescriptlang",
-    "redis",
-    "sqlite",
-    "mysql",
-    "wikimedia",
-    "wikipedia",
-    "archive",
-    "stackoverflow",
-    "stackexchange",
-    "nasa",
-    "nist",
-    "cisa",
-    "stanford",
-    "mit",
-    "berkeley",
-    "cambridge",
-    "ox",
-    "ethz",
-    "epfl",
-    "unimelb",
-    "sydney",
-    "unsw",
-    "monash",
-    "auckland",
-    "cloudfront",
-    "amazonaws",
-];
-const SNI_VARIANT_PREFIXES: &[&str] = &[
-    "www",
-    "docs",
-    "doc",
-    "developer",
-    "developers",
-    "api",
-    "status",
-    "support",
-    "blog",
-    "cdn",
-    "static",
-    "assets",
-    "download",
-    "downloads",
-    "registry",
-    "repo",
-    "packages",
-    "pkg",
-    "files",
-    "raw",
-    "resources",
-    "community",
-    "help",
-    "learn",
-    "training",
-    "security",
-];
-
-/// Bash `write_sni_candidate_library`: normalize the seed, add
-/// conservative subdomain variants for strong apexes, filter
-/// tracking hosts, dedupe (first-seen order), cap at `cap`
-/// (0 = no cap beyond the caller's hard ceiling handling).
+/// Normalize the seed, filter tracking hosts, dedupe
+/// (first-seen order), cap at `cap` (0 = no cap beyond the
+/// caller's hard ceiling handling).
+///
+/// Deliberately NO synthetic subdomain-variant expansion (the
+/// old Bash `write_sni_candidate_library` behaviour): expanding
+/// strong apexes with api./www./docs./... prefixes without
+/// checking existence is what froze the shipped library at
+/// 746 usable of 4088 (2026-12-21 live sweep; 2,706 NXDOMAIN),
+/// and re-expanding the verified 746-host seed at runtime
+/// re-added 1,283 unverified names. New candidates enter only
+/// through scripts/refresh-sni-library.py, which DoH-resolves
+/// and certificate-verifies each name before it is embedded;
+/// an operator seed file is probed exactly as written.
 pub fn sni_candidate_library<'a>(seed: impl Iterator<Item = &'a str>, cap: usize) -> Vec<String> {
-    let base: Vec<String> = seed.filter_map(sni_normalize_one).collect();
-    let mut apexes: Vec<String> = Vec::new();
-    for host in &base {
-        let labels: Vec<&str> = host.split('.').collect();
-        if labels.len() >= 2 {
-            let (b, tld) = (labels[labels.len() - 2], labels[labels.len() - 1]);
-            if SNI_STRONG_APEX_BASES.contains(&b) {
-                let apex = format!("{b}.{tld}");
-                if !apexes.contains(&apex) {
-                    apexes.push(apex);
-                }
-            }
-        }
-    }
     let mut out: Vec<String> = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    let mut push = |host: String, out: &mut Vec<String>| {
+    for host in seed.filter_map(sni_normalize_one) {
         if seen.insert(host.clone()) {
             out.push(host);
-        }
-    };
-    for host in base {
-        push(host, &mut out);
-    }
-    for apex in &apexes {
-        for p in SNI_VARIANT_PREFIXES {
-            if let Some(h) = sni_normalize_one(&format!("{p}.{apex}")) {
-                push(h, &mut out);
+            if cap > 0 && out.len() >= cap {
+                break;
             }
         }
-        push(apex.clone(), &mut out);
-    }
-    if cap > 0 && out.len() > cap {
-        out.truncate(cap);
     }
     out
 }
@@ -1313,7 +1286,7 @@ pub fn tls_smoke_probe(addr: SocketAddr, reality: bool, timeout: Duration) -> io
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct TlsTarget {
     pub host: IpAddr,
     pub port: u16,
@@ -1347,24 +1320,47 @@ fn xray_ports(raw: Option<&Value>) -> Result<Vec<u16>, String> {
     let ports: Vec<u16> = match raw {
         Some(Value::Number(n)) => vec![n
             .as_u64()
+            .filter(|p| (1..=65535).contains(p))
             .and_then(|p| u16::try_from(p).ok())
             .ok_or_else(bad)?],
         Some(Value::String(s)) => {
             let mut out = Vec::new();
+            // Unique ports only (<=65535): overlapping ranges must
+            // not multiply targets.
+            let mut seen = vec![false; 65536];
             for part in s.split(',') {
+                let part = part.trim();
                 if let Some((lo, hi)) = part.split_once('-') {
-                    let lo: u32 = lo.parse().map_err(|_| bad())?;
-                    let hi: u32 = hi.parse().map_err(|_| bad())?;
+                    let lo: u32 = lo.trim().parse().map_err(|_| bad())?;
+                    let hi: u32 = hi.trim().parse().map_err(|_| bad())?;
                     if !(1..=65535).contains(&lo) || !(1..=65535).contains(&hi) || lo > hi {
                         return Err(bad());
                     }
-                    out.push(lo as u16);
+                    // ds99: a range names every port in it (the
+                    // health/diag enumerators expand ranges too);
+                    // probing only `lo` silently skipped the rest.
+                    // Cap the width like the diag enumerator
+                    // (hi-lo>63): wider is diagnosed, never
+                    // silently sampled and never expanded into
+                    // thousands of sequential smoke probes.
+                    if hi - lo > 63 {
+                        return Err(bad());
+                    }
+                    for p in lo..=hi {
+                        if !seen[p as usize] {
+                            seen[p as usize] = true;
+                            out.push(p as u16);
+                        }
+                    }
                 } else {
                     let p: u32 = part.parse().map_err(|_| bad())?;
                     if !(1..=65535).contains(&p) {
                         return Err(bad());
                     }
-                    out.push(p as u16);
+                    if !seen[p as usize] {
+                        seen[p as usize] = true;
+                        out.push(p as u16);
+                    }
                 }
             }
             out
@@ -1393,8 +1389,11 @@ pub fn expected_tls_targets(core: &str, cfg: &Value) -> Result<Vec<TlsTarget>, S
         Some(_) => return Err("inbounds is not null-or-array".into()),
     };
     let mut out: Vec<TlsTarget> = Vec::new();
+    // HashSet dedup: a full port range expands to up to 65535
+    // targets, where Vec::contains dedup is O(n^2).
+    let mut seen: std::collections::HashSet<TlsTarget> = std::collections::HashSet::new();
     let mut push = |t: TlsTarget| {
-        if !out.contains(&t) {
+        if seen.insert(t.clone()) {
             out.push(t);
         }
     };
@@ -1402,10 +1401,9 @@ pub fn expected_tls_targets(core: &str, cfg: &Value) -> Result<Vec<TlsTarget>, S
         let api_tag = cfg
             .get("api")
             .and_then(|a| a.get("tag"))
-            .and_then(|t| t.as_str())
-            .unwrap_or("__no_api__");
+            .and_then(|t| t.as_str());
         for ib in inbounds {
-            if ib.get("tag").and_then(|t| t.as_str()) == Some(api_tag) {
+            if api_tag.is_some() && ib.get("tag").and_then(|t| t.as_str()) == api_tag {
                 continue;
             }
             let ss = ib.get("streamSettings");
@@ -1420,7 +1418,7 @@ pub fn expected_tls_targets(core: &str, cfg: &Value) -> Result<Vec<TlsTarget>, S
                 .or_else(|| ss.and_then(|s| s.get("network")).and_then(|v| v.as_str()))
                 .unwrap_or("tcp");
             let listen = ib.get("listen");
-            if matches!(listen, Some(v) if !v.is_string()) {
+            if matches!(listen, Some(v) if !v.is_null() && !v.is_string()) {
                 return Err("non-string listen on a TLS inbound".into());
             }
             let host = dial_host(listen.and_then(|v| v.as_str()), false)?;
@@ -1573,6 +1571,18 @@ pub fn reality_probe_client_config(
                         "users": [user]}]},
                     "streamSettings": ss}]
             })
+        }
+        // sing-box Reality probe can only shape plain TCP (Vision
+        // flow, no transport block; ws/grpc/... would need the
+        // server transport path/settings this probe does not
+        // know). Refuse explicitly: caller maps Err to
+        // ProbeUnavailable (unverified), never a false handshake
+        // failure from probing TCP+Vision at a non-TCP inbound.
+        "sing-box" if transport != "tcp" && transport != "raw" => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("reality probe: sing-box transport {transport} not probeable"),
+            ))
         }
         "sing-box" => serde_json::json!({
             "log": {"level": "warn", "timestamp": true},
@@ -1775,7 +1785,18 @@ mod tests {
     /// for DoH) and then holds the connection open, like a real
     /// DoT server. Returns (port, ca_path, dir) or None when
     /// openssl/python3 are unavailable on this box.
-    fn tls_dns_fixture(mode: &str) -> Option<(u16, String, std::path::PathBuf)> {
+    /// Kills+reaps the fixture child on drop: a detached
+    /// sleep-then-kill thread dies with the test process and
+    /// leaves the Python listener behind.
+    struct FixtureChild(std::process::Child);
+    impl Drop for FixtureChild {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn tls_dns_fixture(mode: &str) -> Option<(u16, String, std::path::PathBuf, FixtureChild)> {
         use std::process::Stdio;
         use std::sync::atomic::{AtomicU32, Ordering};
         static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -1891,19 +1912,17 @@ while True:
                 }
             }
             if matches!(child.try_wait(), Ok(Some(_))) {
+                let _ = child.wait();
                 return None;
             }
             std::thread::sleep(Duration::from_millis(50));
         }
+        // Guard owns the child from here: timeout/early-return
+        // paths above also drop through it once constructed, and
+        // the caller binding keeps it alive for the test body.
+        let child = FixtureChild(child);
         let port = port?;
-        // Leak the child handle into a detached reaper: the test
-        // process exit takes the fixture down with it; kill via
-        // the pid file is unnecessary for a loopback listener.
-        std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_secs(60));
-            let _ = child.kill();
-        });
-        Some((port, cert.to_string_lossy().into_owned(), dir))
+        Some((port, cert.to_string_lossy().into_owned(), dir, child))
     }
 
     /// Positive loopback probes get bounded retries: a transient
@@ -1934,7 +1953,7 @@ while True:
         let ip: IpAddr = "127.0.0.1".parse().unwrap();
         // DoT: verified response passes and returns promptly even
         // though the server holds the connection open (5s).
-        if let Some((port, ca, _dir)) = tls_dns_fixture("dot") {
+        if let Some((port, ca, _dir, _child)) = tls_dns_fixture("dot") {
             let d = probe_retry("DoT", || {
                 dns_dot_probe_at(
                     ip,
@@ -1971,7 +1990,7 @@ while True:
             .is_err());
         }
         // DoH: same fixture over HTTPS POST.
-        if let Some((port, ca, _dir)) = tls_dns_fixture("doh") {
+        if let Some((port, ca, _dir, _child)) = tls_dns_fixture("doh") {
             let d = probe_retry("DoH", || {
                 dns_doh_probe_at(
                     ip,
@@ -2077,13 +2096,17 @@ while True:
         assert!(!tls13);
         assert_eq!(alpn, "none");
         assert!(cert.is_none());
-        let san = "X509v3 Subject Alternative Name:\n    DNS:example.com, DNS:*.example.net, DNS:other.org";
-        assert!(sni_san_matches_domain("example.com", san));
-        assert!(sni_san_matches_domain("www.example.net", san));
+        // ds99: SAN entries come from DER dNSNames, not text.
+        let san: Vec<String> = ["example.com", "*.example.net", "other.org"]
+            .iter()
+            .map(|x| x.to_string())
+            .collect();
+        assert!(sni_san_dns_matches_domain("example.com", &san));
+        assert!(sni_san_dns_matches_domain("www.example.net", &san));
         // Wildcard covers exactly one label, never the apex or two.
-        assert!(!sni_san_matches_domain("example.net", san));
-        assert!(!sni_san_matches_domain("a.b.example.net", san));
-        assert!(!sni_san_matches_domain("evil-example.com", san));
+        assert!(!sni_san_dns_matches_domain("example.net", &san));
+        assert!(!sni_san_dns_matches_domain("a.b.example.net", &san));
+        assert!(!sni_san_dns_matches_domain("evil-example.com", &san));
         assert_eq!(
             parse_ipinfo_json(r#"{"org":"AS13335 Cloudflare, Inc.","country":"US"}"#),
             (
@@ -2099,7 +2122,7 @@ while True:
     }
 
     #[test]
-    fn sni_candidate_library_variants_and_filters() {
+    fn sni_candidate_library_no_synthetic_variants() {
         let seed = [
             "# comment",
             "https://WWW.Apache.ORG:443/path",
@@ -2115,12 +2138,14 @@ while True:
         assert!(!lib
             .iter()
             .any(|h| h.starts_with("ads.") || h.contains(".tracking.")));
-        // Strong apex variants generated, deduped.
-        assert!(lib.contains(&"docs.apache.org".to_string()));
-        assert!(lib.contains(&"apache.org".to_string()));
-        assert_eq!(lib.iter().filter(|h| *h == "www.apache.org").count(), 1);
-        let capped = sni_candidate_library(seed.iter().copied(), 3);
-        assert_eq!(capped.len(), 3);
+        // No synthetic variants: the 2026-12-21 live sweep kept
+        // only 746/4088 of the variant-expanded library (2,706
+        // NXDOMAIN), and re-expanding the verified seed at
+        // runtime re-added 1,283 unverified names. Candidates
+        // are exactly the normalized seed, deduped.
+        assert_eq!(lib, ["www.apache.org", "example.com"]);
+        let capped = sni_candidate_library(seed.iter().copied(), 1);
+        assert_eq!(capped, ["www.apache.org"]);
     }
 
     #[test]
@@ -2172,9 +2197,36 @@ while True:
             {"tag":"none","port":80,"streamSettings":{"security":"none","network":"tcp"}}
         ]});
         let t = expected_tls_targets("xray", &xray).unwrap();
-        assert_eq!(t.len(), 2);
+        // ds99: range 8443-8445 expands to every named port.
+        assert_eq!(t.len(), 4);
         assert_eq!(t[0].host, IpAddr::from([127, 0, 0, 1]));
         assert!(t[0].reality && t[0].port == 443 && t[1].port == 8443);
+        assert_eq!(t[3].port, 8445);
+        // Port ranges expand fully: 443,8443-8445 is four targets.
+        assert_eq!(
+            t.iter().map(|t| t.port).collect::<Vec<_>>(),
+            vec![443, 8443, 8444, 8445]
+        );
+        assert_eq!(t[0].host, IpAddr::from([127, 0, 0, 1]));
+        assert!(t.iter().all(|t| t.reality));
+        // Overlapping ranges dedup to unique ports.
+        let overlap = json!({"inbounds":[
+            {"port":"8443-8445,8444,8443","streamSettings":{"security":"tls","network":"tcp"}}
+        ]});
+        let t = expected_tls_targets("xray", &overlap).unwrap();
+        assert_eq!(
+            t.iter().map(|t| t.port).collect::<Vec<_>>(),
+            vec![8443, 8444, 8445]
+        );
+        // JSON null listen = unset (Xray default), not bad shape;
+        // and a user tag "__no_api__" is not the API inbound when
+        // the config has no api.tag.
+        let null_listen = json!({"inbounds":[
+            {"tag":"__no_api__","listen":null,"port":443,"streamSettings":{"security":"tls","network":"tcp"}}
+        ]});
+        let t = expected_tls_targets("xray", &null_listen).unwrap();
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].port, 443);
         // hostname listen / unclassified transport are diagnosed
         let bad = json!({"inbounds":[{"listen":"example.com","port":443,"streamSettings":{"security":"tls","network":"tcp"}}]});
         assert!(expected_tls_targets("xray", &bad).is_err());
@@ -2219,6 +2271,37 @@ while True:
         )
         .unwrap();
         assert!(cfg.contains("xtls-rprx-vision") && cfg.contains("www.example.com"));
+        // sing-box: tcp keeps Vision flow; a non-TCP transport the
+        // probe cannot shape is an explicit error, never a silent
+        // TCP+Vision config probing the wrong protocol.
+        let cfg = reality_probe_client_config(
+            "sing-box",
+            "tcp",
+            443,
+            1080,
+            "www.example.com",
+            "PK",
+            "abcd",
+            "11111111-1111-4111-8111-111111111111",
+        )
+        .unwrap();
+        assert!(cfg.contains("xtls-rprx-vision"));
+        for tr in ["ws", "grpc", "httpupgrade", "xhttp"] {
+            assert!(
+                reality_probe_client_config(
+                    "sing-box",
+                    tr,
+                    443,
+                    1080,
+                    "www.example.com",
+                    "PK",
+                    "abcd",
+                    "11111111-1111-4111-8111-111111111111",
+                )
+                .is_err(),
+                "sing-box transport {tr} must be refused, not probed as tcp"
+            );
+        }
         // Auto: fail -> swap -> verified.
         let mut applied: Vec<(String, String)> = Vec::new();
         let (outcome, _) = reality_verify_loop(
@@ -2271,20 +2354,58 @@ mod fixc_tests {
     use super::*;
     #[test]
     fn n53_n59_h17_san_alpn() {
-        assert!(!sni_san_matches_domain(
+        // ds99: entries are DER dNSNames; a URI SAN never
+        // contributes an entry, so it cannot match.
+        assert!(!sni_san_dns_matches_domain("example.com", &[]));
+        assert!(!sni_san_dns_matches_domain(
             "example.com",
-            "URI:DNS:example.com"
+            &["*.com".to_string()]
         ));
-        assert!(!sni_san_matches_domain("example.com", "DNS:*.com"));
-        assert!(sni_san_matches_domain(
+        assert!(sni_san_dns_matches_domain(
             "example.com",
-            "DNS:example.com, DNS:www.example.com"
+            &["example.com".to_string(), "www.example.com".to_string()]
         ));
-        assert!(sni_san_matches_domain(
+        assert!(sni_san_dns_matches_domain(
             "www.example.com",
-            "DNS:*.example.com"
+            &["*.example.com".to_string()]
         ));
         let (_, alpn, _) = parse_sni_openssl_output("ALPN protocol: H2\n");
         assert_eq!(alpn, "h2");
+    }
+}
+
+#[cfg(test)]
+mod ds99_tests {
+    use super::*;
+    #[test]
+    fn ds99_disconnected_child_still_bounded_by_deadline() {
+        // Child closes stdout at once but keeps running: the
+        // reader disconnects, yet the probe deadline must hold.
+        let args: Vec<String> = vec!["sh".into(), "-c".into(), "exec 1>&-; sleep 3".into()];
+        let start = Instant::now();
+        let r = run_probe_process(&args, b"", Duration::from_millis(400), &|_| false);
+        assert!(r.is_err(), "expected deadline error, got {r:?}");
+        assert!(
+            start.elapsed() < Duration::from_millis(1500),
+            "disconnected child overran deadline: {:?}",
+            start.elapsed()
+        );
+    }
+
+    #[test]
+    fn ds99_curl_features_known_http2_survives_help_failure() {
+        // --version proves HTTP2, no TLSv1.3 marker; --help
+        // fallback fails (None) or lacks markers: http2 stays.
+        let version = "curl 8.0 Features: HTTP2 HSTS";
+        assert_eq!(curl_features_merge(Some(version), None), (false, true));
+        assert_eq!(
+            curl_features_merge(Some(version), Some("--tlsv1.3")),
+            (true, true)
+        );
+        assert_eq!(curl_features_merge(None, None), (false, false));
+        assert_eq!(
+            curl_features_merge(None, Some("--tlsv1.3 --http2")),
+            (true, true)
+        );
     }
 }

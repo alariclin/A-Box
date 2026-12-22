@@ -78,12 +78,26 @@ use std::sync::atomic::{AtomicU32, Ordering};
 
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
-fn root(name: &str) -> PathBuf {
+/// Temp root cleaned on Drop (incl. panic), ds127: the bare
+/// PathBuf version leaked a directory per test run.
+struct TmpRoot(PathBuf);
+impl std::ops::Deref for TmpRoot {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}
+impl Drop for TmpRoot {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+fn root(name: &str) -> TmpRoot {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
     let r = std::env::temp_dir().join(format!("abox-phase5-{name}-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&r);
     fs::create_dir_all(r.join("etc/ddr")).unwrap();
-    r
+    TmpRoot(r)
 }
 
 fn write(root: &Path, rel: &str, data: &[u8], mode: u32) {
@@ -94,8 +108,31 @@ fn write(root: &Path, rel: &str, data: &[u8], mode: u32) {
 }
 
 fn elf(tag: u8) -> Vec<u8> {
-    let mut b = b"\x7fELF".to_vec();
-    b.resize(128, tag);
+    // Minimal complete 64-bit LE host ELF header + filler
+    // (DS107: rollback validates the full header + arch).
+    let mut b = vec![tag; 128];
+    b[..4].copy_from_slice(b"\x7fELF");
+    b[4] = 2;
+    b[5] = 1;
+    b[6] = 1;
+    b[16..18].copy_from_slice(&3u16.to_le_bytes());
+    let machine: u16 = match std::env::consts::ARCH {
+        "x86_64" => 62,
+        "aarch64" => 183,
+        "arm" => 40,
+        "x86" => 3,
+        "riscv64" => 243,
+        "s390x" => 22,
+        "powerpc64" => 21,
+        "loongarch64" => 258,
+        _ => 62,
+    };
+    b[18..20].copy_from_slice(&machine.to_le_bytes());
+    b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[32..40].copy_from_slice(&64u64.to_le_bytes());
+    b[52..54].copy_from_slice(&64u16.to_le_bytes());
+    b[54..56].copy_from_slice(&56u16.to_le_bytes());
+    b[56..58].copy_from_slice(&1u16.to_le_bytes());
     b
 }
 
@@ -233,6 +270,20 @@ fn openrc_units_and_core_rollback() {
     assert!(schema::verify_family(&r, "sing-box", Init::OpenRc)
         .unwrap()
         .is_clean());
+    // Roll forward again to the retained elf9 generation and
+    // verify both retained contents (ds127).
+    let new_sha = tx::sha256_hex(&elf(9));
+    for (sha16, want) in [(&old_sha[..16], elf(3)), (&new_sha[..16], elf(9))] {
+        assert_eq!(
+            fs::read(r.join(format!("etc/ddr/core-history/sing-box/{sha16}/binary"))).unwrap(),
+            want
+        );
+    }
+    service::rollback_core(&r, "sing-box", Some(&new_sha[..16]), Init::OpenRc).unwrap();
+    assert_eq!(fs::read(r.join("usr/local/bin/sing-box")).unwrap(), elf(9));
+    assert!(schema::verify_family(&r, "sing-box", Init::OpenRc)
+        .unwrap()
+        .is_clean());
 }
 
 #[test]
@@ -276,6 +327,7 @@ fn cnblock_inject_strip_idempotent() {
             {"type":"field","domain":["geosite:google"],"outboundTag":"direct"}
         ]}
     });
+    let original = cfg.clone();
     let original_rules = cfg["routing"]["rules"].clone();
     cnblock::inject_xray(&mut cfg, true, &policy).unwrap();
     let once = cfg.clone();
@@ -284,11 +336,31 @@ fn cnblock_inject_strip_idempotent() {
     let rules = cfg["routing"]["rules"].as_array().unwrap();
     // private, bittorrent head, whitelist, geosite:cn, geoip:cn, google
     assert_eq!(rules.len(), 6);
-    assert_eq!(rules[2]["domain"].as_array().unwrap().len(), 60);
+    // 60 exact full: + 18 shared suffix domain: exemptions.
+    assert_eq!(rules[2]["domain"].as_array().unwrap().len(), 60 + 18);
     assert!(rules[2]["domain"][0].as_str().unwrap().starts_with("full:"));
+    assert_eq!(
+        rules[2]["domain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d.as_str().unwrap().starts_with("domain:"))
+            .count(),
+        18
+    );
     assert_eq!(cfg["routing"]["domainStrategy"], json!("IPOnDemand"));
     cnblock::inject_xray(&mut cfg, false, &policy).unwrap();
-    assert_eq!(cfg["routing"]["rules"], original_rules, "strip restores");
+    assert_eq!(
+        cfg["routing"]["rules"], original_rules,
+        "strip restores rules"
+    );
+    // Full restore incl. domainStrategy AsIs (ds127); injected
+    // direct/block outbounds may remain (direct already existed,
+    // block is added by inject and harmless when unused).
+    assert_eq!(
+        cfg["routing"], original["routing"],
+        "strip restores routing"
+    );
 
     let mut sb = json!({"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],
         "route":{"rules":[{"action":"sniff","network":["tcp"]}]}});
@@ -606,6 +678,9 @@ mod envfile;
 #[allow(dead_code)]
 #[path = "../src/health.rs"]
 mod health;
+#[allow(dead_code)]
+#[path = "../src/singbox_geo.rs"]
+mod singbox_geo;
 #[allow(dead_code)]
 #[path = "../src/toolbox.rs"]
 mod toolbox;

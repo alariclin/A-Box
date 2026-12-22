@@ -6,10 +6,15 @@
 # address-taken); --icf=all can merge functions whose addresses
 # are taken, which is safe for this crate: nothing compares
 # function-pointer identity (grep-verified, best-v196 leg2).
+# -C passes=mergefunc (LLVM MergeFunctions, added 2026-12-22)
+# folds identical functions at IR level on top of --icf=all;
+# measured 2026-12-22 with it: x86_64 4,765,960 B, aarch64
+# ~4,102,720 B. Deliberately NOT -C relocation-model=static:
+# the binary stays static-PIE so ASLR keeps working.
 [target.x86_64-unknown-linux-musl]
 linker = "rust-lld"
-rustflags = ["-C", "link-arg=--icf=all"]
+rustflags = ["-C", "link-arg=--icf=all", "-C", "passes=mergefunc"]
 
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
-rustflags = ["-C", "link-arg=--icf=all"]
+rustflags = ["-C", "link-arg=--icf=all", "-C", "passes=mergefunc"]

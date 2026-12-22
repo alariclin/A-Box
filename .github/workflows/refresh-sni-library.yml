@@ -1,0 +1,118 @@
+name: Refresh SNI candidate library
+
+# Monthly live re-verification of data/sni-candidates.txt.
+# The 2026-11-29 library (4088 hosts) was built by expanding
+# synthetic subdomain variants without checking existence; the
+# 2026-12-21 sweep kept only 746/4088 (2,706 NXDOMAIN). This
+# workflow re-runs that sweep (DoH + certificate-verified
+# TLS 1.3/ALPN h2, scripts/refresh-sni-library.py), regenerates
+# src/sni_library.rs, and opens a PR for review. It never pushes
+# to main directly: a refresh that shrinks or churns the pool is
+# a human-reviewed change. The refresh script's write gate
+# refuses to overwrite the library on a sweep that looks like a
+# network outage or DoH rate-limit, so a bad run fails here
+# instead of proposing an empty library.
+#
+# Run manually: Actions -> Refresh SNI candidate library ->
+# Run workflow (dry_run=true, the default, only probes and
+# reports; set false to open/update the PR).
+
+on:
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Probe and report only (set false to open a PR)"
+        type: boolean
+        required: false
+        default: true
+  schedule:
+    # Monthly, off the top of the hour.
+    - cron: '17 5 3 * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: refresh-sni-library
+  cancel-in-progress: false
+
+jobs:
+  refresh:
+    name: Re-verify SNI candidates and propose update
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      SNI_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
+        with:
+          persist-credentials: false
+
+      - name: Offline classification fixtures
+        shell: bash
+        run: python3 scripts/test-refresh-sni-library.py
+
+      - name: Live sweep (DoH + verified TLS 1.3/h2)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/refresh-sni-library.py \
+            --input data/sni-candidates.txt \
+            --workers 16 \
+            --report "$RUNNER_TEMP/sni-refresh-report.json" \
+            ${SNI_DRY_RUN:+--dry-run}
+          python3 - <<'PY'
+          import json, os
+          report = json.load(open(os.environ["RUNNER_TEMP"] + "/sni-refresh-report.json"))
+          print(f"date={report['date']} total={report['total']} "
+                f"kept={len(report['kept'])} counts={report['counts']}")
+          PY
+
+      - name: Regenerate embedded library
+        if: ${{ env.SNI_DRY_RUN != 'true' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          python3 scripts/gen-sni-library.py \
+            --from-candidates data/sni-candidates.txt \
+            > src/sni_library.rs
+          git diff --stat
+
+      - name: Open or update refresh PR
+        if: ${{ env.SNI_DRY_RUN != 'true' }}
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          if git diff --quiet -- data/sni-candidates.txt src/sni_library.rs; then
+            echo "Library unchanged; no PR needed."
+            exit 0
+          fi
+          branch="fix/sni-refresh-$(date -u +%Y%m%d)"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -b "$branch"
+          git add data/sni-candidates.txt src/sni_library.rs
+          git commit -m update
+          # Token only in the push URL for this step; checkout
+          # above ran with persist-credentials: false.
+          git push --force-with-lease \
+            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "$branch"
+          counts="$(python3 - <<'PY'
+          import json, os
+          r = json.load(open(os.environ["RUNNER_TEMP"] + "/sni-refresh-report.json"))
+          print(f"kept {len(r['kept'])} of {r['total']}; counts {r['counts']}")
+          PY
+          )"
+          if gh pr view "$branch" --json number >/dev/null 2>&1; then
+            echo "PR for $branch already open; branch updated."
+          else
+            gh pr create --base main --head "$branch" \
+              --title "update" \
+              --body "Monthly SNI library re-verification (DoH + certificate-verified TLS 1.3/ALPN h2 via scripts/refresh-sni-library.py): ${counts}. On-VPS live tier probe still gates actual use."
+          fi

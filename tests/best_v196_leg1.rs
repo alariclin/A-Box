@@ -237,11 +237,25 @@ fn indirect_value_flags_are_not_extracted_as_globals() {
     // extracted as a global. Observable via --tls: the --json in
     // value position must not switch output to the JSON envelope.
     let r = root("vf");
-    let (_, out) = run(&r, &["health", "gate", "--core", "xray", "--tls", "--json"]);
-    assert!(
-        !out.trim_start().starts_with('{'),
-        "--json in --tls value position is a value, not a flag: {out}"
-    );
+    // Every indirect value flag named above: --json in value
+    // position must not switch output to the JSON envelope
+    // (previously only --tls was actually exercised).
+    for flag in [
+        "--tls",
+        "--service",
+        "--config-ok",
+        "--top",
+        "--telegram-token",
+        "--telegram-chat-id",
+        "--webhook-url",
+        "--type",
+    ] {
+        let (_, out) = run(&r, &["health", "gate", "--core", "xray", flag, "--json"]);
+        assert!(
+            !out.trim_start().starts_with('{'),
+            "--json in {flag} value position is a value, not a flag: {out}"
+        );
+    }
     let _ = fs::remove_dir_all(r);
 }
 

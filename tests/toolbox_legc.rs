@@ -60,6 +60,9 @@ mod schema;
 #[path = "../src/service.rs"]
 mod service;
 #[allow(dead_code)]
+#[path = "../src/singbox_geo.rs"]
+mod singbox_geo;
+#[allow(dead_code)]
 #[path = "../src/sni_library.rs"]
 mod sni_library;
 #[path = "../src/toolbox.rs"]
@@ -167,6 +170,21 @@ fn sums_for(entries: &[(&str, &[u8])]) -> Vec<u8> {
         s.push_str(&format!("{}  {}\n", tx::sha256_hex(data), name));
     }
     s.into_bytes()
+}
+
+/// Full exact test-tools entry set (ds110 gate) around the two
+/// assets a given test actually downloads.
+fn full_sums(manifest: &[u8], acheck: &[u8], script: &[u8]) -> Vec<u8> {
+    let lic = b"license\n".to_vec();
+    sums_for(&[
+        ("bench.sh", script),
+        ("Check.Place.sh", script),
+        ("acheck-rs-x86_64", acheck),
+        ("acheck-rs-aarch64", acheck),
+        ("YABS-LICENSE", &lic),
+        ("IPQuality-LICENSE", &lic),
+        ("test-tools-manifest.txt", manifest),
+    ])
 }
 
 fn mirror_url(asset: &str) -> String {
@@ -329,11 +347,8 @@ fn legc_timezone_pure() {
 fn legc_acheck_stage_verify_and_refusals() {
     let r = root("acheck");
     let py = acheck_fixture();
-    let manifest = b"acheck.version=v4.17.1\n".to_vec();
-    let sums = sums_for(&[
-        (acheck_asset(), &py),
-        ("test-tools-manifest.txt", &manifest),
-    ]);
+    let manifest = b"retrieved_at_utc=2026-12-18T00:00:00Z\nacheck.version=v4.17.1\n".to_vec();
+    let sums = full_sums(&manifest, &py, b"#!/bin/bash\necho x\n");
     let keys = test_keys();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
 
@@ -369,7 +384,16 @@ fn legc_acheck_stage_verify_and_refusals() {
         sign_b64(b"other").into_bytes(),
     );
     exec2.files.insert(mirror_url(acheck_asset()), py.clone());
-    assert!(toolbox::stage_acheck_with_keys(&r2, &mut exec2, &key_refs).is_err());
+    exec2
+        .files
+        .insert(mirror_url("test-tools-manifest.txt"), manifest.clone());
+    // Manifest present, so the bad signature is the only defect:
+    // Err must name signature verification, not a missing download.
+    let err = toolbox::stage_acheck_with_keys(&r2, &mut exec2, &key_refs).unwrap_err();
+    assert!(
+        err.to_string().contains("signature verification failed"),
+        "{err}"
+    );
     assert!(!r2.join("etc/ddr/tools/acheck-rs").exists());
 
     // Hash mismatch vs signed sums: refuse.
@@ -396,30 +420,34 @@ fn legc_mirrored_script_upstream_then_fallback() {
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
     let script = format!("#!/bin/bash\n{}\n", "echo bench\n".repeat(200)).into_bytes();
 
-    // Upstream latest OK.
+    // Upstream bytes matching the pin run live (fixture pin
+    // injected; production pin is the hardcoded digest table).
     let r = root("bench-up");
     let mut exec = FakeExec::new();
     exec.files
         .insert(toolbox::BENCH_UPSTREAM_URL.into(), script.clone());
-    let tool = toolbox::stage_test_script_with_keys(
+    let tool = toolbox::stage_test_script_with_pin(
         &r,
         &mut exec,
         toolbox::TestScriptKind::Benchmark,
         &key_refs,
+        &tx::sha256_hex(&script),
     )
     .unwrap();
-    assert!(tool.source.contains("LIVE"), "{}", tool.source);
+    assert!(
+        tool.source.contains("pinned SHA-256 match"),
+        "{}",
+        tool.source
+    );
+    assert_eq!(tool.sha256, tx::sha256_hex(&script));
     assert_eq!(tool.requires, vec!["wget"]);
     assert_eq!(tool.argv[0], "bash");
     tool.cleanup();
 
     // Upstream dead -> signed mirror fallback (Check.Place, -I arg).
     let r2 = root("ipq-mirror");
-    let manifest = b"asset Check.Place.sh\n".to_vec();
-    let sums = sums_for(&[
-        ("Check.Place.sh", &script),
-        ("test-tools-manifest.txt", &manifest),
-    ]);
+    let manifest = b"retrieved_at_utc=2026-12-18T00:00:00Z\nacheck.version=v4.17.1\n".to_vec();
+    let sums = full_sums(&manifest, &acheck_fixture(), &script);
     let mut exec2 = FakeExec::new();
     exec2.files.insert(mirror_url("SHA256SUMS"), sums.clone());
     exec2
@@ -460,6 +488,88 @@ fn legc_mirrored_script_upstream_then_fallback() {
 }
 
 #[test]
+fn legc_upstream_pin_mismatch_falls_back_to_mirror() {
+    // 111批: upstream was structural-only. A structurally valid,
+    // bash -n-clean upstream script whose SHA-256 differs from the
+    // pinned digest must NOT run live; the signed mirror copy runs
+    // instead. Fixture bytes cannot match the production pin.
+    let keys = test_keys();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    // Production pins = live upstream bytes fetched 2026-12-21,
+    // byte-identical to the signed mirror copies of the same date.
+    assert_eq!(
+        toolbox::BENCH_UPSTREAM_SHA256_PIN,
+        "fbc7d7ec27f59939ba798f456ed3d31931c6d3d4604a63e6d563b19a4974ae04"
+    );
+    assert_eq!(
+        toolbox::CHECK_PLACE_UPSTREAM_SHA256_PIN,
+        "77bc40c1dc1b00af7d809972bf7d3110f5a1d39ef816959cca7283d29c932ed4"
+    );
+    assert_eq!(
+        toolbox::TestScriptKind::Benchmark.pinned_sha256(),
+        toolbox::BENCH_UPSTREAM_SHA256_PIN
+    );
+    assert_eq!(
+        toolbox::TestScriptKind::IpQuality.pinned_sha256(),
+        toolbox::CHECK_PLACE_UPSTREAM_SHA256_PIN
+    );
+    let upstream = format!("#!/bin/bash\n{}\n", "echo upstream-new\n".repeat(200)).into_bytes();
+    let mirror = format!("#!/bin/bash\n{}\n", "echo mirror-pinned\n".repeat(200)).into_bytes();
+    assert_ne!(tx::sha256_hex(&upstream), tx::sha256_hex(&mirror));
+
+    for (kind, url, asset) in [
+        (
+            toolbox::TestScriptKind::Benchmark,
+            toolbox::BENCH_UPSTREAM_URL,
+            "bench.sh",
+        ),
+        (
+            toolbox::TestScriptKind::IpQuality,
+            toolbox::CHECK_PLACE_UPSTREAM_URL,
+            "Check.Place.sh",
+        ),
+    ] {
+        let r = root("pin-mismatch");
+        let manifest = b"retrieved_at_utc=2026-12-18T00:00:00Z\nacheck.version=v4.17.1\n".to_vec();
+        let sums = full_sums(&manifest, &acheck_fixture(), &mirror);
+        let mut exec = FakeExec::new();
+        exec.files.insert(url.into(), upstream.clone());
+        exec.files.insert(mirror_url("SHA256SUMS"), sums.clone());
+        exec.files
+            .insert(mirror_url("SHA256SUMS.sig"), sign_b64(&sums).into_bytes());
+        exec.files
+            .insert(mirror_url("test-tools-manifest.txt"), manifest);
+        exec.files.insert(mirror_url(asset), mirror.clone());
+        let tool = toolbox::stage_test_script_with_keys(&r, &mut exec, kind, &key_refs).unwrap();
+        assert!(
+            tool.source.contains("test-tools-mirror"),
+            "{kind:?} mismatch must fall back to mirror, got {}",
+            tool.source
+        );
+        assert_eq!(tool.sha256, tx::sha256_hex(&mirror), "{kind:?}");
+        assert!(
+            tool.notes.iter().any(|n| n.contains("pinned SHA-256")),
+            "{kind:?} notes must name the pin mismatch: {:?}",
+            tool.notes
+        );
+        tool.cleanup();
+    }
+
+    // Mismatch + mirror dead -> Err, upstream never staged live.
+    let r = root("pin-mismatch-dead");
+    let mut exec = FakeExec::new();
+    exec.files
+        .insert(toolbox::BENCH_UPSTREAM_URL.into(), upstream);
+    assert!(toolbox::stage_test_script_with_keys(
+        &r,
+        &mut exec,
+        toolbox::TestScriptKind::Benchmark,
+        &key_refs,
+    )
+    .is_err());
+}
+
+#[test]
 fn legc_execute_staged_reverifies_and_runs() {
     let keys = test_keys();
     let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
@@ -473,12 +583,13 @@ fn legc_execute_staged_reverifies_and_runs() {
     .into_bytes();
     let mut exec = FakeExec::new();
     exec.files
-        .insert(toolbox::BENCH_UPSTREAM_URL.into(), script);
-    let tool = toolbox::stage_test_script_with_keys(
+        .insert(toolbox::BENCH_UPSTREAM_URL.into(), script.clone());
+    let tool = toolbox::stage_test_script_with_pin(
         &r,
         &mut exec,
         toolbox::TestScriptKind::Benchmark,
         &key_refs,
+        &tx::sha256_hex(&script),
     )
     .unwrap();
     // Tamper after staging: execute must refuse (sha re-verify).
@@ -497,12 +608,13 @@ fn legc_execute_staged_reverifies_and_runs() {
     .into_bytes();
     exec2
         .files
-        .insert(toolbox::BENCH_UPSTREAM_URL.into(), script2);
-    let tool2 = toolbox::stage_test_script_with_keys(
+        .insert(toolbox::BENCH_UPSTREAM_URL.into(), script2.clone());
+    let tool2 = toolbox::stage_test_script_with_pin(
         &r,
         &mut exec2,
         toolbox::TestScriptKind::Benchmark,
         &key_refs,
+        &tx::sha256_hex(&script2),
     )
     .unwrap();
     let rc = toolbox::execute_staged(&tool2, Duration::from_secs(10)).unwrap();
@@ -513,13 +625,28 @@ fn legc_execute_staged_reverifies_and_runs() {
 
 #[test]
 fn legc_run_controlled_allowlist() {
-    // Shells and arbitrary programs refused; no shell interpretation.
+    // Arbitrary programs and inline-code shell/python forms
+    // refused; only script-file argv shapes are allowed.
     assert!(toolbox::run_controlled(
         &["sh".into(), "-c".into(), "echo hi".into()],
         Duration::from_secs(5),
         false,
     )
     .is_err());
+    for argv in [
+        vec!["bash", "-c", "echo hi"],
+        vec!["python3", "-c", "print(1)"],
+        vec!["python3", "-m", "http.server"],
+        vec!["bash", "--login"],
+        vec!["timedatectl", "status"],
+        vec!["timedatectl", "set-timezone"],
+    ] {
+        let argv: Vec<String> = argv.into_iter().map(String::from).collect();
+        assert!(
+            toolbox::run_controlled(&argv, Duration::from_secs(5), false).is_err(),
+            "{argv:?} must be refused"
+        );
+    }
     assert!(
         toolbox::run_controlled(&["/tmp/evil".into()], Duration::from_secs(5), false,).is_err()
     );
@@ -671,4 +798,116 @@ fn legc_timezone_apply_restore() {
         fs::read_to_string(r.join("etc/timezone")).unwrap().trim(),
         "UTC"
     );
+}
+
+#[test]
+fn ds110_acheck_mirror_replay_refused() {
+    let keys = test_keys();
+    let key_refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+    let py = acheck_fixture();
+    let bench = b"#!/bin/bash\necho bench\n".to_vec();
+    let ipq = b"#!/bin/bash\necho ipq\n".to_vec();
+    let lic = b"license\n".to_vec();
+    let full = |manifest: &[u8], extra: bool| -> Vec<u8> {
+        let mut entries: Vec<(&str, &[u8])> = vec![
+            ("bench.sh", &bench),
+            ("Check.Place.sh", &ipq),
+            ("acheck-rs-x86_64", &py),
+            ("acheck-rs-aarch64", &py),
+            ("YABS-LICENSE", &lic),
+            ("IPQuality-LICENSE", &lic),
+            ("test-tools-manifest.txt", manifest),
+        ];
+        if extra {
+            entries.push(("evil.sh", &bench));
+        }
+        sums_for(&entries)
+    };
+    let stage_with = |name: &str, manifest: &[u8], sums: Vec<u8>| {
+        let r = root(name);
+        let mut exec = FakeExec::new();
+        exec.files.insert(mirror_url("SHA256SUMS"), sums.clone());
+        exec.files
+            .insert(mirror_url("SHA256SUMS.sig"), sign_b64(&sums).into_bytes());
+        exec.files.insert(mirror_url(acheck_asset()), py.clone());
+        exec.files
+            .insert(mirror_url("test-tools-manifest.txt"), manifest.to_vec());
+        toolbox::stage_acheck_with_keys(&r, &mut exec, &key_refs)
+    };
+    // Current-shape mirror passes.
+    let good = b"retrieved_at_utc=2026-12-18T00:00:00Z\nacheck.version=v4.17.1\n";
+    assert!(stage_with("ds110-good", good, full(good, false)).is_ok());
+    // Replay: old A-Check version, valid signature.
+    let old = b"retrieved_at_utc=2026-12-18T00:00:00Z\nacheck.version=v4.16.0\n";
+    assert!(
+        stage_with("ds110-oldver", old, full(old, false)).is_err(),
+        "downgrade replay accepted"
+    );
+    // Replay: retrieved before the signing floor.
+    let ancient = b"retrieved_at_utc=2020-01-01T00:00:00Z\nacheck.version=v4.17.1\n";
+    assert!(stage_with("ds110-ancient", ancient, full(ancient, false)).is_err());
+    // Extra entry in signed sums: not the exact test-tools set.
+    assert!(
+        stage_with("ds110-extra", good, full(good, true)).is_err(),
+        "extra SHA256SUMS entry accepted"
+    );
+    // Missing retrieved_at / version: not trusted to name itself.
+    let bare = b"acheck.version=v4.17.1\n";
+    assert!(stage_with("ds110-bare", bare, full(bare, false)).is_err());
+}
+
+#[test]
+fn ds111_timezone_symlink_etc_timezone_roundtrip() {
+    // etc/timezone as symlink (incl. dangling): apply must succeed
+    // without writing through the link, restore must recreate the
+    // exact link instead of writing saved/empty content.
+    for (tag, target, real) in [
+        ("tzlink", "timezone.real", Some("UTC\n")),
+        ("tzdangle", "timezone.missing", None),
+    ] {
+        let r = root(tag);
+        for z in ["Asia/Shanghai", "UTC"] {
+            let p = r.join("usr/share/zoneinfo").join(z);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            let mut data = b"TZif2".to_vec();
+            data.resize(64, 0);
+            fs::write(&p, data).unwrap();
+        }
+        if let Some(c) = real {
+            fs::write(r.join("etc").join(target), c).unwrap();
+        }
+        std::os::unix::fs::symlink(target, r.join("etc/timezone")).unwrap();
+        std::os::unix::fs::symlink("/usr/share/zoneinfo/UTC", r.join("etc/localtime")).unwrap();
+        toolbox::apply_timezone(&r, "Asia/Shanghai", false)
+            .unwrap_or_else(|e| panic!("{tag} apply: {e}"));
+        assert!(!r.join("etc/timezone").is_symlink(), "{tag}");
+        assert_eq!(
+            fs::read_to_string(r.join("etc/timezone")).unwrap().trim(),
+            "Asia/Shanghai",
+            "{tag}"
+        );
+        if let Some(c) = real {
+            assert_eq!(
+                fs::read_to_string(r.join("etc").join(target)).unwrap(),
+                c,
+                "{tag} link target must not be written through"
+            );
+        }
+        toolbox::restore_timezone(&r).unwrap_or_else(|e| panic!("{tag} restore: {e}"));
+        assert_eq!(
+            fs::read_link(r.join("etc/timezone"))
+                .unwrap()
+                .to_string_lossy(),
+            target,
+            "{tag} restore must recreate symlink"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+    // Policy text must not claim upstream latest is digest-pinned.
+    let lines = toolbox::download_source_lines().join("\n");
+    assert!(
+        !lines.contains("every candidate must pass SHA-256"),
+        "{lines}"
+    );
+    assert!(lines.contains("upstream"), "{lines}");
 }

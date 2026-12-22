@@ -170,25 +170,38 @@ impl Libc {
     /// says nothing about the host (N-06 -- it used to pick musl
     /// assets on every glibc host).
     fn probe_root(root: &Path) -> Option<Libc> {
-        for rel in [
-            "lib/ld-musl-x86_64.so.1",
-            "lib/ld-musl-aarch64.so.1",
-            "usr/lib/ld-musl-x86_64.so.1",
-            "usr/lib/ld-musl-aarch64.so.1",
-        ] {
+        // Only the native arch's loaders are evidence: a foreign
+        // arch compat loader (multiarch/qemu roots carry both)
+        // must not outvote the native libc (arena-c).
+        let (musl_loaders, gnu_loaders): (&[&str], &[&str]) = match Arch::detect() {
+            Ok(Arch::X86_64) => (
+                &["lib/ld-musl-x86_64.so.1", "usr/lib/ld-musl-x86_64.so.1"],
+                &[
+                    "lib64/ld-linux-x86-64.so.2",
+                    "lib/ld-linux-x86-64.so.2",
+                    "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+                    "usr/lib/ld-linux-x86-64.so.2",
+                    "usr/lib64/ld-linux-x86-64.so.2",
+                ],
+            ),
+            Ok(Arch::Aarch64) => (
+                &["lib/ld-musl-aarch64.so.1", "usr/lib/ld-musl-aarch64.so.1"],
+                &[
+                    "lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+                    "lib64/ld-linux-aarch64.so.1",
+                    "lib/ld-linux-aarch64.so.1",
+                    "usr/lib/ld-linux-aarch64.so.1",
+                    "usr/lib64/ld-linux-aarch64.so.1",
+                ],
+            ),
+            Err(_) => (&[], &[]),
+        };
+        for rel in musl_loaders {
             if root.join(rel).exists() {
                 return Some(Libc::Musl);
             }
         }
-        for rel in [
-            "lib64/ld-linux-x86-64.so.2",
-            "lib/ld-linux-x86-64.so.2",
-            "lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
-            "lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
-            "lib64/ld-linux-aarch64.so.1",
-            "usr/lib/ld-linux-x86-64.so.2",
-            "usr/lib64/ld-linux-x86-64.so.2",
-        ] {
+        for rel in gnu_loaders {
             if root.join(rel).exists() {
                 return Some(Libc::Gnu);
             }
@@ -210,6 +223,9 @@ impl Libc {
         if id == "alpine" || id_like.split_whitespace().any(|x| x == "alpine") {
             return Some(Libc::Musl);
         }
+        // gentoo/void/nixos ship musl variants, so their ID
+        // alone is not glibc evidence; loader evidence above or
+        // an explicit --libc decides (arena-c).
         const GLIBC_IDS: &[&str] = &[
             "debian",
             "ubuntu",
@@ -230,9 +246,6 @@ impl Libc {
             "pop",
             "elementary",
             "zorin",
-            "gentoo",
-            "void",
-            "nixos",
         ];
         if GLIBC_IDS.contains(&id)
             || id_like
@@ -430,6 +443,47 @@ pub fn asset_spec_libc(
     })
 }
 
+/// Free-space reserve kept after a core archive download
+/// (deepseek-31 #3): the old gate only required this much free
+/// yet let curl write up to MAX_ARCHIVE_BYTES, so a filesystem
+/// with between-reserve-and-cap free space was filled to zero.
+const DOWNLOAD_RESERVE_BYTES: u64 = 64 << 20;
+
+/// Effective --max-filesize for a download given the destination
+/// filesystem's available bytes (None = statvfs unknown, keep the
+/// archive cap, matching safe_open::check_free_space's
+/// unknown=allow). The cap is lowered so the reserve survives
+/// the transfer; at or below the reserve the download is
+/// refused up front instead of filling the disk.
+fn download_cap(avail: Option<u64>) -> io::Result<u64> {
+    match avail {
+        None => Ok(MAX_ARCHIVE_BYTES),
+        Some(a) if a <= DOWNLOAD_RESERVE_BYTES => Err(io::Error::new(
+            io::ErrorKind::StorageFull,
+            format!(
+                "insufficient free space for core download: {a} bytes available, \
+                 need more than the {DOWNLOAD_RESERVE_BYTES}-byte reserve"
+            ),
+        )),
+        Some(a) => Ok(MAX_ARCHIVE_BYTES.min(a - DOWNLOAD_RESERVE_BYTES)),
+    }
+}
+
+/// statvfs available bytes for `dir`; None when unknown. Local
+/// copy of safe_open::check_free_space's probe (that API only
+/// answers need-or-refuse; the download cap needs the number).
+fn free_space_bytes(dir: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(dir.as_os_str().as_bytes()).ok()?;
+    unsafe {
+        let mut st: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c.as_ptr(), &mut st) != 0 || st.f_frsize == 0 {
+            return None;
+        }
+        Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+    }
+}
+
 /// Download the asset to `dest` via Executor argv (no shell anywhere):
 /// `curl -fL --proto =https --proto-redir =https -o <dest> <url>`,
 /// size-capped at MAX_ARCHIVE_BYTES during the transfer (not just
@@ -458,12 +512,15 @@ pub fn download(exec: &mut dyn Executor, spec: &AssetSpec, dest: &Path) -> io::R
     }
     // curl writes to an unpredictable O_EXCL tmp, renamed over
     // dest only after success (leg2 residual 4 swap race).
-    if let Some(parent) = dest.parent() {
-        crate::safe_open::check_free_space(parent, 64 << 20)?;
-    }
+    // Cap the transfer at what the filesystem can hold while
+    // keeping DOWNLOAD_RESERVE_BYTES free (deepseek-31 #3).
+    let cap = match dest.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => download_cap(free_space_bytes(parent))?,
+        _ => MAX_ARCHIVE_BYTES,
+    };
     let tmp = crate::safe_open::create_download_tmp(dest)?;
     let tmp_s = tmp.to_string_lossy().into_owned();
-    let max_filesize = MAX_ARCHIVE_BYTES.to_string();
+    let max_filesize = cap.to_string();
     let r = exec.run(&[
         "curl",
         "-fL",
@@ -494,7 +551,7 @@ pub fn download(exec: &mut dyn Executor, spec: &AssetSpec, dest: &Path) -> io::R
     }
     let meta = fs::metadata(dest)
         .map_err(|e| invalid_data(format!("download produced no file {}: {e}", dest.display())))?;
-    if meta.len() == 0 || meta.len() > MAX_ARCHIVE_BYTES {
+    if meta.len() == 0 || meta.len() > cap {
         return Err(invalid_data(format!(
             "download size {} out of bounds",
             meta.len()
@@ -668,8 +725,8 @@ fn run_capture(argv: &[&str]) -> io::Result<String> {
 /// Zip member names via `unzip -Z1`, falling back to parsing
 /// `unzip -l` (BusyBox). -l lines: "<len> <date> <time> <name>"
 /// between dashed separators; names may contain spaces.
-fn zip_member_names(archive_s: &str) -> io::Result<Vec<String>> {
-    if let Ok(listing) = run_capture(&["unzip", "-Z1", archive_s]) {
+fn zip_member_names(archive_s: &str, unzip: &str) -> io::Result<Vec<String>> {
+    if let Ok(listing) = run_capture(&[unzip, "-Z1", archive_s]) {
         let names: Vec<String> = listing
             .lines()
             .map(|l| l.trim().to_string())
@@ -679,7 +736,7 @@ fn zip_member_names(archive_s: &str) -> io::Result<Vec<String>> {
             return Ok(names);
         }
     }
-    let listing = run_capture(&["unzip", "-l", archive_s])?;
+    let listing = run_capture(&[unzip, "-l", archive_s])?;
     let mut names = Vec::new();
     let mut in_body = false;
     for line in listing.lines() {
@@ -770,12 +827,22 @@ pub fn zip_extract_member(zip: &[u8], member: &str) -> io::Result<Vec<u8>> {
     let tail_start = zip.len().saturating_sub(22 + 65536);
     let mut eocd = None;
     for i in (tail_start..zip.len().saturating_sub(21)).rev() {
-        if zip[i..i + 4] == [0x50, 0x4b, 0x05, 0x06] {
+        if zip[i..i + 4] != [0x50, 0x4b, 0x05, 0x06] {
+            continue;
+        }
+        // deepseek-31 #5: a signature inside the archive comment
+        // is not an EOCD. Only a candidate whose declared
+        // comment_len lands exactly on EOF is the real record;
+        // keep scanning past embedded signatures instead of
+        // misparsing them and refusing a legitimate archive.
+        let comment_len = u16le(zip, i + 20)? as usize;
+        if i + 22 + comment_len == zip.len() {
             eocd = Some(i);
             break;
         }
     }
-    let eocd = eocd.ok_or_else(|| invalid_data("zip: no end-of-central-directory"))?;
+    let eocd =
+        eocd.ok_or_else(|| invalid_data("zip: no valid end-of-central-directory (unsupported)"))?;
     let count = u16le(zip, eocd + 10)? as usize;
     let cd_size = u32le(zip, eocd + 12)? as usize;
     let cd_off = u32le(zip, eocd + 16)? as usize;
@@ -860,7 +927,18 @@ pub fn zip_extract_member(zip: &[u8], member: &str) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
+/// `unzip` is the program name/path for the system-unzip fallback.
+/// Production always passes the bare name "unzip", which
+/// hardened_command resolves in trusted dirs only (caller PATH is
+/// never consulted); the parameter exists so tests can point at a
+/// fake BusyBox unzip by absolute path (ds123) -- a PATH-injected
+/// fake could never be reached through the trusted resolution.
+#[cfg(test)]
 fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
+    extract_binary_with_unzip(spec, archive, "unzip")
+}
+
+fn extract_binary_with_unzip(spec: &AssetSpec, archive: &Path, unzip: &str) -> io::Result<Vec<u8>> {
     let Some(member) = &spec.member else {
         // Raw asset: the file itself is the binary.
         return cert::read_regular_nofollow_capped(archive, MAX_BINARY_BYTES)
@@ -896,7 +974,7 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
         // -j: list with -Z1 when available, else parse `unzip -l`;
         // extract the one whitelisted member to stdout with -p
         // (supported by both Info-ZIP and BusyBox), never to disk.
-        let names = zip_member_names(&archive_s)?;
+        let names = zip_member_names(&archive_s, unzip)?;
         let actual: Vec<&str> = names
             .iter()
             .map(|l| l.as_str())
@@ -912,7 +990,7 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
         // past the binary cap is refused during the drain, not
         // after buffering the whole expansion (leg2 residual 1).
         let (code, stdout, stderr) = crate::safe_open::run_bounded(
-            "unzip",
+            unzip,
             &["-p", &archive_s, actual[0]],
             None,
             std::time::Duration::from_secs(300),
@@ -930,38 +1008,119 @@ fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
         }
         return Ok(stdout);
     }
-    // Tar extraction is the only path that lands bytes on disk:
-    // private 0700 exclusive temp dir (see make_extract_temp_dir).
+    // Tar member: stream to stdout under the binary cap
+    // (deepseek-31 #2). The old shape extracted to disk first
+    // and size-checked afterwards, so a compressed member far
+    // past MAX_BINARY_BYTES filled the filesystem before the
+    // check ran. run_bounded refuses during the drain; a
+    // symlink/hardlink/dir member streams zero bytes and is
+    // refused by the size check below (GNU tar verified).
+    debug_assert!(matches!(
+        spec.archive,
+        ArchiveKind::TarGz | ArchiveKind::TarXz
+    ));
+    let listing = run_capture(&["tar", "-tf", &archive_s])?;
+    // GNU tar writes ./ssserver for some upstream tarballs;
+    // requesting the bare member then fails "Not found in
+    // archive". Match normalized, extract by actual name.
+    let actual: Vec<&str> = listing
+        .lines()
+        .map(|l| l.trim())
+        .filter(|l| l.trim_start_matches("./") == member)
+        .collect();
+    if actual.len() != 1 {
+        return Err(invalid_data(format!(
+            "tar member {member} found {} times, want exactly 1",
+            actual.len()
+        )));
+    }
+    // GNU/BSD/BusyBox tar auto-detect gz/xz from content with
+    // -xf/-xOf (BusyBox via its gzip/unxz applets).
+    let (code, stdout, stderr) = crate::safe_open::run_bounded(
+        "tar",
+        &["-xOf", &archive_s, "--", actual[0]],
+        None,
+        std::time::Duration::from_secs(300),
+        MAX_BINARY_BYTES as usize,
+        1 << 20,
+    )?;
+    if code != 0 {
+        let err = String::from_utf8_lossy(&stderr);
+        if tar_unknown_option(&err) {
+            // Exotic tar without -O: disk extraction, but only
+            // after the verbose listing proves the member is a
+            // regular file within the cap.
+            return extract_tar_member_disk(spec, &archive_s, member, actual[0]);
+        }
+        return Err(invalid_data(format!("tar -xOf failed: {}", err.trim())));
+    }
+    if stdout.is_empty() || stdout.len() as u64 > MAX_BINARY_BYTES {
+        return Err(invalid_data("extracted binary size out of bounds"));
+    }
+    Ok(stdout)
+}
+
+/// True when tar rejected an option outright (no -O support),
+/// as opposed to failing on the archive itself. Only this
+/// shape may fall back to disk extraction; a cap/timeout Err
+/// from run_bounded never reaches here, so a tar bomb cannot
+/// fall through to the unbounded path.
+fn tar_unknown_option(stderr: &str) -> bool {
+    let e = stderr.to_ascii_lowercase();
+    [
+        "unknown option",
+        "invalid option",
+        "unrecognized option",
+        "bad option",
+    ]
+    .iter()
+    .any(|p| e.contains(p))
+}
+
+/// Member size from a `tar -tvf` verbose listing line for
+/// `actual`, when that line describes a regular file. GNU:
+/// "-rwxr-xr-x user/group 123 2024-01-01 00:00 ssserver";
+/// BusyBox keeps the size in the same field. Anything
+/// unparseable is None (caller refuses).
+fn tar_verbose_member_size(listing: &str, actual: &str) -> Option<u64> {
+    for line in listing.lines() {
+        let t = line.trim();
+        if !t.ends_with(actual) || !t.starts_with('-') {
+            continue;
+        }
+        let fields: Vec<&str> = t.split_whitespace().collect();
+        if fields.len() >= 4 {
+            if let Ok(size) = fields[2].parse::<u64>() {
+                return Some(size);
+            }
+        }
+    }
+    None
+}
+
+/// Disk-extraction fallback for tar without -O. The member
+/// size is proven from the verbose listing BEFORE extraction
+/// (deepseek-31 #2), then the extracted file is checked and
+/// read through one O_NOFOLLOW handle as before.
+fn extract_tar_member_disk(
+    spec: &AssetSpec,
+    archive_s: &str,
+    member: &str,
+    actual: &str,
+) -> io::Result<Vec<u8>> {
+    let verbose = run_capture(&["tar", "-tvf", archive_s])?;
+    match tar_verbose_member_size(&verbose, actual) {
+        Some(size) if size > 0 && size <= MAX_BINARY_BYTES => {}
+        _ => {
+            return Err(invalid_data(
+                "tar member size unproven or out of bounds; refusing disk extraction",
+            ))
+        }
+    }
     let dir = make_extract_temp_dir(spec.core.name())?;
     let dir_s = dir.0.to_string_lossy().into_owned();
-    let extracted = match spec.archive {
-        ArchiveKind::Zip => unreachable!("handled above"),
-        ArchiveKind::TarGz | ArchiveKind::TarXz => {
-            let listing = run_capture(&["tar", "-tf", &archive_s])?;
-            // GNU tar writes ./ssserver for some upstream tarballs;
-            // requesting the bare member then fails "Not found in
-            // archive". Match normalized, extract by actual name,
-            // and the file lands at dir/<normalized member>.
-            let actual: Vec<&str> = listing
-                .lines()
-                .map(|l| l.trim())
-                .filter(|l| l.trim_start_matches("./") == member)
-                .collect();
-            if actual.len() != 1 {
-                return Err(invalid_data(format!(
-                    "tar member {member} found {} times, want exactly 1",
-                    actual.len()
-                )));
-            }
-            // GNU/BSD/BusyBox tar auto-detect gz/xz from content
-            // with -xf (BusyBox via its gzip/unxz applets).
-            run_capture(&["tar", "-xf", &archive_s, "-C", &dir_s, "--", actual[0]])?;
-            dir.0.join(member)
-        }
-        ArchiveKind::Raw => unreachable!("member is None for raw"),
-    };
-    // O_NOFOLLOW handle: check and read the same inode (a tar
-    // member swapped for a symlink after listing cannot redirect).
+    run_capture(&["tar", "-xf", archive_s, "-C", &dir_s, "--", actual])?;
+    let extracted = dir.0.join(member);
     let mut f = cert::open_regular_nofollow(&extracted)
         .map_err(|_| invalid_data("extracted member is not a regular file"))?;
     let meta = f.metadata()?;
@@ -1015,7 +1174,7 @@ pub fn install_core(
             "core install refused: expected archive SHA-256 is required              (--sha256, or the upstream release digest on live download;              --allow-unverified-archive only for a local archive you trust)",
         ));
     };
-    install_core_inner(root, spec, archive, Some(expected))
+    install_core_inner(root, spec, archive, Some(expected), "unzip")
 }
 
 /// Explicit unverified install for a LOCAL archive the operator
@@ -1026,7 +1185,121 @@ pub fn install_core_allow_unverified(
     spec: &AssetSpec,
     archive: &Path,
 ) -> io::Result<InstallReport> {
-    install_core_inner(root, spec, archive, None)
+    install_core_inner(root, spec, archive, None, "unzip")
+}
+
+/// Test-only seam (ds123): same unverified install, but the
+/// system-unzip fallback runs `unzip` (absolute path to a fake
+/// BusyBox unzip in tests). cfg(test) only, so no production
+/// binary can be pointed at an untrusted unzip.
+#[cfg(test)]
+// Used by integration harnesses mounting core.rs; unused in
+// the bin's own unit-test build.
+#[allow(dead_code)]
+pub fn install_core_allow_unverified_with_unzip(
+    root: &Path,
+    spec: &AssetSpec,
+    archive: &Path,
+    unzip: &str,
+) -> io::Result<InstallReport> {
+    install_core_inner(root, spec, archive, None, unzip)
+}
+
+/// Stage the archive into a private 0700 temp dir, hashing the
+/// exact bytes staged, and verify the digest against them
+/// (deepseek-31 #1). The old shape verified by path, then
+/// extract_binary reopened the same path: swapping the archive
+/// between the two opens bypassed the SHA-256 gate. Extraction
+/// now only ever reads the staged copy, which no other uid can
+/// reach or replace. The returned TempDir must outlive
+/// extraction.
+fn stage_verified_archive(
+    spec: &AssetSpec,
+    archive: &Path,
+    expected_sha256: Option<&str>,
+) -> io::Result<(TempDir, PathBuf)> {
+    use std::io::Write as _;
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut src = cert::open_regular_nofollow(archive)
+        .map_err(|e| invalid_data(format!("{}: {e}", archive.display())))?;
+    if src.metadata()?.len() > MAX_ARCHIVE_BYTES {
+        return Err(invalid_data("file too large to verify"));
+    }
+    let dir = make_extract_temp_dir(spec.core.name())?;
+    // Keep the original file name (extension included): unzip
+    // wrappers and tar sniffing key off it.
+    let staged_name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+        .unwrap_or_else(|| "archive".into());
+    let staged = dir.0.join(staged_name);
+    let mut dst = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&staged)?;
+    let mut h = cert::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    let mut total: u64 = 0;
+    loop {
+        let n = src.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        if total > MAX_ARCHIVE_BYTES {
+            return Err(invalid_data("file too large to verify"));
+        }
+        h.update(&buf[..n]);
+        dst.write_all(&buf[..n])?;
+    }
+    dst.sync_all()?;
+    drop(dst);
+    if let Some(want) = expected_sha256 {
+        let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+        let want = want.trim().to_ascii_lowercase();
+        if want.len() != 64 || !want.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(invalid("expected sha256 must be 64 hex chars"));
+        }
+        if got != want {
+            return Err(invalid_data(format!(
+                "sha256 mismatch: got {got}, want {want}"
+            )));
+        }
+    }
+    Ok((dir, staged))
+}
+
+/// Ensure the installed binary is 0755 through an O_NOFOLLOW
+/// handle whose content hash matches the binary just installed
+/// (deepseek-31 #4). The old post-commit fs::set_permissions
+/// followed symlinks, so a path swapped after commit let root
+/// chmod an arbitrary target; tx.write already sets 0755, this
+/// only repairs mode drift on the unchanged path. Best-effort:
+/// a mismatch or error leaves the mode untouched.
+fn ensure_installed_mode(path: &Path, want_sha256: &str) {
+    let Ok(mut f) = cert::open_regular_nofollow(path) else {
+        return;
+    };
+    let Ok(meta) = f.metadata() else { return };
+    if meta.mode() & 0o777 == 0o755 {
+        return;
+    }
+    let mut h = cert::Sha256::new();
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => h.update(&buf[..n]),
+            Err(_) => return,
+        }
+    }
+    let got: String = h.finalize().iter().map(|b| format!("{b:02x}")).collect();
+    if got == want_sha256 {
+        // File::set_permissions is fchmod on the opened inode.
+        let _ = f.set_permissions(fs::Permissions::from_mode(0o755));
+    }
 }
 
 fn install_core_inner(
@@ -1034,9 +1307,14 @@ fn install_core_inner(
     spec: &AssetSpec,
     archive: &Path,
     expected_sha256: Option<&str>,
+    unzip: &str,
 ) -> io::Result<InstallReport> {
-    verify_sha256(archive, expected_sha256)?;
-    let bytes = extract_binary(spec, archive)?;
+    // Verify-and-stage in one pass; extract only the staged
+    // private copy (deepseek-31 #1 TOCTOU).
+    let (_stage_dir, staged) = stage_verified_archive(spec, archive, expected_sha256)?;
+    // Extract only the staged private copy (ds31 TOCTOU), with
+    // the caller-supplied unzip fallback (ds123).
+    let bytes = extract_binary_with_unzip(spec, &staged, unzip)?;
     if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
         return Err(invalid_data("extracted member is not an ELF binary"));
     }
@@ -1092,7 +1370,7 @@ fn install_core_inner(
     match r {
         Ok(()) => {
             tx.commit()?;
-            let _ = fs::set_permissions(root.join(&bin_rel), fs::Permissions::from_mode(0o755));
+            ensure_installed_mode(&root.join(&bin_rel), &new_sha);
             // Phase5A interlock: record real Bash ownership rows
             // (F/D + sha256) for the whole family tree, migrating any
             // legacy Phase4 3-column rows. Failure here leaves the
@@ -1195,7 +1473,57 @@ impl Default for DeploySpec {
 
 impl DeploySpec {
     pub fn from_manifest(m: &Value) -> io::Result<DeploySpec> {
-        let dep = m.get("deploy").cloned().unwrap_or_else(|| json!({}));
+        // Present-but-wrong-typed fields are errors, never silent
+        // defaults: {"core":3} deploying the default core, or a
+        // numeric acme_token reading as absent, hides operator
+        // error behind a successful-looking deploy (arena-c).
+        let dep = match m.get("deploy") {
+            None => json!({}),
+            Some(d) if d.is_object() => d.clone(),
+            Some(_) => return Err(invalid("deploy must be an object")),
+        };
+        for k in [
+            "core",
+            "mode",
+            "sni",
+            "hy2_domain",
+            "acme_type",
+            "acme_provider",
+            "acme_token",
+            "hy2_masq_url",
+            "server",
+            "listen",
+        ] {
+            if let Some(v) = dep.get(k) {
+                // null = absent (manifest contract); other
+                // wrong types are errors.
+                if !v.is_string() && !v.is_null() {
+                    return Err(invalid(format!("deploy.{k} must be a string")));
+                }
+            }
+        }
+        if let Some(v) = dep.get("cn_block") {
+            if !v.is_boolean() && !v.is_null() {
+                return Err(invalid("deploy.cn_block must be a boolean"));
+            }
+        }
+        if let Some(v) = dep.get("ports") {
+            if !v.is_object() && !v.is_null() {
+                return Err(invalid("deploy.ports must be an object"));
+            }
+        }
+        if let Some(a) = dep.get("acme").filter(|a| !a.is_null()) {
+            if !a.is_object() {
+                return Err(invalid("deploy.acme must be an object"));
+            }
+            for k in ["type", "provider", "token"] {
+                if let Some(v) = a.get(k) {
+                    if !v.is_string() && !v.is_null() {
+                        return Err(invalid(format!("deploy.acme.{k} must be a string")));
+                    }
+                }
+            }
+        }
         let mut spec = DeploySpec::default();
         if let Some(c) = dep.get("core").and_then(|v| v.as_str()) {
             spec.core = CoreKind::parse(c)?;
@@ -1395,6 +1723,23 @@ impl DeploySpec {
                 )));
             }
         }
+        // ACME HTTP-01 binds TCP 80 (sing-box alternative_http_port,
+        // native hysteria altPort): a TCP inbound or the xray api
+        // listener on 80 can never co-bind with the challenge.
+        if self.acme_active() && self.acme_challenge() == "http" {
+            for (name, port) in &tcp {
+                if *port == 80 {
+                    return Err(invalid(format!(
+                        "port collision: {name} uses 80/tcp, the ACME HTTP-01 challenge port"
+                    )));
+                }
+            }
+            if self.core == CoreKind::Xray && self.api_port == 80 {
+                return Err(invalid(
+                    "port collision: xray api uses 80/tcp, the ACME HTTP-01 challenge port",
+                ));
+            }
+        }
         if self.wants_hy2() && self.wants_ss() && self.hy2_port == self.ss_port {
             return Err(invalid(format!(
                 "port collision: hy2 and ss both use {}/udp",
@@ -1447,13 +1792,7 @@ impl DeploySpec {
         if self.hy2_up_mbps == 0 || self.hy2_down_mbps == 0 {
             return Err(invalid("hy2 bandwidth caps must be >= 1 mbps"));
         }
-        if !self.hy2_masq_url.starts_with("https://")
-            || self.hy2_masq_url.len() > 512
-            || self
-                .hy2_masq_url
-                .chars()
-                .any(|c| c.is_control() || c == ' ')
-        {
+        if self.hy2_masq_url.len() > 512 || !valid_https_url(&self.hy2_masq_url) {
             return Err(invalid(format!(
                 "hy2_masq_url {:?} must be an https URL",
                 self.hy2_masq_url
@@ -1484,6 +1823,75 @@ fn valid_host(v: &str) -> bool {
         return v.parse::<std::net::Ipv4Addr>().is_ok();
     }
     valid_domain(&v.to_ascii_lowercase())
+}
+
+/// Strict https URL for the hy2 masquerade proxy target: scheme,
+/// non-empty authority with a valid host (domain labels, IPv4, or
+/// bracketed IPv6; single-label localhost allowed), optional
+/// 1-65535 port, no userinfo. A bare prefix check let
+/// "https://", "https://#" and "https://[" through to the core
+/// config, where they fail at service start (ds32).
+fn valid_https_url(v: &str) -> bool {
+    if v.chars().any(|c| c.is_control() || c == ' ' || c == '\\') {
+        return false;
+    }
+    let Some(rest) = v.strip_prefix("https://") else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port) = if let Some(stripped) = authority.strip_prefix('[') {
+        let Some((h, tail)) = stripped.split_once(']') else {
+            return false;
+        };
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return false;
+        }
+        match tail.strip_prefix(':') {
+            Some(p) => (h, Some(p)),
+            None if tail.is_empty() => (h, None),
+            None => return false,
+        }
+    } else {
+        match authority.split_once(':') {
+            Some((h, p)) => {
+                if p.contains(':') {
+                    return false;
+                }
+                (h, Some(p))
+            }
+            None => (authority, None),
+        }
+    };
+    if let Some(p) = port {
+        if p.is_empty()
+            || !p.bytes().all(|b| b.is_ascii_digit())
+            || p.parse::<u32>()
+                .map(|n| !(1..=65535).contains(&n))
+                .unwrap_or(true)
+        {
+            return false;
+        }
+    }
+    if host.starts_with('[') || host.contains(':') {
+        return true; // bracketed IPv6 already parsed above
+    }
+    if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return host.parse::<std::net::Ipv4Addr>().is_ok();
+    }
+    !host.is_empty()
+        && host.len() <= 253
+        && host.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 fn host_for_link(server: &str) -> String {
@@ -1590,7 +1998,7 @@ impl Secrets {
             Err(invalid("uuid missing or not a valid UUID"))
         }
     }
-    fn require_reality(&self) -> io::Result<(&str, &str, &str)> {
+    fn require_reality(&self) -> io::Result<(String, String, &str)> {
         for (name, key) in [
             ("reality_private_key", &self.reality_private_key),
             ("reality_public_key", &self.reality_public_key),
@@ -1611,7 +2019,13 @@ impl Secrets {
                 "reality_short_id must be even-length hex, <=16 chars",
             ));
         }
-        Ok((&self.reality_private_key, &self.reality_public_key, sid))
+        // Emit the unpadded form: a single trailing '=' is accepted
+        // input, but cores decode Reality keys as raw base64url.
+        Ok((
+            self.reality_private_key.trim_end_matches('=').to_string(),
+            self.reality_public_key.trim_end_matches('=').to_string(),
+            sid,
+        ))
     }
     /// SS2022 method implied by the password PSK length.
     fn ss_method(&self) -> io::Result<&'static str> {
@@ -1623,11 +2037,17 @@ impl Secrets {
             )),
         }
     }
-    fn require_password(&self) -> io::Result<&str> {
-        if self.password.is_empty() || self.password.contains(['\n', '\r']) {
-            Err(invalid("password missing"))
-        } else {
-            Ok(&self.password)
+    /// SS2022 PSK in canonical standard base64. ss_method's
+    /// decoder is lenient (url-safe alphabet, whitespace, stray
+    /// padding), so emitting the raw text could hand cores and
+    /// clients a non-canonical PSK they reject or decode
+    /// differently; decode once and re-encode (ds32).
+    fn ss_password(&self) -> io::Result<String> {
+        match base64_decode(&self.password) {
+            Some(raw) if matches!(raw.len(), 16 | 32) => Ok(base64_encode(&raw)),
+            _ => Err(invalid(
+                "password must be base64 of 16 or 32 bytes for SS2022",
+            )),
         }
     }
     /// Hy2 auth password: any control character (tab, ESC, DEL,
@@ -1675,7 +2095,7 @@ impl Secrets {
 /// a guess.
 fn reality_candidate_xray(cfg: &Value) -> Option<(String, String)> {
     let inbounds = cfg.get("inbounds")?.as_array()?;
-    let mut candidates: Vec<(bool, String, String)> = Vec::new();
+    let mut candidates: Vec<(bool, bool, String, String)> = Vec::new();
     for ib in inbounds {
         let Some(rs) = ib.pointer("/streamSettings/realitySettings") else {
             continue;
@@ -1696,6 +2116,7 @@ fn reality_candidate_xray(cfg: &Value) -> Option<(String, String)> {
             .to_string();
         candidates.push((
             matches!(tag, "vless-in" | "vision" | "xhttp"),
+            tag.is_empty(),
             pk.to_string(),
             sid,
         ));
@@ -1705,7 +2126,7 @@ fn reality_candidate_xray(cfg: &Value) -> Option<(String, String)> {
 
 fn reality_candidate_singbox(cfg: &Value) -> Option<(String, String)> {
     let inbounds = cfg.get("inbounds")?.as_array()?;
-    let mut candidates: Vec<(bool, String, String)> = Vec::new();
+    let mut candidates: Vec<(bool, bool, String, String)> = Vec::new();
     for ib in inbounds {
         let Some(reality) = ib.pointer("/tls/reality") else {
             continue;
@@ -1724,17 +2145,28 @@ fn reality_candidate_singbox(cfg: &Value) -> Option<(String, String)> {
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        candidates.push((tag == "vless-in", pk.to_string(), sid));
+        candidates.push((tag == "vless-in", tag.is_empty(), pk.to_string(), sid));
     }
     pick_reality_candidate(candidates)
 }
 
-fn pick_reality_candidate(candidates: Vec<(bool, String, String)>) -> Option<(String, String)> {
-    if let Some((_, pk, sid)) = candidates.iter().find(|(main, _, _)| *main) {
+fn pick_reality_candidate(
+    candidates: Vec<(bool, bool, String, String)>,
+) -> Option<(String, String)> {
+    if let Some((_, _, pk, sid)) = candidates.iter().find(|(main, _, _, _)| *main) {
         return Some((pk.clone(), sid.clone()));
     }
+    // Lone-candidate fallback is only for a legacy untagged
+    // inbound: a lone explicitly tagged non-main inbound
+    // (trojan-reality, vless-enc, foreign) carries its own key,
+    // and adopting it would replace the main keypair and break
+    // existing main clients on redeploy (ds32).
     match candidates.len() {
-        1 => candidates.into_iter().next().map(|(_, pk, sid)| (pk, sid)),
+        1 => candidates
+            .into_iter()
+            .next()
+            .filter(|(_, untagged, _, _)| *untagged)
+            .map(|(_, _, pk, sid)| (pk, sid)),
         _ => None,
     }
 }
@@ -1829,6 +2261,15 @@ pub fn load_secrets(root: &Path) -> Secrets {
             out.reality_short_id = legacy.reality_short_id;
         }
     }
+    // Canonical SS2022 PSK text (see Secrets::ss_password): a
+    // lenient-decodable but non-canonical SS_PASS is normalized
+    // once here so every consumer (core configs, links, clash
+    // nodes, persisted .env) emits the same standard base64.
+    if let Some(raw) = base64_decode(&out.password) {
+        if matches!(raw.len(), 16 | 32) {
+            out.password = base64_encode(&raw);
+        }
+    }
     // Pair consistency: when the private key is a real 32-byte
     // X25519 scalar, the public key is derivable; a stale .env
     // PUBLIC_KEY that does not match it would publish links no
@@ -1917,7 +2358,10 @@ fn valid_uuid(v: &str) -> bool {
 }
 
 fn valid_reality_key(v: &str) -> bool {
-    let core = v.trim_end_matches('=');
+    // 43-char unpadded base64url, or the same with exactly one
+    // trailing '=' (44 chars). Arbitrary padding is not a legal
+    // 32-byte key encoding (ds32).
+    let core = v.strip_suffix('=').unwrap_or(v);
     core.len() == 43
         && core
             .bytes()
@@ -2119,17 +2563,34 @@ pub mod subscription {
         merge(existing, strip, &[])
     }
 
+    /// Checked variant: only NotFound reads as "no links yet".
+    /// A permission/oversize/non-regular read error must not be
+    /// conflated with an empty subscription, or the next merge
+    /// overwrites every issued link (arena-c).
+    pub fn read_existing_checked(root: &Path) -> io::Result<String> {
+        match crate::safe_open::read_capped_string(
+            root.join(TXT_REL),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            Ok(t) => Ok(t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                match crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/subscription.txt"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    Ok(t) => Ok(t),
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+                    Err(e) => Err(e),
+                }
+            }
+            Err(e) => Err(e),
+        }
+    }
+
     pub fn read_existing(root: &Path) -> String {
         // Legacy Rust path etc/ddr/subscription.txt migrates on
         // first merge so an upgrade never loses issued links.
-        crate::safe_open::read_capped_string(root.join(TXT_REL), crate::safe_open::CAP_CONFIG_BYTES)
-            .or_else(|_| {
-                crate::safe_open::read_capped_string(
-                    root.join("etc/ddr/subscription.txt"),
-                    crate::safe_open::CAP_CONFIG_BYTES,
-                )
-            })
-            .unwrap_or_default()
+        read_existing_checked(root).unwrap_or_default()
     }
 
     /// (rel, bytes) pair: txt + base64 of the same text.
@@ -2268,7 +2729,7 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
             "protocol": "shadowsocks",
             "settings": {
                 "method": secrets.ss_method()?,
-                "password": secrets.require_password()?,
+                "password": secrets.ss_password()?,
                 "network": "tcp,udp"
             },
             // N-29: same sniffing as vless-in; without it the
@@ -2363,7 +2824,7 @@ pub fn singbox_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value>
             "listen_port": spec.ss_port,
             "tcp_fast_open": true,
             "method": secrets.ss_method()?,
-            "password": secrets.require_password()?
+            "password": secrets.ss_password()?
         }));
     }
     if spec.wants_hy2() {
@@ -2377,6 +2838,12 @@ pub fn singbox_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value>
                 "data_directory": "/etc/sing-box/acme",
                 "alternative_http_port": 80
             });
+            if spec.acme_challenge() != "dns" {
+                // HTTP-01 on alt port 80 is the challenge; leaving
+                // TLS-ALPN enabled makes CertMagic also want
+                // 443/tcp, fighting a vless inbound there (arena-c).
+                acme["disable_tls_alpn_challenge"] = json!(true);
+            }
             if spec.acme_challenge() == "dns" {
                 // N-29: DNS-01 must not also open HTTP/TLS-ALPN
                 // challenge listeners (sing-box docs fields
@@ -2473,6 +2940,29 @@ fn valid_hy2_stats_secret(s: &str) -> bool {
     s.len() >= 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// Blocking flock serializing stats-secret check/create/adopt
+/// across processes (ds33: deploy vs quota-consumer first-create
+/// race -- two creators each returned their own secret while the
+/// last rename won the file, so the first caller's yaml and the
+/// persisted secret disagreed). The lock file lives in the
+/// already-validated 0700 optbatch dir and is opened O_NOFOLLOW,
+/// so a planted symlink refuses instead of redirecting the lock.
+fn hy2_stats_secret_lock(root: &Path) -> io::Result<fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::io::AsRawFd;
+    let path = root.join("etc/ddr/optbatch/.hy2-stats-secret.lock");
+    let f = fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(&path)?;
+    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(f)
+}
+
 /// Persisted hy2 stats secret, created 0600 (dir 0700) on first
 /// use; malformed content is regenerated (Bash semantics).
 /// Symlinked dir/file is refused, never followed.
@@ -2480,11 +2970,22 @@ pub fn hy2_stats_secret(root: &Path) -> io::Result<String> {
     // H-15: state dir 0711 + optbatch 0700, symlinks refused.
     crate::safe_open::ensure_state_dir(root)?;
     crate::safe_open::ensure_private_dir(root, "etc/ddr/optbatch")?;
+    let _lock = hy2_stats_secret_lock(root)?;
+    hy2_stats_secret_locked(root)
+}
+
+/// `hy2_stats_secret` body; caller holds `hy2_stats_secret_lock`
+/// and has validated the ancestor dirs.
+fn hy2_stats_secret_locked(root: &Path) -> io::Result<String> {
     let path = root.join(HY2_STATS_SECRET_REL);
     match fs::symlink_metadata(&path) {
         Ok(m) if m.file_type().is_file() => {
-            let text =
-                crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)?;
+            // O_NOFOLLOW handle: a leaf swapped for a symlink
+            // after the lstat above refuses here, never follows.
+            let text = crate::safe_open::read_capped_string_nofollow(
+                &path,
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )?;
             let text = text.trim();
             if valid_hy2_stats_secret(text) {
                 return Ok(text.to_string());
@@ -2510,12 +3011,22 @@ pub fn hy2_stats_secret(root: &Path) -> io::Result<String> {
 /// becomes the single source from then on. Returns the secret to
 /// emit. A valid persisted secret always wins over the live yaml.
 fn hy2_stats_secret_preserving(root: &Path, live_yaml: Option<&str>) -> io::Result<String> {
+    // Validate every ancestor BEFORE any read (ds33: this path
+    // used to read first, so a symlinked etc/ddr/optbatch
+    // ancestor was followed and only the leaf was checked).
+    crate::safe_open::ensure_state_dir(root)?;
+    crate::safe_open::ensure_private_dir(root, "etc/ddr/optbatch")?;
+    let _lock = hy2_stats_secret_lock(root)?;
     let path = root.join(HY2_STATS_SECRET_REL);
     if let Ok(m) = fs::symlink_metadata(&path) {
         if m.file_type().is_file() {
-            if let Ok(text) =
-                crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
-            {
+            // O_NOFOLLOW: a leaf swapped for a symlink after the
+            // lstat fails this read and the atomic_write below
+            // refuses a symlink target -- fail closed either way.
+            if let Ok(text) = crate::safe_open::read_capped_string_nofollow(
+                &path,
+                crate::safe_open::CAP_CONFIG_BYTES,
+            ) {
                 let text = text.trim();
                 if valid_hy2_stats_secret(text) {
                     return Ok(text.to_string());
@@ -2534,10 +3045,9 @@ fn hy2_stats_secret_preserving(root: &Path, live_yaml: Option<&str>) -> io::Resu
                 if let Some(rest) = line.trim().strip_prefix("secret:") {
                     let v = rest.trim().trim_matches(['"', '\'']);
                     if valid_hy2_stats_secret(v) {
-                        // Persist the adopted secret (0600) via the
-                        // same creation path, then return it.
-                        crate::safe_open::ensure_state_dir(root)?;
-                        crate::safe_open::ensure_private_dir(root, "etc/ddr/optbatch")?;
+                        // Persist the adopted secret (0600), then
+                        // return it. Ancestors validated and the
+                        // lock held above.
                         tx::atomic_write(&path, format!("{v}\n").as_bytes(), 0o600)?;
                         return Ok(v.to_string());
                     }
@@ -2545,7 +3055,7 @@ fn hy2_stats_secret_preserving(root: &Path, live_yaml: Option<&str>) -> io::Resu
             }
         }
     }
-    hy2_stats_secret(root)
+    hy2_stats_secret_locked(root)
 }
 
 /// Canonical trafficStats yaml block (Bash hy2_stats_yaml_block).
@@ -2617,7 +3127,16 @@ pub fn hysteria_yaml_with_stats_secret(
     // Bash build_hysteria_config order: listen, tls/acme, obfs,
     // auth, bandwidth, masquerade, trafficStats. Bandwidth up is
     // server->client (HY2_DOWN), down is client->server (HY2_UP).
-    let mut out = format!("listen: {listen}\n{tls_block}");
+    // A bracketed IPv6 listen must be quoted: unquoted
+    // `listen: [2001:db8::1]:443` is a YAML flow sequence and
+    // the config fails to parse (ds33). `:443` / IPv4 forms stay
+    // byte-identical to Bash.
+    let listen_yaml = if listen.starts_with('[') {
+        serde_json::to_string(&listen).map_err(io::Error::other)?
+    } else {
+        listen
+    };
+    let mut out = format!("listen: {listen_yaml}\n{tls_block}");
     let obfs = secrets.hy2_obfs()?;
     if !obfs.is_empty() {
         out.push_str(&format!(
@@ -2649,7 +3168,7 @@ pub fn shadowsocks_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Va
     Ok(json!({
         "server": spec.listen,
         "server_port": spec.ss_port,
-        "password": secrets.require_password()?,
+        "password": secrets.ss_password()?,
         "method": secrets.ss_method()?,
         "mode": "tcp_and_udp",
         "timeout": 300,
@@ -2713,7 +3232,7 @@ pub fn subscription_links_with_pin(
              &headerType=none#A-Box-VLESS",
             spec.vless_port,
             pct_encode(&spec.sni),
-            pct_encode(pub_key),
+            pct_encode(&pub_key),
             pct_encode(short_id)
         ));
     }
@@ -2726,14 +3245,14 @@ pub fn subscription_links_with_pin(
             "vless://{uuid}@{host}:{}?encryption=none&security=reality&sni={}&fp=chrome&pbk={}&sid={}&type=xhttp&host={}&path=%2Fxhttp&mode=stream-one#XHTTP",
             spec.xhttp_port,
             pct_encode(&spec.sni),
-            pct_encode(pub_key),
+            pct_encode(&pub_key),
             pct_encode(short_id),
             pct_encode(&spec.sni)
         ));
     }
     if serve_ss {
         let userinfo = base64url_nopad(
-            format!("{}:{}", secrets.ss_method()?, secrets.require_password()?).as_bytes(),
+            format!("{}:{}", secrets.ss_method()?, secrets.ss_password()?).as_bytes(),
         );
         links.push(format!(
             "ss://{userinfo}@{host}:{}#A-Box-SS2022",
@@ -2772,7 +3291,10 @@ pub fn subscription_links_with_pin(
                 pct_encode(pin)
             ));
         } else {
-            let insecure = if spec.hy2_domain.is_empty() { 1 } else { 0 };
+            // No pin and no ACME means the pair is self-signed
+            // (sing-box builtin with a domain included): claiming
+            // insecure=0 publishes a link that can never verify.
+            let insecure = 1;
             links.push(format!(
                 "hysteria2://{pass}@{host}:{}?sni={}&insecure={insecure}{obfs_q}#A-Box-Hy2",
                 spec.hy2_port,
@@ -2996,6 +3518,50 @@ fn registry_rows(root: &Path) -> io::Result<Vec<Value>> {
                 format!("user registry {name} corrupt: {e}"),
             )
         })?;
+        // Schema gate (arena-c): a non-object row, non-array
+        // users, or wrong-typed credential fields used to sync
+        // as empty-credential clients or vanish silently.
+        let bad = |what: &str| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("user registry {name} schema: {what}"),
+            )
+        };
+        if !v.is_object() {
+            return Err(bad("top level must be an object"));
+        }
+        for k in ["core", "tag", "protocol"] {
+            if let Some(x) = v.get(k) {
+                if !x.is_string() {
+                    return Err(bad(&format!("{k} must be a string")));
+                }
+            }
+        }
+        if let Some(users) = v.get("users") {
+            let users = users
+                .as_array()
+                .ok_or_else(|| bad("users must be an array"))?;
+            for u in users {
+                if !u.is_object() {
+                    return Err(bad("user row must be an object"));
+                }
+                for k in [
+                    "name", "email", "uuid", "secret", "login", "flow", "psk", "password",
+                    "blocked",
+                ] {
+                    if let Some(x) = u.get(k) {
+                        if !x.is_string() {
+                            return Err(bad(&format!("user {k} must be a string")));
+                        }
+                    }
+                }
+                if let Some(x) = u.get("disabled") {
+                    if !x.is_boolean() {
+                        return Err(bad("user disabled must be a boolean"));
+                    }
+                }
+            }
+        }
         out.push(v);
     }
     Ok(out)
@@ -3023,11 +3589,23 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
     };
     let mut cfg: Value = serde_json::from_slice(generated)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let existing: Option<Value> =
-        crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
-            .ok()
-            .filter(|t| !t.trim().is_empty())
-            .and_then(|t| crate::jsonc::parse_jsonc(&t).ok());
+    // Only an absent (or empty placeholder) live config means
+    // "nothing to preserve": a read/parse failure conflated with
+    // absent silently deleted every add-on inbound (arena-c).
+    let existing: Option<Value> = match crate::safe_open::read_capped_string(
+        root.join(rel),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) if t.trim().is_empty() => None,
+        Ok(t) => Some(crate::jsonc::parse_jsonc(&t).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("existing {rel} unparseable, refusing to drop add-on inbounds: {e}"),
+            )
+        })?),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
     let gen_tags: Vec<String> = cfg
         .get("inbounds")
         .and_then(|v| v.as_array())
@@ -3073,6 +3651,25 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
         }
         let get = |u: &Value, k: &str| u.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string();
         if core_name == "xray" {
+            // The generated SS2022 inbound carries no clients
+            // array (main PSK shape); registry users still sync
+            // into it, creating the array like users::sync_users
+            // does -- skipping here silently dropped every SS
+            // registry user on redeploy (arena-c).
+            if inbound
+                .get("settings")
+                .and_then(|v| v.as_object())
+                .is_none()
+            {
+                inbound["settings"] = json!({});
+            }
+            if inbound
+                .pointer("/settings/clients")
+                .and_then(|v| v.as_array())
+                .is_none()
+            {
+                inbound["settings"]["clients"] = json!([]);
+            }
             let clients = inbound
                 .pointer_mut("/settings/clients")
                 .and_then(|v| v.as_array_mut());
@@ -3090,6 +3687,12 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
                     } else {
                         "password"
                     };
+                    if entry[key].as_str().unwrap_or("").is_empty() {
+                        return Err(invalid_data(format!(
+                            "registry user {:?} has an empty {key}; refusing to sync an empty-credential client",
+                            get(u, "name")
+                        )));
+                    }
                     if !clients
                         .iter()
                         .any(|c| c.get(key).and_then(|v| v.as_str()) == entry[key].as_str())
@@ -3104,6 +3707,9 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            if inbound.get("users").and_then(|v| v.as_array()).is_none() {
+                inbound["users"] = json!([]);
+            }
             if let Some(list) = inbound.get_mut("users").and_then(|v| v.as_array_mut()) {
                 for u in &users {
                     let entry = match itype.as_str() {
@@ -3116,6 +3722,22 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
                         "snell" => json!({"name": get(u,"name"), "psk": get(u,"secret")}),
                         _ => json!({"name": get(u,"name"), "password": get(u,"secret")}),
                     };
+                    let cred_keys: &[&str] = match itype.as_str() {
+                        "vless" => &["uuid"],
+                        "tuic" => &["uuid", "password"],
+                        "socks" | "mixed" => &["username", "password"],
+                        "snell" => &["psk"],
+                        _ => &["password"],
+                    };
+                    if cred_keys
+                        .iter()
+                        .any(|k| entry[*k].as_str().unwrap_or("").is_empty())
+                    {
+                        return Err(invalid_data(format!(
+                            "registry user {:?} has an empty credential; refusing to sync",
+                            get(u, "name")
+                        )));
+                    }
                     if !list.iter().any(|e| e == &entry) {
                         list.push(entry);
                     }
@@ -3155,48 +3777,70 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
 
 /// Top-level YAML block (`acme:` / `auth:` / `tls:`) extraction.
 pub fn yaml_top_block(text: &str, key: &str) -> Option<String> {
-    let mut out: Vec<&str> = Vec::new();
-    let mut inside = false;
-    for line in text.lines() {
-        if line.starts_with(&format!("{key}:")) {
-            inside = true;
-            out.push(line);
-            continue;
-        }
-        if inside && (line.starts_with(' ') || line.starts_with('\t')) {
-            out.push(line);
-            continue;
-        }
-        if inside {
+    let (a, b) = yaml_top_block_range(text, key)?;
+    let lines: Vec<&str> = text.lines().collect();
+    Some(format!("{}\n", lines[a..b].join("\n")))
+}
+
+/// Line range [start, end) of a top-level `key:` block. Blank
+/// lines and column-0 comments inside the block do not end it
+/// when an indented line follows (both are legal YAML inside a
+/// mapping); trailing blanks/comments stay outside the block
+/// (arena-c; blank-line case was ds33).
+fn yaml_top_block_range(text: &str, key: &str) -> Option<(usize, usize)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let start = lines
+        .iter()
+        .position(|l| l.starts_with(&format!("{key}:")))?;
+    let mut end = start + 1;
+    let mut i = start + 1;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.starts_with(' ') || line.starts_with('\t') {
+            i += 1;
+            end = i;
+        } else if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            // Look ahead: only part of the block if an indented
+            // line follows before the next top-level key.
+            let mut j = i;
+            while j < lines.len()
+                && (lines[j].trim().is_empty() || lines[j].trim_start().starts_with('#'))
+            {
+                j += 1;
+            }
+            if j < lines.len() && (lines[j].starts_with(' ') || lines[j].starts_with('\t')) {
+                i = j;
+            } else {
+                break;
+            }
+        } else {
             break;
         }
     }
-    if out.is_empty() {
-        None
-    } else {
-        Some(format!("{}\n", out.join("\n")))
-    }
+    Some((start, end))
 }
 
 pub fn yaml_strip_top_block(text: &str, key: &str) -> String {
-    let mut out: Vec<&str> = Vec::new();
-    let mut inside = false;
-    for line in text.lines() {
-        if line.starts_with(&format!("{key}:")) {
-            inside = true;
-            continue;
-        }
-        if inside && (line.starts_with(' ') || line.starts_with('\t')) {
-            continue;
-        }
-        inside = false;
-        out.push(line);
+    let mut lines: Vec<&str> = text.lines().collect();
+    while let Some((a, b)) = yaml_top_block_range(&lines.join("\n"), key) {
+        lines.drain(a..b);
     }
-    let mut s = out.join("\n");
+    let mut s = lines.join("\n");
     if !s.is_empty() && !s.ends_with('\n') {
         s.push('\n');
     }
     s
+}
+
+/// True when an extracted `auth:` block declares
+/// `type: userpass` (quoted spellings included).
+fn yaml_auth_type_is_userpass(block: &str) -> bool {
+    block.lines().any(|l| {
+        matches!(
+            l.trim(),
+            "type: userpass" | "type: \"userpass\"" | "type: 'userpass'"
+        )
+    })
 }
 
 /// Hysteria yaml preservation: a live acme: block (set by
@@ -3230,12 +3874,23 @@ fn preserve_hy2_yaml(root: &Path, generated: &[u8]) -> io::Result<Vec<u8>> {
                 out.push_str(&acme);
             }
         }
+        // Judge userpass by the auth block's own `type:` line,
+        // never by document substring (ds33: a generated password
+        // / masquerade URL containing "userpass" used to drop the
+        // live managed block, and a live simple password
+        // containing it was misread as a managed block).
         let cur_auth = yaml_top_block(cur, "auth").unwrap_or_default();
-        if cur_auth.contains("userpass") && !out.contains("userpass") {
+        let out_auth = yaml_top_block(&out, "auth").unwrap_or_default();
+        if yaml_auth_type_is_userpass(&cur_auth) && !yaml_auth_type_is_userpass(&out_auth) {
             out = yaml_strip_top_block(&out, "auth");
             // Managed markers ride along so users::sync_hy2_yaml can
-            // find/replace the block later.
-            if cur.contains("# A-Box users begin (managed)") {
+            // find/replace the block later. The marker counts only
+            // directly above the live auth block, not anywhere in
+            // the document.
+            let managed = cur.lines().zip(cur.lines().skip(1)).any(|(prev, line)| {
+                prev == "# A-Box users begin (managed)" && line.starts_with("auth:")
+            });
+            if managed {
                 out.push_str("# A-Box users begin (managed)\n");
                 out.push_str(&cur_auth);
                 out.push_str("# A-Box users end\n");
@@ -3269,13 +3924,18 @@ pub fn preserve_existing(
             subscription::TXT_REL => {
                 let generated = String::from_utf8_lossy(data).into_owned();
                 let new_links: Vec<String> = generated.lines().map(String::from).collect();
-                let existing = subscription::read_existing(root);
+                let existing = subscription::read_existing_checked(root)?;
                 let before = subscription::count(&existing);
                 let merged = subscription::merge(&existing, subscription::MAIN, &new_links);
                 let after = subscription::count(&merged);
                 if before > 0 {
                     notes.push(format!(
                         "subscription merged: {before} existing -> {after} link(s) (add-on/user links preserved)"
+                    ));
+                }
+                if merged.len() as u64 > crate::safe_open::CAP_CONFIG_BYTES {
+                    return Err(invalid_data(
+                        "merged subscription exceeds the read cap; refusing to write a file the next merge cannot read back",
                     ));
                 }
                 sub_b64 = Some(format!("{}\n", base64_encode(merged.as_bytes())).into_bytes());
@@ -3985,5 +4645,856 @@ mod leg_g_tests {
         assert!(ensure_acme_dir(&root2, &s).is_err());
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&root2);
+    }
+}
+
+#[cfg(test)]
+mod ds31_tests {
+    use super::*;
+
+    fn stored_zip(member: &str, data: &[u8], comment: &[u8]) -> Vec<u8> {
+        let crc = crc32(data);
+        let mut z = Vec::new();
+        let push16 = |z: &mut Vec<u8>, v: u16| z.extend_from_slice(&v.to_le_bytes());
+        let push32 = |z: &mut Vec<u8>, v: u32| z.extend_from_slice(&v.to_le_bytes());
+        // local header
+        push32(&mut z, 0x0403_4b50);
+        push16(&mut z, 20);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push32(&mut z, crc);
+        push32(&mut z, data.len() as u32);
+        push32(&mut z, data.len() as u32);
+        push16(&mut z, member.len() as u16);
+        push16(&mut z, 0);
+        z.extend_from_slice(member.as_bytes());
+        z.extend_from_slice(data);
+        let cd_off = z.len();
+        // central directory
+        push32(&mut z, 0x0201_4b50);
+        push16(&mut z, 20);
+        push16(&mut z, 20);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push32(&mut z, crc);
+        push32(&mut z, data.len() as u32);
+        push32(&mut z, data.len() as u32);
+        push16(&mut z, member.len() as u16);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push32(&mut z, 0);
+        push32(&mut z, 0);
+        z.extend_from_slice(member.as_bytes());
+        let cd_size = z.len() - cd_off;
+        // EOCD + comment
+        push32(&mut z, 0x0605_4b50);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 1);
+        push16(&mut z, 1);
+        push32(&mut z, cd_size as u32);
+        push32(&mut z, cd_off as u32);
+        push16(&mut z, comment.len() as u16);
+        z.extend_from_slice(comment);
+        z
+    }
+
+    #[test]
+    fn ds31_zip_comment_fake_eocd_not_selected() {
+        // Comment embeds PK\x05\x06 + 18 zero bytes + tail: the
+        // embedded signature is not a valid EOCD (its comment_len
+        // does not reach EOF) and must be skipped.
+        let mut comment = b"PK\x05\x06".to_vec();
+        comment.extend_from_slice(&[0u8; 18]);
+        comment.extend_from_slice(b"tail");
+        let z = stored_zip("xray", b"\x7fELFhello", &comment);
+        assert_eq!(zip_extract_member(&z, "xray").unwrap(), b"\x7fELFhello");
+        // Plain comment still works.
+        let z = stored_zip("xray", b"\x7fELFhello", b"release notes");
+        assert_eq!(zip_extract_member(&z, "xray").unwrap(), b"\x7fELFhello");
+    }
+}
+
+#[cfg(test)]
+mod ds31_tests2 {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    use std::process::Command;
+
+    fn tempdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds31-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn tar_spec() -> AssetSpec {
+        AssetSpec {
+            core: CoreKind::Shadowsocks,
+            version: "1.0.0".into(),
+            tag: "v1.0.0".into(),
+            asset_name: "fixture.tar.gz".into(),
+            url: "https://example.invalid/fixture.tar.gz".into(),
+            archive: ArchiveKind::TarGz,
+            member: Some("ssserver".into()),
+        }
+    }
+
+    /// python3 tarfile fixture: kind reg|sym|bomb, member name.
+    fn make_tar(dir: &Path, kind: &str, member: &str) -> PathBuf {
+        let out = dir.join(format!("{kind}.tar.gz"));
+        let script = r#"
+import sys, tarfile, io
+kind, out, member = sys.argv[1], sys.argv[2], sys.argv[3]
+with tarfile.open(out, "w:gz") as t:
+    if kind == "reg":
+        data = b"\x7fELFhello"
+        ti = tarfile.TarInfo(member); ti.size = len(data); ti.mode = 0o755
+        t.addfile(ti, io.BytesIO(data))
+    elif kind == "sym":
+        ti = tarfile.TarInfo(member); ti.type = tarfile.SYMTYPE
+        ti.linkname = "/etc/passwd"; t.addfile(ti)
+    elif kind == "bomb":
+        ti = tarfile.TarInfo(member); ti.size = 257 * 1024 * 1024; ti.mode = 0o755
+        t.addfile(ti, io.BytesIO(b"\0" * ti.size))
+"#;
+        let st = Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .arg(kind)
+            .arg(&out)
+            .arg(member)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        out
+    }
+
+    #[test]
+    fn ds31_download_cap_keeps_reserve() {
+        assert_eq!(download_cap(None).unwrap(), MAX_ARCHIVE_BYTES);
+        assert_eq!(
+            download_cap(Some(MAX_ARCHIVE_BYTES + DOWNLOAD_RESERVE_BYTES)).unwrap(),
+            MAX_ARCHIVE_BYTES
+        );
+        assert_eq!(
+            download_cap(Some(200 << 20)).unwrap(),
+            (200 << 20) - DOWNLOAD_RESERVE_BYTES
+        );
+        assert!(download_cap(Some(DOWNLOAD_RESERVE_BYTES)).is_err());
+        assert!(download_cap(Some(1)).is_err());
+    }
+
+    #[test]
+    fn ds31_tar_streaming_regular_dot_slash_and_symlink() {
+        let dir = tempdir("tar");
+        let spec = tar_spec();
+        let a = make_tar(&dir, "reg", "ssserver");
+        assert_eq!(extract_binary(&spec, &a).unwrap(), b"\x7fELFhello");
+        let a = make_tar(&dir, "reg", "./ssserver");
+        assert_eq!(extract_binary(&spec, &a).unwrap(), b"\x7fELFhello");
+        let a = make_tar(&dir, "sym", "ssserver");
+        assert!(extract_binary(&spec, &a).is_err(), "symlink member refused");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds31_tar_bomb_refused_during_stream() {
+        // 257 MiB of zeros compresses to ~260 KiB; the member
+        // must be refused by the streaming cap, never landed.
+        let dir = tempdir("bomb");
+        let a = make_tar(&dir, "bomb", "ssserver");
+        assert!(fs::metadata(&a).unwrap().len() < (1 << 20));
+        let r = extract_binary(&tar_spec(), &a);
+        assert!(r.is_err(), "bomb member must be refused");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds31_tar_verbose_size_and_unknown_option() {
+        let listing = "-rwxr-xr-x user/group 12345 2024-01-01 00:00 ssserver\n\
+                       lrwxrwxrwx user/group 0 2024-01-01 00:00 link -> /etc/passwd\n";
+        assert_eq!(tar_verbose_member_size(listing, "ssserver"), Some(12345));
+        assert_eq!(tar_verbose_member_size(listing, "link"), None);
+        assert_eq!(tar_verbose_member_size(listing, "missing"), None);
+        assert!(tar_unknown_option("tar: invalid option -- 'O'"));
+        assert!(tar_unknown_option("tar: unknown option -- O"));
+        assert!(!tar_unknown_option("tar: ssserver: Not found in archive"));
+    }
+
+    #[test]
+    fn ds31_stage_verified_archive_immune_to_swap() {
+        let dir = tempdir("stage");
+        let archive = dir.join("a.zip");
+        fs::write(&archive, b"verified-bytes").unwrap();
+        let want = cert::sha256_hex_reader(&b"verified-bytes"[..]).unwrap();
+        let spec = tar_spec();
+        let (_guard, staged) = stage_verified_archive(&spec, &archive, Some(&want)).unwrap();
+        // Swap the original after staging: staged copy is fixed.
+        fs::write(&archive, b"attacker-bytes").unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"verified-bytes");
+        assert_eq!(
+            fs::metadata(&staged).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        // Wrong digest refused; symlink archive refused.
+        assert!(stage_verified_archive(&spec, &archive, Some(&want)).is_err());
+        let link = dir.join("link.zip");
+        std::os::unix::fs::symlink(&archive, &link).unwrap();
+        assert!(stage_verified_archive(&spec, &link, None).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ds31_ensure_installed_mode_no_symlink_follow() {
+        let dir = tempdir("mode");
+        let target = dir.join("target");
+        fs::write(&target, b"secret").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = dir.join("bin");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let sha = cert::sha256_hex_reader(&b"secret"[..]).unwrap();
+        ensure_installed_mode(&link, &sha);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o600,
+            "symlink target must not be chmodded"
+        );
+        // Real file with matching hash: mode repaired.
+        let bin = dir.join("realbin");
+        fs::write(&bin, b"\x7fELFhello").unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o600)).unwrap();
+        let sha = cert::sha256_hex_reader(&b"\x7fELFhello"[..]).unwrap();
+        ensure_installed_mode(&bin, &sha);
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        // Hash mismatch: untouched.
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o600)).unwrap();
+        ensure_installed_mode(&bin, &"0".repeat(64));
+        assert_eq!(
+            fs::metadata(&bin).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod arena_c_tests {
+    use super::*;
+    fn tdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-arenac-core-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn secrets() -> Secrets {
+        Secrets {
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: base64_encode(&[7u8; 32]),
+            hy2_password: "hy2pass".into(),
+            hy2_obfs: String::new(),
+            reality_private_key: "A".repeat(43),
+            reality_public_key: "B".repeat(43),
+            reality_short_id: "abcd".into(),
+        }
+    }
+    #[test]
+    fn arena_c_libc_probe_ignores_foreign_arch_and_musl_distros() {
+        // Foreign-arch musl loader + native glibc evidence must not
+        // flip the verdict to musl; the native loader decides.
+        let r = tdir("libc");
+        let (foreign, native) = if Arch::detect().unwrap() == Arch::X86_64 {
+            ("lib/ld-musl-aarch64.so.1", "lib64/ld-linux-x86-64.so.2")
+        } else {
+            ("lib/ld-musl-x86_64.so.1", "lib64/ld-linux-aarch64.so.1")
+        };
+        for rel in [foreign, native] {
+            let p = r.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"x").unwrap();
+        }
+        assert_eq!(Libc::detect_at(&r).unwrap(), Libc::Gnu);
+        let _ = fs::remove_dir_all(&r);
+        // void/nixos/gentoo ship musl variants: ID alone is not
+        // glibc evidence, and no loader means fail-closed.
+        for id in ["void", "nixos", "gentoo"] {
+            let r = tdir(id);
+            fs::create_dir_all(r.join("etc")).unwrap();
+            fs::write(r.join("etc/os-release"), format!("ID={id}\n")).unwrap();
+            // detect_at falls back to host evidence for sandbox
+            // roots, so probe the root directly.
+            assert_eq!(Libc::probe_root(&r), None, "{id}");
+            let _ = fs::remove_dir_all(&r);
+        }
+    }
+    #[test]
+    fn arena_c_singbox_acme_http_disables_tls_alpn() {
+        let spec = DeploySpec {
+            core: CoreKind::SingBox,
+            hy2_domain: "hy2.example.com".into(),
+            acme_type: "http".into(),
+            ..DeploySpec::default()
+        };
+        let cfg = singbox_config(&spec, &secrets()).unwrap();
+        let acme = cfg
+            .pointer("/inbounds/2/tls/acme")
+            .unwrap_or_else(|| panic!("no acme block: {cfg}"));
+        assert_eq!(acme["alternative_http_port"], json!(80));
+        assert_eq!(
+            acme["disable_tls_alpn_challenge"],
+            json!(true),
+            "TLS-ALPN would fight the 443/tcp vless inbound: {acme}"
+        );
+    }
+    #[test]
+    fn arena_c_hy2_self_signed_link_insecure_without_pin() {
+        let spec = DeploySpec {
+            core: CoreKind::SingBox,
+            mode: "HY2".into(),
+            server: "203.0.113.9".into(),
+            hy2_domain: "hy2.example.com".into(),
+            ..DeploySpec::default()
+        };
+        // sing-box builtin hy2 without explicit acme_type is
+        // self-signed; a pin-less link must not claim insecure=0.
+        let links = subscription_links_with_pin(&spec, &secrets(), None).unwrap();
+        assert!(links[0].contains("insecure=1"), "{}", links[0]);
+    }
+    #[test]
+    fn arena_c_manifest_wrong_types_refused() {
+        for m in [
+            json!({"deploy": "xray"}),
+            json!({"deploy": {"core": 3}}),
+            json!({"deploy": {"sni": ["www.example.com"]}}),
+            json!({"deploy": {"cn_block": "yes"}}),
+            json!({"deploy": {"ports": [443]}}),
+            json!({"deploy": {"acme_token": 42}}),
+        ] {
+            assert!(DeploySpec::from_manifest(&m).is_err(), "{m}");
+        }
+    }
+    #[test]
+    fn arena_c_preserve_corrupt_existing_and_registry_schema() {
+        let r = tdir("preserve");
+        let p = r.join("usr/local/etc/xray/config.json");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, b"{corrupt addon config").unwrap();
+        let gen = br#"{"inbounds":[{"tag":"vless-in","settings":{"clients":[]}}]}"#;
+        assert!(
+            preserve_json_config(&r, "usr/local/etc/xray/config.json", gen).is_err(),
+            "corrupt live config must not silently drop add-on inbounds"
+        );
+        let _ = fs::remove_dir_all(&r);
+        // Registry schema: non-object row / users not array /
+        // enabled user with empty credential are errors, not
+        // silently synced empty clients.
+        for (tag, body) in [
+            ("row", "[1,2]"),
+            (
+                "users",
+                r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":{}}"#,
+            ),
+            (
+                "emptyuuid",
+                r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"a","uuid":"","email":"vless-in/a"}]}"#,
+            ),
+            (
+                "badtype",
+                r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"a","uuid":7,"email":"vless-in/a"}]}"#,
+            ),
+        ] {
+            let r = tdir(tag);
+            let d = r.join("etc/ddr/users.d");
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("vless-in.json"), body).unwrap();
+            assert!(
+                preserve_json_config(&r, "usr/local/etc/xray/config.json", gen).is_err(),
+                "{tag}"
+            );
+            let _ = fs::remove_dir_all(&r);
+        }
+    }
+    #[test]
+    fn arena_c_yaml_block_comment_inside() {
+        let text = "listen: :443\nauth:\n  type: userpass\n# managed users\n  userpass:\n    alice: pw\nbandwidth:\n  up: 1 mbps\n";
+        let block = yaml_top_block(text, "auth").unwrap();
+        assert!(block.contains("alice"), "{block}");
+        let stripped = yaml_strip_top_block(text, "auth");
+        assert!(!stripped.contains("alice"), "{stripped}");
+        assert!(stripped.contains("bandwidth"), "{stripped}");
+    }
+    #[test]
+    fn arena_c_subscription_unreadable_existing_not_overwritten() {
+        let r = tdir("sub");
+        let p = r.join(subscription::TXT_REL);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        // A directory where the file belongs: read fails with a
+        // non-NotFound error and must not read as "no links".
+        fs::create_dir_all(&p).unwrap();
+        let mut files = vec![(
+            subscription::TXT_REL.to_string(),
+            b"vless://x#new\n".to_vec(),
+        )];
+        assert!(preserve_existing(&r, &mut files).is_err());
+        let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod ds33_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-core-ds33-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn spec() -> DeploySpec {
+        DeploySpec {
+            core: CoreKind::Xray,
+            mode: "ALL".into(),
+            server: "203.0.113.7".into(),
+            ..Default::default()
+        }
+    }
+    fn secrets() -> Secrets {
+        Secrets {
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
+            hy2_password: "mainpass123".into(),
+            hy2_obfs: String::new(),
+            reality_private_key: "a".repeat(43),
+            reality_public_key: "b".repeat(43),
+            reality_short_id: "0123abcd".into(),
+        }
+    }
+
+    #[test]
+    fn ds33_hy2_ipv6_listen_is_yaml_quoted() {
+        let mut s = spec();
+        s.listen = "2001:db8::1".into();
+        let yaml = hysteria_yaml(&s, &secrets()).unwrap();
+        assert!(
+            yaml.starts_with("listen: \"[2001:db8::1]:443\"\n"),
+            "unquoted [..] is a YAML flow sequence: {yaml}"
+        );
+        // Byte-stable legacy forms stay unquoted.
+        let yaml = hysteria_yaml(&spec(), &secrets()).unwrap();
+        assert!(yaml.starts_with("listen: :443\n"), "{yaml}");
+        let mut s4 = spec();
+        s4.listen = "0.0.0.0".into();
+        let yaml = hysteria_yaml(&s4, &secrets()).unwrap();
+        assert!(yaml.starts_with("listen: 0.0.0.0:443\n"), "{yaml}");
+    }
+
+    #[test]
+    fn ds33_stats_secret_symlinked_ancestor_refused_both_paths() {
+        let outside = tempdir("outside");
+        let planted = "cd".repeat(32);
+        fs::write(outside.join("hy2-stats-secret"), format!("{planted}\n")).unwrap();
+        for preserving in [false, true] {
+            let root = tempdir(if preserving { "pres" } else { "plain" });
+            fs::create_dir_all(root.join("etc/ddr")).unwrap();
+            std::os::unix::fs::symlink(&outside, root.join("etc/ddr/optbatch")).unwrap();
+            let got = if preserving {
+                hy2_stats_secret_preserving(&root, None)
+            } else {
+                hy2_stats_secret(&root)
+            };
+            assert!(
+                got.is_err(),
+                "preserving={preserving}: symlinked ancestor must refuse, got {got:?}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        // Final-component symlink refused on both paths too.
+        for preserving in [false, true] {
+            let root = tempdir(if preserving { "presleaf" } else { "plainleaf" });
+            fs::create_dir_all(root.join("etc/ddr/optbatch")).unwrap();
+            std::os::unix::fs::symlink(
+                outside.join("hy2-stats-secret"),
+                root.join("etc/ddr/optbatch/hy2-stats-secret"),
+            )
+            .unwrap();
+            let got = if preserving {
+                hy2_stats_secret_preserving(&root, None)
+            } else {
+                hy2_stats_secret(&root)
+            };
+            assert!(
+                got.is_err(),
+                "preserving={preserving}: leaf symlink: {got:?}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn ds33_userpass_preserve_not_fooled_by_substring() {
+        // Managed userpass live; generated password contains the
+        // substring "userpass" -- the managed block must survive.
+        let root = tempdir("upkeep");
+        fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+        fs::write(
+            root.join("etc/hysteria/config.yaml"),
+            "listen: :443\n# A-Box users begin (managed)\nauth:\n  type: userpass\n  userpass:\n    alice: \"alice-secret\"\n# A-Box users end\n",
+        )
+        .unwrap();
+        let mut sec = secrets();
+        sec.hy2_password = "my-userpass-pw".into();
+        let yaml = hysteria_yaml(&spec(), &sec).unwrap();
+        assert!(yaml.contains("userpass"), "fixture premise: {yaml}");
+        let mut files = vec![("etc/hysteria/config.yaml".to_string(), yaml.into_bytes())];
+        preserve_existing(&root, &mut files).unwrap();
+        let out = String::from_utf8(files[0].1.clone()).unwrap();
+        assert!(out.contains("alice-secret"), "managed userpass lost: {out}");
+        assert!(out.contains("# A-Box users begin (managed)"), "{out}");
+        let _ = fs::remove_dir_all(&root);
+
+        // Live simple password containing "userpass" is NOT a
+        // managed block: the generated password must win.
+        let root = tempdir("upclobber");
+        fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+        fs::write(
+            root.join("etc/hysteria/config.yaml"),
+            "listen: :443\nauth:\n  type: password\n  password: 'old-userpass-pw'\n",
+        )
+        .unwrap();
+        let yaml = hysteria_yaml(&spec(), &secrets()).unwrap();
+        let mut files = vec![("etc/hysteria/config.yaml".to_string(), yaml.into_bytes())];
+        preserve_existing(&root, &mut files).unwrap();
+        let out = String::from_utf8(files[0].1.clone()).unwrap();
+        assert!(out.contains("mainpass123"), "generated auth lost: {out}");
+        assert!(!out.contains("old-userpass-pw"), "stale auth kept: {out}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds33_yaml_top_block_blank_line_inside_block() {
+        let text = "listen: :443\nauth:\n  type: userpass\n\n  userpass:\n    alice: \"s\"\nbandwidth:\n  up: 1 mbps\n";
+        let block = yaml_top_block(text, "auth").unwrap();
+        assert!(
+            block.contains("alice"),
+            "block truncated at blank: {block:?}"
+        );
+        let stripped = yaml_strip_top_block(text, "auth");
+        assert!(
+            !stripped.contains("alice"),
+            "strip left orphan: {stripped:?}"
+        );
+        assert!(stripped.contains("bandwidth:"), "{stripped:?}");
+        // Trailing blank before the next top-level key is not
+        // swallowed into the block / not eaten by strip.
+        let text2 = "auth:\n  type: password\n\nlisten: :443\n";
+        let block = yaml_top_block(text2, "auth").unwrap();
+        assert_eq!(block, "auth:\n  type: password\n");
+        let stripped = yaml_strip_top_block(text2, "auth");
+        assert!(stripped.contains("listen: :443"), "{stripped:?}");
+        assert!(!stripped.contains("type: password"), "{stripped:?}");
+    }
+
+    #[test]
+    fn ds33_stats_secret_concurrent_first_create_agrees() {
+        for round in 0..30 {
+            let root = tempdir(&format!("race{round}"));
+            let barrier = std::sync::Arc::new(std::sync::Barrier::new(8));
+            let mut handles = Vec::new();
+            for _ in 0..8 {
+                let r = root.clone();
+                let b = barrier.clone();
+                handles.push(std::thread::spawn(move || {
+                    b.wait();
+                    hy2_stats_secret(&r)
+                }));
+            }
+            let mut vals: Vec<String> = handles
+                .into_iter()
+                .map(|h| h.join().unwrap().unwrap())
+                .collect();
+            vals.sort();
+            vals.dedup();
+            assert_eq!(vals.len(), 1, "round {round}: callers diverged: {vals:?}");
+            let persisted = fs::read_to_string(root.join(HY2_STATS_SECRET_REL)).unwrap();
+            assert_eq!(persisted.trim(), vals[0], "round {round}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn ds33_xray_ss2022_method_is_inbound_level() {
+        // Premise of the falsification: generated ss-in always
+        // carries an SS2022 settings.method, which Xray unifies
+        // for all clients (per-user method unsupported there).
+        let cfg = xray_config(&spec(), &secrets()).unwrap();
+        let ss = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i["tag"] == "ss-in")
+            .unwrap();
+        assert_eq!(ss["settings"]["method"], "2022-blake3-aes-128-gcm", "{ss}");
+    }
+}
+
+#[cfg(test)]
+mod ds32_tests {
+    use super::*;
+
+    fn spec() -> DeploySpec {
+        DeploySpec {
+            core: CoreKind::Xray,
+            mode: "ALL".into(),
+            server: "203.0.113.7".into(),
+            ..Default::default()
+        }
+    }
+    fn secrets() -> Secrets {
+        Secrets {
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: base64_encode(&[7u8; 32]),
+            hy2_password: "hy2password123456789".into(),
+            hy2_obfs: "obfspassword1234".into(),
+            reality_private_key: "a".repeat(43),
+            reality_public_key: "b".repeat(43),
+            reality_short_id: "0123abcd".into(),
+        }
+    }
+
+    #[test]
+    fn ds32_xray_api_tag_shape() {
+        // api.tag == freedom outbound tag == dokodemo inbound tag is
+        // the Xray commander pattern: Commander.Start removes any
+        // outbound handler with api.tag and registers its own gRPC
+        // outbound under it, so the freedom entry is a placeholder,
+        // not a duplicate-handler conflict.
+        let cfg = xray_config(&spec(), &secrets()).unwrap();
+        assert_eq!(cfg["api"]["tag"], "api");
+        assert!(cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|i| i["tag"] == "api" && i["protocol"] == "dokodemo-door"));
+        assert!(cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "api" && o["protocol"] == "freedom"));
+        assert!(cfg["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["inboundTag"][0] == "api" && r["outboundTag"] == "api"));
+    }
+
+    #[test]
+    fn ds32_lone_nonmain_reality_candidate_refused_untagged_adopted() {
+        // Main-tagged wins; several non-main are ambiguous.
+        let cands = vec![
+            (false, false, "addon".to_string(), "aa".to_string()),
+            (true, false, "main".to_string(), "bb".to_string()),
+        ];
+        assert_eq!(
+            pick_reality_candidate(cands),
+            Some(("main".to_string(), "bb".to_string()))
+        );
+        let cands = vec![
+            (false, false, "one".to_string(), "aa".to_string()),
+            (false, false, "two".to_string(), "bb".to_string()),
+        ];
+        assert_eq!(pick_reality_candidate(cands), None);
+        // A lone explicitly tagged non-main candidate (trojan
+        // add-on) must not be adopted as the main key: doing so
+        // re-derives PUBLIC_KEY from the add-on private key and
+        // breaks existing main clients on redeploy.
+        let cands = vec![(false, false, "addon".to_string(), "aa".to_string())];
+        assert_eq!(pick_reality_candidate(cands), None);
+        // A lone untagged candidate is the legacy shape and is
+        // adopted, with PUBLIC_KEY re-derived from that private
+        // key so the published pair is always consistent.
+        let seed = [7u8; 32];
+        let priv_key = base64url_nopad(&seed);
+        let want_pub = base64url_nopad(&crate::ed25519::x25519_public(&seed));
+        let root = std::env::temp_dir().join(format!(
+            "abox-ds32-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(root.join("etc/ddr")).unwrap();
+        fs::create_dir_all(root.join("usr/local/etc/xray")).unwrap();
+        fs::write(
+            root.join("etc/ddr/.env"),
+            format!("PUBLIC_KEY={}\n", "b".repeat(43)),
+        )
+        .unwrap();
+        let cfg = json!({"inbounds": [{
+            "tag": "trojan-landing",
+            "streamSettings": {"realitySettings": {
+                "privateKey": priv_key, "shortIds": ["abcd"]}}
+        }]});
+        fs::write(root.join("usr/local/etc/xray/config.json"), cfg.to_string()).unwrap();
+        let loaded = load_secrets(&root);
+        assert_eq!(loaded.reality_private_key, "");
+        assert_eq!(loaded.reality_public_key, "b".repeat(43));
+        // Same key on an untagged inbound: adopted, pair derived.
+        let cfg = json!({"inbounds": [{
+            "streamSettings": {"realitySettings": {
+                "privateKey": priv_key, "shortIds": ["abcd"]}}
+        }]});
+        fs::write(root.join("usr/local/etc/xray/config.json"), cfg.to_string()).unwrap();
+        let loaded = load_secrets(&root);
+        assert_eq!(loaded.reality_private_key, priv_key);
+        assert_eq!(loaded.reality_public_key, want_pub);
+        assert_eq!(loaded.reality_short_id, "abcd");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds32_acme_http80_collision_refused() {
+        // Native core + domain = HTTP-01 altPort 80 (hysteria yaml).
+        let mut s = spec();
+        s.hy2_domain = "hy2.example.com".into();
+        s.vless_port = 80;
+        let e = s.validate().unwrap_err().to_string();
+        assert!(e.contains("ACME"), "{e}");
+        let mut s = spec();
+        s.hy2_domain = "hy2.example.com".into();
+        s.ss_port = 80;
+        assert!(s.validate().is_err());
+        let mut s = spec();
+        s.hy2_domain = "hy2.example.com".into();
+        s.api_port = 80;
+        assert!(s.validate().is_err());
+        // sing-box explicit HTTP-01 alternative_http_port 80.
+        let mut s = spec();
+        s.core = CoreKind::SingBox;
+        s.hy2_domain = "hy2.example.com".into();
+        s.acme_type = "http".into();
+        s.vless_port = 80;
+        assert!(s.validate().is_err());
+        // DNS-01 opens no 80 listener; no domain = no ACME.
+        let mut s = spec();
+        s.hy2_domain = "hy2.example.com".into();
+        s.acme_type = "dns".into();
+        s.acme_provider = "cloudflare".into();
+        s.acme_token = "token".into();
+        s.vless_port = 80;
+        assert!(s.validate().is_ok(), "{:?}", s.validate());
+        let mut s = spec();
+        s.vless_port = 80;
+        assert!(s.validate().is_ok());
+    }
+
+    #[test]
+    fn ds32_ss_password_emitted_canonical() {
+        let canonical = base64_encode(&[251u8; 32]);
+        assert!(canonical.contains('+') && canonical.contains('/'));
+        let variants = [
+            canonical.trim_end_matches('=').to_string(),
+            canonical.replace('+', "-").replace('/', "_"),
+            format!("{} {}", &canonical[..8], &canonical[8..]),
+            format!("{canonical}=="),
+            format!("{}={}", &canonical[..8], &canonical[8..]),
+        ];
+        for v in variants {
+            let mut sec = secrets();
+            sec.password = v.clone();
+            let mut s = spec();
+            s.mode = "SS".into();
+            let cfg = xray_config(&s, &sec).unwrap();
+            let ss = cfg["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|i| i["tag"] == "ss-in")
+                .unwrap();
+            assert_eq!(ss["settings"]["password"], canonical, "variant {v:?}");
+            assert_eq!(ss["settings"]["method"], "2022-blake3-aes-256-gcm");
+            let sb = shadowsocks_config(&s, &sec).unwrap();
+            assert_eq!(sb["password"], canonical, "variant {v:?}");
+        }
+    }
+
+    #[test]
+    fn ds32_reality_key_padding_bounded_and_trimmed() {
+        let key = "a".repeat(43);
+        assert!(valid_reality_key(&key));
+        assert!(valid_reality_key(&format!("{key}=")));
+        assert!(!valid_reality_key(&format!("{key}==")));
+        assert!(!valid_reality_key(&format!("{key}=====")));
+        let mut sec = secrets();
+        sec.reality_private_key = format!("{key}=");
+        sec.reality_public_key = format!("{}=", "b".repeat(43));
+        let (priv_key, pub_key, _sid) = sec.require_reality().unwrap();
+        assert_eq!(&*priv_key, key.as_str());
+        assert_eq!(&*pub_key, "b".repeat(43).as_str());
+        sec.reality_private_key = format!("{key}==");
+        assert!(sec.require_reality().is_err());
+    }
+
+    #[test]
+    fn ds32_hy2_masq_url_host_validated() {
+        for bad in [
+            "https://",
+            "https://#",
+            "https://[",
+            "https://?x=1",
+            "https://:443/",
+            "https://example.com:0/",
+            "https://example.com:99999/",
+            "https://exa_mple.com/",
+            "https://-bad.com/",
+            "https://example..com/",
+            "https://[::1/",
+            "https://999.1.1.1/",
+        ] {
+            let mut s = spec();
+            s.hy2_masq_url = bad.into();
+            assert!(s.validate().is_err(), "{bad} must be refused");
+        }
+        for good in [
+            "https://www.samsung.com/",
+            "https://example.com:8443/path?q=1",
+            "https://127.0.0.1/",
+            "https://[::1]:8443/",
+            "https://localhost/",
+        ] {
+            let mut s = spec();
+            s.hy2_masq_url = good.into();
+            assert!(s.validate().is_ok(), "{good} must pass: {:?}", s.validate());
+        }
     }
 }

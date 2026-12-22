@@ -496,6 +496,29 @@ pub fn sha512(data: &[u8]) -> [u8; 64] {
     h.finalize()
 }
 
+/// One-shot SHA-384 (FIPS 180-4): SHA-512 core, distinct IV,
+/// truncated to 48 bytes. DS17: ECDSA/RSA cert signature checks.
+pub fn sha384(data: &[u8]) -> [u8; 48] {
+    let mut h = Sha512 {
+        state: [
+            0xcbbb9d5dc1059ed8,
+            0x629a292a367cd507,
+            0x9159015a3070dd17,
+            0x152fecd8f70e5939,
+            0x67332667ffc00b31,
+            0x8eb44a8768581511,
+            0xdb0c2e0d64f98fa7,
+            0x47b5481dbefa4fa4,
+        ],
+        buf: [0; 128],
+        buf_len: 0,
+        total_len: 0,
+    };
+    h.update(data);
+    let full = h.finalize();
+    full[..48].try_into().expect("48-byte prefix of [u8; 64]")
+}
+
 // ------------------------------------------------- field mod 2^255 - 19
 
 const MASK51: u64 = (1 << 51) - 1;
@@ -920,19 +943,23 @@ fn limbs_to_bytes(limbs: &[u64; 4]) -> [u8; 32] {
     out
 }
 
-/// `a >= L` for a 256-bit little-endian scalar, no early exit.
+/// `a >= L` for a 256-bit little-endian scalar. Constant-time
+/// (ds38): masked compare, no secret-dependent branch or break --
+/// sign() reduces secret-derived values through here.
 fn scalar_ge_l(a: &[u8; 32]) -> bool {
-    let limbs = limbs_from_bytes(a);
-    let mut gt = false;
-    let mut eq = true;
-    for i in (0..4).rev() {
-        if limbs[i] != L_LIMBS[i] {
-            gt = limbs[i] > L_LIMBS[i];
-            eq = false;
-            break;
-        }
+    limbs_ge_l(&limbs_from_bytes(a))
+}
+
+/// Constant-time `limbs >= L`: borrow out of `limbs - L` is 0
+/// exactly when limbs >= L. Fixed 4-limb loop, mask arithmetic.
+fn limbs_ge_l(limbs: &[u64; 4]) -> bool {
+    let mut borrow = 0u64;
+    for i in 0..4 {
+        let (v, b1) = limbs[i].overflowing_sub(L_LIMBS[i]);
+        let (_, b2) = v.overflowing_sub(borrow);
+        borrow = u64::from(b1 || b2);
     }
-    gt || eq
+    borrow == 0
 }
 
 /// Reduce a 64-byte little-endian integer mod L (the SHA-512 challenge).
@@ -947,21 +974,15 @@ fn scalar_reduce64(input: &[u8; 64]) -> [u8; 32] {
             *limb = (*limb << 1) | carry;
             carry = next_carry;
         }
-        let mut ge = true;
-        for i in (0..4).rev() {
-            if rem[i] != L_LIMBS[i] {
-                ge = rem[i] > L_LIMBS[i];
-                break;
-            }
-        }
-        if ge {
-            let mut borrow = 0u64;
-            for i in 0..4 {
-                let (v, b1) = rem[i].overflowing_sub(L_LIMBS[i]);
-                let (v, b2) = v.overflowing_sub(borrow);
-                rem[i] = v;
-                borrow = u64::from(b1 || b2);
-            }
+        // ds38: constant-time conditional subtraction -- always
+        // compute rem - L, select by mask (ge ? diff : rem).
+        let ge_mask = 0u64.wrapping_sub(u64::from(limbs_ge_l(&rem)));
+        let mut borrow = 0u64;
+        for i in 0..4 {
+            let (v, b1) = rem[i].overflowing_sub(L_LIMBS[i]);
+            let (v, b2) = v.overflowing_sub(borrow);
+            borrow = u64::from(b1 || b2);
+            rem[i] = (v & ge_mask) | (rem[i] & !ge_mask);
         }
     }
     limbs_to_bytes(&rem)
@@ -980,12 +1001,12 @@ fn scalar_mul_add_mod(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
             prod[i + j] = t as u64;
             carry = t >> 64;
         }
-        let mut idx = i + 4;
-        while carry > 0 {
-            let t = u128::from(prod[idx]) + carry;
-            prod[idx] = t as u64;
+        // ds38: fixed-trip carry propagation (was while carry>0,
+        // secret-dependent trip count in sign()).
+        for slot in prod.iter_mut().skip(i + 4) {
+            let t = u128::from(*slot) + carry;
+            *slot = t as u64;
             carry = t >> 64;
-            idx += 1;
         }
     }
     let mut wide = [0u8; 64];
@@ -998,12 +1019,11 @@ fn scalar_mul_add_mod(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
         wide[i] = t as u8;
         carry = t >> 8;
     }
-    let mut idx = 32;
-    while carry > 0 {
-        let t = u16::from(wide[idx]) + carry;
-        wide[idx] = t as u8;
+    // ds38: fixed-trip carry propagation (see above).
+    for slot in wide.iter_mut().skip(32) {
+        let t = u16::from(*slot) + carry;
+        *slot = t as u8;
         carry = t >> 8;
-        idx += 1;
     }
     scalar_reduce64(&wide)
 }

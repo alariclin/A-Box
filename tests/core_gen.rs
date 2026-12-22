@@ -265,13 +265,18 @@ fn download_uses_https_only_curl_argv() {
     assert_eq!(proto.len(), 2);
     assert!(proto.iter().all(|p| *p == "=https"));
     // Transfer is size-capped during download, not only checked
-    // after the file lands (512 MiB archive cap).
+    // after the file lands. Cap is the 512 MiB archive cap,
+    // lowered when the destination filesystem cannot hold that
+    // plus the 64 MiB reserve (deepseek-31 #3; this fixture
+    // lives on a small /tmp tmpfs in some environments).
     let cap: Vec<&String> = argv
         .windows(2)
         .filter(|w| w[0] == "--max-filesize")
         .map(|w| &w[1])
         .collect();
-    assert_eq!(cap, vec![&(512u64 << 20).to_string()]);
+    assert_eq!(cap.len(), 1);
+    let cap: u64 = cap[0].parse().unwrap();
+    assert!(cap > 0 && cap <= (512u64 << 20), "cap {cap}");
     assert_eq!(argv.last().unwrap(), &spec.url);
     // A recording executor that produces nothing must not pass.
     let mut rec = apply::RecordExecutor(Vec::new());

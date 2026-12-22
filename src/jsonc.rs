@@ -5,6 +5,9 @@
 //! the precise error instead). Comments are never preserved or written back.
 
 pub fn strip_comments(input: &str) -> Result<String, String> {
+    // A UTF-8 BOM (Windows-edited config) is not JSON; strip it
+    // like envfile does for .env, else every parse fails.
+    let input = input.strip_prefix('\u{feff}').unwrap_or(input);
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -33,7 +36,7 @@ pub fn strip_comments(input: &str) -> Result<String, String> {
             continue;
         }
         if c == '/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
+            while i < bytes.len() && bytes[i] != b'\n' && bytes[i] != b'\r' {
                 i += 1;
             }
             continue;
@@ -94,5 +97,38 @@ pub fn unknown_keys(v: &serde_json::Value, known: &[&str]) -> Vec<String> {
             out
         }
         None => Vec::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ds70_line_comment_ends_at_cr() {
+        // CR-only line endings: the comment must end at '\r', not swallow
+        // the rest of the file looking for '\n'.
+        let v = parse_jsonc("// comment\r{\"a\":1}\r").expect("CR-only JSONC must parse");
+        assert_eq!(v["a"], 1);
+        // CRLF: both terminator bytes survive stripping.
+        assert_eq!(
+            strip_comments("// c\r\n{\"a\":1}").unwrap(),
+            "\r\n{\"a\":1}"
+        );
+        // LF behaviour unchanged; '//' inside a string untouched.
+        assert_eq!(
+            strip_comments("// c\n{\"a\":\"//x\"}").unwrap(),
+            "\n{\"a\":\"//x\"}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod arena_d_tests {
+    use super::*;
+    #[test]
+    fn arena_d_jsonc_bom() {
+        let v = parse_jsonc("\u{feff}{\"a\":1}").unwrap();
+        assert_eq!(v["a"], 1);
     }
 }

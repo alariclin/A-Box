@@ -562,9 +562,9 @@ pub const TOOLBOX_ITEMS: &[MenuItem] = &[
             "IP / DNS / 时区 / 下载源设置",
             "IP / DNS / 時區 / 下載源設置",
             "IP / DNS / timezone / source",
-            "IP / DNS / 時間 / ソース設定",
-            "IP / DNS / время / источники",
-            "تنظیم IP/DNS/زمان/منبع دانلود",
+            "IP / DNS / タイムゾーン / ソース設定",
+            "IP / DNS / часовой пояс / источники",
+            "تنظیم IP/DNS/منطقه زمانی/منبع دانلود",
         ],
     ),
     item(
@@ -646,8 +646,8 @@ pub const TOOLBOX_ITEMS: &[MenuItem] = &[
             "Wallos 安装 / 升级 / 备份",
             "Wallos 安裝 / 升級 / 備份",
             "Wallos install/update/backup",
-            "Wallos 導入/更新/保存",
-            "Wallos: установка/обновление",
+            "Wallos 導入/更新/バックアップ",
+            "Wallos: установка/обновление/бэкап",
             "نصب/به‌روزرسانی/پشتیبان Wallos",
         ],
     ),
@@ -763,6 +763,16 @@ fn display_width(s: &str) -> usize {
             {
                 2
             } else if (0x300..=0x36f).contains(&cp)
+                // Arabic combining marks (Mn), incl. U+0654 in fa
+                // همهٔ; split around the So/Lm neighbours in
+                // 06D6..=06ED (06DE/06E5/06E6/06E9 stay 1 cell).
+                || (0x0610..=0x061a).contains(&cp)
+                || (0x064b..=0x065f).contains(&cp)
+                || cp == 0x0670
+                || (0x06d6..=0x06dc).contains(&cp)
+                || (0x06df..=0x06e4).contains(&cp)
+                || (0x06e7..=0x06e8).contains(&cp)
+                || (0x06ea..=0x06ed).contains(&cp)
                 || matches!(
                     cp,
                     0x200c | 0x200d | 0x200e | 0x200f | 0x061c | 0x2066..=0x2069
@@ -1469,5 +1479,44 @@ mod legc_tests {
         assert!(w(TOOLBOX_ITEMS, 18) <= 36, "toolbox 18 ru");
         assert!(w(MAIN_ITEMS, 20) <= 28, "main 20 ru");
         assert!(w(MAIN_ITEMS, 14) <= 28, "main 14 ru");
+    }
+
+    #[test]
+    fn ds90_arabic_marks_zero_width_and_label_terms() {
+        // U+0654 ARABIC HAMZA ABOVE in fa همهٔ is a combining mark
+        // (Mn): zero cells, so the (5,10) row pad is not one short.
+        assert_eq!(display_width("همهٔ"), display_width("همه"));
+        assert_eq!(display_width("\u{654}\u{64b}\u{670}\u{6d6}"), 0);
+        // Non-mark neighbours stay one cell (So/Lm in 06D6..=06ED).
+        assert_eq!(display_width("\u{6de}\u{6e5}\u{6e9}"), 3);
+        // Toolbox 8 sets the timezone, not the time of day.
+        let host = find(TOOLBOX_ITEMS, 8).unwrap();
+        assert!(
+            host.label_for("ja").contains("タイムゾーン"),
+            "{}",
+            host.label_for("ja")
+        );
+        assert!(
+            host.label_for("ru").contains("часовой пояс"),
+            "{}",
+            host.label_for("ru")
+        );
+        assert!(
+            host.label_for("fa").contains("منطقه زمانی"),
+            "{}",
+            host.label_for("fa")
+        );
+        // Toolbox 15 includes Wallos backup in every language.
+        let wallos = find(TOOLBOX_ITEMS, 15).unwrap();
+        assert!(
+            wallos.label_for("ja").contains("バックアップ"),
+            "{}",
+            wallos.label_for("ja")
+        );
+        assert!(
+            wallos.label_for("ru").contains("бэкап") || wallos.label_for("ru").contains("резервн"),
+            "{}",
+            wallos.label_for("ru")
+        );
     }
 }

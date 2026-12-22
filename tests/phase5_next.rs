@@ -67,6 +67,9 @@ mod schema;
 #[path = "../src/service.rs"]
 mod service;
 #[allow(dead_code)]
+#[path = "../src/singbox_geo.rs"]
+mod singbox_geo;
+#[allow(dead_code)]
 #[path = "../src/sni_library.rs"]
 mod sni_library;
 #[allow(dead_code)]
@@ -660,7 +663,8 @@ fn backup_v4_roundtrip_verify_and_v3_compat() {
         fs::read_to_string(r2.join("usr/local/etc/xray/config.json")).unwrap(),
         "{\"inbounds\":[]}"
     );
-    // v3 bundle (state-only) still restores.
+    // v3 bundle (state-only) restores only with explicit opt-in
+    // (ds120: default restore of unauthenticated v3 is refused).
     let v3 = r.join("bundle-v3");
     write(&v3, "etc/ddr/.env", b"CORE='singbox'\n", 0o600);
     let sha = tx::sha256_hex(b"CORE='singbox'\n");
@@ -671,7 +675,17 @@ fn backup_v4_roundtrip_verify_and_v3_compat() {
         0o600,
     );
     let r3 = root("backup3");
-    apply::backup_restore(&r3, &v3).unwrap();
+    assert!(apply::backup_restore(&r3, &v3).is_err());
+    assert!(!r3.join("etc/ddr/.env").exists());
+    apply::backup_restore_with_auth(
+        &r3,
+        &v3,
+        &apply::BackupAuthOpts {
+            allow_legacy_v3: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
     assert!(fs::read_to_string(r3.join("etc/ddr/.env"))
         .unwrap()
         .contains("singbox"));
@@ -878,12 +892,33 @@ fn deploy_and_subscription_rebuild_embed_hy2_pin() {
     assert!(r.join(core::HY2_CERT_REL).is_file());
     assert!(r.join(core::HY2_KEY_REL).is_file());
     let pin = core::cert::hy2_cert_pin_colon(&r.join(core::HY2_CERT_REL)).unwrap();
+    // Independent pin via openssl fingerprint (ds128): the
+    // expected value must not come from the code under test.
+    let fp = Command::new("openssl")
+        .args(["x509", "-in"])
+        .arg(r.join(core::HY2_CERT_REL))
+        .args(["-noout", "-fingerprint", "-sha256"])
+        .output()
+        .unwrap();
+    assert!(fp.status.success(), "openssl fingerprint failed");
+    let fp = String::from_utf8_lossy(&fp.stdout);
+    let independent_pin = fp
+        .trim()
+        .split('=')
+        .nth(1)
+        .expect("fingerprint shape")
+        .to_ascii_uppercase();
+    assert_eq!(
+        pin, independent_pin,
+        "hy2 pin != openssl SHA256 fingerprint"
+    );
+    let independent_enc = independent_pin.replace(':', "%3A");
     let sub = fs::read_to_string(r.join("etc/ddr/subscribe/uri-list.txt")).unwrap();
     let hy2 = sub.lines().find(|l| l.starts_with("hysteria2://")).unwrap();
     assert!(
         hy2.contains(&format!(
             "?sni=localhost&insecure=1&pinSHA256={}&obfs=salamander&obfs-password=",
-            core::pct_encode(&pin)
+            independent_enc
         )) && hy2.ends_with("#A-Box-Hy2"),
         "{hy2}"
     );
@@ -893,7 +928,7 @@ fn deploy_and_subscription_rebuild_embed_hy2_pin() {
     let (ok, out) = cli(&r, &["subscription", "--server", "203.0.113.7", "--json"]);
     assert!(ok, "{out}");
     let sub2 = fs::read_to_string(r.join("etc/ddr/subscribe/uri-list.txt")).unwrap();
-    assert!(sub2.contains(&core::pct_encode(&pin)), "{sub2}");
+    assert!(sub2.contains(&independent_enc), "{sub2}");
     assert_eq!(fs::read(r.join(core::HY2_CERT_REL)).unwrap(), cert_bytes);
     // Trusted hy2_domain on a native core: no pair, insecure=0.
     let r2 = root("hy2trusted");
@@ -1152,23 +1187,50 @@ fn sni_run_and_probe_sni_honest_failures() {
 
 /// Real stage-1 + stage-2 probe against a local TLS server
 /// (self-signed CA leaf, SAN www.example.com, ALPN h2, TLS1.3).
-/// Skips when openssl is missing or :443 cannot be bound
-/// (unprivileged CI); the public-IP screen is injected open
-/// here only, production always passes valid_public_ip.
+/// Skips ONLY when openssl is missing; cert/server failures
+/// after that fail the test (ds128). The server binds an
+/// ephemeral port (port 0): :443 is privileged, so non-root
+/// CI/sandbox users cannot bind it (bind failure at spawn),
+/// and a fixed port also collides with foreign listeners.
+/// The public-IP screen is injected open here only,
+/// production always passes valid_public_ip.
 #[test]
 fn sni_stage1_stage2_local_tls_e2e() {
+    // Serialize env mutation; restore env on Drop
+    // (incl. panic) so parallel tests are not polluted.
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct EnvGuard(Option<std::ffi::OsString>);
+    impl Drop for EnvGuard {
+        fn drop(&mut self) {
+            match &self.0 {
+                Some(v) => std::env::set_var("CURL_CA_BUNDLE", v),
+                None => std::env::remove_var("CURL_CA_BUNDLE"),
+            }
+        }
+    }
+    struct ChildGuard(std::process::Child);
+    impl Drop for ChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    if Command::new("openssl").arg("version").output().is_err() {
+        return; // openssl missing: the only cert-stage skip
+    }
     let r = root("sni-e2e");
-    let run = |args: &[&str]| -> bool {
-        Command::new("openssl")
+    let run = |args: &[&str]| {
+        let out = Command::new("openssl")
             .args(args)
             .current_dir(&r)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status()
-            .map(|s| s.success())
-            .unwrap_or(false)
+            .unwrap();
+        assert!(out.success(), "openssl {args:?} failed");
     };
-    if !run(&[
+    run(&[
         "req",
         "-x509",
         "-newkey",
@@ -1186,15 +1248,13 @@ fn sni_stage1_stage2_local_tls_e2e() {
         "basicConstraints=critical,CA:TRUE",
         "-addext",
         "keyUsage=critical,keyCertSign,cRLSign",
-    ]) {
-        return;
-    }
+    ]);
     fs::write(
         r.join("leaf.cnf"),
         "[req]\ndistinguished_name=dn\nreq_extensions=ext\n[dn]\n[ext]\nsubjectAltName=DNS:www.example.com,DNS:example.com\n",
     )
     .unwrap();
-    if !run(&[
+    run(&[
         "req",
         "-newkey",
         "rsa:2048",
@@ -1207,7 +1267,8 @@ fn sni_stage1_stage2_local_tls_e2e() {
         "/CN=www.example.com",
         "-config",
         "leaf.cnf",
-    ]) || !run(&[
+    ]);
+    run(&[
         "x509",
         "-req",
         "-in",
@@ -1225,9 +1286,7 @@ fn sni_stage1_stage2_local_tls_e2e() {
         "ext",
         "-extfile",
         "leaf.cnf",
-    ]) {
-        return;
-    }
+    ]);
     // curl CA bundle: test CA + system bundle (parallel tests'
     // real curl calls keep verifying).
     let mut bundle = fs::read(r.join("ca.crt")).unwrap();
@@ -1235,60 +1294,93 @@ fn sni_stage1_stage2_local_tls_e2e() {
         bundle.extend_from_slice(&sys);
     }
     fs::write(r.join("bundle.pem"), &bundle).unwrap();
+    // Pin modes independent of umask: hardened_command only
+    // forwards CURL_CA_BUNDLE when the bundle and its ancestors
+    // are not group/other writable (valid_ca_bundle). A group-
+    // writable umask (e.g. 0007) otherwise silently drops the
+    // override for non-root users and curl rejects the test CA.
+    fs::set_permissions(&r, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(r.join("bundle.pem"), fs::Permissions::from_mode(0o644)).unwrap();
+    let _env = EnvGuard(std::env::var_os("CURL_CA_BUNDLE"));
     std::env::set_var("CURL_CA_BUNDLE", r.join("bundle.pem"));
 
-    // Python HTTPS server: answers HEAD (curl -I) and negotiates
-    // ALPN h2 for the stage-2 s_client check. openssl s_server
-    // -www hangs on HEAD, so it cannot serve stage 1.
+    // Python HTTPS server: binds an ephemeral port (0) first,
+    // then atomically publishes ready-<alpn> containing the
+    // actual port, so readiness proves OUR child owns the
+    // listener (a bare connect could hit a foreign process)
+    // and hands the port back. HEAD for curl -I, ALPN from
+    // argv for the stage-2 s_client check.
     fs::write(
         r.join("srv.py"),
         concat!(
-            "import ssl,http.server\n",
+            "import ssl,http.server,sys,os\n",
             "ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n",
             "ctx.load_cert_chain('leaf.crt','leaf.key')\n",
-            "import sys\n",
             "ctx.set_alpn_protocols(sys.argv[1].split(','))\n",
             "ctx.minimum_version=ssl.TLSVersion.TLSv1_3\n",
             "class H(http.server.BaseHTTPRequestHandler):\n",
             " def do_HEAD(self):\n",
             "  self.send_response(200);self.send_header('Content-Length','0');self.end_headers()\n",
             " def log_message(self,*a): pass\n",
-            "s=http.server.ThreadingHTTPServer(('127.0.0.1',443),H)\n",
+            "s=http.server.ThreadingHTTPServer(('127.0.0.1',0),H)\n",
             "s.socket=ctx.wrap_socket(s.socket,server_side=True)\n",
+            "ready='ready-'+sys.argv[1].replace(',','_').replace('/','_')\n",
+            "open(ready+'.tmp','w').write(str(s.server_address[1]))\n",
+            "os.replace(ready+'.tmp',ready)\n",
             "s.serve_forever()\n"
         ),
     )
     .unwrap();
-    // Two server incarnations: curl offers h2 in ALPN even
-    // without --http2, and the python server speaks HTTP/1.1,
-    // so stage 1 runs against http/1.1-only ALPN and stage 2
-    // against h2 ALPN.
-    let spawn = |alpn: &str| -> Option<std::process::Child> {
-        let mut server = Command::new("python3")
-            .args(["srv.py", alpn])
-            .current_dir(&r)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .ok()?;
-        for _ in 0..50 {
-            if std::net::TcpStream::connect("127.0.0.1:443").is_ok() {
-                return Some(server);
+    // Spawn with bounded retries: a child that exits before
+    // ready or never publishes its port is retried on a fresh
+    // ephemeral port (stderr kept in a log for the panic
+    // message instead of being swallowed); only exhausting
+    // every attempt fails the test.
+    let spawn = |alpn: &str| -> (ChildGuard, u16) {
+        let tag = alpn.replace([',', '/'], "_");
+        let ready = r.join(format!("ready-{tag}"));
+        let log = r.join(format!("srv-{tag}.log"));
+        let mut last = String::new();
+        for attempt in 1..=3 {
+            let _ = fs::remove_file(&ready);
+            let stderr = fs::File::create(&log).expect("create TLS server log");
+            let mut server = Command::new("python3")
+                .args(["srv.py", alpn])
+                .current_dir(&r)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr)
+                .spawn()
+                .expect("spawn python3 TLS server");
+            // Up to 10s per attempt for the port file; a
+            // partially visible file just retries the read.
+            for _ in 0..100 {
+                if let Ok(text) = fs::read_to_string(&ready) {
+                    if let Ok(port) = text.trim().parse::<u16>() {
+                        if port != 0 && server.try_wait().unwrap().is_none() {
+                            return (ChildGuard(server), port);
+                        }
+                    }
+                }
+                if let Some(status) = server.try_wait().unwrap() {
+                    last = format!("attempt {attempt}: exited {status} before ready");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            if server.try_wait().unwrap().is_some() {
-                return None;
+            if last.is_empty() || !last.starts_with(&format!("attempt {attempt}")) {
+                last = format!("attempt {attempt}: never became ready in 10s");
+                let _ = server.kill();
+                let _ = server.wait();
             }
-            std::thread::sleep(std::time::Duration::from_millis(100));
         }
-        let _ = server.kill();
-        None
+        let stderr = fs::read_to_string(&log).unwrap_or_default();
+        panic!("TLS server failed to start ({last}); stderr: {stderr}");
     };
-    let Some(mut server) = spawn("http/1.1") else {
-        return; // cannot bind :443 (unprivileged CI): skip
-    };
-    let (ip, m) = probe::sni_stage1_probe(
+    let (server, port) = spawn("http/1.1");
+    let (ip, m) = probe::sni_stage1_probe_at(
         "www.example.com",
+        port,
         5,
         true,
         false,
@@ -1299,25 +1391,17 @@ fn sni_stage1_stage2_local_tls_e2e() {
     assert_eq!(ip.to_string(), "127.0.0.1");
     assert_eq!(m.http_code, 200, "{m:?}");
     assert!(m.app_s > 0.0);
-    let _ = server.kill();
-    let _ = server.wait();
-    // Wait for the port to free before rebinding.
-    for _ in 0..50 {
-        if std::net::TcpStream::connect("127.0.0.1:443").is_err() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    let Some(mut server) = spawn("h2,http/1.1") else {
-        return;
-    };
-    let check = probe::sni_openssl_check("www.example.com", "127.0.0.1".parse().unwrap(), 5);
+    drop(server);
+    // Fresh ephemeral port for stage 2: no fixed-port rebind,
+    // so no wait-for-free / TIME_WAIT race between stages.
+    let (_server, port) = spawn("h2,http/1.1");
+    let check =
+        probe::sni_openssl_check_at("www.example.com", "127.0.0.1".parse().unwrap(), port, 5);
     assert_eq!(check.tls13, Some(true), "{check:?}");
     assert_eq!(check.alpn, "h2", "{check:?}");
     assert_eq!(check.san, Some(true), "{check:?}");
     // Wrong SNI name must not pass SAN.
-    let bad = probe::sni_openssl_check("other.example.net", "127.0.0.1".parse().unwrap(), 5);
+    let bad =
+        probe::sni_openssl_check_at("other.example.net", "127.0.0.1".parse().unwrap(), port, 5);
     assert_eq!(bad.san, Some(false), "{bad:?}");
-    let _ = server.kill();
-    let _ = server.wait();
 }

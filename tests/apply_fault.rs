@@ -353,12 +353,20 @@ fn ota_seq_expiry_sha_and_rollback_legacy() {
         "{}",
         String::from_utf8_lossy(&out.stdout)
     );
-    // Expired / replayed seq metas are refused too (signature
-    // gate fires first for unsigned metas).
+    // Expired but unsigned: the signature gate fires first, so
+    // this only pins refusal ordering -- the expiry/seq/sha
+    // gates themselves are unit-tested in src/apply.rs
+    // (ds117_ota_field_and_pkg_gates_reachable), since no test
+    // can sign against the compiled-in trust root.
     let out = ota(format!(
         r#"{{"version":"3.0.0","seq":6,"expires":1,"sha256":"{sha}"}}"#
     ));
     assert_eq!(out.status.code(), Some(4));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("no signature"),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
     assert_eq!(
         fs::read(r.join("usr/local/bin/abox-rs")).unwrap(),
         elf("bad")
@@ -442,7 +450,27 @@ fn dual_lock_excludes_second_holder() {
         .stdout(std::process::Stdio::piped())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_millis(700));
+    // Wait for the holder to confirm the flock (fixed sleep
+    // raced slow python3 startup and never detected a holder
+    // that died before locking).
+    {
+        use std::io::BufRead;
+        let stdout = holder.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut line = String::new();
+            let _ = std::io::BufReader::new(stdout).read_line(&mut line);
+            let _ = tx.send(line);
+        });
+        let line = rx
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("lock holder did not report within 10s");
+        assert_eq!(line.trim(), "locked", "holder failed to lock");
+        assert!(
+            holder.try_wait().unwrap().is_none(),
+            "lock holder exited early"
+        );
+    }
     let m = manifest(&r, r#"{"version":1,"policy":{"cn_block":true}}"#);
     let out = run(
         &r,

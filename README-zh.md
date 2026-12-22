@@ -138,7 +138,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 **DNS 设置。** 自动实测优选会用真实查询分别测出最快的明文 DNS、DoT 与 DoH；另有自定义填写、Cloudflare / Quad9 预置、改动前的配置快照回滚，以及三模式设置（仅 IPv4 / 仅 IPv6 / 双栈）。DoT 经 systemd-resolved 生效；DoH 经本地 dnscrypt-proxy 转发。
 
-**Wallos。** 可选的自托管订阅管理器（Docker）。菜单默认安装 `bellamy/wallos:latest` 镜像并绑定 `127.0.0.1`；数据持久化在 `/opt/wallos`，上一代会快照以便回滚，状态/备份/修复在同一工具箱页。公网 HTTPS 前端或隧道不内置——请自行在前面加反向代理（例如 Caddy `2.11.9` 或更新版本）或隧道，切勿在明文 HTTP 上录入个人数据。
+**Wallos。** 可选的自托管订阅管理器（Docker）。菜单默认安装 `bellamy/wallos@sha256:2bafb54e0068af7a7841a4d88769c485ae6d155c4b7fcfcf3f1086dfb6621842` 镜像并绑定 `127.0.0.1`；数据持久化在 `/opt/wallos`，上一代会快照以便回滚，状态/备份/修复在同一工具箱页。公网 HTTPS 前端或隧道不内置——请自行在前面加反向代理（例如 Caddy `2.11.9` 或更新版本）或隧道，切勿在明文 HTTP 上录入个人数据。
 
 **主动防御。** 系统没有 Fail2ban 时自动安装。它的 jail 除 SSH 外，还覆盖从现行 Xray / sing-box 配置里收割到的全部公网端口——不只是最近一次部署的端口——封禁时长递增。Wallos 有盯住其登录入口的专属 jail。
 
@@ -150,7 +150,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 **核心版本。** Xray、sing-box、Hysteria 与 shadowsocks-rust 均默认跟随官方最新稳定版（`auto-stable`，排除草稿／预发布标签）。不设冷却期；采用前仍须通过 SHA-256 清单校验、二进制版本探测、配置检查与健康检查关卡。`auto-stable` 模式下上游下载失败后，自动恢复会重新选版：先尝试同标签版本化镜像，再尝试当前经验证的镜像版本，后者可能较旧。上游与镜像均无可用候选时，安装程序拒绝安装；不会自动回落到固定兼容钉版。显式版本可在菜单 14 或用 `core --name <core> --version X.Y.Z` 请求；显式指定时镜像恢复必须与所选标签完全匹配，绝不悄悄换版。这四核心没有 `pinned` 策略，也没有 `ABOX_*_VERSION` / `ABOX_*_UPDATE_POLICY` 环境覆盖（下文 cloudflared 的兜底钉版为例外）。Xray >= `v26.9.8` 对 REALITY ClientHello 有 ML-KEM 要求，可能破坏客户端互通，因此采用新版 Xray 时仍须验证客户端握手。Argo 使用的 cloudflared 在 digest/checksums 交叉校验后安装最新稳定版，失败时回退到已验钉版 `2026.12.2`；Wallos 的 HTTPS 前端 Caddy 不内置——如自行安装，请使用 Caddy `2.11.9` 或更新版本。已发布签名时强制执行 Ed25519 验签（见 `docs/SIGNING.md`）。`core-binaries` 中被取代的资产会在镜像刷新时删除；历史兼容钉版映射不保证对应版本仍然可用，因此该发布不是多版本回滚库。
 
-**SNI 候选。** 仓库自带 4,088 条候选域名种子列表（`data/sni-candidates.txt`，已内嵌进 Rust 二进制）。工具箱可在目标 VPS 上实测优选（完整版或微型版）并保存记录。列表里的域名只是候选，不保证在你的网络可用、也不保证适合某个具体的 REALITY 部署。拿不到有效列表时该流程直接失败，不硬凑。
+**SNI 候选。** 仓库自带 746 条候选域名种子列表（`data/sni-candidates.txt`，已内嵌进 Rust 二进制）。工具箱可在目标 VPS 上实测优选（完整版或微型版）并保存记录。列表里的域名只是候选，不保证在你的网络可用、也不保证适合某个具体的 REALITY 部署。拿不到有效列表时该流程直接失败，不硬凑。
 
 ## 命令行
 

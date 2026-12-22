@@ -44,9 +44,12 @@ fn run_menu(r: &std::path::Path, input: &str) -> String {
 
 #[test]
 fn main_subpages_open_and_return() {
+    // Needles must appear only on the sub-page, never in the
+    // parent menu body (ds122: a parent-menu label passes even
+    // when the selection does nothing).
     let cases: &[(u32, &str)] = &[
         (12, "查看节点参数"),
-        (13, "彻底卸载脚本与核心"),
+        (13, "【部署类】"),
         (14, "升级 A-Box 核心脚本"),
         (15, "应用当前内核支持的 BBR/FQ"),
         (16, "删除单个协议"),
@@ -68,21 +71,22 @@ fn main_subpages_open_and_return() {
 
 #[test]
 fn toolbox_subpages_open_and_return() {
+    // Same sub-page-only needle rule as main_subpages above.
     let cases: &[(u32, &str)] = &[
-        (4, "导出脱敏诊断包"),
+        (4, "检查服务器安不安全、证书还剩几天"),
         (5, "一键部署 WARP 出口"),
         (6, "zram 压缩交换"),
         (7, "应用当前内核支持的 BBR/FQ"),
         (8, "本机 DNS（自动测速 / DoT / DoH / 回滚）"),
-        (9, "本地 SNI 优选"),
+        (9, "即将运行本地内置全量 SNI 优选库"),
         (10, "微型主机本地 SNI 优选"),
-        (11, "SNI 优选记录"),
-        (12, "修改节点 SNI"),
+        (11, "未发现 SNI 优选记录"),
+        (12, "没有可修改 SNI 的节点"),
         (13, "将旧版备份安全转换为 manifest v4"),
         (14, "多用户管理"),
         (15, "Wallos 订阅管理"),
-        (16, "指定 IP 连接"),
-        (17, "自定义快捷键"),
+        (16, "指定 IP 连接（只让名单里的 IP 连选中的代理端口）"),
+        (17, "当前快捷键："),
         (18, "改设置先试10分钟"),
         (19, "开启大陆黑名单"),
     ];

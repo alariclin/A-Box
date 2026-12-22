@@ -5,6 +5,9 @@
 #[path = "../src/apply.rs"]
 mod apply;
 #[allow(dead_code)]
+#[path = "../src/cert.rs"]
+mod cert;
+#[allow(dead_code)]
 #[path = "../src/cn_whitelist.rs"]
 mod cn_whitelist;
 #[allow(dead_code)]
@@ -162,7 +165,7 @@ fn rehash_tamper_and_stripped_sidecar_refused() {
     fs::set_permissions(&sep, fs::Permissions::from_mode(0o600)).unwrap();
     let opts = apply::BackupAuthOpts {
         confirm_import: true,
-        allowlist: None,
+        ..Default::default()
     };
     assert!(apply::backup_restore_with_auth(&fresh, &dest4, &opts).is_err());
 }
@@ -190,8 +193,8 @@ fn recovery_import_gates() {
     let key_hex = String::from_utf8(genuine.clone()).unwrap();
     let fp = apply::backup_key_fingerprint(key_hex.trim());
     let opts = apply::BackupAuthOpts {
-        confirm_import: false,
         allowlist: Some(fp),
+        ..Default::default()
     };
     apply::backup_restore_with_auth(&fresh, &dest, &opts).unwrap();
     assert!(fresh.join(apply::BACKUP_KEY_REL).is_file());
@@ -207,7 +210,7 @@ fn recovery_import_gates() {
     fs::set_permissions(&adjacent, fs::Permissions::from_mode(0o600)).unwrap();
     let opts = apply::BackupAuthOpts {
         confirm_import: true,
-        allowlist: None,
+        ..Default::default()
     };
     apply::backup_restore_with_auth(&fresh2, &dest, &opts).unwrap();
     let fresh3 = root("rec-broken-sep");
@@ -228,7 +231,7 @@ fn recovery_import_gates() {
 }
 
 #[test]
-fn legacy_v3_still_restores_and_v4_manual_refused() {
+fn legacy_v3_requires_opt_in_and_v4_manual_refused() {
     let r = root("legacy");
     let v3 = r.join("bundle-v3");
     write(&v3, "etc/ddr/.env", b"CORE='singbox'\n");
@@ -241,8 +244,19 @@ fn legacy_v3_still_restores_and_v4_manual_refused() {
     );
     let lines = apply::backup_verify_with_root(&r, &v3).unwrap();
     assert!(lines[0].contains("legacy-sha256-only"), "{lines:?}");
+    // ds120: unauthenticated v3 must not restore by default --
+    // relabelling a tampered v4 bundle as v3 (dropping the HMAC
+    // sidecar, rehashing) would bypass backup authentication.
+    // Explicit operator opt-in only.
     let r2 = root("legacy2");
-    apply::backup_restore(&r2, &v3).unwrap();
+    let err = apply::backup_restore(&r2, &v3).unwrap_err();
+    assert!(err.to_string().contains("--allow-legacy-v3"), "{err}");
+    assert!(!r2.join("etc/ddr/.env").exists());
+    let opts = apply::BackupAuthOpts {
+        allow_legacy_v3: true,
+        ..Default::default()
+    };
+    apply::backup_restore_with_auth(&r2, &v3, &opts).unwrap();
     assert!(fs::read_to_string(r2.join("etc/ddr/.env"))
         .unwrap()
         .contains("singbox"));

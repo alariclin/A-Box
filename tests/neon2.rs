@@ -47,6 +47,9 @@ mod schema;
 #[path = "../src/service.rs"]
 mod service;
 #[allow(dead_code)]
+#[path = "../src/singbox_geo.rs"]
+mod singbox_geo;
+#[allow(dead_code)]
 #[path = "../src/sni_library.rs"]
 mod sni_library;
 #[allow(dead_code)]
@@ -76,6 +79,25 @@ fn root(name: &str) -> PathBuf {
     let _ = fs::remove_dir_all(&r);
     fs::create_dir_all(r.join("etc/ddr")).unwrap();
     r
+}
+/// Run one #[ignore]d inner test of this same binary in a child
+/// process with a controlled PATH (ds123: mutating the process-wide
+/// PATH via set_var races every parallel test in this binary;
+/// a child process gets its own environment).
+fn run_inner(name: &str, r: &Path, zip: &Path, path_env: &str) -> std::process::Output {
+    Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", name, "--ignored", "--nocapture"])
+        .env("PATH", path_env)
+        .env("DS123_ROOT", r)
+        .env("DS123_ZIP", zip)
+        .output()
+        .unwrap()
+}
+fn inner_root_zip() -> (PathBuf, PathBuf) {
+    (
+        PathBuf::from(std::env::var("DS123_ROOT").expect("DS123_ROOT")),
+        PathBuf::from(std::env::var("DS123_ZIP").expect("DS123_ZIP")),
+    )
 }
 fn write(root: &Path, rel: &str, data: &[u8], mode: u32) {
     let p = root.join(rel);
@@ -177,16 +199,29 @@ fn atomic_write_preserves_owner_and_group_read() {
     assert_eq!(m.mode() & 0o007, 0, "other access granted: {:o}", m.mode());
 }
 
-// 3a) BusyBox unzip has no -Z1 (and no -j): extraction must fall back.
+// 3a) BusyBox unzip has no -Z1 (and no -j): extraction must fall
+// back to -l/-p. The member uses bzip2 (method 12) so the
+// pure-Rust extractor refuses as "unsupported" and the unzip
+// fallback is really exercised. The fake is reached through the
+// cfg(test) seam by absolute path: production resolves bare
+// "unzip" in trusted dirs only, so the old PATH-injected fake
+// could never run (and mutating process-wide PATH raced parallel
+// tests) -- ds123.
 #[test]
 fn install_zip_with_busybox_unzip() {
     let r = root("busybox");
     let fakebin = r.join("fakebin");
     fs::create_dir_all(&fakebin).unwrap();
+    let log = r.join("unzip.log");
     // BusyBox-like unzip: -l and -p only; -Z1/-j are usage errors.
-    let script = "#!/usr/bin/env python3\n\
+    // Every invocation is logged (path baked in: hardened_command
+    // clears the child environment) so the test proves the
+    // fallback sequence (-Z1 refused, then -l, then -p) ran.
+    let script = format!(
+        "#!/usr/bin/env python3\n\
         import sys, zipfile\n\
         args = sys.argv[1:]\n\
+        open({log:?}, 'a').write(' '.join(args) + '\\n')\n\
         if any(a.startswith('-Z') or a == '-j' for a in args):\n\
         \x20   sys.stderr.write('unzip: invalid option\\n'); sys.exit(1)\n\
         zf = [a for a in args if a.endswith('.zip')][0]\n\
@@ -195,18 +230,20 @@ fn install_zip_with_busybox_unzip() {
         \x20   print('Archive:  ' + zf)\n\
         \x20   print('  Length      Date    Time    Name')\n\
         \x20   print('---------  ---------- -----   ----')\n\
-        \x20   [print(f'{i.file_size:9d}  2026-01-01 00:00   {i.filename}') for i in z.infolist()]\n\
+        \x20   [print(f'{{i.file_size:9d}}  2026-01-01 00:00   {{i.filename}}') for i in z.infolist()]\n\
         \x20   print('---------                     -------')\n\
-        \x20   print(f'{sum(i.file_size for i in z.infolist()):9d}                     {len(z.infolist())} files')\n\
+        \x20   print(f'{{sum(i.file_size for i in z.infolist()):9d}}                     {{len(z.infolist())}} files')\n\
         elif '-p' in args:\n\
         \x20   member = [a for a in args if not a.startswith('-') and not a.endswith('.zip')][0]\n\
         \x20   sys.stdout.buffer.write(z.read(member))\n\
         else:\n\
-        \x20   sys.exit(1)\n";
+        \x20   sys.exit(1)\n",
+        log = log.to_str().unwrap()
+    );
     write(&r, "fakebin/unzip", script.as_bytes(), 0o755);
     let zip_path = r.join("xray.zip");
     let py = format!(
-        "import zipfile\nz=zipfile.ZipFile({zip_path:?},'w')\nz.writestr('xray', b'\\x7fELF'+b'x'*124)\nz.writestr('geoip.dat', b'geo')\nz.close()\n",
+        "import zipfile\nz=zipfile.ZipFile({zip_path:?},'w',zipfile.ZIP_BZIP2)\nz.writestr('xray', b'\\x7fELF'+b'x'*124)\nz.writestr('geoip.dat', b'geo')\nz.close()\n",
         zip_path = zip_path.to_str().unwrap()
     );
     assert!(Command::new("python3")
@@ -215,14 +252,26 @@ fn install_zip_with_busybox_unzip() {
         .status()
         .unwrap()
         .success());
-    let old_path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", format!("{}:{old_path}", fakebin.display()));
     let spec = core::asset_spec(core::CoreKind::Xray, "26.11.9", core::Arch::X86_64).unwrap();
-    let res = core::install_core_allow_unverified(&r, &spec, &zip_path);
-    std::env::set_var("PATH", old_path);
-    let rep = res.unwrap();
+    let fake = fakebin.join("unzip");
+    let rep = core::install_core_allow_unverified_with_unzip(
+        &r,
+        &spec,
+        &zip_path,
+        fake.to_str().unwrap(),
+    )
+    .unwrap();
     assert_eq!(rep.bin_rel, "usr/local/bin/xray");
     assert!(r.join("usr/local/bin/xray").exists());
+    let calls = fs::read_to_string(&log).unwrap_or_default();
+    let lines: Vec<&str> = calls.lines().collect();
+    assert!(
+        lines.len() >= 3
+            && lines[0].contains("-Z1")
+            && lines[1].contains("-l")
+            && lines[2].contains("-p"),
+        "fallback sequence not exercised: {calls}"
+    );
 }
 
 // 3b) musl hosts must get the musl shadowsocks asset, not gnu.
@@ -472,38 +521,63 @@ fn ota_unsigned_no_overwrite_or_downgrade() {
 // --- batch-2 additions ---
 
 // 10) Trust root must not be env-overridable in production.
+// Discriminating case (ds123): the meta is validly signed by an
+// attacker key whose public half is offered via the env var; if
+// the env were honored the signature would verify, so a
+// "signature verification failed" refusal proves it is ignored.
+// (The old garbage-key/invalid-signature case could not tell the
+// two apart.)
 #[test]
 fn signing_pubkeys_env_ignored() {
     let r = root("trust");
     write(&r, "etc/ddr/A-Box.sh", b"v1\n", 0o755);
     let pkg = r.join("pkg.sh");
     fs::write(&pkg, b"v2\n").unwrap();
-    let meta = json!({"version":"2.0.0","seq":9,"expires":9999999999i64,
-        "sha256":tx::sha256_hex(b"v2\n"),"signature":"AAAA"});
+    // Test-only attacker keypair (fixed seed, never a real key).
+    let seed = [7u8; 32];
+    let attacker_entry = format!(
+        "attacker:{}",
+        ed25519::base64_encode(&ed25519::public_key(&seed))
+    );
+    let mut meta = json!({"version":"2.0.0","seq":9,"expires":9999999999i64,
+        "arch":std::env::consts::ARCH,
+        "sha256":tx::sha256_hex(b"v2\n")});
+    let signing_bytes = ed25519::ota_meta_signing_bytes(&meta).unwrap();
+    let sig = ed25519::base64_encode(&ed25519::sign(&seed, &signing_bytes));
+    // Sanity: the signature really is valid under the attacker key.
+    assert!(ed25519::verify_any_entries(
+        &[&attacker_entry],
+        &signing_bytes,
+        &sig
+    ));
+    meta["signature"] = json!(sig);
     let metaf = r.join("meta.json");
     fs::write(&metaf, meta.to_string()).unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_abox-rs"))
-        .args([
-            "ota",
-            "--root",
-            r.to_str().unwrap(),
-            "--pkg",
-            pkg.to_str().unwrap(),
-            "--meta",
-            metaf.to_str().unwrap(),
-            "--require-sig",
-            "--json",
-        ])
-        .env("ABOX_RS_SIGNING_PUBKEYS", "garbage-not-a-key")
-        .output()
-        .unwrap();
-    let s =
-        String::from_utf8_lossy(&out.stdout).into_owned() + &String::from_utf8_lossy(&out.stderr);
-    assert!(
-        !s.contains("pubkey table invalid"),
-        "env override honored: {s}"
-    );
-    assert!(s.contains("signature verification failed"), "{s}");
+    for env_val in [attacker_entry.as_str(), "garbage-not-a-key"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_abox-rs"))
+            .args([
+                "ota",
+                "--root",
+                r.to_str().unwrap(),
+                "--pkg",
+                pkg.to_str().unwrap(),
+                "--meta",
+                metaf.to_str().unwrap(),
+                "--require-sig",
+                "--json",
+            ])
+            .env("ABOX_RS_SIGNING_PUBKEYS", env_val)
+            .output()
+            .unwrap();
+        let s = String::from_utf8_lossy(&out.stdout).into_owned()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "env override honored: {s}");
+        assert!(
+            !s.contains("pubkey table invalid"),
+            "env override honored: {s}"
+        );
+        assert!(s.contains("signature verification failed"), "{s}");
+    }
 }
 
 // 11) FAMILIES gains cn-block.
@@ -697,7 +771,7 @@ fn atomic_write_owned_new_file() {
 
 // 18) Pure-Rust zip extraction: stored + deflated members, CRC
 //     verified, duplicates/corruption refused, and install works
-//     with no unzip binary on PATH at all.
+//     with no unzip binary on PATH at all (child process, ds123).
 #[test]
 fn zip_pure_rust_extract() {
     let r = root("zippure");
@@ -726,21 +800,105 @@ fn zip_pure_rust_extract() {
     let got = core::zip_extract_member(&bytes, "xray").unwrap();
     assert_eq!(got, elf);
     assert!(core::zip_extract_member(&bytes, "missing").is_err());
-    // Corrupt one byte in the compressed stream: CRC/inflate must fail.
+    // Precise deflate corruption: flip a byte inside the xray
+    // member's compressed stream (local header is 30 bytes +
+    // name + extra), not an arbitrary midpoint of the file.
+    let name_len = u16::from_le_bytes([bytes[26], bytes[27]]) as usize;
+    let extra_len = u16::from_le_bytes([bytes[28], bytes[29]]) as usize;
+    let data_off = 30 + name_len + extra_len;
     let mut bad = bytes.clone();
-    let mid = bad.len() / 2;
-    bad[mid] ^= 0xff;
-    assert!(core::zip_extract_member(&bad, "xray").is_err());
-    // Install with an empty PATH (no unzip anywhere).
+    bad[data_off + 2] ^= 0xff;
+    let e = core::zip_extract_member(&bad, "xray").unwrap_err();
+    let msg = e.to_string();
+    assert!(
+        msg.contains("inflate") || msg.contains("CRC32") || msg.contains("size mismatch"),
+        "corrupt deflate stream must fail member verification, got: {msg}"
+    );
+    // Precise CRC corruption: stored member, flip one payload
+    // byte; size still matches, so CRC32 must be what refuses.
+    let stored_path = r.join("stored.zip");
+    let marker = "stored-member-payload-0123456789";
+    let py = format!(
+        "import zipfile\nz=zipfile.ZipFile({stored_path:?},'w',zipfile.ZIP_STORED)\nz.writestr('xray', {marker:?}*4)\nz.close()\n",
+        stored_path = stored_path.to_str().unwrap(),
+        marker = marker
+    );
+    assert!(Command::new("python3")
+        .arg("-c")
+        .arg(py)
+        .status()
+        .unwrap()
+        .success());
+    let stored = fs::read(&stored_path).unwrap();
+    assert_eq!(
+        core::zip_extract_member(&stored, "xray").unwrap(),
+        marker.repeat(4).into_bytes()
+    );
+    let pos = stored
+        .windows(marker.len())
+        .position(|w| w == marker.as_bytes())
+        .unwrap();
+    let mut bad = stored.clone();
+    bad[pos + 3] ^= 0xff;
+    let e = core::zip_extract_member(&bad, "xray").unwrap_err();
+    assert!(
+        e.to_string().contains("CRC32 mismatch"),
+        "stored payload flip must fail CRC, got: {e}"
+    );
+    // Duplicate members refused, exact and ./-normalized alike.
+    for (tag, a, b) in [
+        ("dup_exact", "xray", "xray"),
+        ("dup_norm", "./xray", "xray"),
+    ] {
+        let dup_path = r.join(format!("{tag}.zip"));
+        let py = format!(
+            "import zipfile, warnings\nwarnings.filterwarnings('ignore')\nz=zipfile.ZipFile({dup_path:?},'w')\nz.writestr({a:?}, b'one')\nz.writestr({b:?}, b'two')\nz.close()\n",
+            dup_path = dup_path.to_str().unwrap()
+        );
+        assert!(Command::new("python3")
+            .arg("-c")
+            .arg(py)
+            .status()
+            .unwrap()
+            .success());
+        let dup = fs::read(&dup_path).unwrap();
+        let e = core::zip_extract_member(&dup, "xray").unwrap_err();
+        assert!(
+            e.to_string().contains("found 2 times"),
+            "{tag}: duplicate member must be refused, got: {e}"
+        );
+    }
+    // Install with an empty PATH (no unzip anywhere), in a child
+    // process so the process-wide PATH is never mutated.
     let empty = r.join("emptybin");
     fs::create_dir_all(&empty).unwrap();
-    let old_path = std::env::var("PATH").unwrap_or_default();
-    std::env::set_var("PATH", &empty);
-    let spec = core::asset_spec(core::CoreKind::Xray, "26.11.9", core::Arch::X86_64).unwrap();
-    let res = core::install_core_allow_unverified(&r, &spec, &zip_path);
-    std::env::set_var("PATH", old_path);
-    res.unwrap();
+    let out = run_inner(
+        "ds123_empty_path_install_inner",
+        &r,
+        &zip_path,
+        empty.to_str().unwrap(),
+    );
+    assert!(
+        out.status.success(),
+        "inner failed: {}{}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     assert_eq!(fs::read(r.join("usr/local/bin/xray")).unwrap(), elf);
+}
+
+#[test]
+#[ignore = "child-process half of zip_pure_rust_extract"]
+fn ds123_empty_path_install_inner() {
+    let (r, zip_path) = inner_root_zip();
+    // Prove PATH really has no unzip in this child.
+    assert!(Command::new("unzip").arg("-v").output().is_err());
+    let spec = core::asset_spec(core::CoreKind::Xray, "26.11.9", core::Arch::X86_64).unwrap();
+    core::install_core_allow_unverified(&r, &spec, &zip_path).unwrap();
+    assert_eq!(
+        fs::read(r.join("usr/local/bin/xray")).unwrap(),
+        fs::read(r.join("payload.bin")).unwrap()
+    );
 }
 
 // 19) musl asset selection covers sing-box too.
@@ -926,7 +1084,13 @@ fn ufw_insert_positions() {
     assert!(!plan.steps.is_empty());
     for step in &plan.steps {
         assert_eq!(step.argv[0], "ufw", "{:?}", step.argv);
-        assert_eq!(step.argv[1], "prepend", "{:?}", step.argv);
+        // ds72: SSH delete+re-prepend steps carry --force delete;
+        // every rule-adding step is a prepend.
+        if step.argv.get(2).map(String::as_str) == Some("delete") {
+            assert_eq!(step.argv[1], "--force", "{:?}", step.argv);
+        } else {
+            assert_eq!(step.argv[1], "prepend", "{:?}", step.argv);
+        }
         assert!(!step.argv.iter().any(|a| a == "insert"), "{:?}", step.argv);
     }
     let joined: Vec<String> = plan.steps.iter().map(|s| s.argv.join(" ")).collect();
@@ -940,6 +1104,14 @@ fn ufw_insert_positions() {
 #[test]
 fn hy2_link_encoding() {
     let r = root("hy2link");
+    // ds115: pin-less insecure links are refused; fixture cert
+    // (self-signed, test-only) so the pin leg can run.
+    write(
+        &r,
+        "etc/hysteria/server.crt",
+        b"-----BEGIN CERTIFICATE-----\nMIIBSDCB+6ADAgECAhQIYBPH0qgJkcMEYbitLAVHKszv8jAFBgMrZXAwGjEYMBYG\nA1UEAwwPaHkyLmV4YW1wbGUuY29tMB4XDTI2MTIyMjEyMjAzOFoXDTM2MTIxOTEy\nMjAzOFowGjEYMBYGA1UEAwwPaHkyLmV4YW1wbGUuY29tMCowBQYDK2VwAyEA6lex\ncI0YIgNj9SYGO6La32jMP1dSnC8BrEe607KxOI+jUzBRMB0GA1UdDgQWBBRis5OP\nVgbMbEi9K1s73YPVNNk4CTAfBgNVHSMEGDAWgBRis5OPVgbMbEi9K1s73YPVNNk4\nCTAPBgNVHRMBAf8EBTADAQH/MAUGAytlcANBAO7xFfTnGjFI6Vrcf7O5UtRvMFWt\n9SZvDzSoo4ZkXx6/1tvmI/Nmd7sJ3vOcqSBb6YQi0iFzq8IzX+zRhMNwMQ0=\n-----END CERTIFICATE-----\n",
+        0o644,
+    );
     users::add_user(
         &r,
         "hy2",

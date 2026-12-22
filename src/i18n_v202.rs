@@ -14,6 +14,22 @@
 //! order; the terminal's bidi handling renders them RTL.
 
 pub static V202_MSGS: &[(&str, [&str; 6])] = &[
+    ("v202_acme_cf_token_scope", [
+        "Cloudflare API Token 需要该域名的 Zone DNS 编辑权限（DNS-01 验证用）",
+        "Cloudflare API Token 需要該網域的 Zone DNS 編輯權限（DNS-01 驗證用）",
+        "The Cloudflare API Token needs Zone DNS edit permission for this domain (for DNS-01 validation)",
+        "Cloudflare API Token にはこのドメインの Zone DNS 編集権限が必要です（DNS-01 検証用）",
+        "Cloudflare API Token должен иметь право редактирования Zone DNS для этого домена (для проверки DNS-01)",
+        "Cloudflare API Token به مجوز ویرایش Zone DNS برای این دامنه نیاز دارد (برای اعتبارسنجی DNS-01)",
+    ]),
+    ("v202_acme_token_bad", [
+        "Cloudflare API Token 无效（不能为空、单行、至多 512 字符）",
+        "Cloudflare API Token 無效（不能為空、單行、至多 512 字元）",
+        "Invalid Cloudflare API Token (must be non-empty, single-line, at most 512 characters)",
+        "Cloudflare API Token が無効です（空でなく、1 行、最大 512 文字）",
+        "Недопустимый Cloudflare API Token (непустой, одна строка, не более 512 символов)",
+        "Cloudflare API Token نامعتبر است (نباید خالی باشد، تک‌خطی، حداکثر 512 نویسه)",
+    ]),
     ("v202_alert_saved", [
         "告警通知配置已保存（流量到 80% 等）",
         "告警通知設定已儲存（流量到 80% 等）",
@@ -53,6 +69,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "証明書ファイルのパス: ",
         "Путь к файлу сертификата: ",
         "مسیر فایل گواهی: ",
+    ]),
+    ("v202_ask_cf_api_token", [
+        "Cloudflare API Token（回车取消）：",
+        "Cloudflare API Token（Enter 取消）：",
+        "Cloudflare API Token (Enter = cancel): ",
+        "Cloudflare API Token（Enter=キャンセル）: ",
+        "Cloudflare API Token (Enter = отмена): ",
+        "Cloudflare API Token (Enter=لغو): ",
     ]),
     ("v202_ask_cf_protocol", [
         "Cloudflare 协议 http2/quic [http2]：",
@@ -438,6 +462,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Применить этот резолвер %s как локальный DNS?",
         "این حل‌کننده %s به‌عنوان DNS محلی اعمال شود؟",
     ]),
+    ("v202_confirm_clean_detached_keys", [
+        "将删除全部的分离恢复密钥（含仍在磁盘上的备份的密钥）；没有信任密钥时这些备份将无法验证/恢复。确定清理？",
+        "將刪除全部的分離恢復金鑰（含仍在磁碟上的備份的金鑰）；沒有信任金鑰時這些備份將無法驗證/恢復。確定清理？",
+        "This deletes ALL separated recovery keys, including keys of backups still on disk; without the trust key those backups can never verify/restore. Clean up anyway?",
+        "分離復旧キーをすべて削除します（ディスク上にあるバックアップのキーも含む）。信頼キーがない場合、それらのバックアップは検証/復元できなくなります。消去しますか？",
+        "Будут удалены ВСЕ отдельные ключи восстановления, включая ключи резервных копий на диске; без доверенного ключа эти копии нельзя будет проверить/восстановить. Очистить?",
+        "همه کلیدهای بازیابی جدا حذف می‌شود، از جمله کلید پشتیبان‌های روی دیسک؛ بدون کلید اعتماد آن پشتیبان‌ها دیگر قابل بررسی/بازیابی نیستند. پاک شود؟",
+    ]),
     ("v202_confirm_delete_wallos", [
         "删除 Wallos 容器与数据？",
         "刪除 Wallos 容器與資料？",
@@ -566,6 +598,22 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Цель преобразования уже существует или совпадает с источником: %s",
         "مقصد تبدیل از قبل هست یا با منبع یکی است: %s",
     ]),
+    ("v202_core_pin_docs_auto", [
+        "auto-stable 在安装/更新时选择最新官方稳定版标签（不含 draft/prerelease）；配置、客户端兼容与升级后健康门禁仍适用。",
+        "auto-stable 在安裝/更新時選擇最新官方穩定版標籤（不含 draft/prerelease）；設定、用戶端相容與升級後健康門禁仍適用。",
+        "Auto-stable selects the latest official stable tag at install/update time (draft/prerelease excluded); config, client compatibility, and post-upgrade health gates still apply.",
+        "auto-stable はインストール/更新時に最新の公式安定版タグを選択します（draft/prerelease は除外）。設定、クライアント互換性、アップグレード後のヘルスゲートは引き続き適用されます。",
+        "auto-stable при установке/обновлении выбирает последний официальный стабильный тег (draft/prerelease исключены); конфигурация, совместимость клиентов и проверки работоспособности после обновления по-прежнему применяются.",
+        "auto-stable هنگام نصب/به‌روزرسانی آخرین برچسب پایدار رسمی را انتخاب می‌کند (draft/prerelease حذف می‌شوند)؛ پیکربندی، سازگاری کلاینت و گیت‌های سلامت پس از ارتقا همچنان اعمال می‌شوند。",
+    ]),
+    ("v202_core_pin_docs_explicit", [
+        "指定版本：菜单 14 或 `core --name <core> --version X.Y.Z`；指定版本失败时绝不静默切换版本。",
+        "指定版本：選單 14 或 `core --name <core> --version X.Y.Z`；指定版本失敗時絕不靜默切換版本。",
+        "Explicit version: menu 14 or `core --name <core> --version X.Y.Z`; a failed explicit version never silently switches versions.",
+        "明示バージョン: メニュー 14 または `core --name <core> --version X.Y.Z`。明示バージョンが失敗しても、黙って別バージョンに切り替えることはありません。",
+        "Явная версия: меню 14 или `core --name <core> --version X.Y.Z`; при сбое явной версии версия никогда не переключается молча.",
+        "نسخه صریح: منوی 14 یا `core --name <core> --version X.Y.Z`؛ اگر نسخه صریح ناموفق باشد، هرگز بی‌صدا نسخه عوض نمی‌شود。",
+    ]),
     ("v202_core_upgrade_live", [
         "核心升级需 --live + ABOX_RS_ALLOW_LIVE=1 双门（下载校验、重启与健康门离线无法执行，不假装升级）",
         "核心升級需 --live + ABOX_RS_ALLOW_LIVE=1 雙門（下載校驗、重啟與健康門離線無法執行，不假裝升級）",
@@ -661,6 +709,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "消去できる分離復旧キーはありません（0 件）",
         "Отдельных ключей восстановления для очистки нет (0)",
         "کلید بازیابی جدایی برای پاک‌کردن نیست (0)",
+    ]),
+    ("v202_detached_keys_partial", [
+        "分离恢复密钥清理未完全成功（已清理 %s 个）：%s",
+        "分離恢復金鑰清理未完全成功（已清理 %s 個）：%s",
+        "Separated recovery key cleanup incomplete (%s removed): %s",
+        "分離復旧キーの消去が完了しませんでした（%s 件消去）: %s",
+        "Очистка отдельных ключей восстановления не завершена (удалено %s): %s",
+        "پاک‌سازی کلیدهای بازیابی جدا کامل نشد (%s حذف شد): %s",
     ]),
     ("v202_dns_bench_note", [
         "%s 自动测速：每个候选对 example.com 发起 3 次真实查询%s；本机有 IPv6 时另测胜出者的 IPv6 配对",
@@ -766,6 +822,30 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Сохранение языка не удалось: %s",
         "ذخیره زبان ناموفق بود: %s",
     ]),
+    ("v202_live_skipped_firewall", [
+        "已跳过真实执行（防火墙 allowPort）：需要 --live + ABOX_RS_ALLOW_LIVE=1；本应开放 %s",
+        "已跳過真實執行（防火牆 allowPort）：需要 --live + ABOX_RS_ALLOW_LIVE=1；本應開放 %s",
+        "live skipped (firewall allowPort): needs --live + ABOX_RS_ALLOW_LIVE=1; would open %s",
+        "実実行をスキップしました（ファイアウォール allowPort）: --live + ABOX_RS_ALLOW_LIVE=1 が必要です。本来開く対象: %s",
+        "Пропущено реальное выполнение (firewall allowPort): требуется --live + ABOX_RS_ALLOW_LIVE=1; было бы открыто: %s",
+        "اجرای واقعی رد شد (firewall allowPort): نیازمند --live + ABOX_RS_ALLOW_LIVE=1 است؛ در غیر این صورت باز می‌شد: %s",
+    ]),
+    ("v202_live_skipped_reality", [
+        "已跳过真实执行（Reality 端到端验证 SNI %s）：需要 --live + ABOX_RS_ALLOW_LIVE=1；未声称已验证",
+        "已跳過真實執行（Reality 端到端驗證 SNI %s）：需要 --live + ABOX_RS_ALLOW_LIVE=1；未聲稱已驗證",
+        "live skipped (reality e2e verification SNI %s): needs --live + ABOX_RS_ALLOW_LIVE=1; not claimed verified",
+        "実実行をスキップしました（Reality エンドツーエンド検証 SNI %s）: --live + ABOX_RS_ALLOW_LIVE=1 が必要です。検証済みとは主張しません",
+        "Пропущено реальное выполнение (сквозная проверка Reality, SNI %s): требуется --live + ABOX_RS_ALLOW_LIVE=1; проверка не заявляется",
+        "اجرای واقعی رد شد (راستی‌آزمایی سرتاسری Reality با SNI %s): نیازمند --live + ABOX_RS_ALLOW_LIVE=1 است؛ ادعای راستی‌آزمایی نمی‌شود",
+    ]),
+    ("v202_live_skipped_restart", [
+        "已跳过真实执行（重启 %s）：需要 --live + ABOX_RS_ALLOW_LIVE=1；本应运行：%s",
+        "已跳過真實執行（重啟 %s）：需要 --live + ABOX_RS_ALLOW_LIVE=1；本應執行：%s",
+        "live skipped (restart %s): needs --live + ABOX_RS_ALLOW_LIVE=1; would run: %s",
+        "実実行をスキップしました（%s の再起動）: --live + ABOX_RS_ALLOW_LIVE=1 が必要です。本来実行するコマンド: %s",
+        "Пропущено реальное выполнение (перезапуск %s): требуется --live + ABOX_RS_ALLOW_LIVE=1; было бы выполнено: %s",
+        "اجرای واقعی رد شد (راه‌اندازی مجدد %s): نیازمند --live + ABOX_RS_ALLOW_LIVE=1 است؛ در غیر این صورت اجرا می‌شد: %s",
+    ]),
     ("v202_locale_written", [
         "Locale 已写入 etc/locale.conf：%s",
         "Locale 已寫入 etc/locale.conf：%s",
@@ -821,6 +901,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "未実装: %s",
         "Не реализовано: %s",
         "پیاده‌سازی نشده است: %s",
+    ]),
+    ("v202_notify_cfg_corrupt", [
+        "现有通知配置损坏或不可读，已中止保存（未覆盖原文件）：%s",
+        "現有通知設定損壞或不可讀，已中止儲存（未覆寫原檔）：%s",
+        "Existing notify config is corrupt or unreadable; save aborted (original file untouched): %s",
+        "既存の通知設定が破損しているか読めません。保存を中止しました（元のファイルは未変更）: %s",
+        "Существующая конфигурация уведомлений повреждена или нечитаема; сохранение прервано (исходный файл не тронут): %s",
+        "پیکربندی اعلان موجود خراب یا ناخواناست؛ ذخیره متوقف شد (فایل اصلی دست‌نخورده ماند): %s",
     ]),
     ("v202_ntp_live", [
         "启用 NTP 需 live 双门（--live + ABOX_RS_ALLOW_LIVE=1）；systemd 走 timedatectl，OpenRC 走 ntpd/chronyd",
@@ -966,6 +1054,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Этот файл не ярлык A-Box; не удалён",
         "آن فایل میانبر A-Box نیست؛ حذف نشد",
     ]),
+    ("v202_shortcut_refused", [
+        "拒绝写入快捷命令 %s：%s",
+        "拒絕寫入快捷命令 %s：%s",
+        "Refusing to write shortcut %s: %s",
+        "ショートカット %s の書き込みを拒否しました: %s",
+        "Отказ в записи ярлыка %s: %s",
+        "از نوشتن میانبر %s خودداری شد: %s",
+    ]),
     ("v202_shortcut_reset", [
         "快捷命令已重置为 ab / abox",
         "快捷指令已重置為 ab / abox",
@@ -1085,6 +1181,22 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "SS-2022 パスワードは 16 または 32 バイトの base64 でなければなりません（Enter=自動生成）",
         "Пароль SS-2022 должен быть base64 на 16 или 32 байта (Enter = сгенерировать)",
         "گذرواژه SS-2022 باید base64 شانزده یا 32 بایتی باشد (Enter=ساخت خودکار)",
+    ]),
+    ("v202_ssh_authorized_keys_absent", [
+        "authorized_keys：不存在",
+        "authorized_keys：不存在",
+        "authorized_keys: absent",
+        "authorized_keys: ありません",
+        "authorized_keys: отсутствует",
+        "authorized_keys: موجود نیست",
+    ]),
+    ("v202_ssh_authorized_keys_present", [
+        "authorized_keys：存在",
+        "authorized_keys：存在",
+        "authorized_keys: present",
+        "authorized_keys: あります",
+        "authorized_keys: присутствует",
+        "authorized_keys: موجود است",
     ]),
     ("v202_ssh_key_only_note", [
         "SSH 只用密钥登录：先把公钥放进 ~/.ssh/authorized_keys，新开窗口验证能登，再选 2 试运行，确认无误选 3 固定。",
@@ -1348,6 +1460,9 @@ mod tests {
                 assert_ne!(cols[2], cols[0], "{key} en == zh");
             }
         }
-        assert_eq!(V202_MSGS.len(), 160);
+        // Union of ds85 (+2), ds87 (+6), ds88 (+3), ds122 (+3)
+        // over the 160 base; key sets are disjoint (verified
+        // 2026-12-22), so the merged table holds 174 keys.
+        assert_eq!(V202_MSGS.len(), 174);
     }
 }

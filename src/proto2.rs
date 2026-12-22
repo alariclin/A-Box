@@ -115,22 +115,26 @@ fn check_reality(proto: &str, private: &str, public: &str, short_id: &str) -> io
     Ok(())
 }
 
-/// Bash uri_host: bracket a bare IPv6 literal, pass anything else
-/// through. Reject characters that would break out of the
-/// authority component of a share link.
+/// Host for a share-link authority / Clash scalar: an IP literal
+/// (bare IPv6 bracketed) or a STATE_SHAPE domain (single label,
+/// mixed case and trailing dot allowed), mirroring proto.rs
+/// (ds101; this copy was the weaker residual). Anything else --
+/// control/URI/YAML metacharacters, host:port (previously
+/// mis-wrapped as IPv6), already-bracketed forms -- is rejected
+/// rather than embedded raw (ds103).
 fn uri_host(server: &str) -> io::Result<String> {
-    if server.is_empty()
-        || server
-            .chars()
-            .any(|c| c.is_control() || c.is_whitespace() || matches!(c, '@' | '/' | '?' | '#'))
-    {
-        return Err(invalid(format!("server {server:?} is not a valid host")));
+    if let Ok(ip) = server.parse::<std::net::IpAddr>() {
+        return Ok(match ip {
+            std::net::IpAddr::V6(_) => format!("[{server}]"),
+            std::net::IpAddr::V4(_) => server.to_string(),
+        });
     }
-    if server.contains(':') && !server.starts_with('[') {
-        Ok(format!("[{server}]"))
-    } else {
-        Ok(server.to_string())
+    if crate::domain::valid_domain(server, crate::domain::STATE_SHAPE) {
+        return Ok(server.to_string());
     }
+    Err(invalid(format!(
+        "server {server:?} is not a valid IP or domain host"
+    )))
 }
 
 // ------------------------------------------------------------ TUIC
@@ -175,6 +179,17 @@ pub struct TuicSpec {
     pub key_path: String,
     pub listen: String,
     pub server: String, // for the share link; may be empty
+    /// Whole-certificate SHA256 fingerprint (colon-hex) of the
+    /// self-signed cert, when the caller has generated/read it.
+    /// Emitted as the TUIC link `pcs=` pin (Mihomo/Surge/Chute/
+    /// Exclave verify it alongside allow_insecure; clients that
+    /// ignore pcs behave exactly as before -- never claim every
+    /// client is MITM-proof).
+    pub cert_pin: Option<String>,
+    /// Base64 SPKI SHA256 for sing-box client export
+    /// (`certificate_public_key_sha256`); a different value
+    /// from `cert_pin`, computed separately by the caller.
+    pub spki_pin: Option<String>,
 }
 
 impl TuicSpec {
@@ -191,6 +206,8 @@ impl TuicSpec {
             key_path,
             listen: "::".into(),
             server: String::new(),
+            cert_pin: None,
+            spki_pin: None,
         }
     }
 
@@ -240,15 +257,21 @@ impl TuicSpec {
     }
 
     /// tuic://<uuid>:<pass>@<host>:<port>?congestion_control=<cc>
-    /// &alpn=h3&sni=<sni>&allow_insecure=1#TUIC  (Bash verbatim;
-    /// allow_insecure because the cert is self-signed).
+    /// &alpn=h3&sni=<sni>&allow_insecure=1[&pcs=<cert-pin>]#TUIC
+    /// allow_insecure because the cert is self-signed; pcs pins
+    /// the certificate fingerprint for clients that verify it
+    /// (Hy2 insecure=1+pinSHA256 parity, v206 decision).
     pub fn link(&self) -> io::Result<Option<String>> {
         self.validate()?;
         if self.server.is_empty() {
             return Ok(None);
         }
+        let pcs = match &self.cert_pin {
+            Some(pin) if !pin.trim().is_empty() => format!("&pcs={}", pct_encode(pin.trim())),
+            _ => String::new(),
+        };
         Ok(Some(format!(
-            "tuic://{}:{}@{}:{}?congestion_control={}&alpn=h3&sni={}&allow_insecure=1#TUIC",
+            "tuic://{}:{}@{}:{}?congestion_control={}&alpn=h3&sni={}&allow_insecure=1{pcs}#TUIC",
             self.uuid,
             pct_encode(&self.password),
             uri_host(&self.server)?,
@@ -256,6 +279,36 @@ impl TuicSpec {
             self.congestion_control,
             self.sni.to_ascii_lowercase()
         )))
+    }
+
+    /// sing-box client outbound for this node. Self-signed TLS
+    /// stays `insecure: true` (no CA chain to verify) but the
+    /// SPKI pin anchors the exact key when known; without a
+    /// known pin the field is omitted, never faked from the
+    /// certificate fingerprint.
+    pub fn singbox_outbound(&self) -> io::Result<Value> {
+        self.validate()?;
+        let mut tls = json!({
+            "enabled": true,
+            "server_name": self.sni.to_ascii_lowercase(),
+            "insecure": true,
+            "alpn": ["h3"]
+        });
+        if let Some(pin) = &self.spki_pin {
+            if !pin.trim().is_empty() {
+                tls["certificate_public_key_sha256"] = json!([pin.trim()]);
+            }
+        }
+        Ok(json!({
+            "type": "tuic",
+            "tag": "tuic-out",
+            "server": self.server,
+            "server_port": self.port,
+            "uuid": self.uuid,
+            "password": self.password,
+            "congestion_control": self.congestion_control,
+            "tls": tls
+        }))
     }
 }
 
@@ -452,11 +505,17 @@ impl ShadowTlsSpec {
             return Ok(None);
         }
         let q = |v: &str| format!("'{}'", v.replace('\'', "''"));
+        // Same host validation as the share link, then single-quoted
+        // like every other scalar: a bare server containing YAML
+        // flow metacharacters (`,`/`}`/newline) would otherwise
+        // break or inject into the flow mapping, and a bare IPv6
+        // literal would parse as a flow sequence.
+        let host = uri_host(&self.server)?;
         Ok(Some(format!(
             "Clash: - {{name: \"ShadowTLS\", type: ss, server: {}, port: {}, \
              cipher: {SHADOWTLS_SS_METHOD}, password: {}, plugin: shadow-tls, \
              client-fingerprint: chrome, plugin-opts: {{host: {}, password: {}, version: 3}}}}",
-            self.server,
+            q(&host),
             self.port,
             q(&self.inner_password),
             q(&self.sni.to_ascii_lowercase()),
@@ -999,29 +1058,48 @@ pub fn merge_managed_config_rules(
     retired_outbounds: &[&str],
     outbound_key: &str,
 ) -> RoutingMerge {
+    let is_retired = |r: &Value| -> bool {
+        r.get(outbound_key)
+            .and_then(|v| v.as_str())
+            .map(|t| retired_outbounds.contains(&t))
+            .unwrap_or(false)
+    };
+    // Prune stale absorbed records: a hand-written rule the admin
+    // has since deleted from the live config (or whose outbound is
+    // being retired) must not stay recorded forever -- otherwise
+    // the same rule later issued purely as managed would be
+    // mistaken for foreign and survive its own removal.
+    let mut absorbed_all: Vec<Value> = absorbed
+        .iter()
+        .filter(|r| existing.contains(r) && !is_retired(r))
+        .cloned()
+        .collect();
     // Newly absorbed: live, never applied by us, but equal to a new
     // managed rule -- the admin wrote it by hand (Bash G5-9).
-    let mut absorbed_all: Vec<Value> = absorbed.to_vec();
+    // Rules pointing at a retired outbound are removed even if
+    // foreign, so they are never absorbed either.
     for r in existing {
-        if !prev_managed.contains(r) && new_managed.contains(r) && !absorbed_all.contains(r) {
+        if !is_retired(r)
+            && !prev_managed.contains(r)
+            && new_managed.contains(r)
+            && !absorbed_all.contains(r)
+        {
             absorbed_all.push(r.clone());
         }
     }
     let kept_rule = |r: &Value| -> bool {
-        let retired = r
-            .get(outbound_key)
-            .and_then(|v| v.as_str())
-            .map(|t| retired_outbounds.contains(&t))
-            .unwrap_or(false);
-        !retired
+        !is_retired(r)
             && ((!prev_managed.contains(r) && !new_managed.contains(r)) || absorbed_all.contains(r))
     };
     let splice = existing.iter().position(|r| !kept_rule(r));
     let mut kept: Vec<Value> = existing.iter().filter(|r| kept_rule(r)).cloned().collect();
     let at = splice.unwrap_or(kept.len()).min(kept.len());
+    // Fresh managed rules pointing at a retired outbound must not
+    // be spliced back in: kept_rule just removed their live copies
+    // for exactly that reason, and the outbound is going away.
     let fresh: Vec<Value> = new_managed
         .iter()
-        .filter(|r| !kept.contains(r))
+        .filter(|r| !is_retired(r) && !kept.contains(r))
         .cloned()
         .collect();
     for (i, r) in fresh.into_iter().enumerate() {
@@ -1077,6 +1155,36 @@ mod tests {
         assert_ne!(k1, k2);
         let (k3, _) = tuic_cert_paths("weird/tag");
         assert!(k3.contains("tuic-weird_tag-"), "{k3}");
+    }
+
+    #[test]
+    fn tuic_link_pcs_and_singbox_spki_pin() {
+        // v206 TUIC decision: self-signed + fingerprint pin,
+        // Hy2 parity. Link carries pcs=<cert fingerprint>;
+        // sing-box outbound carries the SPKI pin (different
+        // value, base64) -- never the cert fingerprint copied.
+        let mut s = tuic();
+        s.cert_pin = Some("AA:BB:CC".into());
+        s.spki_pin = Some("dGVzdA==".into());
+        let link = s.link().unwrap().unwrap();
+        assert!(
+            link.contains("&allow_insecure=1&pcs=AA%3ABB%3ACC#TUIC"),
+            "{link}"
+        );
+        let out = s.singbox_outbound().unwrap();
+        assert_eq!(out["type"], json!("tuic"));
+        assert_eq!(out["tls"]["insecure"], json!(true));
+        assert_eq!(
+            out["tls"]["certificate_public_key_sha256"],
+            json!(["dGVzdA=="])
+        );
+        // No pin known: link stays allow_insecure-only (compat),
+        // outbound omits the SPKI field rather than faking it.
+        let s2 = tuic();
+        assert!(!s2.link().unwrap().unwrap().contains("pcs="));
+        assert!(s2.singbox_outbound().unwrap()["tls"]
+            .get("certificate_public_key_sha256")
+            .is_none());
     }
 
     #[test]
@@ -1535,5 +1643,136 @@ mod tests {
             "outboundTag",
         );
         assert_eq!(m3.rules, live);
+    }
+
+    #[test]
+    fn ds103_retired_new_managed_not_reinserted_or_absorbed() {
+        let f = json!({"type":"field","outboundTag":"direct"});
+        let hand = json!({"type":"field","domain":["geosite:netflix"],"outboundTag":"warp-out"});
+        // Hand rule equal to a new managed rule, but its outbound is
+        // being retired: removed, not re-inserted via fresh, and not
+        // recorded absorbed.
+        let m = merge_managed_config_rules(
+            &[f.clone(), hand.clone()],
+            &[],
+            std::slice::from_ref(&hand),
+            &[],
+            &["warp-out"],
+            "outboundTag",
+        );
+        assert_eq!(m.rules, vec![f.clone()]);
+        assert!(m.absorbed.is_empty());
+        // Pure managed rule pointing at a retired outbound: never
+        // spliced in even when absent from live.
+        let m = merge_managed_config_rules(
+            std::slice::from_ref(&f),
+            &[],
+            std::slice::from_ref(&hand),
+            &[],
+            &["warp-out"],
+            "outboundTag",
+        );
+        assert_eq!(m.rules, vec![f]);
+        assert!(m.absorbed.is_empty());
+    }
+
+    #[test]
+    fn ds103_stale_absorbed_pruned() {
+        let f = json!({"type":"field","outboundTag":"direct"});
+        let hand = json!({"type":"field","domain":["geosite:netflix"],"outboundTag":"warp-out"});
+        let m = merge_managed_config_rules(
+            &[f.clone(), hand.clone()],
+            &[],
+            std::slice::from_ref(&hand),
+            &[],
+            &[],
+            "outboundTag",
+        );
+        assert_eq!(m.absorbed, vec![hand.clone()]);
+        // Admin deletes the hand rule from live: the absorbed record
+        // must be pruned, not kept forever.
+        let m2 = merge_managed_config_rules(
+            std::slice::from_ref(&f),
+            std::slice::from_ref(&hand),
+            &[],
+            &m.absorbed,
+            &[],
+            "outboundTag",
+        );
+        assert_eq!(m2.rules, vec![f.clone()]);
+        assert!(m2.absorbed.is_empty());
+        // Same rule later issued purely as managed, then dropped:
+        // it must disappear (stale absorbed must not resurrect it).
+        let m3 = merge_managed_config_rules(
+            std::slice::from_ref(&f),
+            &[],
+            std::slice::from_ref(&hand),
+            &m2.absorbed,
+            &[],
+            "outboundTag",
+        );
+        assert!(m3.rules.contains(&hand));
+        assert!(m3.absorbed.is_empty());
+        let m4 = merge_managed_config_rules(
+            &m3.rules,
+            std::slice::from_ref(&hand),
+            &[],
+            &m3.absorbed,
+            &[],
+            "outboundTag",
+        );
+        assert_eq!(m4.rules, vec![f]);
+        // Absorbed rule removed because its outbound retired: the
+        // absorbed record goes with it.
+        let m5 = merge_managed_config_rules(
+            std::slice::from_ref(&hand),
+            &[],
+            &[],
+            std::slice::from_ref(&hand),
+            &["warp-out"],
+            "outboundTag",
+        );
+        assert!(m5.rules.is_empty());
+        assert!(m5.absorbed.is_empty());
+    }
+
+    #[test]
+    fn ds103_clash_line_server_validated_and_quoted() {
+        let mut s = shadowtls();
+        // YAML-breaking / authority-breaking servers are rejected,
+        // same as the share link path.
+        // Includes the ds101 residual: proto2 uri_host must match
+        // proto.rs (IP literal or STATE_SHAPE domain only), so
+        // host:port, bracketed forms and flow metacharacters fail.
+        for bad in [
+            "a,b}evil: 1",
+            "host\nname",
+            "ho st",
+            "user@host",
+            "a/b",
+            "a#b",
+            "a,b}'c",
+            "example.com:443",
+            "[2001:db8::1]",
+            "-bad-.example.com",
+        ] {
+            s.server = bad.into();
+            assert!(s.clash_line().is_err(), "server {bad:?} must be rejected");
+        }
+        // Normal host is single-quoted YAML scalar.
+        s.server = "203.0.113.7".into();
+        let line = s.clash_line().unwrap().unwrap();
+        assert!(line.contains("server: '203.0.113.7',"), "{line}");
+        // Bare IPv6 is bracketed and quoted (unquoted [..] would be
+        // a YAML flow sequence).
+        s.server = "2001:db8::1".into();
+        let line = s.clash_line().unwrap().unwrap();
+        assert!(line.contains("server: '[2001:db8::1]',"), "{line}");
+        // Valid domain / localhost / trailing dot still pass.
+        for good in ["example.com", "localhost", "Example.COM."] {
+            s.server = good.into();
+            let line = s.clash_line().unwrap().unwrap();
+            assert!(line.contains(&format!("server: '{good}',")), "{line}");
+        }
     }
 }

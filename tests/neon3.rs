@@ -127,8 +127,16 @@ fn policy_version_forced_and_status_closed_loop() {
     assert!(out.status.success(), "{}", stdout(&out));
     let pol = fs::read_to_string(r.join("etc/ddr/.cn-block-policy.json")).unwrap();
     assert!(
-        pol.contains("\"version\": 1") && pol.contains("\"future\": 1"),
+        pol.contains("\"version\": 1")
+            && pol.contains("\"future\": 1")
+            && pol.contains("\"cn_block\": true"),
         "{pol}"
+    );
+    let out = run(&r, &["status", "--json"], &[]);
+    assert!(
+        stdout(&out).contains("\"cn_block\":true"),
+        "{}",
+        stdout(&out)
     );
 
     // deploy.cn_block-only path also forces version:1 on a fresh file.
@@ -211,6 +219,12 @@ fn state_real_layout_and_binary_version_probe() {
     assert_eq!(xray["present"], true);
     assert_eq!(xray["inbounds"][0]["tag"], "real-in");
     assert_ne!(xray["version"], "26.11.9");
+    // Script binary refused by probe, so the non-production
+    // sample versions.json is the designed last fallback --
+    // pinned exactly so it can never silently outrank a real
+    // binary/registry version (ds124).
+    assert_eq!(xray["version"], "1.1.1");
+    assert_eq!(xray["version_source"], "sample");
     assert_ne!(xray["version_source"], "binary");
     let sb = cores.iter().find(|c| c["core"] == "sing-box").unwrap();
     assert_eq!(sb["config"], "/etc/sing-box/config.json");
@@ -226,38 +240,73 @@ fn state_real_layout_and_binary_version_probe() {
     assert_eq!(certs[0]["file"], "/etc/hysteria/cert.pem");
 }
 
-// 3a) OTA strict is now the only mode: signature mandatory
-//     (enforced in apply), expires:0 / seq:0 never satisfy it.
-//     Unsigned metas hit the signature gate first.
+// Test trust root: sign metas with a test seed so the
+// post-signature gates (seq/expires/blocklist/high-water)
+// are actually reached (ds124: unsigned metas only ever
+// proved the signature gate).
+fn test_keys() -> Vec<ed25519::SigningKey> {
+    vec![ed25519::SigningKey {
+        name: "test".into(),
+        pubkey: ed25519::public_key(&[7u8; 32]),
+    }]
+}
+fn signed_meta(seq: i64, expires: i64, sha: &str) -> serde_json::Value {
+    let mut meta = serde_json::json!({
+        "version": "999.0.0", "seq": seq, "expires": expires,
+        "arch": std::env::consts::ARCH, "sha256": sha,
+    });
+    let bytes = ed25519::ota_meta_signing_bytes(&meta).unwrap();
+    let sig = ed25519::sign(&[7u8; 32], &bytes);
+    meta["signature"] = serde_json::Value::String(ed25519::base64_encode(&sig));
+    meta
+}
+
+// 3a) OTA strict: signature mandatory, and signed metas with
+//     seq:0 / expires:0 are refused by those specific gates.
 #[test]
 fn ota_strict_rejects_zero_seq_and_expires() {
     let r = root("otastrict");
     let pkg = r.join("pkg.sh");
     fs::write(&pkg, "#!/bin/bash\nnew\n").unwrap();
     let sha = tx::sha256_hex(&fs::read(&pkg).unwrap());
-    for (seq, expires) in [(5i64, 0i64), (0, 9999999999), (0, 0)] {
-        let meta = r.join("meta.json");
-        fs::write(
-            &meta,
-            format!(r#"{{"version":"v2","seq":{seq},"expires":{expires},"sha256":"{sha}"}}"#),
-        )
-        .unwrap();
-        let out = run(
-            &r,
-            &[
-                "ota",
-                "--pkg",
-                pkg.to_str().unwrap(),
-                "--meta",
-                meta.to_str().unwrap(),
-                "--require-sig",
-                "--json",
-            ],
-            &[],
+    // Unsigned still hits the signature gate via CLI.
+    let meta = r.join("meta.json");
+    fs::write(
+        &meta,
+        format!(r#"{{"version":"999.0.0","seq":5,"expires":9999999999,"sha256":"{sha}"}}"#),
+    )
+    .unwrap();
+    let out = run(
+        &r,
+        &[
+            "ota",
+            "--pkg",
+            pkg.to_str().unwrap(),
+            "--meta",
+            meta.to_str().unwrap(),
+            "--require-sig",
+            "--json",
+        ],
+        &[],
+    );
+    assert!(!out.status.success());
+    assert!(stdout(&out).contains("no signature"), "{}", stdout(&out));
+    // Signed zero-value metas reach and fail the named gates.
+    for (seq, expires, want) in [
+        (5i64, 0i64, "expires>0"),
+        (0, 9999999999, "seq>0"),
+        (0, 0, "seq>0"),
+    ] {
+        let m = signed_meta(seq, expires, &sha);
+        let e = apply::verify_ota_meta_with_keys(&r, &m, 1000, &test_keys()).unwrap_err();
+        assert!(
+            e.to_string().contains(want),
+            "seq={seq} expires={expires}: {e}"
         );
-        assert!(!out.status.success(), "seq={seq} expires={expires}");
-        assert!(stdout(&out).contains("no signature"), "{}", stdout(&out));
     }
+    // Control: signed valid meta passes verification.
+    let m = signed_meta(5, 9999999999, &sha);
+    assert!(apply::verify_ota_meta_with_keys(&r, &m, 1000, &test_keys()).is_ok());
 }
 
 // 3b) ABOX_RS_ALLOW_LIVE=1 alone must not open live; --live required.
@@ -372,6 +421,24 @@ fn rollback_continuous_and_bad_version_blocked() {
     // Second rollback goes further back, not to v1 again.
     let out = run(&r, &["rollback-legacy", "--json"], &[]);
     assert!(out.status.success(), "{}", stdout(&out));
+    assert_eq!(
+        fs::read(r.join("usr/local/bin/abox-rs")).unwrap(),
+        elf("v0")
+    );
+    // Signed metas reach the high-water / blocklist gates:
+    // same seq (6 <= cur 6) with a fresh sha is refused for
+    // seq, and a higher seq carrying the blocked v2-bad sha
+    // is refused for the blocklist (ds124).
+    let pkg6 = r.join("pkg6s.bin");
+    fs::write(&pkg6, elf("v3")).unwrap();
+    let m6 = signed_meta(6, 9999999999, &tx::sha256_hex(&elf("v3")));
+    let e = apply::apply_ota_with_keys(&r, &pkg6, &m6, 1000, &test_keys()).unwrap_err();
+    assert!(e.to_string().contains("rollback refused"), "{e}");
+    let pkg7 = r.join("pkg7s.bin");
+    fs::write(&pkg7, elf("v2-bad")).unwrap();
+    let m7 = signed_meta(7, 9999999999, &tx::sha256_hex(&elf("v2-bad")));
+    let e = apply::apply_ota_with_keys(&r, &pkg7, &m7, 1000, &test_keys()).unwrap_err();
+    assert!(e.to_string().contains("blocked sha256"), "{e}");
     assert_eq!(
         fs::read(r.join("usr/local/bin/abox-rs")).unwrap(),
         elf("v0")

@@ -1,7 +1,10 @@
 //! Phase5 leg4: SNI candidate scoring/ranking, vnStat traffic quota,
 //! diagnostic report structure, core health gate, speed-test stats.
 //!
-//! Pure functions only: no I/O, no exec, no clock reads. Callers do
+//! Pure judgement functions: no exec, no clock reads, and no I/O
+//! except the one explicitly named production adapter
+//! `default_route_iface` (reads `<root>/proc/net/route` and feeds
+//! the pure `parse_default_route_iface`). Callers do
 //! the probing (curl/openssl/vnstat/systemctl/ss/df) and feed the
 //! observed values in; everything here is the judgement layer that
 //! Bash spreads across src/03-validate.sh, src/08-argo-traffic.sh
@@ -10,9 +13,10 @@
 //! src/13-clients.sh (core_post_upgrade_health_gate) and
 //! src/16-optbatch.sh (cert inventory / security audit).
 //!
-//! Self-contained (serde_json only, no `crate::` deps) so it can be
-//! mounted via `#[path]` from a test crate without touching main.rs;
-//! wiring `mod health;` into main.rs is the parent's call. Items
+//! Dependencies: serde_json plus `crate::domain` (the single
+//! `valid_domain` source of truth; not duplicated here). Test
+//! crates mount it via `#[path]` together with a sibling
+//! `#[path = "../src/domain.rs"] mod domain;`. Items
 //! that are Rust-side judgement rather than Bash parity are marked
 //! as such where they appear.
 
@@ -540,19 +544,24 @@ pub fn valid_iface_name(name: &str) -> bool {
 }
 
 /// Default-route interface from `/proc/net/route` text (N-46):
-/// rows whose Destination is `00000000`, lowest Metric wins
-/// (first row wins ties, matching kernel order). `None` when
-/// there is no default route or no row parses -- callers must
-/// then report usage unknown, never guess interfaces[0].
+/// rows whose Destination AND Mask are both `00000000` (a
+/// `0.0.0.0/8` row has Destination zero but a nonzero Mask and
+/// is not a default route), lowest Metric wins (first row wins
+/// ties, matching kernel order). Rows with an unparseable Metric
+/// are skipped, not treated as worst-case candidates. `None`
+/// when there is no default route or no row parses -- callers
+/// must then report usage unknown, never guess interfaces[0].
 pub fn parse_default_route_iface(route_text: &str) -> Option<String> {
     let mut best: Option<(u64, String)> = None;
     for line in route_text.lines().skip(1) {
         let f: Vec<&str> = line.split_whitespace().collect();
-        // Iface Destination Gateway Flags RefCnt Use Metric ...
-        if f.len() < 7 || f[1] != "00000000" || !valid_iface_name(f[0]) {
+        // Iface Destination Gateway Flags RefCnt Use Metric Mask ...
+        if f.len() < 8 || f[1] != "00000000" || f[7] != "00000000" || !valid_iface_name(f[0]) {
             continue;
         }
-        let metric: u64 = f[6].parse().unwrap_or(u64::MAX);
+        let Ok(metric) = f[6].parse::<u64>() else {
+            continue;
+        };
         if best.as_ref().is_none_or(|(m, _)| metric < *m) {
             best = Some((metric, f[0].to_string()));
         }
@@ -562,7 +571,9 @@ pub fn parse_default_route_iface(route_text: &str) -> Option<String> {
 
 /// Default-route interface for `root` (production `/` reads the
 /// real `/proc/net/route`; a sandbox root reads
-/// `<root>/proc/net/route`, the fixture injection seam).
+/// `<root>/proc/net/route`, the fixture injection seam). This is
+/// the module's one I/O adapter; the judgement itself is the
+/// pure `parse_default_route_iface` above.
 pub fn default_route_iface(root: &std::path::Path) -> Option<String> {
     let text = std::fs::read_to_string(root.join("proc/net/route")).ok()?;
     parse_default_route_iface(&text)
@@ -607,10 +618,22 @@ pub fn parse_vnstat_month(
                 names.join(", ")
             )));
         }
-        Some(name) => interfaces
-            .iter()
-            .find(|i| i.get("name").and_then(Value::as_str) == Some(name))
-            .ok_or_else(|| TrafficError::Malformed(format!("interface {name} not in document")))?,
+        Some(name) => {
+            let mut hits = interfaces
+                .iter()
+                .filter(|i| i.get("name").and_then(Value::as_str) == Some(name));
+            let first = hits.next().ok_or_else(|| {
+                TrafficError::Malformed(format!("interface {name} not in document"))
+            })?;
+            // Two entries with the selected name: which counter
+            // is the quota is ambiguous; refuse, never guess [0].
+            if hits.next().is_some() {
+                return Err(TrafficError::Malformed(format!(
+                    "vnstat document has duplicate interface {name}"
+                )));
+            }
+            first
+        }
     };
     // N-46: the selected entry must carry a real interface name;
     // a nameless entry is not a vnStat document at all.
@@ -1285,15 +1308,26 @@ impl DiagReport {
                 x.name.replace(|c: char| !c.is_ascii_alphanumeric(), "_")
             )
             .to_ascii_lowercase();
-            let next = match x.section.as_str() {
-                "config" => "fix or redeploy the core config, then rerun diagnosis",
-                "deployment" => "deploy a node first, then rerun diagnosis",
-                "firewall" => "allow the configured TCP/UDP ports in both host and cloud firewalls",
-                "sni" => "run health probe-sni for the configured SNI and replace it if it fails",
-                "external" => {
-                    "test from an external network; local checks cannot prove IP/port blocking"
+            // Unknown means no evidence: never hand out the
+            // section's deterministic remediation (e.g. opening
+            // firewall ports) for an unprobed check.
+            let next = if x.status == CheckStatus::Unknown {
+                "rerun live diagnosis with --live + ABOX_RS_ALLOW_LIVE=1 to collect evidence before acting on this check"
+            } else {
+                match x.section.as_str() {
+                    "config" => "fix or redeploy the core config, then rerun diagnosis",
+                    "deployment" => "deploy a node first, then rerun diagnosis",
+                    "firewall" => {
+                        "allow the configured TCP/UDP ports in both host and cloud firewalls"
+                    }
+                    "sni" => {
+                        "run health probe-sni for the configured SNI and replace it if it fails"
+                    }
+                    "external" => {
+                        "test from an external network; local checks cannot prove IP/port blocking"
+                    }
+                    _ => "inspect this check and rerun diagnosis",
                 }
-                _ => "inspect this check and rerun diagnosis",
             };
             push(&code, x.status, x.name.clone(), x.detail.clone(), next);
         }
@@ -1667,9 +1701,9 @@ pub fn all_cores_green(verdicts: &[HealthVerdict]) -> bool {
 /// column by the `Local` token position; headerless output falls
 /// back to the first token shape (Netid word = shifted columns).
 /// Only the Local column counts, never Peer.
-pub fn ss_local_ports(text: &str) -> Vec<u16> {
+pub fn ss_local_addrs(text: &str) -> Vec<(Option<std::net::IpAddr>, u16)> {
     let mut local_idx: Option<usize> = None;
-    let mut ports: Vec<u16> = Vec::new();
+    let mut out: Vec<(Option<std::net::IpAddr>, u16)> = Vec::new();
     for line in text.lines() {
         let fields: Vec<&str> = line.split_whitespace().collect();
         if fields.is_empty() {
@@ -1684,8 +1718,6 @@ pub fn ss_local_ports(text: &str) -> Vec<u16> {
         let idx = match local_idx {
             Some(i) => i,
             None => {
-                // Headerless: `udp UNCONN ...` / `tcp LISTEN ...`
-                // carry Netid; `UNCONN ...` / `LISTEN ...` do not.
                 if matches!(
                     fields[0],
                     "udp" | "tcp" | "udp6" | "tcp6" | "u_dgr" | "u_str"
@@ -1697,18 +1729,53 @@ pub fn ss_local_ports(text: &str) -> Vec<u16> {
             }
         };
         if let Some(local) = fields.get(idx) {
-            if let Some(p) = local
-                .rsplit(':')
-                .next()
-                .and_then(|v| v.trim_end_matches(']').parse::<u16>().ok())
-            {
-                if p > 0 && !ports.contains(&p) {
-                    ports.push(p);
+            if let Some((addr, port)) = local.rsplit_once(':') {
+                if let Ok(port) = port.trim_end_matches(']').parse::<u16>() {
+                    if port > 0 {
+                        let ip = addr
+                            .trim_matches(['[', ']'])
+                            .parse::<std::net::IpAddr>()
+                            .ok();
+                        let e = (ip, port);
+                        if !out.contains(&e) {
+                            out.push(e);
+                        }
+                    }
                 }
             }
         }
     }
+    out
+}
+
+pub fn ss_local_ports(text: &str) -> Vec<u16> {
+    let mut ports: Vec<u16> = Vec::new();
+    for (_, p) in ss_local_addrs(text) {
+        if !ports.contains(&p) {
+            ports.push(p);
+        }
+    }
     ports
+}
+
+/// UDP listener evidence for one expected socket (shard-80):
+/// a configured specific listen IP is only proved by that exact
+/// address or a wildcard bind; another address (or an unrelated
+/// process) on the same port proves nothing. No configured
+/// listen = any local address counts.
+pub fn udp_socket_listening(
+    addrs: &[(Option<std::net::IpAddr>, u16)],
+    port: u16,
+    listen: Option<std::net::IpAddr>,
+) -> bool {
+    addrs.iter().any(|(ip, p)| {
+        *p == port
+            && match (listen, ip) {
+                (None, _) => true,
+                (Some(want), Some(got)) => *got == want || got.is_unspecified(),
+                (Some(_), None) => true,
+            }
+    })
 }
 
 /// Anchor ports of the top-level `listen:` values in a hysteria
@@ -2115,6 +2182,9 @@ pub fn parse_ip_info_json(text: &str) -> Option<IpInfo> {
     let s = |keys: &[&str]| -> String {
         for k in keys {
             if let Some(x) = v.get(k).and_then(Value::as_str) {
+                // Whitespace-only must not block the fallback key,
+                // and padded values (ip especially) are trimmed.
+                let x = x.trim();
                 if !x.is_empty() {
                     return x.to_string();
                 }
@@ -2128,13 +2198,26 @@ pub fn parse_ip_info_json(text: &str) -> Option<IpInfo> {
     }
     let conn = v.get("connection").cloned().unwrap_or(Value::Null);
     let sec = v.get("security").cloned().unwrap_or(Value::Null);
+    // Same flag at top level and under `security` merges with any
+    // true winning: a top-level false must not mask a nested true
+    // (and vice versa). Both false -> Some(false), absent -> None.
     let flag = |top: &str, nested: &Value, key: &str| -> Option<bool> {
-        v.get(top)
-            .and_then(Value::as_bool)
-            .or_else(|| nested.get(key).and_then(Value::as_bool))
+        match (
+            v.get(top).and_then(Value::as_bool),
+            nested.get(key).and_then(Value::as_bool),
+        ) {
+            (Some(true), _) | (_, Some(true)) => Some(true),
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (None, None) => None,
+        }
     };
     let asn = match conn.get("asn") {
-        Some(Value::Number(n)) => format!("AS{n}"),
+        // Only a non-negative integer is an ASN; -5 / 1.5 from a
+        // drifting provider must not render as AS-5 / AS1.5.
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .map(|a| format!("AS{a}"))
+            .unwrap_or_else(|| s(&["asn", "as"])),
         _ => s(&["asn", "as"]),
     };
     Some(IpInfo {
@@ -2247,14 +2330,31 @@ pub fn ip_quality_lines(info: &IpInfo) -> Vec<String> {
         }
         None => yn(None).to_string(),
     };
+    // Provider fields are remote-controlled: replace control
+    // chars (newline/CR/tab/ESC/...) so a hostile or broken
+    // response cannot forge extra verdict lines or inject
+    // terminal escape sequences. One line per entry.
+    let clean = |s: &str| -> String {
+        s.chars()
+            .map(|c| if c.is_control() { ' ' } else { c })
+            .collect()
+    };
     vec![
-        format!("IP: {}", info.ip),
+        format!("IP: {}", clean(&info.ip)),
         format!(
             "location: {} {} {} ({})",
-            info.city, info.region, info.country, info.country_code
+            clean(&info.city),
+            clean(&info.region),
+            clean(&info.country),
+            clean(&info.country_code)
         ),
-        format!("ISP/org: {} / {} {}", info.isp, info.org, info.asn),
-        format!("timezone: {}", info.timezone),
+        format!(
+            "ISP/org: {} / {} {}",
+            clean(&info.isp),
+            clean(&info.org),
+            clean(&info.asn)
+        ),
+        format!("timezone: {}", clean(&info.timezone)),
         format!("hosting/datacenter: {hosting}"),
         format!("proxy/VPN/Tor: {}", yn(info.proxy)),
         format!("mobile: {}", yn(info.mobile)),
@@ -2433,6 +2533,24 @@ mod tests {
             vec![8443]
         );
         assert!(hy2_listen_ports("trafficStats:\n  listen: 127.0.0.1:29173\n").is_empty());
+    }
+
+    #[test]
+    fn ds80_udp_listening_respects_configured_listen_addr() {
+        let want: std::net::IpAddr = "203.0.113.1".parse().unwrap();
+        let other = ss_local_addrs(
+            "State Recv-Q Send-Q Local Address:Port Peer Address:Port\n\
+             UNCONN 0 0 127.0.0.1:443 0.0.0.0:*\n",
+        );
+        assert!(!udp_socket_listening(&other, 443, Some(want)));
+        assert!(udp_socket_listening(&other, 443, None));
+        let wild = ss_local_addrs("UNCONN 0 0 0.0.0.0:443 0.0.0.0:*\n");
+        assert!(udp_socket_listening(&wild, 443, Some(want)));
+        let exact = ss_local_addrs("UNCONN 0 0 203.0.113.1:443 0.0.0.0:*\n");
+        assert!(udp_socket_listening(&exact, 443, Some(want)));
+        let v6wild = ss_local_addrs("udp UNCONN 0 0 [::]:443 [::]:*\n");
+        assert!(udp_socket_listening(&v6wild, 443, Some(want)));
+        assert!(!udp_socket_listening(&exact, 8443, Some(want)));
     }
 
     #[test]
@@ -2895,6 +3013,53 @@ mod tests {
     }
 
     #[test]
+    fn ds41_flag_top_level_false_does_not_mask_security_true() {
+        // Same flag reported at top level and under `security`:
+        // any true wins (N-44 merge semantics), a top-level false
+        // must not short-circuit the nested true.
+        let info = parse_ip_info_json(
+            r#"{"ip":"192.0.2.1","proxy":false,"vpn":false,"tor":false,"hosting":false,"mobile":false,"security":{"proxy":true,"hosting":true,"mobile":true}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.proxy, Some(true));
+        assert_eq!(info.hosting, Some(true));
+        assert_eq!(info.mobile, Some(true));
+        // Reverse direction: top-level true, nested false.
+        let info = parse_ip_info_json(
+            r#"{"ip":"192.0.2.1","proxy":true,"security":{"proxy":false,"vpn":false,"tor":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.proxy, Some(true));
+        // Both false stays Some(false); absent stays None.
+        let info = parse_ip_info_json(
+            r#"{"ip":"192.0.2.1","hosting":false,"security":{"hosting":false}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.hosting, Some(false));
+        assert_eq!(info.mobile, None);
+    }
+
+    #[test]
+    fn ds41_ip_quality_lines_strip_remote_control_chars() {
+        // Provider fields are remote-controlled: embedded newline /
+        // CR / tab / ESC must not forge extra verdict lines or
+        // inject terminal escape sequences. One line per entry,
+        // no control chars anywhere in the output.
+        let info = parse_ip_info_json(
+            "{\"ip\":\"192.0.2.1\",\"city\":\"A\\nproxy/VPN/Tor: no\",\"region\":\"R\\rX\",\"country\":\"C\\tY\",\"country_code\":\"US\",\"isp\":\"E\\u001b[31mvil\",\"org\":\"O\\u0007rg\",\"as\":\"AS1\\n2\",\"timezone\":\"UTC\\nforged: yes\"}",
+        )
+        .unwrap();
+        let lines = ip_quality_lines(&info);
+        assert_eq!(lines.len(), 8);
+        for line in &lines {
+            assert!(
+                !line.chars().any(|c| c.is_control()),
+                "control char leaked into line: {line:?}"
+            );
+        }
+    }
+
+    #[test]
     fn n45_cert_days_left_floor_negative_and_saturating() {
         // Expired one hour ago is Fail (-1 floor days), not Warn (0).
         assert_eq!(cert_days_left(100_000 - 3_600, 100_000), -1);
@@ -3076,5 +3241,31 @@ mod v199_batch1_tests {
             select_sni(&only_bare).map(|c| c.domain.as_str()),
             Some("example.com")
         );
+    }
+}
+
+#[cfg(test)]
+mod arena_d_tests {
+    use super::*;
+    #[test]
+    fn arena_d_ip_info_whitespace_fallback_and_bad_asn() {
+        let info = parse_ip_info_json(
+            r#"{"ip":" 203.0.113.7 ","country":" ","country_name":"Exampleland","connection":{"asn":-5}}"#,
+        )
+        .unwrap();
+        assert_eq!(info.ip, "203.0.113.7");
+        assert_eq!(info.country, "Exampleland");
+        assert_eq!(info.asn, "");
+        let info2 =
+            parse_ip_info_json(r#"{"ip":"203.0.113.7","connection":{"asn":64500}}"#).unwrap();
+        assert_eq!(info2.asn, "AS64500");
+    }
+    #[test]
+    fn arena_d_vnstat_duplicate_iface_refused() {
+        let doc = r#"{"interfaces":[
+          {"name":"eth0","traffic":{"month":[{"date":{"year":2026,"month":12},"rx":1,"tx":2}]}},
+          {"name":"eth0","traffic":{"month":[{"date":{"year":2026,"month":12},"rx":100,"tx":200}]}}
+        ]}"#;
+        assert!(parse_vnstat_month(doc, Some("eth0"), 2026, 12).is_err());
     }
 }

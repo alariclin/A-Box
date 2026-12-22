@@ -2,15 +2,19 @@
 //!
 //! Policy truth = etc/ddr/.cn-block-policy.json (schema.rs). Every
 //! core artifact derives from the same Loyalsoldier geoip/geosite
-//! .dat pair:
-//! - Xray: private CIDRs -> (head rules) -> exact whitelist (full:)
-//!   -> geosite:cn -> geoip:cn [-> HK/TW/MO], domainStrategy IPOnDemand
-//! - sing-box: private -> whitelist -> local rule-set abox-cn
-//!   [-> abox-hktwmo], derived JSON rule-sets in etc/ddr/cn-block/
-//! - Hysteria2: acl inline direct(whitelist)/reject(geosite:cn)/
-//!   reject(geoip:cn) pointing at the same .dat files
-//! - shadowsocks-rust: ss-cn.acl exported from the .dat pair
-//!   (CIDRs + domain rules; one tier weaker, no whitelist exemption)
+//! .dat pair. Xray: private CIDRs, head rules, exact whitelist
+//! (full:) plus shared suffix exemptions (domain:), then
+//! geosite:cn and geoip:cn, then HK/TW/MO, IPOnDemand.
+//! sing-box: private, whitelist (domain + domain_suffix), local
+//! rule-set abox-cn and abox-hktwmo derived JSON rule-sets.
+//! Hysteria2: acl inline direct(whitelist bare exact) plus
+//! direct(suffix:shared table) before reject(geosite:cn) and
+//! reject(geoip:cn), same .dat files.
+//! - shadowsocks-rust: ss-cn.acl exported from the .dat pair with
+//!   generation-time subtraction of whitelist/exempt domain rules
+//!   (SS ACL has no domain-before-IP order, so the CIDR layer can
+//!   still block an exempt name resolving to a CN address: one
+//!   tier weaker, stated not hidden)
 //!
 //! Inject/strip are idempotent: disabling restores the pre-inject
 //! rule list exactly (segment shapes match Bash cn_seg/is_wl_rule).
@@ -25,7 +29,33 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
+/// Non-routable / non-public destination space, rejected before
+/// every whitelist rule on every core: a whitelist name resolving
+/// into this space must still never be reached through the proxy.
+/// 0.0.0.0/8 ("this host", incl. 0.0.0.0), ::/128 (unspecified),
+/// 198.18.0.0/15 (benchmarking / fake-ip pools), 224.0.0.0/4 and
+/// ff00::/8 (multicast) joined the RFC1918/loopback/link-local/
+/// CGNAT/ULA set in v206.
 pub const PRIVATE_CIDRS: &[&str] = &[
+    "0.0.0.0/8",
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+];
+/// Pre-v206 private segment shape: strip/re-inject must still
+/// recognise it or an upgraded config would stack segments and a
+/// strip would leave the old private rule behind.
+const PRIVATE_CIDRS_LEGACY: &[&str] = &[
     "127.0.0.0/8",
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -36,8 +66,13 @@ pub const PRIVATE_CIDRS: &[&str] = &[
     "fc00::/7",
     "fe80::/10",
 ];
-/// sing-box private segment excludes loopback (handled by head rule).
-const SB_PRIVATE_CIDRS: &[&str] = &[
+/// sing-box private segment (shard-29 #3: loopback included --
+/// a config without the generated head rule must still never
+/// reach loopback through the proxy). Same set as every core.
+const SB_PRIVATE_CIDRS: &[&str] = PRIVATE_CIDRS;
+/// Pre-shard-29 segment shape (no loopback): strip must still
+/// recognise it or a re-inject would stack segments.
+const SB_PRIVATE_CIDRS_LEGACY: &[&str] = &[
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
@@ -91,6 +126,79 @@ fn whitelist_universe() -> BTreeSet<&'static str> {
     s
 }
 
+/// Shared suffix exemptions (Tier 1, 2026-12-22 mis-kill audit):
+/// geosite:cn is a "direct in mainland" list reused as a block
+/// list, so it mis-includes global vendors' CDN/API/update/cert
+/// families. Exact whitelist entries cannot save unlisted or
+/// dynamically numbered subdomains, so these narrow suffixes are
+/// exempted on ALL cores from this one table -- Xray `domain:`,
+/// sing-box `domain_suffix`, Hy2 `direct(suffix:)`, SS by
+/// generation-time subtraction. No core may widen beyond it.
+///
+/// Admission rule, evaluated per entry: every subdomain is the
+/// same overseas vendor's global functional endpoint (CDN/API/
+/// update/cert/font), no mainland service body, no third-party
+/// or user-content registration under the suffix. Whole-vendor
+/// domains (apple.com, microsoft.com, google.com, bing.com,
+/// office.net) and shared-CDN alias domains (akadns/edgekey/
+/// cdn.cloudflare.net) fail that rule and stay exact-only.
+/// Accepted side effects, stated: apple-mapkit.com also passes
+/// its cdn-cn* mainland map nodes and itunes.apple.com its
+/// mainland store endpoints; cdn-apple.com passes cstat
+/// telemetry. Function over zero-mainland-node purity, matching
+/// the existing exact whitelist's trade-off.
+/// Microsoft family: download.prss (per-product download
+/// channels), dl.delivery.mp (Windows/Edge update, dynamic
+/// msedge.* children the exact entry cannot save),
+/// windowsupdate.com, cdn.office.net (not office.net itself).
+/// GlobalSign: globalsign.com is CA-operated only (OCSP/CRL/
+/// cacerts/secure/www), no customer subdomains.
+/// Steam family: only steampipe.steamcontent.com (SteamPipe
+/// depot CDN cache nodes assigned by Valve); steamcontent.com
+/// as a whole and steamstatic.com have no geosite:cn mis-kill
+/// evidence and are NOT exempted.
+pub const EXEMPT_SUFFIXES: &[&str] = &[
+    "googleapis.com",
+    "gstatic.com",
+    "gvt1.com",
+    "gvt2.com",
+    "pki.goog",
+    "recaptcha.net",
+    "mzstatic.com",
+    "cdn-apple.com",
+    "aaplimg.com",
+    "apple-mapkit.com",
+    "itunes.apple.com",
+    "download.prss.microsoft.com",
+    "dl.delivery.mp.microsoft.com",
+    "windowsupdate.com",
+    "cdn.office.net",
+    "globalsign.com",
+    "crashlytics.com",
+    "steampipe.steamcontent.com",
+];
+
+/// Suffix exemptions under policy: tier=off exempts nothing on
+/// any core; essential/full both carry the shared table (the
+/// table is infrastructure families, not suggested extras).
+pub fn effective_exempt_suffixes(policy: &Value) -> &'static [&'static str] {
+    if schema::whitelist_tier(policy) == "off" {
+        &[]
+    } else {
+        EXEMPT_SUFFIXES
+    }
+}
+
+/// True when `host` is `suffix` itself or a subdomain of it
+/// (dot-boundary: evilgoogleapis.com is not under googleapis.com,
+/// googleapis.com.evil.example is not either).
+fn under_suffix(host: &str, suffix: &str) -> bool {
+    host == suffix
+        || (host.len() > suffix.len()
+            && host.ends_with(suffix)
+            && host.as_bytes()[host.len() - suffix.len() - 1] == b'.')
+}
+
 // --------------------------------------------------------------- Xray
 
 fn xray_segment() -> Vec<Value> {
@@ -101,6 +209,13 @@ fn xray_segment() -> Vec<Value> {
         json!({"type":"field","domain":["domain:hk","domain:tw","domain:mo"],"outboundTag":"block"}),
         json!({"type":"field","ip":["geoip:hk","geoip:tw","geoip:mo"],"outboundTag":"block"}),
     ]
+}
+
+/// Managed Xray segment shapes of every vintage (current +
+/// pre-v206 private list), for strip/re-inject recognition.
+fn is_xray_segment_rule(r: &Value) -> bool {
+    xray_segment().contains(r)
+        || *r == json!({"type":"field","ip":PRIVATE_CIDRS_LEGACY,"outboundTag":"block"})
 }
 
 fn is_xray_wl_rule(r: &Value, universe: &BTreeSet<&str>) -> bool {
@@ -120,12 +235,21 @@ fn is_xray_wl_rule(r: &Value, universe: &BTreeSet<&str>) -> bool {
     let Some(domains) = r.get("domain").and_then(|v| v.as_array()) else {
         return false;
     };
+    // Exact full:<universe> and/or suffix domain:<shared table>,
+    // mixed in one rule or either alone: a hand-written fleet
+    // domain: exemption rule over the table is managed shape and
+    // is replaced wholesale, never left behind the block segment
+    // silently dead. domain: outside the table stays foreign.
     !domains.is_empty()
         && domains.iter().all(|d| {
-            d.as_str()
-                .and_then(|s| s.strip_prefix("full:"))
-                .map(|d| universe.contains(d))
-                .unwrap_or(false)
+            let Some(s) = d.as_str() else { return false };
+            if let Some(d) = s.strip_prefix("full:") {
+                universe.contains(d)
+            } else if let Some(d) = s.strip_prefix("domain:") {
+                EXEMPT_SUFFIXES.contains(&d)
+            } else {
+                false
+            }
         })
 }
 
@@ -154,12 +278,23 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let had_seg = rules.iter().any(is_xray_segment_rule);
     let rest: Vec<Value> = rules
         .into_iter()
-        .filter(|r| !seg.contains(r) && !is_xray_wl_rule(r, &universe))
+        .filter(|r| !is_xray_segment_rule(r) && !is_xray_wl_rule(r, &universe))
         .collect();
     if !on {
         cfg["routing"]["rules"] = json!(rest);
+        // Inject forced IPOnDemand; strip restores the Xray
+        // default so disabling cn-block does not leave the
+        // strategy behind (ds127) -- but only when the CN
+        // segment was actually present. A fresh deploy's base
+        // config carries IPOnDemand for the loopback ip guard
+        // (core.rs) with cn-block never on; stripping that
+        // would silently weaken the guard.
+        if had_seg && cfg["routing"]["domainStrategy"] == json!("IPOnDemand") {
+            cfg["routing"]["domainStrategy"] = json!("AsIs");
+        }
         return Ok(());
     }
     let wl = effective_whitelist(policy);
@@ -176,8 +311,16 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
     out.push(seg[0].clone());
     out.extend(rest[priv_at..priv_at + head_len].iter().cloned());
     if !wl.is_empty() {
+        // Private rule above, exemptions here, geosite:cn next:
+        // exact full: plus the shared suffix table as domain:.
+        let mut domains: Vec<String> = wl.iter().map(|d| format!("full:{d}")).collect();
+        domains.extend(
+            effective_exempt_suffixes(policy)
+                .iter()
+                .map(|s| format!("domain:{s}")),
+        );
         out.push(json!({"type":"field",
-            "domain": wl.iter().map(|d| format!("full:{d}")).collect::<Vec<_>>(),
+            "domain": domains,
             "outboundTag":"direct"}));
     }
     out.push(seg[1].clone());
@@ -194,27 +337,43 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         "direct",
         json!({"protocol":"freedom","tag":"direct"}),
         true,
-    );
+    )?;
     ensure_outbound(
         cfg,
         "block",
         json!({"protocol":"blackhole","tag":"block"}),
         false,
-    );
+    )?;
     Ok(())
 }
 
-fn ensure_outbound(cfg: &mut Value, tag: &str, entry: Value, front: bool) {
+fn ensure_outbound(cfg: &mut Value, tag: &str, entry: Value, front: bool) -> io::Result<()> {
     let mut outs = cfg
         .get("outbounds")
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    if outs
+    if let Some(existing) = outs
         .iter()
-        .any(|o| o.get("tag").and_then(|v| v.as_str()) == Some(tag))
+        .find(|o| o.get("tag").and_then(|v| v.as_str()) == Some(tag))
     {
-        return;
+        // Shard-29 #9: a same-tag outbound of the wrong kind would
+        // silently receive the block/whitelist traffic (e.g. a
+        // freedom "block" forwards CN/private instead of dropping
+        // it). Refuse rather than guess which one the operator
+        // meant.
+        for key in ["protocol", "type"] {
+            if let Some(want) = entry.get(key).and_then(|v| v.as_str()) {
+                let got = existing.get(key).and_then(|v| v.as_str());
+                if got != Some(want) {
+                    return Err(invalid(format!(
+                        "outbound tag {tag:?} already exists with {key} {got:?}, \
+                         cn-block requires {want:?}; refusing to inject"
+                    )));
+                }
+            }
+        }
+        return Ok(());
     }
     if front {
         outs.insert(0, entry);
@@ -222,6 +381,7 @@ fn ensure_outbound(cfg: &mut Value, tag: &str, entry: Value, front: bool) {
         outs.push(entry);
     }
     cfg["outbounds"] = json!(outs);
+    Ok(())
 }
 
 // ----------------------------------------------------------- sing-box
@@ -234,6 +394,14 @@ fn sb_segment() -> Vec<Value> {
     ]
 }
 
+/// Managed sing-box segment shapes of every vintage (current
+/// private list, pre-v206 list, pre-shard-29 no-loopback list).
+fn is_sb_segment_rule(r: &Value) -> bool {
+    sb_segment().contains(r)
+        || *r == json!({"ip_cidr":PRIVATE_CIDRS_LEGACY,"action":"reject"})
+        || *r == json!({"ip_cidr":SB_PRIVATE_CIDRS_LEGACY,"action":"reject"})
+}
+
 fn is_sb_wl_rule(r: &Value, universe: &BTreeSet<&str>) -> bool {
     if r.get("outbound").and_then(|v| v.as_str()) != Some("direct") {
         return false;
@@ -241,18 +409,33 @@ fn is_sb_wl_rule(r: &Value, universe: &BTreeSet<&str>) -> bool {
     let Some(obj) = r.as_object() else {
         return false;
     };
-    let mut keys: Vec<&str> = obj.keys().map(|s| s.as_str()).collect();
-    keys.sort();
-    if keys != ["domain", "outbound"] {
+    // {domain?, domain_suffix?, outbound} with at least one of
+    // the two match lists present and non-empty; exact entries
+    // from the universe, suffix entries from the shared table.
+    // A hand-written domain_suffix exemption over the table is
+    // managed shape, replaced wholesale instead of left dead
+    // behind abox-cn.
+    if !obj
+        .keys()
+        .all(|k| matches!(k.as_str(), "domain" | "domain_suffix" | "outbound"))
+    {
         return false;
     }
-    let Some(domains) = r.get("domain").and_then(|v| v.as_array()) else {
-        return false;
+    let check = |key: &str, ok: &dyn Fn(&str) -> bool| -> Option<bool> {
+        match r.get(key) {
+            None => Some(false),
+            Some(v) => {
+                let a = v.as_array()?;
+                if a.is_empty() || !a.iter().all(|d| d.as_str().map(ok).unwrap_or(false)) {
+                    return None;
+                }
+                Some(true)
+            }
+        }
     };
-    !domains.is_empty()
-        && domains
-            .iter()
-            .all(|d| d.as_str().map(|s| universe.contains(s)).unwrap_or(false))
+    let has_domain = check("domain", &|s| universe.contains(s));
+    let has_suffix = check("domain_suffix", &|s| EXEMPT_SUFFIXES.contains(&s));
+    matches!((has_domain, has_suffix), (Some(a), Some(b)) if a || b)
 }
 
 pub fn inject_singbox(
@@ -276,7 +459,7 @@ pub fn inject_singbox(
         .unwrap_or_default();
     let rest: Vec<Value> = rules
         .into_iter()
-        .filter(|r| !seg.contains(r) && !is_sb_wl_rule(r, &universe))
+        .filter(|r| !is_sb_segment_rule(r) && !is_sb_wl_rule(r, &universe))
         .collect();
     let rs_rest: Vec<Value> = cfg
         .pointer("/route/rule_set")
@@ -320,7 +503,11 @@ pub fn inject_singbox(
     out.push(seg[0].clone());
     out.extend(rest[priv_at..priv_at + head_len].iter().cloned());
     if !wl.is_empty() {
-        out.push(json!({"domain": wl, "outbound": "direct"}));
+        // Private rule above, exemptions here, abox-cn next:
+        // exact domain plus the shared table as domain_suffix.
+        out.push(json!({"domain": wl,
+            "domain_suffix": effective_exempt_suffixes(policy),
+            "outbound": "direct"}));
     }
     out.push(seg[1].clone());
     if hktwmo {
@@ -336,7 +523,7 @@ pub fn inject_singbox(
                        "path": format!("{cn_dir_logical}/abox-hktwmo.json")}));
     }
     cfg["route"]["rule_set"] = json!(rs);
-    ensure_outbound(cfg, "direct", json!({"type":"direct","tag":"direct"}), true);
+    ensure_outbound(cfg, "direct", json!({"type":"direct","tag":"direct"}), true)?;
     Ok(())
 }
 
@@ -344,7 +531,9 @@ pub fn inject_singbox(
 
 const HY2_ACL_BEGIN: &str = "# A-Box cn-block begin (managed)\n";
 const HY2_ACL_END: &str = "# A-Box cn-block end\n";
-
+/// Suffix exemptions are the shared EXEMPT_SUFFIXES table,
+/// rendered direct(suffix:<s>) -- Hy2 never widens on its own.
+///
 /// Hysteria2 acl block (yaml fragment) under policy.
 pub fn hy2_acl_yaml(policy: &Value) -> String {
     let mut out = String::from(HY2_ACL_BEGIN);
@@ -363,8 +552,17 @@ pub fn hy2_acl_yaml(policy: &Value) -> String {
     for cidr in PRIVATE_CIDRS {
         out.push_str(&format!("    - reject({cidr})\n"));
     }
-    for d in effective_whitelist(policy) {
-        out.push_str(&format!("    - direct(full:{d})\n"));
+    // Hy2 legacy ACL address types are bare domain (exact),
+    // suffix:, geoip:, geosite:, all -- there is no full: type
+    // (that is Xray syntax). direct(full:<domain>) never
+    // matched (hysteria v2.14.1 `acl test`, 2026-12-22), so the
+    // whole whitelist silently fell through to geosite:cn.
+    let wl = effective_whitelist(policy);
+    for d in &wl {
+        out.push_str(&format!("    - direct({d})\n"));
+    }
+    for suffix in effective_exempt_suffixes(policy) {
+        out.push_str(&format!("    - direct(suffix:{suffix})\n"));
     }
     out.push_str("    - reject(geosite:cn)\n    - reject(geoip:cn)\n");
     if schema::policy_bool(policy, "block_hktwmo", false) {
@@ -385,9 +583,26 @@ pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<Strin
         return Ok(stripped);
     }
     if stripped.lines().any(|l| l.starts_with("acl:")) {
-        return Err(invalid(
-            "hysteria config has unmanaged acl: section; refusing to inject cn-block",
-        ));
+        // Name the foreign entries: a hand-written block that is
+        // one suffix outside the shared table must be diagnosable
+        // from the error, not a bare refusal.
+        let universe = whitelist_universe();
+        let foreign: Vec<&str> = stripped
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- "))
+            .map(|e| e.trim())
+            .filter(|e| !hy2_entry_managed(e, &universe))
+            .take(8)
+            .collect();
+        return Err(invalid(format!(
+            "hysteria config has unmanaged acl: section; refusing to inject cn-block; \
+             unrecognised entries: {}",
+            if foreign.is_empty() {
+                "(none; block lacks the cn reject shape)".to_string()
+            } else {
+                foreign.join(", ")
+            }
+        )));
     }
     let mut out = stripped;
     if !out.ends_with('\n') && !out.is_empty() {
@@ -404,6 +619,47 @@ pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<Strin
 /// duplicate the `acl:` key / refuse forever. A genuinely unmanaged
 /// acl (entries outside the cn-block shape) is left alone so the
 /// caller can refuse.
+/// One acl entry in managed cn-block shape, every vintage:
+/// private reject (any subset of the current set -- the set only
+/// grew, so old blocks stay recognised), cn/hktwmo rejects,
+/// direct(all), and whitelist directs: pre-route-B
+/// direct(full:<domain>) (never matched, but ours to
+/// upgrade/strip; the fleet's 198-full: blocks), bare exact
+/// direct(<domain>), and direct(suffix:<shared table>) (the
+/// fleet's hand-written 15-suffix blocks are a subset of the
+/// table). Anything else is foreign and stays unmanaged.
+fn hy2_entry_managed(entry: &str, universe: &BTreeSet<&str>) -> bool {
+    if entry == "direct(all)"
+        || PRIVATE_CIDRS
+            .iter()
+            .any(|c| entry == format!("reject({c})"))
+        || matches!(
+            entry,
+            "reject(geosite:cn)"
+                | "reject(geoip:cn)"
+                | "reject(geoip:hk)"
+                | "reject(geoip:tw)"
+                | "reject(geoip:mo)"
+                | "reject(suffix:hk)"
+                | "reject(suffix:tw)"
+                | "reject(suffix:mo)"
+        )
+    {
+        return true;
+    }
+    if let Some(d) = entry
+        .strip_prefix("direct(")
+        .and_then(|x| x.strip_suffix(')'))
+    {
+        if let Some(suffix) = d.strip_prefix("suffix:") {
+            return EXEMPT_SUFFIXES.contains(&suffix);
+        }
+        let bare = d.strip_prefix("full:").unwrap_or(d);
+        return universe.contains(bare);
+    }
+    false
+}
+
 fn acl_block_is_managed(block: &str) -> bool {
     if block.contains("/etc/hysteria/abox-cn.acl") {
         return true;
@@ -418,38 +674,12 @@ fn acl_block_is_managed(block: &str) -> bool {
         };
         saw_entry = true;
         let entry = entry.trim();
-        if entry == "direct(all)"
-            || PRIVATE_CIDRS
-                .iter()
-                .any(|c| entry == format!("reject({c})"))
-        {
-            continue;
+        if entry.contains(":cn)") && hy2_entry_managed(entry, &universe) {
+            saw_cn_reject = true;
         }
-        if matches!(
-            entry,
-            "reject(geosite:cn)"
-                | "reject(geoip:cn)"
-                | "reject(geoip:hk)"
-                | "reject(geoip:tw)"
-                | "reject(geoip:mo)"
-                | "reject(suffix:hk)"
-                | "reject(suffix:tw)"
-                | "reject(suffix:mo)"
-        ) {
-            if entry.contains(":cn)") {
-                saw_cn_reject = true;
-            }
-            continue;
+        if !hy2_entry_managed(entry, &universe) {
+            return false;
         }
-        if let Some(d) = entry
-            .strip_prefix("direct(full:")
-            .and_then(|x| x.strip_suffix(')'))
-        {
-            if universe.contains(d) {
-                continue;
-            }
-        }
-        return false;
     }
     saw_entry && saw_cn_reject
 }
@@ -543,58 +773,80 @@ fn read_varint(data: &[u8], pos: &mut usize) -> Option<u64> {
 
 /// Iterate protobuf fields: (field_no, wire_type, payload slice).
 /// N-29: strict -- a truncated/corrupt .dat is an error, never a
-/// silently smaller blocklist.
-fn fields(data: &[u8]) -> io::Result<Vec<(u64, u64, &[u8])>> {
-    fn bad() -> io::Error {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "geo .dat: truncated/corrupt protobuf",
-        )
+/// silently smaller blocklist. Shard-29 #10: streaming, not a
+/// collected Vec -- a 256MiB .dat of 2-byte empty fields would
+/// otherwise amplify into ~4GiB of (u64,u64,&[u8]) tuples before
+/// any validation ran.
+struct Fields<'a> {
+    data: &'a [u8],
+    pos: usize,
+    done: bool,
+}
+
+fn fields(data: &[u8]) -> Fields<'_> {
+    Fields {
+        data,
+        pos: 0,
+        done: false,
     }
-    let mut out = Vec::new();
-    let mut pos = 0;
-    while pos < data.len() {
-        let tag = read_varint(data, &mut pos).ok_or_else(bad)?;
-        let (no, wire) = (tag >> 3, tag & 7);
-        if no == 0 {
-            return Err(bad());
+}
+
+impl<'a> Iterator for Fields<'a> {
+    type Item = io::Result<(u64, u64, &'a [u8])>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        fn bad() -> io::Error {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "geo .dat: truncated/corrupt protobuf",
+            )
         }
-        match wire {
-            0 => {
-                let start = pos;
-                read_varint(data, &mut pos).ok_or_else(bad)?;
-                out.push((no, wire, &data[start..pos]));
-            }
-            2 => {
-                let len = read_varint(data, &mut pos).ok_or_else(bad)?;
-                let len = usize::try_from(len).map_err(|_| bad())?;
-                let end = pos.checked_add(len).ok_or_else(bad)?;
-                if end > data.len() {
-                    return Err(bad());
-                }
-                out.push((no, wire, &data[pos..end]));
-                pos = end;
-            }
-            5 => {
-                let end = pos.checked_add(4).ok_or_else(bad)?;
-                if end > data.len() {
-                    return Err(bad());
-                }
-                out.push((no, wire, &data[pos..end]));
-                pos = end;
-            }
-            1 => {
-                let end = pos.checked_add(8).ok_or_else(bad)?;
-                if end > data.len() {
-                    return Err(bad());
-                }
-                out.push((no, wire, &data[pos..end]));
-                pos = end;
-            }
-            _ => return Err(bad()),
+        if self.done || self.pos >= self.data.len() {
+            return None;
         }
+        let step = (|| -> io::Result<(u64, u64, &'a [u8])> {
+            let data = self.data;
+            let tag = read_varint(data, &mut self.pos).ok_or_else(bad)?;
+            let (no, wire) = (tag >> 3, tag & 7);
+            if no == 0 {
+                return Err(bad());
+            }
+            let payload = match wire {
+                0 => {
+                    let start = self.pos;
+                    read_varint(data, &mut self.pos).ok_or_else(bad)?;
+                    &data[start..self.pos]
+                }
+                2 => {
+                    let len = read_varint(data, &mut self.pos).ok_or_else(bad)?;
+                    let len = usize::try_from(len).map_err(|_| bad())?;
+                    let end = self.pos.checked_add(len).ok_or_else(bad)?;
+                    if end > data.len() {
+                        return Err(bad());
+                    }
+                    let p = &data[self.pos..end];
+                    self.pos = end;
+                    p
+                }
+                5 | 1 => {
+                    let n = if wire == 5 { 4 } else { 8 };
+                    let end = self.pos.checked_add(n).ok_or_else(bad)?;
+                    if end > data.len() {
+                        return Err(bad());
+                    }
+                    let p = &data[self.pos..end];
+                    self.pos = end;
+                    p
+                }
+                _ => return Err(bad()),
+            };
+            Ok((no, wire, payload))
+        })();
+        if step.is_err() {
+            self.done = true;
+        }
+        Some(step)
     }
-    Ok(out)
 }
 
 fn varint_value(payload: &[u8]) -> u64 {
@@ -606,18 +858,21 @@ fn varint_value(payload: &[u8]) -> u64 {
 /// Domain types: 0 keyword, 1 regex, 2 suffix(domain), 3 full.
 pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
     let mut sets = GeoSets::default();
-    for (no, wire, entry) in fields(data)? {
+    for item in fields(data) {
+        let (no, wire, entry) = item?;
         if no != 1 || wire != 2 {
             continue;
         }
         let mut entry_code = String::new();
         let mut domains: Vec<(u64, String)> = Vec::new();
-        for (fno, fwire, payload) in fields(entry)? {
+        for item in fields(entry) {
+            let (fno, fwire, payload) = item?;
             match (fno, fwire) {
                 (1, 2) => entry_code = String::from_utf8_lossy(payload).into_owned(),
                 (2, 2) => {
                     let (mut ty, mut val) = (0u64, String::new());
-                    for (dno, dwire, dp) in fields(payload)? {
+                    for item in fields(payload) {
+                        let (dno, dwire, dp) = item?;
                         match (dno, dwire) {
                             (1, 0) => ty = varint_value(dp),
                             (2, 2) => val = String::from_utf8_lossy(dp).into_owned(),
@@ -625,7 +880,17 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
                         }
                     }
                     if !val.is_empty() {
-                        domains.push((ty, val.to_ascii_lowercase()));
+                        // Regex values are case-sensitive programs:
+                        // lowercasing turned \D into \d (and \S/\W
+                        // likewise), silently inverting the block
+                        // rule. Domain-shaped and keyword values are
+                        // matched against lowercased hostnames.
+                        let val = if ty == 1 {
+                            val
+                        } else {
+                            val.to_ascii_lowercase()
+                        };
+                        domains.push((ty, val));
                     }
                 }
                 _ => {}
@@ -640,7 +905,18 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
                 // keyword/regex must at least be control-free.
                 // Dropped entries are counted, never silent.
                 let ok = match ty {
-                    0 | 1 => !val.chars().any(|c| c.is_control()),
+                    // Shard-29 #8: a regex that is exactly an ACL
+                    // section header ([bypass_list]) or a comment
+                    // line would re-section / swallow the SS ACL
+                    // lines after it. Legit regexes (^[a-z]+...)
+                    // are unaffected.
+                    1 => {
+                        let t = val.trim();
+                        !val.chars().any(|c| c.is_control())
+                            && !t.starts_with('#')
+                            && !(t.len() >= 2 && t.starts_with('[') && t.ends_with(']'))
+                    }
+                    0 => !val.chars().any(|c| c.is_control()),
                     2 | 3 => crate::domain::valid_domain(&val, crate::domain::STATE_SHAPE),
                     _ => false,
                 };
@@ -666,18 +942,21 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
 /// Parse geoip.dat (GeoIPList) for `code`: CIDR strings.
 pub fn parse_geoip(data: &[u8], code: &str) -> io::Result<BTreeSet<String>> {
     let mut out = BTreeSet::new();
-    for (no, wire, entry) in fields(data)? {
+    for item in fields(data) {
+        let (no, wire, entry) = item?;
         if no != 1 || wire != 2 {
             continue;
         }
         let mut entry_code = String::new();
         let mut cidrs: Vec<(Vec<u8>, u64)> = Vec::new();
-        for (fno, fwire, payload) in fields(entry)? {
+        for item in fields(entry) {
+            let (fno, fwire, payload) = item?;
             match (fno, fwire) {
                 (1, 2) => entry_code = String::from_utf8_lossy(payload).into_owned(),
                 (2, 2) => {
                     let (mut ip, mut prefix) = (Vec::new(), 0u64);
-                    for (cno, cwire, cp) in fields(payload)? {
+                    for item in fields(payload) {
+                        let (cno, cwire, cp) = item?;
                         match (cno, cwire) {
                             (1, 2) => ip = cp.to_vec(),
                             (2, 0) => prefix = varint_value(cp),
@@ -725,12 +1004,60 @@ fn regex_escape(s: &str) -> String {
     out
 }
 
-/// shadowsocks-rust ACL text (Bash write_ss_acl shape).
+/// shadowsocks-rust ACL text (Bash write_ss_acl shape), no
+/// exemptions. Production derivation goes through
+/// ss_acl_text_exempt; this stays for shape-only tests.
+#[cfg(test)]
 pub fn ss_acl_text(
     sets: &GeoSets,
     extra_cidrs: &BTreeSet<String>,
     extra_suffixes: &[&str],
 ) -> String {
+    ss_acl_text_exempt(sets, extra_cidrs, extra_suffixes, &[], &[]).0
+}
+
+/// SS ACL with generation-time subtraction. SS ACL is a flat
+/// block list with no domain-before-IP ordering and (in the
+/// versions we can rely on) no allow-list priority we have
+/// verified, so exemption cannot be an allow section: exempt
+/// domain rules are subtracted from the derived block list
+/// itself, independently of the other cores' rule ordering.
+/// Returns (text, (full_subtracted, suffix_subtracted)).
+///
+/// Subtraction, evaluated per rule kind:
+/// - full |d: dropped when d is whitelist-exact or under a
+///   shared exempt suffix.
+/// - suffix ||d: dropped when d is at/under an exempt suffix,
+///   or d is itself a whitelist-exact name (same-name suffix:
+///   ||d would otherwise block the whitelisted host itself and
+///   SS has no exact carve-out; dropping it also passes d's
+///   subdomains, bounded to that whitelisted host's family).
+///   A suffix that merely CONTAINS a whitelist host
+///   (||microsoft.com over download.microsoft.com) is kept --
+///   dropping it would open the whole parent; that host stays
+///   blocked on SS unless an exempt suffix covers it.
+/// - keyword/regex: kept unconditionally. A keyword matches by
+///   substring and a regex by pattern; neither can be carved
+///   around an exempt name (ss-rust's regex has no lookahead),
+///   and dropping one opens its entire substring/pattern --
+///   far wider than the exemption. geosite:cn currently ships
+///   no keyword and only mainland-specific regexes, so this
+///   costs nothing today; a future keyword/regex matching an
+///   exempt name is an SS residual, not a silent widening.
+/// - CIDRs (private + geoip:cn): never subtracted. An exempt
+///   name resolving to a CN address is still blocked on SS;
+///   that is the stated one-tier-weaker residual.
+pub fn ss_acl_text_exempt(
+    sets: &GeoSets,
+    extra_cidrs: &BTreeSet<String>,
+    extra_suffixes: &[&str],
+    whitelist: &[String],
+    exempt_suffixes: &[&str],
+) -> (String, (usize, usize)) {
+    let wl: BTreeSet<&str> = whitelist.iter().map(|s| s.as_str()).collect();
+    let under_exempt = |d: &str| exempt_suffixes.iter().any(|s| under_suffix(d, s));
+    let mut sub_full = 0usize;
+    let mut sub_suffix = 0usize;
     let mut out = String::from(
         "# Managed by A-Box: mainland block, derived from Loyalsoldier geoip/geosite.dat\n\
          [accept_all]\n[outbound_block_list]\n",
@@ -748,9 +1075,17 @@ pub fn ss_acl_text(
         out.push('\n');
     }
     for d in &sets.suffix {
+        if wl.contains(d.as_str()) || under_exempt(d) {
+            sub_suffix += 1;
+            continue;
+        }
         out.push_str(&format!("||{d}\n"));
     }
     for d in &sets.full {
+        if wl.contains(d.as_str()) || under_exempt(d) {
+            sub_full += 1;
+            continue;
+        }
         out.push_str(&format!("|{d}\n"));
     }
     for d in &sets.keyword {
@@ -763,7 +1098,7 @@ pub fn ss_acl_text(
     for d in extra_suffixes {
         out.push_str(&format!("||{d}\n"));
     }
-    out
+    (out, (sub_full, sub_suffix))
 }
 
 /// APNIC delegated-stats CN allocations as CIDRs
@@ -776,7 +1111,15 @@ pub fn parse_apnic_delegated(text: &str) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for line in text.lines() {
         let f: Vec<&str> = line.trim().split('|').collect();
-        if f.len() < 7 || f[1] != "CN" {
+        // Only APNIC's own allocated/assigned CN records are
+        // allocations: reserved/available space is not assigned
+        // to CN, and a foreign registry's file must not be read
+        // as APNIC truth (arena-c).
+        if f.len() < 7
+            || f[0] != "apnic"
+            || f[1] != "CN"
+            || !matches!(f[6], "allocated" | "assigned")
+        {
             continue;
         }
         match f[2] {
@@ -791,7 +1134,10 @@ pub fn parse_apnic_delegated(text: &str) -> BTreeSet<String> {
                 // bogus low CIDRs, and an astronomical count made
                 // the decomposition loop hang / exhaust memory.
                 // Malformed lines are skipped, never guessed.
-                if count == 0 || u32::from(start) as u64 + count > (1u64 << 32) {
+                // Shard-29 #1: compare without adding -- a count
+                // near u64::MAX overflowed start+count (panic with
+                // overflow checks, wrap past the gate without).
+                if count == 0 || count > (1u64 << 32) - u64::from(u32::from(start)) {
                     continue;
                 }
                 let mut addr = u32::from(start) as u64;
@@ -859,10 +1205,25 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
     .map_err(|e| io::Error::new(e.kind(), format!("geoip.dat unreadable: {e}")))?;
     let mut cn = parse_geosite(&geosite, "CN")?;
     cn.cidrs = parse_geoip(&geoip, "CN")?;
+    // Shard-29 #2: the N-29 empty-set gate must judge the .dat
+    // pair itself, before the APNIC union below can mask an
+    // empty/corrupt geoip CN set with delegated-stats CIDRs.
+    if cn.suffix.is_empty() || cn.cidrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "geosite/geoip CN sets empty; refusing to derive empty blocklist",
+        ));
+    }
     // N-24: ip_merge_apnic actually merges. When the policy
     // switch is on and an APNIC delegated-stats file sits in
     // the geo dir, its CN allocations union into the derived
     // CIDR set; absent file is reported, not silently claimed.
+    if schema::cn_block_state(root) == "unknown" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cn-block policy exists but is unreadable/corrupt; refusing to derive from defaults",
+        ));
+    }
     let policy = schema::load_policy(root);
     let ip_merge = schema::policy_bool(&policy, "ip_merge_apnic", true);
     let mut apnic_note = "apnic=off".to_string();
@@ -875,19 +1236,30 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
                 cn.cidrs.extend(extra);
                 apnic_note = format!("apnic_cidr=+{}", cn.cidrs.len() - before);
             }
-            Err(_) => apnic_note = "apnic=absent".to_string(),
+            // Shard-29 #7: only a genuinely absent file is
+            // "absent"; a present-but-unreadable/oversized/non-UTF8
+            // file would silently shrink the CN set, so fail.
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                apnic_note = "apnic=absent".to_string()
+            }
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("delegated-apnic-latest unreadable: {e}"),
+                ))
+            }
         }
     }
-    // N-29: either side empty = broken pair, refuse (was &&).
-    if cn.suffix.is_empty() || cn.cidrs.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "geosite/geoip CN sets empty; refusing to derive empty blocklist",
-        ));
-    }
+    // N-29 empty-set gate ran above, before the APNIC merge.
     let mut hktwmo_cidrs = BTreeSet::new();
     for code in ["HK", "TW", "MO"] {
         hktwmo_cidrs.extend(parse_geoip(&geoip, code)?);
+    }
+    if schema::policy_bool(&policy, "block_hktwmo", false) && hktwmo_cidrs.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "geoip HK/TW/MO sets empty while block_hktwmo is on; refusing incomplete blocklist",
+        ));
     }
     let mut rule = json!({
         "domain_suffix": cn.suffix.iter().collect::<Vec<_>>(),
@@ -900,6 +1272,12 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
     if !cn.regex.is_empty() {
         rule["domain_regex"] = json!(cn.regex.iter().collect::<Vec<_>>());
     }
+    // SS subtraction follows the same policy as every core:
+    // tier=off subtracts nothing.
+    let wl = effective_whitelist(&policy);
+    let exempt = effective_exempt_suffixes(&policy);
+    let (ss_cn, ss_sub) = ss_acl_text_exempt(&cn, &BTreeSet::new(), &[], &wl, exempt);
+    let (ss_hktwmo, _) = ss_acl_text_exempt(&cn, &hktwmo_cidrs, &["hk", "tw", "mo"], &wl, exempt);
     let dir = "etc/ddr/cn-block";
     let files: Vec<(String, Vec<u8>)> = vec![
         (
@@ -915,14 +1293,8 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
             )
             .into_bytes(),
         ),
-        (
-            format!("{dir}/ss-cn.acl"),
-            ss_acl_text(&cn, &BTreeSet::new(), &[]).into_bytes(),
-        ),
-        (
-            format!("{dir}/ss-cn-hktwmo.acl"),
-            ss_acl_text(&cn, &hktwmo_cidrs, &["hk", "tw", "mo"]).into_bytes(),
-        ),
+        (format!("{dir}/ss-cn.acl"), ss_cn.into_bytes()),
+        (format!("{dir}/ss-cn-hktwmo.acl"), ss_hktwmo.into_bytes()),
         (
             format!("{dir}/full.txt"),
             format!(
@@ -933,14 +1305,17 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
         ),
     ];
     let summary = format!(
-        "derived suffix={} full={} keyword={} regex={} cidr={} hktwmo_cidr={} dropped={} {apnic_note}",
+        "derived suffix={} full={} keyword={} regex={} cidr={} hktwmo_cidr={} dropped={} \
+         ss_sub_full={} ss_sub_suffix={} {apnic_note}",
         cn.suffix.len(),
         cn.full.len(),
         cn.keyword.len(),
         cn.regex.len(),
         cn.cidrs.len(),
         hktwmo_cidrs.len(),
-        cn.dropped
+        cn.dropped,
+        ss_sub.0,
+        ss_sub.1
     );
     Ok((files, summary))
 }
@@ -988,46 +1363,114 @@ pub fn ss_acl_rel(policy: &Value) -> &'static str {
 /// (systemd ExecStart sh -c line or OpenRC command_args). Returns
 /// true when the file changed. No unit yet: apply_units wires it
 /// from policy at write time (service.rs).
+/// Strip every `--acl <path>` / `--acl=<path>` token (quoted or
+/// not, any run of blanks) from unit text. Shard-29 #4: the old
+/// scan stopped at the first blank/quote, so `--acl '/p'`,
+/// `--acl  /p` and `--acl=/p` left the old path behind as a stray
+/// positional argument.
+fn strip_ss_acl(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(i) = rest.find("--acl") {
+        let before_ok = rest[..i]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !(c.is_ascii_alphanumeric() || c == '-' || c == '_'));
+        let after = &rest[i + 5..];
+        let boundary = after
+            .chars()
+            .next()
+            .is_some_and(|c| c == '=' || c == ' ' || c == '\t');
+        if !before_ok || !boundary {
+            out.push_str(&rest[..i + 5]);
+            rest = after;
+            continue;
+        }
+        out.push_str(&rest[..i]);
+        let mut v = after;
+        if let Some(stripped) = v.strip_prefix('=') {
+            v = stripped;
+        }
+        v = v.trim_start_matches([' ', '\t']);
+        if let Some(q) = v.chars().next().filter(|c| *c == '\'' || *c == '"') {
+            // Quoted value: consume through the closing quote.
+            match v[1..].find(q) {
+                Some(j) => v = &v[j + 2..],
+                None => v = "",
+            }
+        } else {
+            let end = v
+                .find(|c: char| c.is_whitespace() || c == '\'' || c == '"')
+                .unwrap_or(v.len());
+            v = &v[end..];
+        }
+        rest = v;
+    }
+    out.push_str(rest);
+    out
+}
+
+/// (rel, bytes, mode, note) file set folded into one Tx.
+type WiringFiles = Vec<(String, Vec<u8>, u32, String)>;
+
 /// Compute SS unit --acl wiring without writing: (rel, new text,
 /// mode, note) per changed unit. sync_configs folds these into its
 /// single Tx (N-04 atomicity).
-fn ss_unit_wiring(root: &Path, acl_arg: Option<&str>) -> Vec<(String, Vec<u8>, u32, String)> {
+fn ss_unit_wiring(root: &Path, acl_arg: Option<&str>) -> io::Result<WiringFiles> {
     let mut out = Vec::new();
     for rel in [
         "etc/systemd/system/shadowsocks.service",
         "etc/init.d/shadowsocks",
     ] {
         let path = root.join(rel);
-        let Ok(text) =
-            crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
-        else {
-            continue;
-        };
-        // Strip any existing --acl <path> token pair.
-        let mut stripped = String::new();
-        let mut rest = text.as_str();
-        while let Some(i) = rest.find("--acl ") {
-            stripped.push_str(&rest[..i]);
-            let after = &rest[i + 6..];
-            let end = after
-                .find(|c: char| c.is_whitespace() || c == '\'' || c == '"')
-                .unwrap_or(after.len());
-            rest = after[end..].trim_start_matches(' ');
-            if !stripped.ends_with(' ') && !rest.starts_with(['\'', '"', '\n']) {
-                stripped.push(' ');
-            }
+        // Shard-29 #5: a unit that exists but cannot be read (or
+        // cannot be wired) is an error, never a silent "cn-block
+        // on". Only a genuinely absent unit is skipped --
+        // apply_units wires --acl from policy when it writes one.
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(_) => {}
         }
-        stripped.push_str(rest);
+        let text = crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
+            .map_err(|e| io::Error::new(e.kind(), format!("{rel} present but unreadable: {e}")))?;
+        let stripped = strip_ss_acl(&text);
         let new_text = match acl_arg {
             Some(acl) => {
-                // Insert after the ssserver config argument.
+                // Insert after the ssserver config argument on a
+                // real command line -- not in a comment, and not
+                // silently nowhere when the argument shape differs.
                 let needle = "-c /etc/shadowsocks/config.json";
-                match stripped.find(needle) {
-                    Some(i) => {
-                        let at = i + needle.len();
+                let mut at = None;
+                let mut offset = 0;
+                for line in stripped.split_inclusive('\n') {
+                    let t = line.trim_start();
+                    if !t.starts_with('#')
+                        && !t.starts_with(';')
+                        && (line.contains("ssserver")
+                            || line.contains("command_args")
+                            || line.contains("ExecStart"))
+                    {
+                        if let Some(j) = line.find(needle) {
+                            at = Some(offset + j + needle.len());
+                            break;
+                        }
+                    }
+                    offset += line.len();
+                }
+                match at {
+                    Some(at) => {
                         format!("{} --acl {}{}", &stripped[..at], acl, &stripped[at..])
                     }
-                    None => stripped.clone(),
+                    None => {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            format!(
+                                "{rel}: no ssserver command line with {needle:?}; \
+                                 cannot wire --acl, refusing to report cn-block on"
+                            ),
+                        ))
+                    }
                 }
             }
             None => stripped,
@@ -1049,14 +1492,14 @@ fn ss_unit_wiring(root: &Path, acl_arg: Option<&str>) -> Vec<(String, Vec<u8>, u
             ));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Back-compat wrapper (unit tests): compute + write immediately.
 #[cfg(test)]
 fn wire_ss_unit(root: &Path, acl_arg: Option<&str>) -> io::Result<Vec<String>> {
     let mut notes = Vec::new();
-    for (rel, data, mode, note) in ss_unit_wiring(root, acl_arg) {
+    for (rel, data, mode, note) in ss_unit_wiring(root, acl_arg)? {
         tx::atomic_write(&root.join(&rel), &data, mode)?;
         notes.push(note);
     }
@@ -1070,6 +1513,85 @@ fn wire_ss_unit(root: &Path, acl_arg: Option<&str>) -> io::Result<Vec<String>> {
 /// Hysteria unable to load (or auto-downloading its own pair).
 pub fn check_hy2_geo_readable(root: &Path) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    // Who must be able to read: abox-hysteria in production
+    // (root == "/"); sandbox fixtures check any-bit shape, and a
+    // production box without the account only passes on the
+    // other-read bit (the service could not run as anyone else).
+    enum Who {
+        Any,
+        Account(u32, u32),
+        OtherOnly,
+    }
+    let who = if root == Path::new("/") {
+        match tx::service_account("abox-hysteria") {
+            Some((uid, gid)) => Who::Account(uid, gid),
+            None => Who::OtherOnly,
+        }
+    } else {
+        Who::Any
+    };
+    // Class-correct permission test: when the uid matches, only
+    // the owner bits count (group/other bits are ignored by the
+    // kernel), and likewise for the group class.
+    let allows = |m: &std::fs::Metadata, owner_bit: u32| -> bool {
+        let mode = m.permissions().mode();
+        match &who {
+            Who::Any => mode & (owner_bit | (owner_bit >> 3) | (owner_bit >> 6)) != 0,
+            Who::OtherOnly => mode & (owner_bit >> 6) != 0,
+            Who::Account(uid, gid) => {
+                if m.uid() == *uid {
+                    mode & owner_bit != 0
+                } else if m.gid() == *gid {
+                    mode & (owner_bit >> 3) != 0
+                } else {
+                    mode & (owner_bit >> 6) != 0
+                }
+            }
+        }
+    };
+    // Shard-29 #12: every ancestor directory needs the search
+    // (+x) bit for the service account, not just the file's read
+    // bit -- a 0644 geoip.dat under a 0644 directory is still
+    // unopenable and Hy2 would fail to load the ACL.
+    let mut ancestors: Vec<String> = Vec::new();
+    if root == Path::new("/") {
+        ancestors.push(String::new());
+    }
+    for rel in [
+        "usr",
+        "usr/local",
+        "usr/local/share",
+        "usr/local/share/xray",
+    ] {
+        ancestors.push(rel.to_string());
+    }
+    for rel in &ancestors {
+        let path = if rel.is_empty() {
+            root.to_path_buf()
+        } else {
+            root.join(rel)
+        };
+        let m = std::fs::metadata(&path).map_err(|e| {
+            io::Error::new(
+                e.kind(),
+                format!(
+                    "cn-block on: {} missing ({e}); Hy2 ACL needs the geo pair -- \
+                     run geo-update first",
+                    if rel.is_empty() { "/" } else { rel }
+                ),
+            )
+        })?;
+        if !m.is_dir() || !allows(&m, 0o100) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "cn-block on: {} (mode {:o}) is not searchable by abox-hysteria; refusing",
+                    if rel.is_empty() { "/" } else { rel },
+                    m.permissions().mode() & 0o777
+                ),
+            ));
+        }
+    }
     for name in ["geoip.dat", "geosite.dat"] {
         let rel = format!("usr/local/share/xray/{name}");
         let path = root.join(&rel);
@@ -1088,22 +1610,12 @@ pub fn check_hy2_geo_readable(root: &Path) -> io::Result<()> {
                 format!("cn-block on: {rel} is a symlink/non-regular/empty file; refusing"),
             ));
         }
-        let mode = m.permissions().mode();
-        // Sandbox root: ownership is the fixture's, any read bit
-        // proves the file is meant to be read; production checks
-        // abox-hysteria specifically.
-        let readable = mode & 0o004 != 0
-            || (root != Path::new("/") && mode & 0o444 != 0)
-            || (root == Path::new("/")
-                && tx::service_account("abox-hysteria").is_some_and(|(uid, gid)| {
-                    (m.uid() == uid && mode & 0o400 != 0) || (m.gid() == gid && mode & 0o040 != 0)
-                }));
-        if !readable {
+        if !allows(&m, 0o400) {
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
                     "cn-block on: {rel} (mode {:o}) is not readable by abox-hysteria; refusing",
-                    mode & 0o777
+                    m.permissions().mode() & 0o777
                 ),
             ));
         }
@@ -1122,6 +1634,15 @@ pub fn check_hy2_geo_readable(root: &Path) -> io::Result<()> {
 /// core leaves every config byte-identical -- never xray synced
 /// and hy2 not.
 pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
+    // A policy file that exists but cannot be read/parsed is
+    // "unknown", never "off": load_policy alone would strip the
+    // block from every core on a corrupt policy (arena-c).
+    if schema::cn_block_state(root) == "unknown" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cn-block policy exists but is unreadable/corrupt; refusing to sync",
+        ));
+    }
     let policy = schema::load_policy(root);
     let on = schema::policy_enabled(&policy);
     let mut notes = Vec::new();
@@ -1133,31 +1654,51 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
     let sb_rel = "etc/sing-box/config.json";
     let hy_rel = "etc/hysteria/config.yaml";
     let ss_rel = "etc/shadowsocks/config.json";
+    // Presence is strict: a broken symlink, directory, or other
+    // non-regular file at a core config path is an error, never
+    // "core absent" silently skipped while sync reports success
+    // for the remaining cores (arena-c). Only NotFound is absent.
+    let present = |rel: &str| -> io::Result<bool> {
+        match std::fs::symlink_metadata(root.join(rel)) {
+            Ok(m) if m.file_type().is_file() => Ok(true),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{rel} exists but is not a regular file; refusing to skip it"),
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let (xray_present, sb_present, hy_present, ss_present) = (
+        present(xray_rel)?,
+        present(sb_rel)?,
+        present(hy_rel)?,
+        present(ss_rel)?,
+    );
 
-    if on && root.join(hy_rel).is_file() {
+    if on && hy_present {
         check_hy2_geo_readable(root)?;
     }
-    if on
-        && ((root.join(sb_rel).is_file()
-            && (!root.join("etc/ddr/cn-block/abox-cn.json").is_file()
-                // N-29: block_hktwmo references abox-hktwmo.json;
-                // its absence must also trigger derivation.
-                || (schema::policy_bool(&policy, "block_hktwmo", false)
-                    && !root.join("etc/ddr/cn-block/abox-hktwmo.json").is_file())))
-            || (root.join(ss_rel).is_file() && !root.join(ss_acl_rel(&policy)).is_file()))
-    {
-        derived_needed = true;
-    }
-    if derived_needed {
+    // Derived artifacts are re-derived on every sync that needs
+    // them and rewritten only when their bytes change: deriving
+    // only when missing left a stale blocklist in force after a
+    // geo update while sync reported "on" (arena-c).
+    if on && (sb_present || ss_present) {
         let (files, summary) = derived_files(root, "usr/local/share/xray")?;
         for (rel, data) in files {
-            notes.push(format!("{rel} ({} bytes)", data.len()));
-            writes.push((rel, data, 0o644));
+            let current =
+                crate::safe_open::read_capped(root.join(&rel), crate::safe_open::CAP_LARGE_BYTES)
+                    .ok();
+            if current.as_deref() != Some(data.as_slice()) {
+                notes.push(format!("{rel} ({} bytes)", data.len()));
+                writes.push((rel, data, 0o644));
+                derived_needed = true;
+            }
         }
         notes.push(summary);
     }
 
-    if root.join(xray_rel).is_file() {
+    if xray_present {
         let mut cfg: Value = crate::jsonc::parse_jsonc(&crate::safe_open::read_capped_string(
             root.join(xray_rel),
             crate::safe_open::CAP_CONFIG_BYTES,
@@ -1178,7 +1719,7 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             if on { "on" } else { "off" }
         ));
     }
-    if root.join(sb_rel).is_file() {
+    if sb_present {
         let mut cfg: Value = crate::jsonc::parse_jsonc(&crate::safe_open::read_capped_string(
             root.join(sb_rel),
             crate::safe_open::CAP_CONFIG_BYTES,
@@ -1199,7 +1740,7 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             if on { "on" } else { "off" }
         ));
     }
-    if root.join(hy_rel).is_file() {
+    if hy_present {
         let text = crate::safe_open::read_capped_string(
             root.join(hy_rel),
             crate::safe_open::CAP_CONFIG_BYTES,
@@ -1216,7 +1757,7 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
     // shadowsocks-rust: ACL file + --acl unit wiring (the config
     // JSON cannot express it). On without a derivable ACL is an
     // error, never a silent "on" with no blocking.
-    if root.join(ss_rel).is_file() {
+    if ss_present {
         if on {
             let acl_rel = ss_acl_rel(&policy);
             let acl_present =
@@ -1228,13 +1769,13 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
                 ));
             }
             let acl_arg = format!("/{acl_rel}");
-            for (rel, data, mode, note) in ss_unit_wiring(root, Some(&acl_arg)) {
+            for (rel, data, mode, note) in ss_unit_wiring(root, Some(&acl_arg))? {
                 writes.push((rel, data, mode));
                 notes.push(note);
             }
             notes.push(format!("{ss_rel}: cn-block on (acl {acl_arg})"));
         } else {
-            for (rel, data, mode, note) in ss_unit_wiring(root, None) {
+            for (rel, data, mode, note) in ss_unit_wiring(root, None)? {
                 writes.push((rel, data, mode));
                 notes.push(note);
             }
@@ -1248,7 +1789,11 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
     let mut tx = tx::Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
         for (rel, data, mode) in &writes {
-            tx.write(rel, data, *mode)?;
+            // Shard-29 #11: service ownership lands inside the Tx
+            // (write_owned fchowns the tmp before rename), so a
+            // chown failure rolls every config back instead of
+            // erroring after commit with bytes already changed.
+            tx.write_owned(rel, data, *mode, tx::owned_for_rel(root, rel))?;
         }
         Ok(())
     })();
@@ -1257,11 +1802,6 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
         Err(e) => {
             let _ = tx.rollback();
             return Err(e);
-        }
-    }
-    for rel in [xray_rel, sb_rel, hy_rel] {
-        if writes.iter().any(|(r, _, _)| r == rel) {
-            tx::chown_service_config(root, rel)?;
         }
     }
     if derived_needed {
@@ -1275,7 +1815,7 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
         root,
         &["xray", "sing-box", "hysteria", "shadowsocks", "cn-block"],
     ));
-    if root.join(xray_rel).is_file() {
+    if xray_present {
         crate::tx::publish_xray_desired(root);
     }
     Ok(notes)
@@ -1365,7 +1905,7 @@ mod leg_d_tests {
         data.push(0x01); // varint u64::MAX
         data.extend(b"abc");
         // N-29: corrupt input is an error, not an empty set.
-        assert!(fields(&data).is_err());
+        assert!(fields(&data).any(|f| f.is_err()));
         assert!(parse_geosite(&data, "CN").is_err());
         // Overflowing varint (10th byte 0x02: bits beyond u64) must
         // not wrap to a small length 3 and parse.
@@ -1373,7 +1913,7 @@ mod leg_d_tests {
         data.extend([0x80; 8]);
         data.push(0x02);
         data.extend(b"abc");
-        assert!(fields(&data).is_err(), "overflow varint wrapped");
+        assert!(fields(&data).any(|f| f.is_err()), "overflow varint wrapped");
         // Legit u64::MAX varint still decodes.
         let mut pos = 0;
         let enc = [0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x01];
@@ -1423,13 +1963,17 @@ mod leg_d_fuzz_tests {
         for _ in 0..2000 {
             let len = (next() % 128) as usize;
             let data: Vec<u8> = (0..len).map(|_| next() as u8).collect();
-            let _ = fields(&data);
+            for f in fields(&data) {
+                let _ = f;
+            }
             let _ = parse_geosite(&data, "CN");
             let _ = parse_geoip(&data, "CN");
         }
         // All-0xFF / all-continuation varint walls.
         for data in [vec![0xff; 64], vec![0x0a; 64], vec![0x80; 64]] {
-            let _ = fields(&data);
+            for f in fields(&data) {
+                let _ = f;
+            }
             let _ = parse_geoip(&data, "CN");
         }
     }
@@ -1466,6 +2010,1074 @@ mod audit19_cnblock {
                 && !sets.suffix.iter().any(|s| s.contains('\n')),
             "newline suffix kept: {:?}",
             sets.suffix
+        );
+    }
+}
+
+// shard-29 (DeepSeek) regression fixtures: RED before the fix,
+// must stay green after. Item 6 is the falsified one -- its
+// fixture pins the already-correct Tx directory guarantee.
+#[cfg(test)]
+mod shard29_cnblock {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    fn root(tag: &str) -> std::path::PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-cnblock-s29-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&r).unwrap();
+        r
+    }
+    fn fld(no: u8, payload: &[u8]) -> Vec<u8> {
+        assert!(payload.len() < 128);
+        let mut v = vec![(no << 3) | 2, payload.len() as u8];
+        v.extend_from_slice(payload);
+        v
+    }
+    fn geosite_cn(domains: &[(u8, &str)]) -> Vec<u8> {
+        let mut entry = fld(1, b"CN");
+        for (ty, val) in domains {
+            let mut dom = vec![0x08, *ty];
+            dom.extend(fld(2, val.as_bytes()));
+            entry.extend(fld(2, &dom));
+        }
+        fld(1, &entry)
+    }
+    fn geoip_entry(code: &str, cidrs: &[([u8; 4], u8)]) -> Vec<u8> {
+        let mut entry = fld(1, code.as_bytes());
+        for (ip, prefix) in cidrs {
+            let mut cidr = fld(1, ip);
+            cidr.extend([0x10, *prefix]);
+            entry.extend(fld(2, &cidr));
+        }
+        fld(1, &entry)
+    }
+    fn write_dat_pair(r: &Path, geoip: &[u8]) {
+        let dir = r.join("usr/local/share/xray");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("geosite.dat"), geosite_cn(&[(2, "example.cn")])).unwrap();
+        fs::write(dir.join("geoip.dat"), geoip).unwrap();
+    }
+
+    #[test]
+    fn s29_1_apnic_count_overflow_skipped() {
+        // start != 0 and count near u64::MAX: start+count must not
+        // panic (debug) or wrap past the 2^32 gate (release).
+        let out = parse_apnic_delegated(
+            "apnic|CN|ipv4|1.0.0.0|18446744073709551615|20260101|allocated\n",
+        );
+        assert!(out.is_empty(), "{out:?}");
+    }
+
+    #[test]
+    fn s29_2_geoip_cn_empty_not_masked_by_apnic() {
+        let r = root("geoipempty");
+        write_dat_pair(&r, &geoip_entry("CN", &[]));
+        fs::write(
+            r.join("usr/local/share/xray/delegated-apnic-latest"),
+            "apnic|CN|ipv4|1.0.1.0|256|20260101|allocated\n",
+        )
+        .unwrap();
+        assert!(
+            derived_files(&r, "usr/local/share/xray").is_err(),
+            "APNIC union masked an empty geoip CN set"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn s29_3_singbox_loopback_rejected_without_head() {
+        let policy = json!({"version":1,"cn_block":true,"whitelist_tier":"off"});
+        let mut cfg = json!({"route":{"rules":[]},"outbounds":[]});
+        inject_singbox(&mut cfg, true, &policy, "/etc/ddr/cn-block").unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(
+            rules.iter().any(|r| {
+                r.get("action").and_then(|v| v.as_str()) == Some("reject")
+                    && r.get("ip_cidr")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| {
+                            a.iter().any(|c| c == "127.0.0.0/8") && a.iter().any(|c| c == "::1/128")
+                        })
+            }),
+            "no loopback reject injected: {rules:?}"
+        );
+        // Strip removes the segment again (incl. legacy shape).
+        inject_singbox(&mut cfg, false, &policy, "/etc/ddr/cn-block").unwrap();
+        assert!(
+            cfg["route"]["rules"].as_array().unwrap().is_empty(),
+            "{cfg}"
+        );
+        let mut legacy = json!({"route":{"rules":[
+            {"ip_cidr":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16",
+                        "169.254.0.0/16","100.64.0.0/10","fc00::/7","fe80::/10"],
+             "action":"reject"}]},"outbounds":[]});
+        inject_singbox(&mut legacy, false, &policy, "/etc/ddr/cn-block").unwrap();
+        assert!(
+            legacy["route"]["rules"].as_array().unwrap().is_empty(),
+            "legacy segment not stripped: {legacy}"
+        );
+    }
+
+    #[test]
+    fn s29_4_ss_acl_strip_quoted_and_spaced_forms() {
+        for form in [
+            "--acl '/old/ss.acl'",
+            "--acl \"/old/ss.acl\"",
+            "--acl  /old/ss.acl",
+            "--acl=/old/ss.acl",
+            "--acl='/old/ss.acl'",
+        ] {
+            let r = root("aclstrip");
+            let unit = r.join("etc/systemd/system/shadowsocks.service");
+            fs::create_dir_all(unit.parent().unwrap()).unwrap();
+            fs::write(
+                &unit,
+                format!("ExecStart=/bin/sh -c 'exec /usr/local/bin/ssserver -c /etc/shadowsocks/config.json {form} >>/var/log/x.log 2>&1'\n"),
+            )
+            .unwrap();
+            wire_ss_unit(&r, None).unwrap();
+            let text = fs::read_to_string(&unit).unwrap();
+            assert!(
+                !text.contains("/old/ss.acl") && !text.contains("--acl"),
+                "form {form:?} left residue: {text}"
+            );
+            // Re-wire on: exactly one --acl, the new path.
+            wire_ss_unit(&r, Some("/etc/ddr/cn-block/ss-cn.acl")).unwrap();
+            let text = fs::read_to_string(&unit).unwrap();
+            assert_eq!(text.matches("--acl").count(), 1, "{text}");
+            assert!(text.contains("--acl /etc/ddr/cn-block/ss-cn.acl"), "{text}");
+            let _ = fs::remove_dir_all(&r);
+        }
+    }
+
+    #[test]
+    fn s29_5_ss_unit_unwirable_is_error_not_silent_on() {
+        // Needle only in a comment / different config path.
+        for body in [
+            "# -c /etc/shadowsocks/config.json\nExecStart=/usr/local/bin/ssserver -c /etc/other.json\n",
+            "ExecStart=/usr/local/bin/ssserver --config /etc/shadowsocks/config.json\n",
+        ] {
+            let r = root("ssneedle");
+            let unit = r.join("etc/systemd/system/shadowsocks.service");
+            fs::create_dir_all(unit.parent().unwrap()).unwrap();
+            fs::write(&unit, body).unwrap();
+            assert!(
+                wire_ss_unit(&r, Some("/etc/ddr/cn-block/ss-cn.acl")).is_err(),
+                "unwirable unit silently accepted: {body:?}"
+            );
+            let _ = fs::remove_dir_all(&r);
+        }
+        // Present but unreadable (a directory where the unit belongs).
+        let r = root("ssunreadable");
+        fs::create_dir_all(r.join("etc/systemd/system/shadowsocks.service")).unwrap();
+        assert!(wire_ss_unit(&r, Some("/etc/ddr/cn-block/ss-cn.acl")).is_err());
+        let _ = fs::remove_dir_all(&r);
+        // No unit at all: apply_units wires at write time; not an error.
+        let r = root("ssnounit");
+        assert!(wire_ss_unit(&r, Some("/etc/ddr/cn-block/ss-cn.acl")).is_ok());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn s29_6_sync_derived_dirs_get_h15_modes() {
+        // Falsified item: Tx::begin + Tx::write already guarantee
+        // etc/ddr 0711 / cn-block 0755. Pin it end-to-end.
+        let r = root("dirmodes");
+        write_dat_pair(&r, &geoip_entry("CN", &[([1, 2, 3, 0], 24)]));
+        fs::create_dir_all(r.join("etc/ddr/cn-block")).unwrap();
+        fs::create_dir_all(r.join("etc/shadowsocks")).unwrap();
+        fs::create_dir_all(r.join("etc/systemd/system")).unwrap();
+        fs::write(
+            r.join("etc/ddr/.cn-block-policy.json"),
+            "{\"version\":1,\"cn_block\":true}",
+        )
+        .unwrap();
+        fs::write(r.join("etc/shadowsocks/config.json"), "{}\n").unwrap();
+        fs::write(
+            r.join("etc/systemd/system/shadowsocks.service"),
+            "ExecStart=/bin/sh -c 'exec /usr/local/bin/ssserver -c /etc/shadowsocks/config.json'\n",
+        )
+        .unwrap();
+        fs::set_permissions(r.join("etc/ddr"), fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(
+            r.join("etc/ddr/cn-block"),
+            fs::Permissions::from_mode(0o700),
+        )
+        .unwrap();
+        sync_configs(&r).unwrap();
+        let mode = |rel: &str| fs::metadata(r.join(rel)).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode("etc/ddr"), 0o711);
+        assert_eq!(mode("etc/ddr/cn-block"), 0o755);
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn s29_7_apnic_unreadable_not_absent() {
+        let r = root("apnicbad");
+        write_dat_pair(&r, &geoip_entry("CN", &[([1, 2, 3, 0], 24)]));
+        // Present but not a readable regular file.
+        fs::create_dir_all(r.join("usr/local/share/xray/delegated-apnic-latest")).unwrap();
+        assert!(
+            derived_files(&r, "usr/local/share/xray").is_err(),
+            "unreadable APNIC file masked as absent"
+        );
+        let _ = fs::remove_dir_all(&r);
+        // Genuinely absent stays a note, not an error.
+        let r = root("apnicabsent");
+        write_dat_pair(&r, &geoip_entry("CN", &[([1, 2, 3, 0], 24)]));
+        let (_, summary) = derived_files(&r, "usr/local/share/xray").unwrap();
+        assert!(summary.contains("apnic=absent"), "{summary}");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn s29_8_regex_section_header_dropped() {
+        let data = geosite_cn(&[
+            (2, "example.cn"),
+            (1, "[bypass_list]"),
+            (1, "#comment"),
+            (1, " [proxy_list] "),
+            (1, "^[a-z]+\\.cn$"),
+        ]);
+        let sets = parse_geosite(&data, "CN").unwrap();
+        assert!(!sets.regex.contains("[bypass_list]"), "{:?}", sets.regex);
+        assert!(!sets.regex.contains("#comment"), "{:?}", sets.regex);
+        assert!(!sets.regex.contains(" [proxy_list] "), "{:?}", sets.regex);
+        assert!(sets.regex.contains("^[a-z]+\\.cn$"), "{:?}", sets.regex);
+        let acl = ss_acl_text(&sets, &BTreeSet::new(), &["hk", "tw", "mo"]);
+        assert!(!acl.lines().any(|l| l == "[bypass_list]"), "{acl}");
+        // hk/tw/mo stay in the outbound block list (after the header).
+        let pos = acl.find("[outbound_block_list]").unwrap();
+        assert!(acl[pos..].contains("||hk\n"), "{acl}");
+    }
+
+    #[test]
+    fn s29_9_outbound_tag_collision_wrong_protocol() {
+        let policy = json!({"version":1,"cn_block":true,"whitelist_tier":"off"});
+        let mut cfg = json!({"routing":{"rules":[]},
+            "outbounds":[{"tag":"direct","protocol":"freedom"},
+                         {"tag":"block","protocol":"freedom"}]});
+        assert!(inject_xray(&mut cfg, true, &policy).is_err());
+        let mut cfg = json!({"routing":{"rules":[]},
+            "outbounds":[{"tag":"direct","protocol":"blackhole"},
+                         {"tag":"block","protocol":"blackhole"}]});
+        assert!(inject_xray(&mut cfg, true, &policy).is_err());
+        let mut cfg = json!({"route":{"rules":[]},
+            "outbounds":[{"type":"socks","tag":"direct"}]});
+        assert!(inject_singbox(&mut cfg, true, &policy, "/etc/ddr/cn-block").is_err());
+        // Correct existing outbounds still accepted.
+        let mut cfg = json!({"routing":{"rules":[]},
+            "outbounds":[{"tag":"direct","protocol":"freedom"},
+                         {"tag":"block","protocol":"blackhole"}]});
+        assert!(inject_xray(&mut cfg, true, &policy).is_ok());
+    }
+
+    #[test]
+    fn s29_10_fields_streaming_no_collect() {
+        // 100k empty wire-2 fields stream one by one; a corrupt
+        // tail errors only when reached, and taking a prefix does
+        // not materialise the rest.
+        let mut data = Vec::new();
+        for _ in 0..100_000 {
+            data.extend([0x0a, 0x00]);
+        }
+        data.extend([0x0a, 0x05, b'x']);
+        assert_eq!(fields(&data).take(3).filter(|f| f.is_ok()).count(), 3);
+        let mut n_ok = 0;
+        let mut saw_err = false;
+        for f in fields(&data) {
+            match f {
+                Ok(_) => n_ok += 1,
+                Err(_) => saw_err = true,
+            }
+        }
+        assert_eq!(n_ok, 100_000);
+        assert!(saw_err);
+    }
+
+    #[test]
+    fn s29_12_hy2_geo_parent_without_search_bit_refused() {
+        let r = root("hy2parent");
+        write_dat_pair(&r, &geoip_entry("CN", &[([1, 2, 3, 0], 24)]));
+        for name in ["geoip.dat", "geosite.dat"] {
+            fs::set_permissions(
+                r.join(format!("usr/local/share/xray/{name}")),
+                fs::Permissions::from_mode(0o644),
+            )
+            .unwrap();
+        }
+        assert!(check_hy2_geo_readable(&r).is_ok());
+        fs::set_permissions(
+            r.join("usr/local/share/xray"),
+            fs::Permissions::from_mode(0o644),
+        )
+        .unwrap();
+        let res = check_hy2_geo_readable(&r);
+        fs::set_permissions(
+            r.join("usr/local/share/xray"),
+            fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(res.is_err(), "parent without +x passed the gate");
+        let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod arena_c_tests {
+    use super::*;
+    fn field(no: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![(no << 3) | 2];
+        let mut len = payload.len();
+        loop {
+            let b = (len & 0x7f) as u8;
+            len >>= 7;
+            if len == 0 {
+                v.push(b);
+                break;
+            }
+            v.push(b | 0x80);
+        }
+        v.extend_from_slice(payload);
+        v
+    }
+    fn geosite(domains: &[(u8, &str)]) -> Vec<u8> {
+        let mut entry = field(1, b"CN");
+        for (ty, val) in domains {
+            let mut dom = vec![0x08, *ty];
+            dom.extend(field(2, val.as_bytes()));
+            entry.extend(field(2, &dom));
+        }
+        field(1, &entry)
+    }
+    fn geoip(code: &str) -> Vec<u8> {
+        let mut cidr = field(1, &[203, 0, 113, 0]);
+        cidr.extend([0x10, 24]);
+        let mut entry = field(1, code.as_bytes());
+        entry.extend(field(2, &cidr));
+        field(1, &entry)
+    }
+    fn tdir(tag: &str) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-arenac-cn-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, data: &[u8]) {
+        let p = root.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+    #[test]
+    fn arena_c_regex_case_preserved() {
+        let sets = parse_geosite(
+            &geosite(&[
+                (1, r"^\D+\.Example\.CN$"),
+                (2, "EXAMPLE.COM"),
+                (0, "FooBar"),
+            ]),
+            "CN",
+        )
+        .unwrap();
+        assert!(
+            sets.regex.contains(r"^\D+\.Example\.CN$"),
+            "{:?}",
+            sets.regex
+        );
+        assert!(sets.suffix.contains("example.com"));
+        assert!(sets.keyword.contains("foobar"));
+    }
+    #[test]
+    fn arena_c_apnic_registry_and_status() {
+        let text = "apnic|CN|ipv4|1.0.1.0|256|20260101|allocated\n\
+                    apnic|CN|ipv4|1.0.2.0|256|20260101|assigned\n\
+                    apnic|CN|ipv4|1.0.3.0|256|20260101|reserved\n\
+                    apnic|CN|ipv4|1.0.4.0|256|20260101|available\n\
+                    ripencc|CN|ipv4|1.0.5.0|256|20260101|allocated\n\
+                    apnic|CN|ipv6|2001:db8::|32|20260101|reserved\n";
+        let out = parse_apnic_delegated(text);
+        assert!(
+            out.contains("1.0.1.0/24") && out.contains("1.0.2.0/24"),
+            "{out:?}"
+        );
+        assert_eq!(out.len(), 2, "{out:?}");
+    }
+    #[test]
+    fn arena_c_corrupt_policy_sync_refuses_and_keeps_block() {
+        let r = tdir("policy");
+        write(&r, "etc/ddr/.cn-block-policy.json", b"{corrupt");
+        write(
+            &r,
+            "usr/local/etc/xray/config.json",
+            br#"{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],"routing":{"domainStrategy":"IPOnDemand","rules":[{"type":"field","domain":["geosite:cn"],"outboundTag":"block"}]}}"#,
+        );
+        assert!(
+            sync_configs(&r).is_err(),
+            "corrupt policy must not read as off"
+        );
+        let x = std::fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(x.contains("geosite:cn"), "block stripped: {x}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn arena_c_broken_symlink_core_config_not_skipped() {
+        let r = tdir("brokenlink");
+        write(
+            &r,
+            "etc/ddr/.cn-block-policy.json",
+            br#"{"version":1,"cn_block":true}"#,
+        );
+        std::fs::create_dir_all(r.join("usr/local/etc/xray")).unwrap();
+        std::os::unix::fs::symlink(
+            "/nonexistent/xray.json",
+            r.join("usr/local/etc/xray/config.json"),
+        )
+        .unwrap();
+        assert!(sync_configs(&r).is_err());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn arena_c_derived_artifacts_refreshed_when_geo_changes() {
+        let r = tdir("fresh");
+        write(
+            &r,
+            "etc/ddr/.cn-block-policy.json",
+            br#"{"version":1,"cn_block":true}"#,
+        );
+        write(
+            &r,
+            "usr/local/share/xray/geosite.dat",
+            &geosite(&[(2, "old.example")]),
+        );
+        write(&r, "usr/local/share/xray/geoip.dat", &geoip("CN"));
+        write(&r, "etc/sing-box/config.json", br#"{"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}"#);
+        sync_configs(&r).unwrap();
+        let a = std::fs::read_to_string(r.join("etc/ddr/cn-block/abox-cn.json")).unwrap();
+        assert!(a.contains("old.example"), "{a}");
+        write(
+            &r,
+            "usr/local/share/xray/geosite.dat",
+            &geosite(&[(2, "new.example")]),
+        );
+        sync_configs(&r).unwrap();
+        let b = std::fs::read_to_string(r.join("etc/ddr/cn-block/abox-cn.json")).unwrap();
+        assert!(
+            b.contains("new.example") && !b.contains("old.example"),
+            "stale derived: {b}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+// Route B (v206, user-approved): Hy2 legacy ACL has no `full:`
+// address type (that is Xray syntax; official Hy2 docs list bare
+// domain = exact, `suffix:`, `geoip:`, `geosite:`, `all`).
+// Binary-verified 2026-12-22 with hysteria v2.14.1 `acl test`:
+// direct(full:fonts.googleapis.com) never matched and fell
+// through, direct(fonts.googleapis.com) matched exactly, and
+// direct(suffix:googleapis.com) matched subdomains. Meanwhile
+// geosite:cn includes google-cn, so fonts.googleapis.com /
+// gstatic / gvt1 were rejected despite the whitelist. Fix:
+// whitelist as bare exact domains plus googleapis/gstatic/gvt1
+// suffix direct rules, all before reject(geosite:cn); old
+// full:-shaped and new bare/suffix-shaped unmarked blocks both
+// recognised as managed for upgrade/strip.
+#[cfg(test)]
+mod route_b_hy2_acl {
+    use super::*;
+
+    fn essential() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+
+    #[test]
+    fn route_b_hy2_bare_exact_and_google_suffix_before_geosite_cn() {
+        let yaml = hy2_acl_yaml(&essential());
+        assert!(
+            !yaml.contains("direct(full:"),
+            "full: is not Hy2 ACL syntax and never matches: {yaml}"
+        );
+        assert!(
+            yaml.contains("    - direct(fonts.googleapis.com)\n"),
+            "{yaml}"
+        );
+        assert!(yaml.contains("    - direct(fonts.gstatic.com)\n"), "{yaml}");
+        let geosite_at = yaml.find("reject(geosite:cn)").unwrap();
+        for suffix in ["googleapis.com", "gstatic.com", "gvt1.com"] {
+            let rule = format!("    - direct(suffix:{suffix})\n");
+            let at = yaml
+                .find(&rule)
+                .unwrap_or_else(|| panic!("missing {rule:?}: {yaml}"));
+            assert!(at < geosite_at, "{rule:?} not before geosite:cn: {yaml}");
+        }
+        // Private reject still precedes every direct; whitelist
+        // exact rules precede the geosite reject; direct(all) last.
+        let first_direct = yaml.find("direct(").unwrap();
+        for cidr in PRIVATE_CIDRS {
+            assert!(
+                yaml.find(&format!("reject({cidr})")).unwrap() < first_direct,
+                "private {cidr} after first direct: {yaml}"
+            );
+        }
+        assert!(
+            yaml.find("direct(fonts.googleapis.com)").unwrap() < geosite_at,
+            "{yaml}"
+        );
+        let entries: Vec<&str> = yaml
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- "))
+            .collect();
+        assert_eq!(entries.last(), Some(&"direct(all)"), "{yaml}");
+    }
+
+    #[test]
+    fn route_b_hy2_whitelist_off_no_google_suffix_exemption() {
+        // Tier off means no whitelist exemption on any core; the
+        // google suffix rules are whitelist-family and follow it.
+        let policy = json!({"version":1,"cn_block":true,"whitelist_tier":"off"});
+        let yaml = hy2_acl_yaml(&policy);
+        assert!(!yaml.contains("direct(suffix:"), "{yaml}");
+        assert!(!yaml.contains("fonts.googleapis.com"), "{yaml}");
+        assert!(yaml.contains("reject(geosite:cn)"), "{yaml}");
+    }
+
+    #[test]
+    fn route_b_hy2_old_full_block_upgrades_and_strips() {
+        // Unmarked pre-route-B block (direct(full:...) shape) must
+        // be recognised as managed: re-inject upgrades it in
+        // place (single acl:, no full: left), strip removes it.
+        let old = "listen: :443\nacl:\n  geoip: /usr/local/share/xray/geoip.dat\n  \
+                   geosite: /usr/local/share/xray/geosite.dat\n  inline:\n    \
+                   - reject(127.0.0.0/8)\n    - direct(full:fonts.googleapis.com)\n    \
+                   - direct(full:www.gstatic.com)\n    - reject(geosite:cn)\n    \
+                   - reject(geoip:cn)\n    - direct(all)\n";
+        let out = inject_hy2_yaml(old, true, &essential()).unwrap();
+        assert_eq!(out.matches("\nacl:").count(), 1, "{out}");
+        assert!(!out.contains("direct(full:"), "{out}");
+        assert!(out.contains("direct(fonts.googleapis.com)"), "{out}");
+        assert!(out.contains("direct(suffix:gstatic.com)"), "{out}");
+        assert_eq!(inject_hy2_yaml(&out, true, &essential()).unwrap(), out);
+        assert_eq!(
+            inject_hy2_yaml(old, false, &essential()).unwrap(),
+            "listen: :443\n"
+        );
+        assert_eq!(
+            inject_hy2_yaml(&out, false, &essential()).unwrap(),
+            "listen: :443\n"
+        );
+    }
+
+    #[test]
+    fn route_b_hy2_new_unmarked_block_recognised() {
+        // New-shape block that lost its markers (truncated copy)
+        // must still strip/re-inject instead of refusing forever.
+        let marked = inject_hy2_yaml("listen: :443\n", true, &essential()).unwrap();
+        let unmarked = marked.replace(HY2_ACL_BEGIN, "").replace(HY2_ACL_END, "");
+        assert_eq!(
+            inject_hy2_yaml(&unmarked, true, &essential()).unwrap(),
+            marked
+        );
+        assert_eq!(
+            inject_hy2_yaml(&unmarked, false, &essential()).unwrap(),
+            "listen: :443\n"
+        );
+    }
+
+    #[test]
+    fn route_b_hy2_foreign_direct_entries_still_unmanaged() {
+        // Bare/suffix direct entries outside our whitelist/google
+        // suffix set are a genuinely unmanaged acl: refuse, never
+        // silently swallow the operator's rules.
+        for entry in [
+            "direct(example.com)",
+            "direct(suffix:example.com)",
+            "direct(full:example.com)",
+        ] {
+            let text = format!(
+                "listen: :443\nacl:\n  inline:\n    - {entry}\n    \
+                 - reject(geosite:cn)\n    - direct(all)\n"
+            );
+            assert!(
+                inject_hy2_yaml(&text, true, &essential()).is_err(),
+                "foreign {entry} swallowed as managed"
+            );
+        }
+    }
+}
+
+// Shared suffix exemptions + private-space completion + SS
+// subtraction + fleet hand-written block compatibility
+// (2026-12-22 mis-kill audit Tier 1). Fixtures simulate each
+// core's first-match semantics over a geosite:cn stand-in that
+// contains the mis-killed names and the must-stay-blocked ones.
+#[cfg(test)]
+mod exempt_suffix_tests {
+    use super::*;
+
+    fn full() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"full"})
+    }
+    fn off() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"off"})
+    }
+    /// geosite:cn stand-in: mis-killed functional names plus
+    /// mainland/ad names that must stay blocked.
+    fn geosite_cn_hit(host: &str) -> bool {
+        const FULL: &[&str] = &[
+            "fonts.googleapis.com",
+            "csi.gstatic.com",
+            "cl1.apple.com",
+            "cn.bing.com",
+            "doubleclick.net",
+        ];
+        const SUFFIX: &[&str] = &[
+            "baidu.com",
+            "googleapis.com",
+            "gstatic.com",
+            "dl.delivery.mp.microsoft.com",
+            "download.prss.microsoft.com",
+            "globalsign.com",
+            "steampipe.steamcontent.com",
+            "mzstatic.com",
+        ];
+        FULL.contains(&host) || SUFFIX.iter().any(|s| under_suffix(host, s))
+    }
+    const PASS: &[&str] = &[
+        "fonts.googleapis.com",
+        "foo.googleapis.com",
+        "csi.gstatic.com",
+        "msedge.sf.dl.delivery.mp.microsoft.com",
+        "vscode.download.prss.microsoft.com",
+        "ocsp.globalsign.com",
+        "cacerts.globalsign.com",
+        "alibaba.cdn.steampipe.steamcontent.com",
+        "is6-ssl.mzstatic.com",
+    ];
+    const BLOCK: &[&str] = &[
+        "www.baidu.com",
+        "baidu.com",
+        "cn.bing.com",
+        "doubleclick.net",
+        "evilgoogleapis.com",
+        "googleapis.com.evil.example",
+        "www.microsoft.com",
+        "store.steampowered.com",
+    ];
+
+    #[test]
+    fn private_cidrs_complete() {
+        for cidr in [
+            "0.0.0.0/8",
+            "127.0.0.0/8",
+            "10.0.0.0/8",
+            "172.16.0.0/12",
+            "192.168.0.0/16",
+            "169.254.0.0/16",
+            "100.64.0.0/10",
+            "198.18.0.0/15",
+            "224.0.0.0/4",
+            "::/128",
+            "::1/128",
+            "fc00::/7",
+            "fe80::/10",
+            "ff00::/8",
+        ] {
+            assert!(PRIVATE_CIDRS.contains(&cidr), "missing {cidr}");
+        }
+        assert_eq!(PRIVATE_CIDRS.len(), 14);
+        assert_eq!(EXEMPT_SUFFIXES.len(), 18);
+    }
+
+    #[test]
+    fn xray_fonts_pass_baidu_blocked_private_first() {
+        let mut cfg = json!({"routing":{"rules":[]},"outbounds":[]});
+        inject_xray(&mut cfg, true, &full()).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        // Private rule first, complete, before any direct.
+        assert_eq!(rules[0]["ip"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules[0]["outboundTag"], json!("block"));
+        let verdict = |host: &str| -> &'static str {
+            for r in rules {
+                let Some(domains) = r.get("domain").and_then(|v| v.as_array()) else {
+                    continue;
+                };
+                for d in domains.iter().filter_map(|v| v.as_str()) {
+                    let hit = if let Some(f) = d.strip_prefix("full:") {
+                        host == f
+                    } else if let Some(s) = d.strip_prefix("domain:") {
+                        under_suffix(host, s)
+                    } else if d == "geosite:cn" {
+                        geosite_cn_hit(host)
+                    } else {
+                        false
+                    };
+                    if hit {
+                        return if r["outboundTag"] == json!("direct") {
+                            "direct"
+                        } else {
+                            "block"
+                        };
+                    }
+                }
+            }
+            "direct"
+        };
+        for host in PASS {
+            assert_eq!(verdict(host), "direct", "{host} must pass");
+        }
+        for host in BLOCK {
+            let want = if geosite_cn_hit(host) {
+                "block"
+            } else {
+                "direct"
+            };
+            assert_eq!(verdict(host), want, "{host}");
+        }
+        assert_eq!(verdict("www.baidu.com"), "block");
+        // Tier off: no exemption rule at all.
+        let mut cfg = json!({"routing":{"rules":[]},"outbounds":[]});
+        inject_xray(&mut cfg, true, &off()).unwrap();
+        let text = cfg["routing"]["rules"].to_string();
+        assert!(!text.contains("domain:googleapis.com"), "{text}");
+        assert!(!text.contains("full:fonts"), "{text}");
+        assert!(text.contains("geosite:cn"), "{text}");
+    }
+
+    #[test]
+    fn singbox_fonts_pass_baidu_blocked_private_first() {
+        let mut cfg = json!({"route":{"rules":[]},"outbounds":[]});
+        inject_singbox(&mut cfg, true, &full(), "/etc/ddr/cn-block").unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules[0]["action"], json!("reject"));
+        let wl_at = rules
+            .iter()
+            .position(|r| r.get("domain_suffix").is_some())
+            .expect("suffix exemption rule");
+        let cn_at = rules
+            .iter()
+            .position(|r| r.get("rule_set").is_some())
+            .expect("abox-cn rule");
+        assert!(wl_at < cn_at, "exemption after abox-cn: {rules:?}");
+        let suffixes: Vec<&str> = rules[wl_at]["domain_suffix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert_eq!(suffixes, EXEMPT_SUFFIXES);
+        let verdict = |host: &str| -> &'static str {
+            for r in rules {
+                if let Some(a) = r.get("domain").and_then(|v| v.as_array()) {
+                    if a.iter().any(|d| d.as_str() == Some(host)) {
+                        return "direct";
+                    }
+                }
+                if let Some(a) = r.get("domain_suffix").and_then(|v| v.as_array()) {
+                    if a.iter()
+                        .filter_map(|v| v.as_str())
+                        .any(|s| under_suffix(host, s))
+                    {
+                        return "direct";
+                    }
+                }
+                if r.get("rule_set").is_some() && geosite_cn_hit(host) {
+                    return "reject";
+                }
+            }
+            "direct"
+        };
+        for host in PASS {
+            assert_eq!(verdict(host), "direct", "{host} must pass");
+        }
+        assert_eq!(verdict("www.baidu.com"), "reject");
+        assert_eq!(verdict("cn.bing.com"), "reject");
+        // Tier off: no domain/domain_suffix exemption rule.
+        let mut cfg = json!({"route":{"rules":[]},"outbounds":[]});
+        inject_singbox(&mut cfg, true, &off(), "/etc/ddr/cn-block").unwrap();
+        assert!(
+            !cfg["route"]["rules"].to_string().contains("domain_suffix"),
+            "{cfg}"
+        );
+    }
+
+    #[test]
+    fn hy2_same_table_no_wider_private_first() {
+        let yaml = hy2_acl_yaml(&full());
+        let entries: Vec<&str> = yaml
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("- "))
+            .collect();
+        // Private rejects complete and before the first direct.
+        let first_direct = entries
+            .iter()
+            .position(|e| e.starts_with("direct("))
+            .unwrap();
+        for cidr in PRIVATE_CIDRS {
+            let rule = format!("reject({cidr})");
+            let at = entries.iter().position(|e| *e == rule).expect(&rule);
+            assert!(at < first_direct, "{rule} after direct");
+        }
+        // Suffix set exactly the shared table, before geosite:cn.
+        let hy2_suffixes: Vec<&str> = entries
+            .iter()
+            .filter_map(|e| {
+                e.strip_prefix("direct(suffix:")
+                    .and_then(|x| x.strip_suffix(')'))
+            })
+            .collect();
+        assert_eq!(hy2_suffixes, EXEMPT_SUFFIXES);
+        let geosite_at = entries
+            .iter()
+            .position(|e| *e == "reject(geosite:cn)")
+            .unwrap();
+        assert!(entries[..geosite_at].contains(&"direct(fonts.googleapis.com)"));
+        assert!(!entries.iter().any(|e| e.contains("baidu")));
+        // Tier off emits no suffix exemption.
+        assert!(!hy2_acl_yaml(&off()).contains("direct(suffix:"));
+    }
+
+    #[test]
+    fn three_engines_same_suffix_table() {
+        // Xray domain: set == sing-box domain_suffix set == Hy2
+        // direct(suffix:) set == EXEMPT_SUFFIXES. Hy2 alone
+        // widening (or any core drifting) fails here.
+        let mut x = json!({"routing":{"rules":[]},"outbounds":[]});
+        inject_xray(&mut x, true, &full()).unwrap();
+        let xray: Vec<String> = x["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|r| r.get("domain").and_then(|v| v.as_array()))
+            .flatten()
+            .filter_map(|d| {
+                d.as_str()
+                    .and_then(|s| s.strip_prefix("domain:"))
+                    .map(|s| s.to_string())
+            })
+            .collect();
+        let table: Vec<String> = EXEMPT_SUFFIXES.iter().map(|s| s.to_string()).collect();
+        assert_eq!(xray, table);
+    }
+
+    #[test]
+    fn ss_subtraction_fonts_out_baidu_kept() {
+        let mut sets = GeoSets::default();
+        for s in [
+            "baidu.com",
+            "dl.delivery.mp.microsoft.com",
+            "googleapis.com",
+            "microsoft.com",
+            "steampipe.steamcontent.com",
+        ] {
+            sets.suffix.insert(s.to_string());
+        }
+        for f in [
+            "fonts.googleapis.com",
+            "csi.gstatic.com",
+            "www.baidu.com",
+            "download.microsoft.com",
+            "ocsp.globalsign.com",
+        ] {
+            sets.full.insert(f.to_string());
+        }
+        sets.keyword.insert("google".to_string());
+        sets.regex
+            .insert(r"r[0-9]+---sn-\w+\.googlevideo\.com".to_string());
+        sets.cidrs.insert("203.0.113.0/24".to_string());
+        let wl = effective_whitelist(&full());
+        let (acl, (sub_full, sub_suffix)) =
+            ss_acl_text_exempt(&sets, &BTreeSet::new(), &[], &wl, EXEMPT_SUFFIXES);
+        // Subtracted: fonts/csi (exempt suffix), download.microsoft
+        // + ocsp.globalsign (whitelist exact / exempt suffix).
+        for gone in [
+            "|fonts.googleapis.com\n",
+            "|csi.gstatic.com\n",
+            "|download.microsoft.com\n",
+            "|ocsp.globalsign.com\n",
+            "||dl.delivery.mp.microsoft.com\n",
+            "||googleapis.com\n",
+            "||steampipe.steamcontent.com\n",
+        ] {
+            assert!(!acl.contains(gone), "{gone:?} not subtracted:\n{acl}");
+        }
+        assert_eq!((sub_full, sub_suffix), (4, 3));
+        // Kept: baidu suffix+full, parent suffix containing a
+        // whitelist host, keyword and regex (cannot carve),
+        // geoip CIDR, complete private set before domain rules.
+        for kept in [
+            "||baidu.com\n",
+            "|www.baidu.com\n",
+            "||microsoft.com\n",
+            ".*google.*\n",
+            "googlevideo",
+            "203.0.113.0/24\n",
+        ] {
+            assert!(acl.contains(kept), "{kept:?} missing:\n{acl}");
+        }
+        for cidr in PRIVATE_CIDRS {
+            assert!(acl.contains(&format!("{cidr}\n")), "private {cidr}:\n{acl}");
+        }
+        assert!(
+            acl.find("224.0.0.0/4").unwrap() < acl.find("||baidu.com").unwrap(),
+            "private not first:\n{acl}"
+        );
+        // Tier off subtracts nothing.
+        let (acl_off, sub_off) = ss_acl_text_exempt(
+            &sets,
+            &BTreeSet::new(),
+            &[],
+            &effective_whitelist(&off()),
+            effective_exempt_suffixes(&off()),
+        );
+        assert_eq!(sub_off, (0, 0));
+        assert!(acl_off.contains("|fonts.googleapis.com\n"), "{acl_off}");
+    }
+
+    #[test]
+    fn osaka_15_suffix_hy2_block_managed() {
+        // Fleet hand-written block: bare exact + 15 suffixes
+        // (Tier 1 minus globalsign/crashlytics/steampipe),
+        // unmarked. Must upgrade in place, not refuse unmanaged.
+        let osaka15 = &EXEMPT_SUFFIXES[..15];
+        let mut text = String::from(
+            "listen: :443\nacl:\n  geoip: /usr/local/share/xray/geoip.dat\n  \
+             geosite: /usr/local/share/xray/geosite.dat\n  inline:\n    \
+             - reject(127.0.0.0/8)\n    - reject(10.0.0.0/8)\n    \
+             - direct(fonts.googleapis.com)\n",
+        );
+        for s in osaka15 {
+            text.push_str(&format!("    - direct(suffix:{s})\n"));
+        }
+        text.push_str("    - reject(geosite:cn)\n    - reject(geoip:cn)\n    - direct(all)\n");
+        let out = inject_hy2_yaml(&text, true, &full()).unwrap();
+        assert_eq!(out.matches("\nacl:").count(), 1, "{out}");
+        assert!(out.contains("direct(suffix:globalsign.com)"), "{out}");
+        assert_eq!(inject_hy2_yaml(&out, true, &full()).unwrap(), out);
+        assert_eq!(
+            inject_hy2_yaml(&text, false, &full()).unwrap(),
+            "listen: :443\n"
+        );
+        assert_eq!(
+            inject_hy2_yaml(&out, false, &full()).unwrap(),
+            "listen: :443\n"
+        );
+    }
+
+    #[test]
+    fn oregon_198_full_hy2_block_managed() {
+        // Fleet legacy block: all 198 as direct(full:...) (never
+        // matched in Hy2). Recognised, upgraded, stripped.
+        let mut text = String::from("listen: :443\nacl:\n  inline:\n    - reject(127.0.0.0/8)\n");
+        for d in WHITELIST_ESSENTIAL.iter().chain(WHITELIST_SUGGESTED.iter()) {
+            text.push_str(&format!("    - direct(full:{d})\n"));
+        }
+        text.push_str("    - reject(geosite:cn)\n    - reject(geoip:cn)\n    - direct(all)\n");
+        let out = inject_hy2_yaml(&text, true, &full()).unwrap();
+        assert_eq!(out.matches("\nacl:").count(), 1, "{out}");
+        assert!(!out.contains("direct(full:"), "{out}");
+        assert!(out.contains("direct(fonts.googleapis.com)"), "{out}");
+        assert_eq!(
+            inject_hy2_yaml(&text, false, &full()).unwrap(),
+            "listen: :443\n"
+        );
+    }
+
+    #[test]
+    fn xray_manual_domain_rule_replaced_not_left_dead() {
+        // Hand-written domain: exemption (plus a mixed full:)
+        // sitting after an old block segment: inject replaces it
+        // with the managed rule before geosite:cn; strip removes
+        // every managed shape, leaving only foreign rules.
+        let manual_domains: Vec<String> = EXEMPT_SUFFIXES[..15]
+            .iter()
+            .map(|s| format!("domain:{s}"))
+            .chain(["full:fonts.googleapis.com".to_string()])
+            .collect();
+        let mut cfg = json!({"routing":{"domainStrategy":"IPOnDemand","rules":[
+            {"type":"field","ip":PRIVATE_CIDRS_LEGACY,"outboundTag":"block"},
+            {"type":"field","domain":["geosite:cn"],"outboundTag":"block"},
+            {"type":"field","domain":manual_domains,"outboundTag":"direct"},
+            {"type":"field","domain":["domain:example.org"],"outboundTag":"direct"}
+        ]},"outbounds":[]});
+        inject_xray(&mut cfg, true, &full()).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert_eq!(
+            rules[0]["ip"],
+            json!(PRIVATE_CIDRS),
+            "legacy private upgraded"
+        );
+        let wl_rules: Vec<&Value> = rules
+            .iter()
+            .filter(|r| r["outboundTag"] == json!("direct"))
+            .collect();
+        // Managed exemption + the foreign example.org rule.
+        assert_eq!(wl_rules.len(), 2, "{rules:?}");
+        let geosite_at = rules
+            .iter()
+            .position(|r| r.to_string().contains("geosite:cn"))
+            .unwrap();
+        let managed_at = rules
+            .iter()
+            .position(|r| r.to_string().contains("domain:globalsign.com"))
+            .unwrap();
+        assert!(
+            managed_at < geosite_at,
+            "exemption dead behind block: {rules:?}"
+        );
+        inject_xray(&mut cfg, false, &full()).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1, "strip left managed residue: {rules:?}");
+        assert!(rules[0].to_string().contains("example.org"));
+    }
+
+    #[test]
+    fn singbox_manual_domain_suffix_and_legacy_private() {
+        let mut cfg = json!({"route":{"rules":[
+            {"ip_cidr":PRIVATE_CIDRS_LEGACY,"action":"reject"},
+            {"rule_set":["abox-cn"],"action":"reject"},
+            {"domain_suffix":EXEMPT_SUFFIXES[..15],"outbound":"direct"}
+        ]},"outbounds":[]});
+        inject_singbox(&mut cfg, true, &full(), "/etc/ddr/cn-block").unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|r| r.get("domain_suffix").is_some())
+                .count(),
+            1,
+            "manual suffix rule stacked: {rules:?}"
+        );
+        inject_singbox(&mut cfg, false, &full(), "/etc/ddr/cn-block").unwrap();
+        assert!(
+            cfg["route"]["rules"].as_array().unwrap().is_empty(),
+            "{cfg}"
+        );
+    }
+
+    #[test]
+    fn hy2_foreign_suffix_error_names_entry() {
+        let text = "listen: :443\nacl:\n  inline:\n    \
+                    - direct(suffix:example.com)\n    \
+                    - reject(geosite:cn)\n    - direct(all)\n";
+        let err = inject_hy2_yaml(text, true, &full()).unwrap_err();
+        assert!(
+            err.to_string().contains("direct(suffix:example.com)"),
+            "{err}"
         );
     }
 }

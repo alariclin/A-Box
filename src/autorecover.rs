@@ -64,13 +64,37 @@ fn parse_env_last(text: &str) -> BTreeMap<String, String> {
             continue;
         }
         let mut val = line[eq + 1..].trim();
+        // Trailing comment first (space/tab before '#'), but a
+        // '#' inside quotes is data. Then strip outer quotes:
+        // `V="443" # c` must yield 443, not `"443"`.
+        {
+            let bytes = val.as_bytes();
+            let mut quote: Option<u8> = None;
+            let mut cut = None;
+            for i in 0..bytes.len() {
+                match quote {
+                    Some(q) if bytes[i] == q => quote = None,
+                    Some(_) => {}
+                    None if bytes[i] == b'"' || bytes[i] == b'\'' => quote = Some(bytes[i]),
+                    None if bytes[i] == b'#'
+                        && i > 0
+                        && (bytes[i - 1] == b' ' || bytes[i - 1] == b'\t') =>
+                    {
+                        cut = Some(i);
+                        break;
+                    }
+                    None => {}
+                }
+            }
+            if let Some(i) = cut {
+                val = val[..i].trim_end();
+            }
+        }
         if val.len() >= 2
             && ((val.starts_with('"') && val.ends_with('"'))
                 || (val.starts_with('\'') && val.ends_with('\'')))
         {
             val = &val[1..val.len() - 1];
-        } else if let Some(hash) = val.find(" #") {
-            val = val[..hash].trim_end();
         }
         map.insert(key.to_string(), val.to_string());
     }
@@ -140,6 +164,26 @@ fn cfg_ports(cfg: &Value) -> Vec<u16> {
 /// Tri-state proto/port presence in a core config:
 /// Some(true)=proven present, Some(false)=proven absent,
 /// None=unverifiable (missing/unparseable config).
+/// Port value match: number, numeric string, comma list and
+/// "lo-hi" range forms (same forms cfg_ports accepts).
+fn port_value_matches(v: Option<&Value>, port: u16) -> bool {
+    match v {
+        Some(Value::Number(n)) => n.as_u64() == Some(port as u64),
+        Some(Value::String(s)) => s.split(',').any(|part| {
+            let part = part.trim();
+            if let Some((lo, hi)) = part.split_once('-') {
+                match (parse_port_val(lo.trim()), parse_port_val(hi.trim())) {
+                    (Some(lo), Some(hi)) => lo.min(hi) <= port && port <= lo.max(hi),
+                    _ => false,
+                }
+            } else {
+                parse_port_val(part) == Some(port)
+            }
+        }),
+        _ => false,
+    }
+}
+
 fn cfg_has_proto_port(root: &Path, core: &str, proto: &str, port: u16) -> Option<bool> {
     let rel = if core == "sing-box" {
         "etc/sing-box/config.json"
@@ -158,8 +202,8 @@ fn cfg_has_proto_port(root: &Path, core: &str, proto: &str, port: u16) -> Option
             .or_else(|| ib.get("type").and_then(|v| v.as_str()))
             .unwrap_or("");
         let proto_ok = p == proto || (proto == "socks" && p == "mixed");
-        let port_ok = ib.get("port").and_then(|v| v.as_u64()) == Some(port as u64)
-            || ib.get("listen_port").and_then(|v| v.as_u64()) == Some(port as u64);
+        let port_ok = port_value_matches(ib.get("port"), port)
+            || port_value_matches(ib.get("listen_port"), port);
         proto_ok && port_ok
     }))
 }
@@ -179,7 +223,7 @@ fn live_enc_leg(root: &Path, tag: &str, port: u16) -> bool {
         .map(|arr| {
             arr.iter().any(|ib| {
                 ib.get("tag").and_then(|t| t.as_str()) == Some(tag)
-                    && ib.get("port").and_then(|p| p.as_u64()) == Some(port as u64)
+                    && port_value_matches(ib.get("port"), port)
             })
         })
         .unwrap_or(false)
@@ -311,12 +355,19 @@ fn identity(cfg: &Value) -> Vec<String> {
 /// default RUNNING. Corrupt state is an error, never a guess.
 fn desired_state(root: &Path) -> Result<String, String> {
     let pair = root.join("etc/ddr/.traffic-pair-state");
-    if fs::symlink_metadata(&pair).is_ok() {
+    // Only NotFound means absent; any other metadata error is
+    // unknown state, never a RUNNING guess.
+    let pair_exists = match fs::symlink_metadata(&pair) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("desired pair state metadata: {e}")),
+    };
+    if pair_exists {
         let text = crate::safe_open::read_capped_string(&pair, 4096)
             .map_err(|e| format!("desired pair state unreadable: {e}"))?;
         let mut lines = text.lines();
         let line = lines.next().unwrap_or("");
-        if lines.next().is_some_and(|l| !l.trim().is_empty()) {
+        if lines.any(|l| !l.trim().is_empty()) {
             return Err("desired pair state corrupt (extra lines)".into());
         }
         let Some((desired, period)) = line.trim().split_once('|') else {
@@ -344,7 +395,12 @@ fn desired_state(root: &Path) -> Result<String, String> {
         return Ok(desired.to_string());
     }
     let legacy = root.join("etc/ddr/.desired_state");
-    if fs::symlink_metadata(&legacy).is_ok() {
+    let legacy_exists = match fs::symlink_metadata(&legacy) {
+        Ok(_) => true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("desired state metadata: {e}")),
+    };
+    if legacy_exists {
         let text = crate::safe_open::read_capped_string(&legacy, 4096)
             .map_err(|e| format!("desired state unreadable: {e}"))?;
         let v = text.trim();
@@ -360,15 +416,28 @@ fn desired_state(root: &Path) -> Result<String, String> {
 }
 
 fn cleanup_pending(root: &Path) -> bool {
-    if fs::symlink_metadata(root.join(PUBLISH_PENDING_REL)).is_ok() {
-        return true;
+    // Fail-closed: only NotFound proves absence. Any other
+    // error means cleanup state is unconfirmable -> defer.
+    match fs::symlink_metadata(root.join(PUBLISH_PENDING_REL)) {
+        Ok(_) => return true,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return true,
     }
     let dir = root.join("etc/ddr/users.d");
-    if let Ok(rd) = fs::read_dir(&dir) {
-        for entry in rd.flatten() {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            if name.ends_with(".cleanup-pending") {
-                if let Ok(text) = crate::safe_open::read_capped_string(entry.path(), 65536) {
+    let rd = match fs::read_dir(&dir) {
+        Ok(rd) => rd,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    for entry in rd {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => return true,
+        };
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(".cleanup-pending") {
+            match crate::safe_open::read_capped_string(entry.path(), 65536) {
+                Ok(text) => {
                     let is_xray = serde_json::from_str::<Value>(&text)
                         .ok()
                         .and_then(|v| v.get("core").and_then(|c| c.as_str()).map(|c| c == "xray"))
@@ -380,6 +449,8 @@ fn cleanup_pending(root: &Path) -> bool {
                         return true;
                     }
                 }
+                // Unreadable cleanup marker: core unconfirmable.
+                Err(_) => return true,
             }
         }
     }
@@ -416,6 +487,9 @@ fn marker_records(root: &Path) -> io::Result<Vec<MarkerRec>> {
         let Ok(epoch) = f[2].parse::<i64>() else {
             continue;
         };
+        if epoch < 0 {
+            continue;
+        }
         recs.push(MarkerRec {
             status: f[0].into(),
             sha: f[1].to_ascii_lowercase(),
@@ -431,13 +505,13 @@ fn marker_records(root: &Path) -> io::Result<Vec<MarkerRec>> {
 fn marker_gate(recs: &[MarkerRec], now: i64) -> Option<String> {
     let restored_24h = recs
         .iter()
-        .filter(|r| r.status == "restored" && r.epoch <= now && now - r.epoch < 86400)
+        .filter(|r| r.status == "restored" && r.epoch <= now && now.saturating_sub(r.epoch) < 86400)
         .count();
     if restored_24h >= 3 {
         return Some(format!("rate limit: {restored_24h} restores in 24h"));
     }
     let last = recs.iter().rev().find(|r| r.epoch <= now)?;
-    let age = now - last.epoch;
+    let age = now.saturating_sub(last.epoch);
     match last.status.as_str() {
         "restored" if age < 86400 => Some(format!("cooldown: restored {age}s ago")),
         "failed" | "attempt" if age < 3600 => {
@@ -457,7 +531,7 @@ fn marker_latch(recs: &[MarkerRec], sha: &str, now: i64) -> bool {
         }
         if r.status == "failed"
             && matches!(r.detail.as_str(), "restart-failed" | "restore-perm-failed")
-            && now - r.epoch < 3600
+            && now.saturating_sub(r.epoch) < 3600
         {
             latched = true;
         } else if r.status == "restored" {
@@ -748,6 +822,7 @@ fn divergence_lines(root: &Path, installed: &Value) -> Vec<String> {
                 .filter_map(|ib| {
                     ib.get("protocol")
                         .and_then(|p| p.as_str())
+                        .or_else(|| ib.get("type").and_then(|p| p.as_str()))
                         .map(|s| s.to_string())
                 })
                 .collect()
@@ -758,7 +833,10 @@ fn divergence_lines(root: &Path, installed: &Value) -> Vec<String> {
         for entry in rd.flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             for proto in ["trojan", "socks"] {
-                if name.contains(proto) && !protos.iter().any(|p| p == proto) {
+                let served = protos
+                    .iter()
+                    .any(|p| p == proto || (proto == "socks" && p == "mixed"));
+                if name.contains(proto) && !served {
                     lines.push(format!(
                         "DIVERGENCE: standalone {proto} link {name} survives but restored config has no {proto} inbound"
                     ));
@@ -1140,7 +1218,15 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
             (cand.bytes.clone(), installed_sha.clone())
         }
     };
-    let _ = marker_append(root, "restored", &final_sha, "autorecover");
+    let marker_failed = match marker_append(root, "restored", &final_sha, "autorecover") {
+        Ok(()) => false,
+        Err(e) => {
+            lines.push(format!(
+                "restored marker write failed ({e}); cooldown/rate-limit record lost"
+            ));
+            true
+        }
+    };
     if let Some(cfg) = std::str::from_utf8(&final_bytes)
         .ok()
         .and_then(|t| crate::jsonc::parse_jsonc(t).ok())
@@ -1150,12 +1236,25 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
         lines.push("DIVERGENCE UNVERIFIABLE: installed config unparseable".into());
     }
     let _ = publish_desired_best_effort(root);
-    write_status(root, &lines);
+    // PARTIAL verdict lands in the status file too: compose
+    // before write_status, not after.
+    let mut partial = false;
     if sync_failed && cn_on {
+        partial = true;
         lines.push(
-            "PARTIAL(rc5): xray recovered but cn-block sync failed;              mainland block may not be enforced"
+            "PARTIAL(rc5): xray recovered but cn-block sync failed; mainland block may not be enforced"
                 .into(),
         );
+    }
+    if marker_failed {
+        partial = true;
+        lines.push(
+            "PARTIAL(rc5): xray recovered but restored marker write failed; rate-limit record lost"
+                .into(),
+        );
+    }
+    write_status(root, &lines);
+    if partial {
         return out(5, lines);
     }
     out(0, lines)
@@ -1331,6 +1430,119 @@ mod tests {
         let installed: Value =
             serde_json::from_str(&fs::read_to_string(root.join(CFG_REL)).unwrap()).unwrap();
         assert_eq!(cfg_ports(&installed), vec![443]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds19_fail_closed_and_parsing() {
+        // 1: metadata ENOTDIR != NotFound -> Err, not RUNNING guess
+        let root = scratch("ds19a");
+        fs::remove_dir_all(root.join("etc/ddr")).unwrap();
+        fs::write(root.join("etc/ddr"), "x").unwrap();
+        assert!(desired_state(&root).is_err());
+        // 2: users.d unreadable-as-dir -> pending (defer)
+        assert!(cleanup_pending(&root));
+        let _ = fs::remove_dir_all(&root);
+        let root = scratch("ds19b");
+        fs::create_dir_all(root.join("etc/ddr/users.d/x.cleanup-pending")).unwrap();
+        assert!(cleanup_pending(&root), "unreadable cleanup file must defer");
+        // 5: garbage after blank second line
+        fs::write(
+            root.join("etc/ddr/.traffic-pair-state"),
+            "RUNNING|\n\nGARBAGE\n",
+        )
+        .unwrap();
+        assert!(desired_state(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
+        // 3: quoted value + comment, tab comment
+        let m = parse_env_last(
+            "VLESS_PORT=\"443\" # comment\nXHTTP_PORT=8443\t# c\nSS_PORT='8388' # c\n",
+        );
+        assert_eq!(m["VLESS_PORT"], "443");
+        assert_eq!(m["XHTTP_PORT"], "8443");
+        assert_eq!(m["SS_PORT"], "8388");
+        // 4: string/range ports
+        let root = scratch("ds19c");
+        fs::create_dir_all(root.join("etc/sing-box")).unwrap();
+        fs::write(
+            root.join("etc/sing-box/config.json"),
+            "{\"inbounds\":[{\"type\":\"mixed\",\"listen_port\":\"1080\"}]}",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg_has_proto_port(&root, "sing-box", "socks", 1080),
+            Some(true)
+        );
+        fs::write(root.join(CFG_REL),
+            "{\"inbounds\":[{\"tag\":\"vision-enc\",\"protocol\":\"vless\",\"port\":\"8440-8450\"}]}").unwrap();
+        assert!(live_enc_leg(&root, "vision-enc", 8443));
+        // 8: mixed inbound satisfies standalone socks link
+        fs::create_dir_all(root.join("etc/ddr/standalone-links.d")).unwrap();
+        fs::write(root.join("etc/ddr/standalone-links.d/socks-link.txt"), "x").unwrap();
+        let cfg: Value = serde_json::from_str(
+            "{\"inbounds\":[{\"tag\":\"m\",\"protocol\":\"mixed\",\"port\":1080}]}",
+        )
+        .unwrap();
+        assert!(
+            !divergence_lines(&root, &cfg)
+                .iter()
+                .any(|l| l.contains("standalone socks")),
+            "{:?}",
+            divergence_lines(&root, &cfg)
+        );
+        let _ = fs::remove_dir_all(&root);
+        // 9: extreme epoch must not overflow/panic
+        let rec = MarkerRec {
+            status: "restored".into(),
+            sha: "a".repeat(64),
+            epoch: i64::MIN,
+            detail: "autorecover".into(),
+        };
+        assert!(marker_gate(std::slice::from_ref(&rec), 1_700_000_000).is_none());
+        let mut f = rec;
+        f.status = "failed".into();
+        f.detail = "restart-failed".into();
+        assert!(!marker_latch(&[f], &"a".repeat(64), 1_700_000_000));
+    }
+
+    #[test]
+    fn ds19_restored_marker_failure_is_partial_in_status() {
+        // 6+7: restored-marker write fails after restart -> rc5,
+        // PARTIAL line present in status file too.
+        let root = scratch("ds19marker");
+        fs::write(root.join(CFG_REL), "BAD{").unwrap();
+        fs::write(root.join(DESIRED_REL), good_cfg()).unwrap();
+        struct Sabotage {
+            root: PathBuf,
+            done: bool,
+        }
+        impl Executor for Sabotage {
+            fn run(&mut self, argv: &[&str]) -> io::Result<()> {
+                if !self.done && argv.contains(&"restart") {
+                    self.done = true;
+                    let m = self.root.join(MARKER_REL);
+                    let _ = fs::remove_file(&m);
+                    let _ = fs::create_dir_all(&m);
+                }
+                Ok(())
+            }
+            fn log(&self) -> Vec<String> {
+                Vec::new()
+            }
+        }
+        let mut exec = Sabotage {
+            root: root.clone(),
+            done: false,
+        };
+        let o = run(&root, &mut exec, false);
+        assert_eq!(o.rc, 5, "{:?}", o.lines);
+        assert!(
+            o.lines.iter().any(|l| l.contains("PARTIAL")),
+            "{:?}",
+            o.lines
+        );
+        let status = fs::read_to_string(root.join(STATUS_REL)).unwrap();
+        assert!(status.contains("PARTIAL"), "{status}");
         let _ = fs::remove_dir_all(&root);
     }
 }

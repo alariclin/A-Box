@@ -48,6 +48,10 @@ fn deploy_switch_prunes_old_core_and_names_firewall_openings() {
             "--server",
             "203.0.113.7",
             "--json",
+            // ds122: live-skipped notes follow --lang; pin en so
+            // the English diagnostic substrings below stay exact.
+            "--lang",
+            "en",
         ],
     );
     assert!(o.status.success(), "{}", out(&o));
@@ -55,6 +59,16 @@ fn deploy_switch_prunes_old_core_and_names_firewall_openings() {
     assert!(out(&o).contains("443/tcp"), "{}", out(&o));
     assert!(out(&o).contains("reality e2e verification"), "{}", out(&o));
     assert!(r.join("etc/systemd/system/xray.service").exists());
+    // xray ALL also deploys the hysteria family; pin its presence
+    // first so the post-switch absence checks below are not vacuous.
+    assert!(
+        r.join("etc/systemd/system/hysteria.service").exists(),
+        "xray ALL must deploy the hysteria unit"
+    );
+    assert!(
+        r.join("etc/hysteria/config.yaml").exists(),
+        "xray ALL must deploy the hysteria config"
+    );
     // Switch core+mode: old xray/hysteria families must be pruned.
     let o = run(
         &r,
@@ -79,6 +93,18 @@ fn deploy_switch_prunes_old_core_and_names_firewall_openings() {
         !r.join("usr/local/etc/xray/config.json").exists(),
         "old xray config kept"
     );
+    assert!(out(&o).contains("prune hysteria"), "{}", out(&o));
+    assert!(
+        !r.join("etc/systemd/system/hysteria.service").exists(),
+        "old hysteria unit kept"
+    );
+    assert!(
+        !r.join("etc/hysteria/config.yaml").exists(),
+        "old hysteria config kept"
+    );
+    // The hy2 cert pair under etc/hysteria is preserved through the
+    // prune by design (the new stack may reference it), so only the
+    // unit/config absence above is asserted, not the whole dir.
     assert!(r.join("etc/sing-box/config.json").exists());
 }
 

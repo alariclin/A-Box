@@ -131,10 +131,12 @@ fn read_regular(path: &Path, max: u64) -> io::Result<Option<Vec<u8>>> {
             if m.len() > max {
                 return Err(invalid_data(format!("{} too large", path.display())));
             }
-            Ok(Some(crate::safe_open::read_capped(
-                path,
-                crate::safe_open::CAP_LARGE_BYTES,
-            )?))
+            // Enforce the CALLER's max on the opened handle
+            // (O_NOFOLLOW, same inode): the metadata check above
+            // alone is a TOCTOU window, and the global cap both
+            // over-reads small-max callers and refuses files
+            // within a larger caller max (ds20).
+            Ok(Some(crate::safe_open::read_capped_nofollow(path, max)?))
         }
     }
 }
@@ -639,19 +641,30 @@ fn cf_effective_target(root: &Path) -> io::Result<(String, &'static str, Vec<Str
 }
 
 /// Identify installed bytes by digest only (never executed).
-fn cf_identify(root: &Path, arch: &str, candidate: Option<(&str, &str)>) -> Option<String> {
-    let digest = sha256_of(&root.join(CF_BIN_REL)).ok().flatten()?;
+/// Ok(None) = absent, or present with a successfully computed
+/// digest matching nothing vetted (foreign/tampered). Err =
+/// present but unhashable (unreadable/oversize/symlink): callers
+/// must fail closed, never treat a read failure as "foreign"
+/// and replace past the downgrade guard (ds20).
+fn cf_identify(
+    root: &Path,
+    arch: &str,
+    candidate: Option<(&str, &str)>,
+) -> io::Result<Option<String>> {
+    let Some(digest) = sha256_of(&root.join(CF_BIN_REL))? else {
+        return Ok(None);
+    };
     if let Some((ver, sha)) = candidate {
         if digest == sha.to_ascii_lowercase() {
-            return Some(ver.to_string());
+            return Ok(Some(ver.to_string()));
         }
     }
     for ver in CF_KNOWN_VERSIONS {
         if cf_trusted_sha256(ver, arch) == Some(digest.as_str()) {
-            return Some(ver.to_string());
+            return Ok(Some(ver.to_string()));
         }
     }
-    None
+    Ok(None)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -672,16 +685,27 @@ pub fn cf_candidate(
 ) -> io::Result<CfCandidate> {
     if let Some(json_text) = latest_json {
         if let Ok((ver, sha)) = cf_release_metadata_digest(json_text, arch, None) {
-            match version_compare(&ver, fallback) {
-                Some(0) | Some(1) => {
-                    return Ok(CfCandidate {
-                        version: ver,
-                        sha256: sha,
-                        source: "latest",
-                    })
+            // A vetted version's digest is anchored in the
+            // compile-time table: self-consistent metadata
+            // (tag+asset+notes from the same API response) with
+            // a different digest must not override it. Mismatch
+            // falls through to the verified fallback (ds20).
+            let vetted_ok = match cf_trusted_sha256(&ver, arch) {
+                Some(trusted) => sha == trusted,
+                None => true,
+            };
+            if vetted_ok {
+                match version_compare(&ver, fallback) {
+                    Some(0) | Some(1) => {
+                        return Ok(CfCandidate {
+                            version: ver,
+                            sha256: sha,
+                            source: "latest",
+                        })
+                    }
+                    Some(-1) => {}
+                    _ => return Err(invalid_data("cannot compare latest cloudflared")),
                 }
-                Some(-1) => {}
-                _ => return Err(invalid_data("cannot compare latest cloudflared")),
             }
         }
     }
@@ -783,17 +807,37 @@ fn cf_restart_units(
             failed.push(unit.to_string());
             continue;
         }
-        let active = if systemd {
-            exec.run_status(&["systemctl", "is-active", unit], b"")
-                .map(|(ok, _)| ok)
-                .unwrap_or(false)
+        // Tri-state: only an explicit inactive/failed verdict
+        // skips the unit. A status-query failure (spawn error,
+        // D-Bus down, unexpected code/output) is unknown, not
+        // stopped: keep the unit pending so the restart is
+        // retried instead of silently dropped (ds20; same
+        // discipline as autorecover::Svc::state).
+        let state: Option<bool> = if systemd {
+            match exec.run_rc(&["systemctl", "is-active", unit], b"") {
+                Ok((code, out)) => match out.trim() {
+                    "active" => Some(true),
+                    "inactive" | "failed" => Some(false),
+                    // rc 0 with no output is the sandbox executor.
+                    "" if code == 0 => Some(true),
+                    _ => None,
+                },
+                Err(_) => None,
+            }
         } else {
-            exec.run_status(&["rc-service", unit, "status"], b"")
-                .map(|(ok, _)| ok)
-                .unwrap_or(false)
+            match exec.run_rc(&["rc-service", unit, "status"], b"") {
+                Ok((0, _)) => Some(true),
+                Ok((3 | 16 | 32, _)) => Some(false),
+                _ => None,
+            }
         };
-        if !active {
-            continue;
+        match state {
+            Some(true) => {}
+            Some(false) => continue,
+            None => {
+                failed.push(unit.to_string());
+                continue;
+            }
         }
         let restarted = if systemd {
             exec.run(&["systemctl", "restart", unit]).is_ok()
@@ -876,7 +920,7 @@ pub fn install_cloudflared(
     };
 
     let bin = root.join(CF_BIN_REL);
-    let identified = cf_identify(root, &arch, Some((&candidate.version, &candidate.sha256)));
+    let identified = cf_identify(root, &arch, Some((&candidate.version, &candidate.sha256)))?;
     if let Some(inst) = &identified {
         if *inst == candidate.version {
             // Already the verified install: register target if
@@ -1050,7 +1094,7 @@ pub fn register_cloudflared(root: &Path, arch_in: Option<&str>) -> io::Result<Ve
             "cloudflared is not installed; cannot register a target version",
         ));
     }
-    let inst = cf_identify(root, &arch, None).ok_or_else(|| {
+    let inst = cf_identify(root, &arch, None)?.ok_or_else(|| {
         invalid_data(
             "registration refused: installed cloudflared matches no trusted digest (unknown version or tampered); not registered, not executed",
         )
@@ -1722,6 +1766,17 @@ pub fn trial_begin(
         return Err(invalid("trial minutes must be 1-120"));
     }
     let file = root_map(root, file_abs)?;
+    ensure_opt_dir(root)?;
+    // Roll back an expired trial FIRST: it may delete or restore
+    // this very file, so metadata/snapshot taken beforehand would
+    // record the pre-rollback state (ds21: a restored original was
+    // then snapshotted as ABSENT and deleted by the next rollback).
+    let mut notes = trial_check(root, exec, live, now)?;
+    if trial_file(root).exists() || fs::symlink_metadata(trial_file(root)).is_ok() {
+        return Err(denied(
+            "a trial is already pending; confirm it or let it roll back first",
+        ));
+    }
     // N-22 snapshot semantics: a file that does not exist yet
     // snapshots as ABSENT; rollback deletes it again instead of
     // restoring a synthetic empty file.
@@ -1737,13 +1792,6 @@ pub fn trial_begin(
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
-    ensure_opt_dir(root)?;
-    let mut notes = trial_check(root, exec, live, now)?;
-    if trial_file(root).exists() || fs::symlink_metadata(trial_file(root)).is_ok() {
-        return Err(denied(
-            "a trial is already pending; confirm it or let it roll back first",
-        ));
-    }
     let (mode, absent) = match &meta {
         Some(m) => {
             let bytes = crate::safe_open::read_capped(&file, crate::safe_open::CAP_LARGE_BYTES)?;
@@ -1790,10 +1838,11 @@ pub fn trial_confirm(root: &Path) -> io::Result<Vec<String>> {
     let label = v.get("label").and_then(|x| x.as_str()).unwrap_or("");
     let _ = fs::remove_file(&f);
     let _ = fs::remove_file(trial_snapshot(root));
-    remove_trial_timer(root);
+    let mut notes = remove_trial_timer(root);
     // Legacy menu state file, if present.
     let _ = fs::remove_file(root.join("etc/ddr/ssh-trial.state"));
-    Ok(vec![format!("trial '{label}' confirmed; change kept")])
+    notes.push(format!("trial '{label}' confirmed; change kept"));
+    Ok(notes)
 }
 
 fn sshd_reload(exec: &mut dyn Executor) -> bool {
@@ -1808,6 +1857,46 @@ fn sshd_reload(exec: &mut dyn Executor) -> bool {
         }
     }
     false
+}
+
+/// Rollback notification: success once; reload failure under a
+/// distinct dedupe key with an hourly TTL, because the retained
+/// trial retries every minute and must neither stay silent nor
+/// spam every retry (ds21).
+fn trial_rollback_notify(
+    root: &Path,
+    exec: &mut dyn Executor,
+    live: bool,
+    now: i64,
+    deadline: i64,
+    label: &str,
+    reload_failed: bool,
+) -> Vec<String> {
+    if reload_failed {
+        notify_once(
+            root,
+            exec,
+            live,
+            now,
+            &format!("trial-rollback-reload-failed-{deadline}"),
+            3600,
+            "trial rollback sshd reload FAILED",
+            &format!(
+                "trial '{label}' expired and its file was restored, but sshd -t/reload failed; the running sshd may still use the trial config. Trial state and timer are kept and retry every minute."
+            ),
+        )
+    } else {
+        notify_once(
+            root,
+            exec,
+            live,
+            now,
+            &format!("trial-rollback-{deadline}"),
+            0,
+            "trial rolled back",
+            &format!("trial '{label}' expired unconfirmed and was rolled back"),
+        )
+    }
 }
 
 /// opt_trial_check: restore the snapshot once the deadline passes
@@ -1833,8 +1922,9 @@ pub fn trial_check(
                 ]);
             }
         }
-        remove_trial_timer(root);
-        return Ok(vec!["trial: none pending".into()]);
+        let mut notes = remove_trial_timer(root);
+        notes.push("trial: none pending".into());
+        return Ok(notes);
     };
     let v: Value = serde_json::from_slice(&bytes)
         .map_err(|e| invalid_data(format!("trial state malformed: {e}")))?;
@@ -1851,6 +1941,11 @@ pub fn trial_check(
     let snap = trial_snapshot(root);
     let file = root_map(root, file_abs)?;
     let mut notes = Vec::new();
+    // ds21: file restored but sshd not reloaded = rollback NOT
+    // complete. State/snapshot/timer are kept so the per-minute
+    // timer retries instead of the lockout becoming permanent
+    // with no record left.
+    let mut reload_failed = false;
     if v.get("absent").and_then(|x| x.as_bool()) == Some(true) {
         // Snapshot was absence: rollback removes the file.
         if fs::symlink_metadata(&file)
@@ -1861,26 +1956,39 @@ pub fn trial_check(
                 "trial target {file_abs} became a symlink; refusing rollback delete"
             )));
         }
-        let _ = fs::remove_file(&file);
+        match fs::remove_file(&file) {
+            Ok(()) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // ds21: never claim "removed" (and clear state) when
+            // the delete failed, e.g. target became a directory.
+            Err(e) => {
+                return Err(invalid_data(format!(
+                    "trial rollback delete of {file_abs} failed: {e}; trial state kept for retry"
+                )))
+            }
+        }
         notes.push(format!(
             "trial '{label}' expired unconfirmed; {file_abs} restored from snapshot (absent, removed)"
         ));
         if file_abs.starts_with("/etc/ssh/") && live {
-            if exec.run(&["sshd", "-t"]).is_ok() && sshd_reload(exec) {
+            if exec.run(&["sshd", "-t"]).is_err() {
+                reload_failed = true;
+                notes.push("sshd -t failed; sshd not reloaded".into());
+            } else if sshd_reload(exec) {
                 notes.push("sshd reloaded after trial rollback".into());
             } else {
+                reload_failed = true;
                 notes.push("sshd reload failed after trial rollback".into());
             }
         }
-        notes.extend(notify_once(
+        notes.extend(trial_rollback_notify(
             root,
             exec,
             live,
             now,
-            &format!("trial-rollback-{deadline}"),
-            0,
-            "trial rolled back",
-            &format!("trial '{label}' expired unconfirmed and was rolled back"),
+            deadline,
+            label,
+            reload_failed,
         ));
     } else if let Some(snap_bytes) = read_regular(&snap, 64 << 20)? {
         if fs::symlink_metadata(&file)
@@ -1902,15 +2010,30 @@ pub fn trial_check(
                     if sshd_reload(exec) {
                         notes.push("sshd reloaded after trial rollback".into());
                     } else {
+                        reload_failed = true;
                         notes.push("sshd reload failed after trial rollback".into());
                     }
                 } else {
+                    reload_failed = true;
                     notes.push("sshd -t failed; sshd not reloaded".into());
                 }
             } else {
                 notes.push("sshd reload skipped offline".into());
             }
         }
+        notes.extend(trial_rollback_notify(
+            root,
+            exec,
+            live,
+            now,
+            deadline,
+            label,
+            reload_failed,
+        ));
+    } else {
+        notes.push(format!(
+            "trial '{label}' expired but snapshot missing; state cleared, file left as-is"
+        ));
         notes.extend(notify_once(
             root,
             exec,
@@ -1918,17 +2041,21 @@ pub fn trial_check(
             now,
             &format!("trial-rollback-{deadline}"),
             0,
-            "trial rolled back",
-            &format!("trial '{label}' expired unconfirmed and was rolled back"),
+            "trial rollback FAILED",
+            &format!(
+                "trial '{label}' expired but its snapshot is missing; {file_abs} was left as-is and needs manual restore"
+            ),
         ));
-    } else {
-        notes.push(format!(
-            "trial '{label}' expired but snapshot missing; state cleared, file left as-is"
-        ));
+    }
+    if reload_failed {
+        return Err(invalid_data(format!(
+            "trial rollback restored {file_abs} but sshd reload failed; trial state, snapshot and timer kept for retry: {}",
+            notes.join(" | ")
+        )));
     }
     let _ = fs::remove_file(&f);
     let _ = fs::remove_file(&snap);
-    remove_trial_timer(root);
+    notes.extend(remove_trial_timer(root));
     Ok(notes)
 }
 
@@ -1953,6 +2080,8 @@ pub fn trial_rollback_now(
 
 const TRIAL_TIMER_REL: &str = "etc/cron.d/abox-ssh-trial";
 const TRIAL_TIMER_MARKER: &str = "# Managed by A-Box (trial rollback timer)";
+const TRIAL_TIMER_CMD_ALPINE: &str = "* * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1";
+const TRIAL_TIMER_CMD_CRON_D: &str = "* * * * * root ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1";
 
 /// Dedicated per-minute rollback timer, independent of the
 /// USERGUARD cron block (only installed for multi-user hosts):
@@ -1976,17 +2105,37 @@ fn install_trial_timer(root: &Path) -> io::Result<String> {
                 chown_root: false,
             },
         )?;
-        let existing =
-            crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
-                .unwrap_or_default();
-        if !existing.contains(TRIAL_TIMER_MARKER) {
-            let mut body = existing;
-            if !body.is_empty() && !body.ends_with('\n') {
-                body.push('\n');
+        // ds21: only a genuinely absent crontab reads as empty.
+        // Any other read failure (permission, oversize, non-UTF8)
+        // aborts: treating it as empty would overwrite the shared
+        // etc/crontabs/root and delete foreign cron jobs.
+        let existing = match crate::safe_open::read_capped_string(
+            &path,
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            Ok(t) => t,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+            Err(e) => {
+                return Err(invalid_data(format!(
+                    "etc/crontabs/root unreadable ({e}); refusing to overwrite the shared crontab to install the trial timer"
+                )))
             }
-            body.push_str(&format!(
-                "{TRIAL_TIMER_MARKER}\n* * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1\n"
-            ));
+        };
+        // ds21: the marker alone does not prove the timer exists.
+        // Normalise to exactly one canonical marker+command block,
+        // preserving every foreign line; a marker with a deleted
+        // or corrupted command is repaired, duplicates collapse.
+        let mut kept: Vec<&str> = existing
+            .lines()
+            .filter(|l| {
+                !l.contains(TRIAL_TIMER_MARKER)
+                    && !(l.contains("guard trial-check") && l.contains("abox-rs"))
+            })
+            .collect();
+        kept.push(TRIAL_TIMER_MARKER);
+        kept.push(TRIAL_TIMER_CMD_ALPINE);
+        let body = format!("{}\n", kept.join("\n"));
+        if body != existing {
             write_state(&path, body.as_bytes(), 0o600)?;
         }
         return Ok("trial rollback timer installed (etc/crontabs/root)".into());
@@ -2001,44 +2150,66 @@ fn install_trial_timer(root: &Path) -> io::Result<String> {
             chown_root: false,
         },
     )?;
-    let body = format!(
-        "{TRIAL_TIMER_MARKER}\n* * * * * root ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1\n"
-    );
+    let body = format!("{TRIAL_TIMER_MARKER}\n{TRIAL_TIMER_CMD_CRON_D}\n");
     write_state(&path, body.as_bytes(), 0o644)?;
     Ok("trial rollback timer installed (etc/cron.d/abox-ssh-trial)".into())
 }
 
-fn remove_trial_timer(root: &Path) {
+/// Remove the trial timer; returns warning notes for anything
+/// that could not be removed (ds21 sweep: silently leaving the
+/// per-minute timer behind after confirm/rollback, e.g. an
+/// unreadable shared crontab, must be visible, not swallowed).
+fn remove_trial_timer(root: &Path) -> Vec<String> {
+    let mut notes = Vec::new();
     let path = root.join(TRIAL_TIMER_REL);
-    if let Ok(text) =
-        crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES)
-    {
-        if text.contains(TRIAL_TIMER_MARKER) {
-            let _ = fs::remove_file(&path);
+    match crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES) {
+        Ok(text) => {
+            if text.contains(TRIAL_TIMER_MARKER) {
+                if let Err(e) = fs::remove_file(&path) {
+                    if e.kind() != io::ErrorKind::NotFound {
+                        notes.push(format!(
+                            "trial timer removal failed: {TRIAL_TIMER_REL}: {e}"
+                        ));
+                    }
+                }
+            }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => notes.push(format!(
+            "trial timer removal failed: {TRIAL_TIMER_REL} unreadable ({e})"
+        )),
     }
     // Alpine form: strip our marker + command lines from the
     // shared crontabs/root, preserving every foreign line.
     let crontabs = root.join("etc/crontabs/root");
-    if let Ok(text) =
-        crate::safe_open::read_capped_string(&crontabs, crate::safe_open::CAP_CONFIG_BYTES)
-    {
-        if text.contains(TRIAL_TIMER_MARKER) {
-            let kept: Vec<&str> = text
-                .lines()
-                .filter(|l| {
-                    !l.contains(TRIAL_TIMER_MARKER)
-                        && !(l.contains("guard trial-check") && l.contains("abox-rs"))
-                })
-                .collect();
-            let body = if kept.is_empty() {
-                String::new()
-            } else {
-                format!("{}\n", kept.join("\n"))
-            };
-            let _ = write_state(&crontabs, body.as_bytes(), 0o600);
+    match crate::safe_open::read_capped_string(&crontabs, crate::safe_open::CAP_CONFIG_BYTES) {
+        Ok(text) => {
+            if text.contains(TRIAL_TIMER_MARKER) {
+                let kept: Vec<&str> = text
+                    .lines()
+                    .filter(|l| {
+                        !l.contains(TRIAL_TIMER_MARKER)
+                            && !(l.contains("guard trial-check") && l.contains("abox-rs"))
+                    })
+                    .collect();
+                let body = if kept.is_empty() {
+                    String::new()
+                } else {
+                    format!("{}\n", kept.join("\n"))
+                };
+                if let Err(e) = write_state(&crontabs, body.as_bytes(), 0o600) {
+                    notes.push(format!(
+                        "trial timer removal failed: etc/crontabs/root: {e}"
+                    ));
+                }
+            }
         }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => notes.push(format!(
+            "trial timer removal failed: etc/crontabs/root unreadable ({e})"
+        )),
     }
+    notes
 }
 
 fn ssh_blob_fields(blob: &[u8]) -> Option<Vec<&[u8]>> {
@@ -2082,6 +2253,39 @@ pub fn valid_authorized_key_line(line: &str) -> bool {
     let Some(i) = tokens.iter().position(|t| TYPES.contains(t)) else {
         return false;
     };
+    // ds21: tokens before the key type are authorized_keys
+    // options. `cert-authority <key>` authorises a CA, it does
+    // not let the bare key log in; unknown/invalid options make
+    // sshd reject the line; value options (command=, from=,
+    // expiry-time=, principals=, ...) restrict or replace the
+    // login in ways this guard cannot verify. Fail closed: only
+    // known login-preserving flag options count, in the single
+    // comma-separated options field sshd defines.
+    if i > 1 {
+        return false;
+    }
+    if i == 1 {
+        const SAFE_FLAGS: &[&str] = &[
+            "restrict",
+            "clear",
+            "pty",
+            "no-pty",
+            "agent-forwarding",
+            "no-agent-forwarding",
+            "port-forwarding",
+            "no-port-forwarding",
+            "X11-forwarding",
+            "no-X11-forwarding",
+            "user-rc",
+            "no-user-rc",
+            "touch-required",
+            "no-touch-required",
+            "verify-required",
+        ];
+        if !tokens[0].split(',').all(|o| SAFE_FLAGS.contains(&o)) {
+            return false;
+        }
+    }
     let (key_type, Some(b64)) = (tokens[i], tokens.get(i + 1)) else {
         return false;
     };
@@ -2130,46 +2334,64 @@ pub fn valid_authorized_key_line(line: &str) -> bool {
     }
 }
 
-/// Users (from etc/passwd, plus root/ubuntu fallbacks) holding at
-/// least one valid authorized key sshd would accept: regular
-/// non-symlink file, .ssh/file not group/other-writable
-/// (StrictModes), and on the production root owned by the user
-/// or root. Every login user counts, not just root/ubuntu — a
-/// single-user host whose operator is `admin`/`debian`/`alice`
-/// was previously refused (or, with a stray root file, waved
-/// through on a key nobody can use).
+/// StrictModes judgement for one path (home, .ssh, key file):
+/// not group/other-writable, and on the production root owned by
+/// the user or root (ds21: home was only checked for
+/// other-writable and ownership only on the key file, so sshd
+/// would refuse keys this guard counted as usable).
+fn strict_modes_path_ok(mode: u32, owner: u32, uid: u32, prod: bool) -> bool {
+    mode & 0o022 == 0 && (!prod || owner == uid || owner == 0)
+}
+
+/// Users holding at least one valid authorized key sshd would
+/// accept: regular non-symlink file, home/.ssh/file not
+/// group/other-writable (StrictModes), and on the production
+/// root owned by the user or root. Every login user counts, not
+/// just root/ubuntu -- a single-user host whose operator is
+/// `admin`/`debian`/`alice` was previously refused (or, with a
+/// stray root file, waved through on a key nobody can use).
+///
+/// ds21: when etc/passwd is readable it is authoritative -- a
+/// user absent from it, or present with a nologin/false shell,
+/// is never resurrected through the root/ubuntu fallback (their
+/// stray default-home keys counted as a usable login). The
+/// fallback survives only when passwd is absent entirely
+/// (sandbox fixtures); a present-but-unreadable passwd yields no
+/// candidates (fail closed).
 pub fn ssh_valid_key_users(root: &Path) -> Vec<String> {
     use std::os::unix::fs::MetadataExt;
     let mut candidates: Vec<(String, u32, String)> = Vec::new();
-    if let Ok(passwd) = crate::safe_open::read_capped_string(
+    match crate::safe_open::read_capped_string(
         root.join("etc/passwd"),
         crate::safe_open::CAP_CONFIG_BYTES,
     ) {
-        for line in passwd.lines() {
-            let f: Vec<&str> = line.split(':').collect();
-            if f.len() < 7 {
-                continue;
+        Ok(passwd) => {
+            for line in passwd.lines() {
+                let f: Vec<&str> = line.split(':').collect();
+                if f.len() < 7 {
+                    continue;
+                }
+                let (user, home, shell) = (f[0], f[5], f[6]);
+                if user.is_empty()
+                    || !home.starts_with('/')
+                    || home.split('/').any(|p| p == "..")
+                    || shell.ends_with("nologin")
+                    || shell.ends_with("/false")
+                {
+                    continue;
+                }
+                candidates.push((
+                    user.to_string(),
+                    f[2].parse().unwrap_or(u32::MAX),
+                    home.to_string(),
+                ));
             }
-            let (user, home, shell) = (f[0], f[5], f[6]);
-            if user.is_empty()
-                || !home.starts_with('/')
-                || home.split('/').any(|p| p == "..")
-                || shell.ends_with("nologin")
-                || shell.ends_with("/false")
-            {
-                continue;
-            }
-            candidates.push((
-                user.to_string(),
-                f[2].parse().unwrap_or(u32::MAX),
-                home.to_string(),
-            ));
         }
-    }
-    for (user, uid, home) in [("root", 0, "/root"), ("ubuntu", 1000, "/home/ubuntu")] {
-        if !candidates.iter().any(|(u, _, _)| u == user) {
-            candidates.push((user.to_string(), uid, home.to_string()));
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            candidates.push(("root".to_string(), 0, "/root".to_string()));
+            candidates.push(("ubuntu".to_string(), 1000, "/home/ubuntu".to_string()));
         }
+        Err(_) => {}
     }
     let prod = root == Path::new("/");
     let mut valid = Vec::new();
@@ -2177,13 +2399,13 @@ pub fn ssh_valid_key_users(root: &Path) -> Vec<String> {
         let home_path = root.join(home.trim_start_matches('/'));
         let ssh_dir = home_path.join(".ssh");
         let dir_ok = fs::symlink_metadata(&ssh_dir)
-            .map(|m| m.file_type().is_dir() && m.mode() & 0o022 == 0)
+            .map(|m| m.file_type().is_dir() && strict_modes_path_ok(m.mode(), m.uid(), uid, prod))
             .unwrap_or(false);
         if !dir_ok {
             continue;
         }
         let home_ok = fs::symlink_metadata(&home_path)
-            .map(|m| m.file_type().is_dir() && m.mode() & 0o002 == 0)
+            .map(|m| m.file_type().is_dir() && strict_modes_path_ok(m.mode(), m.uid(), uid, prod))
             .unwrap_or(false);
         if !home_ok {
             continue;
@@ -2194,10 +2416,7 @@ pub fn ssh_valid_key_users(root: &Path) -> Vec<String> {
             let Ok(m) = fs::symlink_metadata(&path) else {
                 continue;
             };
-            if !m.file_type().is_file() || m.mode() & 0o022 != 0 {
-                continue;
-            }
-            if prod && m.uid() != uid && m.uid() != 0 {
+            if !m.file_type().is_file() || !strict_modes_path_ok(m.mode(), m.uid(), uid, prod) {
                 continue;
             }
             if let Ok(text) =
@@ -2338,7 +2557,7 @@ pub fn ssh_key_only_trial(
         "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
         10,
     )?;
-    let body = "# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n";
+    let body = "# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n";
     if let Err(e) = write_state(&drop, body.as_bytes(), 0o600) {
         return Err(ssh_trial_failure(
             root,
@@ -2350,18 +2569,55 @@ pub fn ssh_key_only_trial(
     }
     if live {
         let eff = exec.run_stdin(&["sshd", "-T"], b"").unwrap_or_default();
-        let eff_l = eff.to_ascii_lowercase();
+        // Exact key/value judgement, not substring search (ds21).
+        let mut eff_map: BTreeMap<String, String> = BTreeMap::new();
+        for line in eff.lines() {
+            let mut it = line.split_whitespace();
+            if let Some(k) = it.next() {
+                eff_map
+                    .entry(k.to_ascii_lowercase())
+                    .or_insert_with(|| it.collect::<Vec<_>>().join(" ").to_ascii_lowercase());
+            }
+        }
+        let get = |k: &str| eff_map.get(k).map(String::as_str);
+        // ds21: pubkey auth must actually be on -- with
+        // PubkeyAuthentication no every authorized_keys file is
+        // useless and disabling passwords is a lockout. Same
+        // class: AuthenticationMethods must offer a publickey-only
+        // alternative (comma = AND, so publickey,password still
+        // needs the password being disabled), and
+        // AuthorizedKeysFile must still read the default files
+        // this guard validated (none/custom = keys ignored).
+        let auth_methods_ok = match get("authenticationmethods") {
+            None => true,
+            Some(v) => v == "any" || v.split_whitespace().any(|alt| alt == "publickey"),
+        };
+        let akf_ok = match get("authorizedkeysfile") {
+            None => true,
+            Some(v) => v.split_whitespace().any(|t| {
+                matches!(
+                    t,
+                    ".ssh/authorized_keys"
+                        | ".ssh/authorized_keys2"
+                        | "%h/.ssh/authorized_keys"
+                        | "%h/.ssh/authorized_keys2"
+                )
+            }),
+        };
         if exec.run(&["sshd", "-t"]).is_err()
-            || !eff_l.contains("passwordauthentication no")
-            || !eff_l.contains("kbdinteractiveauthentication no")
-            || (key_users.iter().all(|u| u == "root") && eff_l.contains("permitrootlogin no"))
+            || get("passwordauthentication") != Some("no")
+            || get("kbdinteractiveauthentication") != Some("no")
+            || get("pubkeyauthentication") != Some("yes")
+            || !auth_methods_ok
+            || !akf_ok
+            || (key_users.iter().all(|u| u == "root") && get("permitrootlogin") == Some("no"))
         {
             return Err(ssh_trial_failure(
                 root,
                 exec,
                 live,
                 now,
-                "sshd effective config does not disable password auth",
+                "sshd effective config does not disable password auth / enable pubkey auth",
             ));
         }
         if !sshd_reload(exec) {
@@ -2390,6 +2646,9 @@ pub struct PatrolTarget {
     pub core: String, // xray | sing-box
     pub tag: String,
     pub sni: String,
+    /// Reality dest/handshake port the SNI probe must connect to
+    /// (dest may be host:8443; probing 443 judges the wrong service).
+    pub port: u16,
 }
 
 /// Enumerate Reality inbounds from live configs (JSONC-aware).
@@ -2414,10 +2673,19 @@ pub fn patrol_targets(root: &Path) -> Vec<PatrolTarget> {
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
                         if !tag.is_empty() && !sni.is_empty() {
+                            let port = ["dest", "target"]
+                                .iter()
+                                .find_map(|k| {
+                                    rs.get(k).and_then(|v| v.as_str()).and_then(|d| {
+                                        d.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok())
+                                    })
+                                })
+                                .unwrap_or(443);
                             out.push(PatrolTarget {
                                 core: "xray".into(),
                                 tag: tag.into(),
                                 sni: sni.into(),
+                                port,
                             });
                         }
                     }
@@ -2453,10 +2721,16 @@ pub fn patrol_targets(root: &Path) -> Vec<PatrolTarget> {
                             })
                             .unwrap_or("");
                         if !tag.is_empty() && !sni.is_empty() {
+                            let port = ib
+                                .pointer("/tls/reality/handshake/server_port")
+                                .and_then(|v| v.as_u64())
+                                .and_then(|p| u16::try_from(p).ok())
+                                .unwrap_or(443);
                             out.push(PatrolTarget {
                                 core: "sing-box".into(),
                                 tag: tag.into(),
                                 sni: sni.into(),
+                                port,
                             });
                         }
                     }
@@ -2528,8 +2802,9 @@ const SNI_INFRA_PREFIXES: &[&str] = &[
 
 fn sni_library_ranked<'a>(hosts: impl Iterator<Item = &'a str>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    // HashSet dedup: the embedded library alone is 4,088 hosts, so
-    // a linear `out.contains` scan is ~8M string compares.
+    // HashSet dedup: the embedded library is hundreds of hosts
+    // (746 live-verified 2026-12-21), so a linear `out.contains`
+    // scan is quadratic string compares for no benefit.
     let mut seen: HashSet<String> = HashSet::new();
     for h in hosts {
         let cand = h.trim().to_ascii_lowercase();
@@ -2604,14 +2879,24 @@ pub fn sni_candidates(root: &Path, exclude: &[&str]) -> Vec<String> {
 /// - "N": unknown/transient -- empty/garbage output, timeouts,
 ///   anything without deterministic evidence. Never counts as
 ///   a failure and never passes a candidate.
-pub fn classify_sni_probe_output(out: &str) -> &'static str {
+pub fn classify_sni_probe_output(out: &str, process_ok: bool) -> &'static str {
     let lower = out.to_ascii_lowercase();
-    let tls13 = lower.contains("tlsv1.3");
-    let alpn_h2 = lower
-        .lines()
-        .any(|l| l.contains("alpn") && (l.trim_end().ends_with("h2") || l.contains(": h2")));
-    let verify_ok = out.contains("Verification: OK");
-    if tls13 && alpn_h2 && verify_ok {
+    // Pass evidence must be OpenSSL's own lines, anchored at the
+    // line start (ds22): certificate subject/issuer fields are
+    // server-controlled and can carry "TLSv1.3", "alpn: h2" and
+    // "Verification: OK" as substrings on a subject=/s: line,
+    // which the old unanchored contains() checks read as a pass
+    // on a failed-verification TLS1.2 handshake.
+    let anchored = |pred: &dyn Fn(&str) -> bool| out.lines().any(|l| pred(l.trim()));
+    let tls13 = anchored(&|t| {
+        t.starts_with("New, TLSv1.3,")
+            || t == "Protocol: TLSv1.3"
+            || (t.starts_with("Protocol") && t.ends_with(": TLSv1.3"))
+    });
+    let alpn_h2 = anchored(&|t| t == "ALPN protocol: h2");
+    let verify_ok = anchored(&|t| t == "Verification: OK");
+    let verify_rc0 = anchored(&|t| t == "Verify return code: 0 (ok)");
+    if tls13 && alpn_h2 && verify_ok && (process_ok || verify_rc0) {
         return "A";
     }
     let handshake_evidence = out.contains("CONNECTION ESTABLISHED")
@@ -2653,6 +2938,7 @@ pub fn sni_probe_tier(
     exec: &mut dyn Executor,
     live: bool,
     domain: &str,
+    port: u16,
     fixture: &BTreeMap<String, String>,
 ) -> String {
     if let Some(t) = fixture.get(domain) {
@@ -2661,7 +2947,7 @@ pub fn sni_probe_tier(
     if !live || !crate::health::valid_sni(domain) {
         return "N".into();
     }
-    let connect = format!("{domain}:443");
+    let connect = format!("{domain}:{port}");
     match exec.run_status_stderr(
         &[
             "openssl",
@@ -2678,8 +2964,8 @@ pub fn sni_probe_tier(
         ],
         b"",
     ) {
-        Ok((_ok, stdout, stderr)) => {
-            classify_sni_probe_output(&format!("{stdout}\n{stderr}")).into()
+        Ok((ok, stdout, stderr)) => {
+            classify_sni_probe_output(&format!("{stdout}\n{stderr}"), ok).into()
         }
         Err(_) => "N".into(),
     }
@@ -2793,10 +3079,16 @@ pub fn apply_sni_switch(
             .join(format!("{name}.link"));
         if let Some(bytes) = read_regular(&link_path, 1 << 20)? {
             let link = String::from_utf8_lossy(&bytes);
-            if let Some(v) = link_sni_value(&link) {
-                if v != target.sni {
+            // A present link must carry exactly sni=<old> (ds22):
+            // a missing sni= is a mismatch too -- the sync leg
+            // only rewrites an existing old value, so accepting
+            // it would switch the config and silently leave the
+            // published link without the new SNI.
+            match link_sni_value(&link) {
+                Some(v) if v == target.sni => {}
+                other => {
                     return Err(invalid_data(format!(
-                        "link {name}.link sni={v:?} != probed {:?}; refusing SNI switch",
+                        "link {name}.link sni={other:?} != probed {:?}; refusing SNI switch",
                         target.sni
                     )));
                 }
@@ -2815,7 +3107,25 @@ pub fn apply_sni_switch(
             ib["tls"]["server_name"] = json!(new_sni);
         }
     } else {
-        ib["streamSettings"]["realitySettings"]["serverNames"] = json!([new_sni]);
+        let names = ib["streamSettings"]["realitySettings"]["serverNames"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let mut out_names: Vec<Value> = Vec::new();
+        for n in names {
+            let v = if n.as_str() == Some(target.sni.as_str()) {
+                json!(new_sni)
+            } else {
+                n
+            };
+            if !out_names.contains(&v) {
+                out_names.push(v);
+            }
+        }
+        if out_names.is_empty() {
+            out_names.push(json!(new_sni));
+        }
+        ib["streamSettings"]["realitySettings"]["serverNames"] = Value::Array(out_names);
         for key in ["dest", "target"] {
             if let Some(v) = ib["streamSettings"]["realitySettings"][key]
                 .as_str()
@@ -2891,6 +3201,18 @@ pub fn apply_sni_switch(
                             };
                             if val == target.sni || val.is_empty() {
                                 replaced = Some(format!("{k}={q}{new_sni}{q}"));
+                            } else {
+                                // Non-empty foreign value (ds22):
+                                // refusing beats marking the key
+                                // seen and reporting ".env synced"
+                                // while the subscription rebuild
+                                // still reads the stale SNI. The
+                                // sync error rolls config+links
+                                // back; .env is not yet written.
+                                return Err(invalid_data(format!(
+                                    ".env {k}={val:?} != probed {:?}; refusing SNI switch",
+                                    target.sni
+                                )));
                             }
                         }
                     }
@@ -2929,6 +3251,70 @@ pub fn apply_sni_switch(
         Err(e) => notes.push(format!("patrol: subscription refresh skipped ({e})")),
     }
     Ok(notes)
+}
+
+/// apply_sni_switch + core restart as one transaction (ds22):
+/// when the restart fails, the switch is applied in reverse
+/// (config/link/.env/subscription back to the old SNI, which is
+/// what the still-running service uses) and a restart is
+/// attempted again; the error reports the rollback outcome.
+/// Leaving the new SNI on disk over a service running the old
+/// one made patrol/deploy state claim a switch that never took
+/// effect. Sync notes (incl. subscription-refresh failures) are
+/// returned on success and folded into the error on failure,
+/// never discarded.
+fn sni_switch_and_restart(
+    root: &Path,
+    exec: &mut dyn Executor,
+    systemd: bool,
+    target: &PatrolTarget,
+    new_sni: &str,
+) -> io::Result<Vec<String>> {
+    let mut notes = apply_sni_switch(root, target, new_sni)?;
+    let unit = if target.core == "xray" {
+        "xray"
+    } else {
+        "sing-box"
+    };
+    let restart = |exec: &mut dyn Executor| {
+        if systemd {
+            exec.run(&["systemctl", "restart", unit]).is_ok()
+        } else {
+            exec.run(&["rc-service", unit, "restart"]).is_ok()
+        }
+    };
+    if restart(exec) {
+        notes.push(format!("{unit} restarted"));
+        return Ok(notes);
+    }
+    let back = PatrolTarget {
+        sni: new_sni.to_string(),
+        ..target.clone()
+    };
+    let rollback = apply_sni_switch(root, &back, &target.sni);
+    let restarted_back = restart(exec);
+    let detail = match rollback {
+        Ok(rb_notes) => {
+            notes.extend(rb_notes);
+            format!(
+                "config/link/.env rolled back to {}{}",
+                target.sni,
+                if restarted_back {
+                    format!("; {unit} restarted on the old config")
+                } else {
+                    format!("; {unit} restart on the old config also FAILED")
+                }
+            )
+        }
+        Err(e) => format!(
+            "rollback to {} FAILED ({e}); config/link/.env may disagree with the running {unit} -- restore manually",
+            target.sni
+        ),
+    };
+    Err(io::Error::other(format!(
+        "reality swap: {unit} restart FAILED; {detail}; sync notes: {}",
+        notes.join("; ")
+    )))
 }
 
 /// Exact `sni=` query value in a link (stops at & or #).
@@ -2997,11 +3383,19 @@ pub fn reality_patrol(
     }
     for target in &targets {
         let key = format!("{}/{}", target.core, target.tag);
-        let mut fails = state
-            .get("fails")
+        let bound_sni = state
+            .get("fails_sni")
             .and_then(|f| f.get(&key))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+            .and_then(|v| v.as_str());
+        let mut fails = if bound_sni.is_some_and(|b| b != target.sni) {
+            0 // counts belong to the previous SNI, not this one
+        } else {
+            state
+                .get("fails")
+                .and_then(|f| f.get(&key))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+        };
         // Non-live with no fixture tier = nothing was probed. It
         // must not accumulate failures (an offline tick would
         // otherwise manufacture a switch) nor stamp last_check
@@ -3013,17 +3407,21 @@ pub fn reality_patrol(
             ));
             continue;
         }
-        let tier = sni_probe_tier(exec, live, &target.sni, fixture_tiers);
+        let tier = sni_probe_tier(exec, live, &target.sni, target.port, fixture_tiers);
         // N-39: only A (strict TLS1.3+h2+verified) is healthy;
         // D (and legacy fixture B/C weak tiers) is a
         // deterministic failure; N/unknown is transient and
         // must not accumulate fails -- it gets its own counter
         // for visibility, reset by any deterministic verdict.
-        let mut unknown = state
-            .get("unknown")
-            .and_then(|f| f.get(&key))
-            .and_then(|v| v.as_i64())
-            .unwrap_or(0);
+        let mut unknown = if bound_sni.is_some_and(|b| b != target.sni) {
+            0
+        } else {
+            state
+                .get("unknown")
+                .and_then(|f| f.get(&key))
+                .and_then(|v| v.as_i64())
+                .unwrap_or(0)
+        };
         match tier.as_str() {
             "A" => {
                 fails = 0;
@@ -3041,6 +3439,10 @@ pub fn reality_patrol(
             state["fails"] = json!({});
         }
         state["fails"][&key] = json!(fails);
+        if !state.get("fails_sni").is_some_and(|f| f.is_object()) {
+            state["fails_sni"] = json!({});
+        }
+        state["fails_sni"][&key] = json!(target.sni);
         if !state.get("unknown").is_some_and(|f| f.is_object()) {
             state["unknown"] = json!({});
         }
@@ -3090,7 +3492,23 @@ pub fn reality_patrol(
         // bad: they are skipped, never switched to.
         let mut candidate: Option<String> = None;
         let mut probed = 0usize;
-        for cand in sni_candidates(root, &[&target.sni]) {
+        let all_cands = sni_candidates(root, &[&target.sni]);
+        let cursor = state
+            .get("candidate_cursor")
+            .and_then(|f| f.get(&key))
+            .and_then(|v| v.as_u64())
+            .unwrap_or(0) as usize;
+        let start = if all_cands.is_empty() {
+            0
+        } else {
+            cursor % all_cands.len()
+        };
+        let rotated: Vec<String> = all_cands[start..]
+            .iter()
+            .chain(all_cands[..start].iter())
+            .cloned()
+            .collect();
+        for cand in rotated {
             if probed >= 16 {
                 break;
             }
@@ -3098,7 +3516,7 @@ pub fn reality_patrol(
                 continue;
             }
             probed += 1;
-            let ctier = sni_probe_tier(exec, live, &cand, fixture_tiers);
+            let ctier = sni_probe_tier(exec, live, &cand, target.port, fixture_tiers);
             if ctier == "A" {
                 candidate = Some(cand);
                 break;
@@ -3106,6 +3524,21 @@ pub fn reality_patrol(
             notes.push(format!(
                 "patrol: candidate {cand} tier={ctier}; not switching"
             ));
+        }
+        if !all_cands.is_empty() {
+            if !state.get("candidate_cursor").is_some_and(|f| f.is_object()) {
+                state["candidate_cursor"] = json!({});
+            }
+            state["candidate_cursor"][&key] = json!((start + probed) % all_cands.len());
+            write_state(
+                &state_path,
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&state).map_err(io::Error::other)?
+                )
+                .as_bytes(),
+                0o600,
+            )?;
         }
         let Some(candidate) = candidate else {
             notes.push(format!(
@@ -3124,32 +3557,26 @@ pub fn reality_patrol(
             ));
             continue;
         };
-        match apply_sni_switch(root, target, &candidate) {
+        // Live: switch+restart is one transaction (ds22) -- a
+        // restart failure rolls back to the old SNI and is an
+        // Err here, so fails/cooldown/success-notify below only
+        // run when the running service really took the new SNI.
+        // Offline: config-only switch, restart skipped.
+        let switched = if live {
+            sni_switch_and_restart(root, exec, systemd, target, &candidate)
+        } else {
+            apply_sni_switch(root, target, &candidate).map(|mut n| {
+                n.push("patrol: restart skipped offline".into());
+                n
+            })
+        };
+        match switched {
             Ok(sync_notes) => {
                 notes.push(format!(
                     "patrol: switched {}/{} SNI {} -> {}",
                     target.core, target.tag, target.sni, candidate
                 ));
                 notes.extend(sync_notes);
-                if live {
-                    let unit = if target.core == "xray" {
-                        "xray"
-                    } else {
-                        "sing-box"
-                    };
-                    let restarted = if systemd {
-                        exec.run(&["systemctl", "restart", unit]).is_ok()
-                    } else {
-                        exec.run(&["rc-service", unit, "restart"]).is_ok()
-                    };
-                    notes.push(if restarted {
-                        format!("patrol: {unit} restarted")
-                    } else {
-                        format!("patrol: {unit} restart FAILED; config already switched")
-                    });
-                } else {
-                    notes.push("patrol: restart skipped offline".into());
-                }
                 state["fails"][&key] = json!(0);
                 if !state
                     .get("last_switch_by_key")
@@ -3178,7 +3605,24 @@ pub fn reality_patrol(
                     &format!("{} -> {}", target.sni, candidate),
                 ));
             }
-            Err(e) => notes.push(format!("patrol: switch failed: {e}")),
+            Err(e) => {
+                // Switch/restart failed (rolled back where the
+                // restart leg failed): fails stay at/above the
+                // threshold and no cooldown is stamped, so the
+                // next patrol retries instead of reading the
+                // state as healthy for 6h (ds22).
+                notes.push(format!("patrol: switch failed: {e}"));
+                notes.extend(notify_once(
+                    root,
+                    exec,
+                    live,
+                    now,
+                    &format!("sni-switch-failed-{}-{}", target.core, target.tag),
+                    21600,
+                    "Reality SNI switch FAILED",
+                    &format!("{} -> {}: {e}", target.sni, candidate),
+                ));
+            }
         }
     }
     Ok(notes)
@@ -3416,10 +3860,16 @@ pub fn reality_verify_deploy_outcome(
         core: core.to_string(),
         tag: tag.to_string(),
         sni: sni.to_string(),
+        port: 443,
     };
     let exec_cell = std::cell::RefCell::new(exec);
+    // Sync notes from each swap (ds22): the loop's apply leg
+    // returns only io::Result<()>, so stash them here and merge
+    // into the outcome notes instead of discarding them (a
+    // subscription-refresh failure rode in those notes).
+    let sync_notes: std::cell::RefCell<Vec<String>> = std::cell::RefCell::new(Vec::new());
     let mut cur = target;
-    crate::probe::reality_verify_loop(
+    let result = crate::probe::reality_verify_loop(
         sni,
         explicit,
         |s| {
@@ -3441,28 +3891,29 @@ pub fn reality_verify_deploy_outcome(
         },
         |old, candidate| {
             cur.sni = old.to_string();
-            let sync = apply_sni_switch(root, &cur, candidate)?;
-            let unit = if core == "xray" { "xray" } else { "sing-box" };
-            let ok = if systemd {
-                exec_cell
-                    .borrow_mut()
-                    .run(&["systemctl", "restart", unit])
-                    .is_ok()
-            } else {
-                exec_cell
-                    .borrow_mut()
-                    .run(&["rc-service", unit, "restart"])
-                    .is_ok()
-            };
-            if !ok {
-                return Err(io::Error::other(format!(
-                    "reality swap: {unit} restart FAILED"
-                )));
+            // Switch+restart transaction (ds22): a restart
+            // failure rolls config/link/.env back to `old`
+            // before the error propagates, and the sync notes
+            // are kept either way.
+            match sni_switch_and_restart(
+                root,
+                &mut **exec_cell.borrow_mut(),
+                systemd,
+                &cur,
+                candidate,
+            ) {
+                Ok(n) => {
+                    sync_notes.borrow_mut().extend(n);
+                    Ok(())
+                }
+                Err(e) => Err(e),
             }
-            let _ = sync;
-            Ok(())
         },
-    )
+    );
+    result.map(|(outcome, mut notes)| {
+        notes.extend(sync_notes.into_inner());
+        (outcome, notes)
+    })
 }
 
 /// Notes-only wrapper for existing callers: a HandshakeFailed or
@@ -3552,14 +4003,23 @@ pub fn autoupdate_status(
     distro: Distro,
 ) -> Option<bool> {
     match distro {
-        Distro::Debian => Some(
-            crate::safe_open::read_capped_string(
-                root.join(AUTOUPDATE_APT_REL),
-                crate::safe_open::CAP_CONFIG_BYTES,
-            )
-            .map(|t| t.contains("Unattended-Upgrade \"1\""))
-            .unwrap_or(false),
-        ),
+        Distro::Debian => match crate::safe_open::read_capped_string(
+            root.join(AUTOUPDATE_APT_REL),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            // Line-anchored, comment-aware (ds22): a commented
+            // `# APT::Periodic::Unattended-Upgrade "1";` is off,
+            // and a read failure is unknown (None), not off --
+            // only a missing file reads as off.
+            Ok(t) => Some(t.lines().any(|l| {
+                let code = l.split("//").next().unwrap_or("");
+                let code = code.split('#').next().unwrap_or("");
+                code.split_whitespace().collect::<Vec<_>>().join(" ")
+                    == "APT::Periodic::Unattended-Upgrade \"1\";"
+            })),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Some(false),
+            Err(_) => None,
+        },
         Distro::Alpine => Some(root.join(AUTOUPDATE_PERIODIC_REL).is_file()),
         Distro::Rhel => {
             if live {
@@ -3691,8 +4151,25 @@ pub fn autoupdate_set(
             notes.push("automatic security updates ON (never auto-reboot)".into());
         }
         (Distro::Debian, false) => {
-            let _ = fs::remove_file(root.join(AUTOUPDATE_APT_REL));
-            let _ = fs::remove_file(root.join(AUTOUPDATE_APT_NOREBOOT_REL));
+            // Delete failures are errors, not OFF (ds22): only
+            // an already-missing file counts as removed. Both
+            // files are attempted; any failure is reported.
+            let mut failures = Vec::new();
+            // shard-23: a failed removal means auto-updates may
+            // still be ON; never claim OFF (NotFound = already off).
+            for rel in [AUTOUPDATE_APT_REL, AUTOUPDATE_APT_NOREBOOT_REL] {
+                match fs::remove_file(root.join(rel)) {
+                    Ok(()) => {}
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => failures.push(format!("{rel}: {e}")),
+                }
+            }
+            if !failures.is_empty() {
+                return Err(io::Error::other(format!(
+                    "FAILED to turn off automatic security updates; could not remove {}",
+                    failures.join("; ")
+                )));
+            }
             notes.push("automatic security updates OFF".into());
         }
         (Distro::Rhel, true) => {
@@ -3741,9 +4218,19 @@ pub fn autoupdate_set(
         }
         (Distro::Rhel, false) => {
             if live {
-                let _ = exec.run(&["systemctl", "disable", "--now", "dnf-automatic.timer"]);
+                exec.run(&["systemctl", "disable", "--now", "dnf-automatic.timer"])
+                    .map_err(|e| {
+                        io::Error::other(format!(
+                            "FAILED to turn off automatic security updates: dnf-automatic.timer disable failed: {e}; automatic updates may still be ON"
+                        ))
+                    })?;
+                notes.push("automatic security updates OFF".into());
+            } else {
+                notes.push(
+                    "timer disable skipped offline; automatic security updates NOT confirmed OFF"
+                        .into(),
+                );
             }
-            notes.push("automatic security updates OFF".into());
         }
         (Distro::Alpine, true) => {
             let periodic = root.join(AUTOUPDATE_PERIODIC_REL);
@@ -3769,10 +4256,20 @@ pub fn autoupdate_set(
                         .map(|(ok, _)| ok)
                         .unwrap_or(false);
                 if !cron_ok {
-                    let _ = fs::remove_file(&periodic);
-                    return Err(invalid_data(
-                        "no cron daemon could be enabled/verified; periodic script rolled back",
-                    ));
+                    // shard-23: claim rollback only when the
+                    // script is actually gone.
+                    return Err(match fs::remove_file(&periodic) {
+                        Ok(()) => invalid_data(
+                            "no cron daemon could be enabled/verified; periodic script rolled back",
+                        ),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => invalid_data(
+                            "no cron daemon could be enabled/verified; periodic script rolled back",
+                        ),
+                        Err(e) => invalid_data(format!(
+                            "no cron daemon could be enabled/verified; periodic script rollback FAILED ({e}); script NOT rolled back, remove {} manually",
+                            periodic.display()
+                        )),
+                    });
                 }
                 notes.push("crond enabled and running".into());
             } else {
@@ -3784,7 +4281,15 @@ pub fn autoupdate_set(
             );
         }
         (Distro::Alpine, false) => {
-            let _ = fs::remove_file(root.join(AUTOUPDATE_PERIODIC_REL));
+            match fs::remove_file(root.join(AUTOUPDATE_PERIODIC_REL)) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => {
+                    return Err(io::Error::other(format!(
+                        "FAILED to turn off automatic updates: could not remove {AUTOUPDATE_PERIODIC_REL}: {e}; automatic updates may still be ON"
+                    )));
+                }
+            }
             notes.push("automatic updates OFF".into());
         }
         (Distro::Unknown, _) => {
@@ -3851,6 +4356,14 @@ pub fn hy2_stats_snapshot(
         .ok_or_else(|| invalid_data("hy2 stats not an object"))?;
     let mut out = BTreeMap::new();
     for (user, counters) in obj {
+        // shard-23: non-object counters (string/array/number)
+        // made Value::get return None and defaulted to (0,0),
+        // which fold reads as a core-restart baseline. Refuse.
+        if !counters.is_object() {
+            return Err(invalid_data(format!(
+                "hy2 stats counters for {user} are not an object"
+            )));
+        }
         // N-52: a present counter must be a non-negative integer;
         // negative/float/oversize values are refused here instead
         // of deducting from (or zeroing) the cumulative in fold.
@@ -3915,6 +4428,23 @@ pub fn hy2_cumulative_fold(
     };
     let mut state: Value = read_hy2_traffic_state(&path)?;
     let mut out = BTreeMap::new();
+    // shard-23: seed out with persisted cumulative so a user
+    // absent from this snapshot (core restarted, API reports
+    // only active users) still reports/warns on the persisted
+    // total instead of 0. Prior-period entries read as 0; absent
+    // entries are not rewritten in state.
+    if let Some(obj) = state.as_object() {
+        for (user, entry) in obj {
+            let month = entry.get("month").and_then(|v| v.as_str()).unwrap_or("");
+            let g = |k: &str| entry.get(k).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+            let v = if !month.is_empty() && month != period {
+                (0, 0)
+            } else {
+                (g("up"), g("down"))
+            };
+            out.insert(user.clone(), v);
+        }
+    }
     for (user, (raw_up, raw_down)) in snapshot {
         // N-52: clamp at the fold too (callers may bypass the
         // snapshot entry point); a negative raw counter must
@@ -4111,9 +4641,14 @@ pub fn window_contains(window: &str, hhmm: &str) -> bool {
     let (Some(start), Some(end), None) = (parts.next(), parts.next(), parts.next()) else {
         return false;
     };
+    // shard-23: u32::parse accepts a leading '+', so "+9:00"
+    // passed as valid and lexicographic compare then put
+    // "08:00" inside "+9:00-17:00". Require ASCII digits.
     let valid = |s: &str| {
+        let b = s.as_bytes();
         s.len() == 5
-            && s.as_bytes()[2] == b':'
+            && b[2] == b':'
+            && [b[0], b[1], b[3], b[4]].iter().all(|c| c.is_ascii_digit())
             && s[..2].parse::<u32>().map(|h| h < 24).unwrap_or(false)
             && s[3..].parse::<u32>().map(|m| m < 60).unwrap_or(false)
     };
@@ -4310,10 +4845,35 @@ pub fn hot_remove_user(
 }
 
 /// Fold xray stats + evaluate blocked state for every registry.
-/// Returns (notes, changed_cores, newly_blocked (core,tag,email)).
-/// Malformed registries are reported and make the tick fail,
-/// others still processed.
-pub type UserGuardEval = (Vec<String>, Vec<CoreTag>, Vec<(String, String, String)>);
+/// Returns (notes, changed_cores, newly_blocked (core,tag,email),
+/// sync-pending marker path per blocked-changed core,
+/// malformed-registry failure). Malformed registries are
+/// reported in the failure slot and make the tick fail, but
+/// (shard-23) they must not discard the valid registries'
+/// already-committed blocked changes: the caller still
+/// hot-removes/syncs/restarts those, then fails the tick.
+pub type UserGuardEval = (
+    Vec<String>,
+    Vec<CoreTag>,
+    Vec<(String, String, String)>,
+    Vec<(CoreTag, PathBuf)>,
+    Option<String>,
+);
+
+/// shard-23: a stats counter must be a non-negative integer
+/// (xray api may render int64 as a decimal string; accept that
+/// exact shape too). Negative/float/other = malformed snapshot.
+fn stats_counter(v: &Value) -> Option<i64> {
+    if let Some(n) = v.as_i64() {
+        return (n >= 0).then_some(n);
+    }
+    let t = v.as_str()?;
+    if !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit()) {
+        t.parse::<i64>().ok()
+    } else {
+        None
+    }
+}
 
 fn user_guard_eval(
     root: &Path,
@@ -4329,8 +4889,15 @@ fn user_guard_eval(
     let mut failures: Vec<String> = Vec::new();
     let mut changed: Vec<CoreTag> = Vec::new();
     let mut newly_blocked: Vec<(String, String, String)> = Vec::new();
+    let mut marker_paths: Vec<(CoreTag, PathBuf)> = Vec::new();
     if !dir.is_dir() {
-        return Ok((vec!["user guard: no users".into()], changed, newly_blocked));
+        return Ok((
+            vec!["user guard: no users".into()],
+            changed,
+            newly_blocked,
+            marker_paths,
+            None,
+        ));
     }
     // Stats: fixture file {email:{up,down}} or live xray api.
     let mut stats: BTreeMap<String, (i64, i64)> = BTreeMap::new();
@@ -4339,18 +4906,41 @@ fn user_guard_eval(
         let text = crate::safe_open::read_capped_string(f, crate::safe_open::CAP_CONFIG_BYTES)?;
         let v: Value =
             serde_json::from_str(&text).map_err(|e| invalid_data(format!("stats fixture: {e}")))?;
-        if let Some(obj) = v.as_object() {
-            for (email, c) in obj {
-                stats.insert(
-                    email.clone(),
-                    (
-                        c.get("up").and_then(|x| x.as_i64()).unwrap_or(0),
-                        c.get("down").and_then(|x| x.as_i64()).unwrap_or(0),
-                    ),
-                );
+        // shard-23: malformed fixture shape / negative counters
+        // discard the whole snapshot (reported), never deduct.
+        let mut invalid_reason: Option<String> = None;
+        match v.as_object() {
+            Some(obj) => {
+                for (email, c) in obj {
+                    if !c.is_object() {
+                        invalid_reason = Some(format!("counters for {email} not an object"));
+                        break;
+                    }
+                    let up = c.get("up").map(stats_counter).unwrap_or(Some(0));
+                    let down = c.get("down").map(stats_counter).unwrap_or(Some(0));
+                    match (up, down) {
+                        (Some(up), Some(down)) => {
+                            stats.insert(email.clone(), (up, down));
+                        }
+                        _ => {
+                            invalid_reason =
+                                Some(format!("counter for {email} not a non-negative integer"));
+                            break;
+                        }
+                    }
+                }
             }
+            None => invalid_reason = Some("fixture not an object".into()),
         }
-        have_stats = true;
+        match invalid_reason {
+            Some(reason) => {
+                stats.clear();
+                notes.push(format!(
+                    "xray stats invalid ({reason}); snapshot discarded, expiry/window still enforced"
+                ));
+            }
+            None => have_stats = true,
+        }
     } else if live {
         let api_server = format!("127.0.0.1:{}", crate::core::xray_api_port(root));
         match exec.run_stdin(
@@ -4366,24 +4956,55 @@ fn user_guard_eval(
             b"",
         ) {
             Ok(out) => {
-                if let Ok(v) = serde_json::from_str::<Value>(&out) {
-                    if let Some(arr) = v.get("stat").and_then(|s| s.as_array()) {
-                        for item in arr {
-                            let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
-                            let value = item.get("value").and_then(|n| n.as_i64()).unwrap_or(0);
-                            let parts: Vec<&str> = name.split(">>>").collect();
-                            if parts.len() == 4 && parts[0] == "user" {
-                                let entry = stats.entry(parts[1].to_string()).or_insert((0, 0));
-                                match parts[3] {
-                                    "uplink" => entry.0 = value,
-                                    "downlink" => entry.1 = value,
-                                    _ => {}
+                // shard-23: only a successfully parsed `stat`
+                // array counts as stats. Garbage / missing stat /
+                // negative or non-integer user counters discard
+                // the snapshot (reported) instead of silently
+                // reading as empty stats or deducting usage.
+                let mut invalid_reason: Option<String> = None;
+                match serde_json::from_str::<Value>(&out) {
+                    Ok(v) => match v.get("stat").and_then(|s| s.as_array()) {
+                        Some(arr) => {
+                            for item in arr {
+                                let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                                let parts: Vec<&str> = name.split(">>>").collect();
+                                if parts.len() == 4
+                                    && parts[0] == "user"
+                                    && matches!(parts[3], "uplink" | "downlink")
+                                {
+                                    match item.get("value").and_then(stats_counter) {
+                                        Some(value) => {
+                                            let entry =
+                                                stats.entry(parts[1].to_string()).or_insert((0, 0));
+                                            if parts[3] == "uplink" {
+                                                entry.0 = value;
+                                            } else {
+                                                entry.1 = value;
+                                            }
+                                        }
+                                        None => {
+                                            invalid_reason = Some(format!(
+                                                "counter {name} not a non-negative integer"
+                                            ));
+                                            break;
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
+                        None => invalid_reason = Some("missing stat array".into()),
+                    },
+                    Err(e) => invalid_reason = Some(format!("unparseable JSON: {e}")),
                 }
-                have_stats = true;
+                match invalid_reason {
+                    Some(reason) => {
+                        stats.clear();
+                        notes.push(format!(
+                            "xray stats invalid ({reason}); snapshot discarded, expiry/window still enforced"
+                        ));
+                    }
+                    None => have_stats = true,
+                }
             }
             Err(e) => notes.push(format!(
                 "xray stats unavailable ({e}); expiry/window still enforced"
@@ -4513,14 +5134,15 @@ fn user_guard_eval(
                 old_blocked.clone()
             } else if expire_at > 0 && now >= expire_at {
                 "expired".to_string()
-            } else if (quota_gb > 0.0 && (used_up + used_down) as f64 >= quota_gb * 1073741824.0)
-                // Same-period no-stats keeps a quota block (the user
-                // was hot-removed, stats legitimately absent); a
-                // PERIOD ROLL always clears it (N-07: used reset to
-                // 0 above, and have=false is permanent for a
-                // hot-removed user, so the old shape deadlocked).
-                || (!have && !period_changed && old_blocked == "quota")
-            {
+            } else if quota_gb > 0.0 && (used_up + used_down) as f64 >= quota_gb * 1073741824.0 {
+                // shard-23: no unconditional no-stats retention
+                // branch. Persisted used_* is unchanged when stats
+                // are absent, so a genuinely over-quota user stays
+                // blocked by the condition above; the old branch
+                // only fired when the admin raised/removed the
+                // quota (or usage was reset) -- exactly when the
+                // block must clear. Period roll resets used_* to
+                // 0 above (N-07), so it clears too.
                 "quota".to_string()
             } else if !window.is_empty() && !window_contains(&window, &hhmm) {
                 "window".to_string()
@@ -4566,6 +5188,14 @@ fn user_guard_eval(
             // the tick notes instead of swallowed.
             if blocked_changed {
                 let pending = dir.join(format!("{name}.sync-pending"));
+                // shard-23: hand the marker path to the tick even
+                // when planting fails, so a later sync/restart
+                // failure can re-plant it instead of leaving the
+                // committed change with no retry record.
+                let pair = (core.clone(), tag.clone());
+                if !marker_paths.iter().any(|(p, _)| *p == pair) {
+                    marker_paths.push((pair, pending.clone()));
+                }
                 if let Err(e) = write_state(&pending, b"", 0o600) {
                     notes.push(format!(
                         "user guard: sync-pending marker for {name} FAILED ({e}); registry committed without crash marker"
@@ -4583,13 +5213,15 @@ fn user_guard_eval(
             )?;
         }
     }
-    if !failures.is_empty() {
-        return Err(invalid_data(format!(
+    let failure = if failures.is_empty() {
+        None
+    } else {
+        Some(format!(
             "user guard: malformed registry file(s): {}",
             failures.join(", ")
-        )));
-    }
-    Ok((notes, changed, newly_blocked))
+        ))
+    };
+    Ok((notes, changed, newly_blocked, marker_paths, failure))
 }
 
 // ---------- periodic checks + ticks ----------
@@ -4795,8 +5427,13 @@ pub fn guard_tick(
     let mut notes = Vec::new();
     let mut eval_err: Option<io::Error> = None;
     match eval {
-        Ok((n, mut changed, newly_blocked)) => {
+        Ok((n, mut changed, newly_blocked, eval_markers, eval_failure)) => {
             notes.extend(n);
+            // shard-23: malformed registries fail the tick, but
+            // only after the valid cores below are synced.
+            if let Some(failure) = eval_failure {
+                eval_err = Some(invalid_data(failure));
+            }
             // N-35: retry leftover sync-pending markers from a
             // crashed tick even when this eval changed nothing.
             let (markers, marker_problems) = pending_sync_markers(root);
@@ -4887,6 +5524,60 @@ pub fn guard_tick(
                     }
                     let _ = fs::remove_file(marker);
                 }
+                // shard-23: a pair whose sync or restart failed
+                // must leave a retry marker behind. The eval-time
+                // plant may have failed (or the marker vanished);
+                // re-plant now, and report loudly if even that
+                // fails, instead of losing the retry record while
+                // the registry already shows the new blocked state.
+                let mut marker_map: Vec<(CoreTag, PathBuf)> = markers.clone();
+                for entry in &eval_markers {
+                    if !marker_map.iter().any(|(pair, _)| pair == &entry.0) {
+                        marker_map.push(entry.clone());
+                    }
+                }
+                for pair in &changed {
+                    let unit = crate::service::unit_name(&pair.0);
+                    let failed = !synced.contains(pair)
+                        || (live && unit.is_some_and(|u| restart_failed_units.contains(&u)));
+                    if !failed {
+                        continue;
+                    }
+                    let Some((_, marker)) = marker_map.iter().find(|(p, _)| p == pair) else {
+                        notes.push(format!(
+                            "user guard: sync-pending marker for {}/{} unknown; retry record missing",
+                            pair.0, pair.1
+                        ));
+                        if sync_err.is_none() {
+                            sync_err = Some(invalid_data(
+                                "user guard: sync-pending retry record missing",
+                            ));
+                        }
+                        continue;
+                    };
+                    let present = fs::symlink_metadata(marker)
+                        .map(|m| m.file_type().is_file())
+                        .unwrap_or(false);
+                    if !present {
+                        match write_state(marker, b"", 0o600) {
+                            Ok(()) => notes.push(format!(
+                                "user guard: sync-pending marker re-planted for {}/{} after sync/restart failure",
+                                pair.0, pair.1
+                            )),
+                            Err(e) => {
+                                notes.push(format!(
+                                    "user guard: sync-pending marker re-plant for {}/{} FAILED ({e}); committed change has no retry record",
+                                    pair.0, pair.1
+                                ));
+                                if sync_err.is_none() {
+                                    sync_err = Some(invalid_data(
+                                        "user guard: sync-pending marker re-plant FAILED",
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                }
                 if !restart_failed_units.is_empty() && sync_err.is_none() {
                     sync_err = Some(invalid_data(format!(
                         "user guard: restart failed for {}; established connections may survive, sync-pending kept",
@@ -4948,29 +5639,42 @@ pub fn expected_sockets(root: &Path) -> Vec<(String, String, u16)> {
                 } else {
                     "tcp"
                 };
+                // Port may be a number, a single string, a comma
+                // list, or a range ("9000-9002"): enumerate every
+                // port, not just the range start (ds24).
+                let mut ports: Vec<u16> = Vec::new();
                 match ib.get("port") {
                     Some(Value::Number(n)) => {
                         if let Some(p) = n.as_u64().and_then(|p| u16::try_from(p).ok()) {
-                            push("xray", proto, p);
+                            ports.push(p);
                         }
                     }
                     Some(Value::String(s)) => {
                         for part in s.split(',') {
-                            if let Ok(p) = part.split('-').next().unwrap_or("").parse::<u16>() {
-                                push("xray", proto, p);
+                            let part = part.trim();
+                            if let Some((a, b)) = part.split_once('-') {
+                                if let (Ok(a), Ok(b)) =
+                                    (a.trim().parse::<u16>(), b.trim().parse::<u16>())
+                                {
+                                    if a <= b {
+                                        ports.extend(a..=b);
+                                    }
+                                }
+                            } else if let Ok(p) = part.parse::<u16>() {
+                                ports.push(p);
                             }
                         }
                     }
                     _ => {}
                 }
-                // SS inbounds serve tcp+udp on the same port.
+                for p in &ports {
+                    push("xray", proto, *p);
+                }
+                // SS inbounds serve tcp+udp on the same port(s),
+                // string/range ports included (ds24).
                 if ib.get("protocol").and_then(|v| v.as_str()) == Some("shadowsocks") {
-                    if let Some(p) = ib
-                        .get("port")
-                        .and_then(|v| v.as_u64())
-                        .and_then(|p| u16::try_from(p).ok())
-                    {
-                        push("xray", "udp", p);
+                    for p in &ports {
+                        push("xray", "udp", *p);
                     }
                 }
             }
@@ -5155,20 +5859,51 @@ pub fn refresh_argo_temp_domains(root: &Path, exec: &mut dyn Executor, live: boo
                 return notes;
             }
             notes.push("probe: argo temp domains refreshed in state".into());
-            if let (Some(vm), Some(vl)) = (&cfg.vmess_domain, &cfg.vless_domain) {
-                if let Ok((a, b)) = crate::argo_cdn::build_argo_links(vm, vl, &cfg.uuid) {
-                    let link = root.join("etc/ddr/standalone-links.d/argo.link");
-                    let _ = crate::safe_open::ensure_state_dir(root);
-                    let _ =
-                        crate::safe_open::ensure_private_dir(root, "etc/ddr/standalone-links.d");
-                    if write_state(&link, format!("{a}\n{b}\n").as_bytes(), 0o600).is_ok() {
-                        notes.push("probe: argo link rebuilt".into());
+            // ds24: a failed link rebuild must be reported and
+            // must block the subscription refresh -- publishing
+            // would ship the stale argo.link domains as fresh.
+            let link_ok = match (&cfg.vmess_domain, &cfg.vless_domain) {
+                (Some(vm), Some(vl)) => {
+                    match crate::argo_cdn::build_argo_links(vm, vl, &cfg.uuid) {
+                        Ok((a, b)) => {
+                            let link = root.join("etc/ddr/standalone-links.d/argo.link");
+                            let dirs = crate::safe_open::ensure_state_dir(root).and_then(|_| {
+                                crate::safe_open::ensure_private_dir(
+                                    root,
+                                    "etc/ddr/standalone-links.d",
+                                )
+                            });
+                            match dirs.and_then(|_| {
+                                write_state(&link, format!("{a}\n{b}\n").as_bytes(), 0o600)
+                            }) {
+                                Ok(()) => {
+                                    notes.push("probe: argo link rebuilt".into());
+                                    true
+                                }
+                                Err(e) => {
+                                    notes.push(format!("probe: argo link rebuild FAILED ({e})"));
+                                    false
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            notes.push(format!("probe: argo link build FAILED ({e})"));
+                            false
+                        }
                     }
                 }
-            }
-            match crate::toolbox::rebuild_subscription(root, "") {
-                Ok(_) => notes.push("probe: subscription refreshed after argo drift".into()),
-                Err(e) => notes.push(format!("probe: subscription refresh skipped ({e})")),
+                _ => {
+                    notes.push("probe: argo link rebuild FAILED (incomplete temp domains)".into());
+                    false
+                }
+            };
+            if link_ok {
+                match crate::toolbox::rebuild_subscription(root, "") {
+                    Ok(_) => notes.push("probe: subscription refreshed after argo drift".into()),
+                    Err(e) => notes.push(format!("probe: subscription refresh skipped ({e})")),
+                }
+            } else {
+                notes.push("probe: subscription refresh deferred (argo link not updated)".into());
             }
         }
         Err(e) => notes.push(format!("probe: argo state render failed: {e}")),
@@ -5275,12 +6010,22 @@ pub fn probe_tick(
     // N-36: only A-Box-owned units of the active init family are
     // driven; a foreign same-named unit is named and skipped.
     let present = |unit: &str| owns_service(root, unit, systemd);
-    let desired = crate::safe_open::read_capped_string(
+    let desired = match crate::safe_open::read_capped_string(
         root.join("etc/ddr/.desired_state"),
         crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .map(|t| t.trim().to_string())
-    .unwrap_or_default();
+    ) {
+        Ok(t) => t.trim().to_string(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+        Err(e) => {
+            // Unreadable desired state is UNKNOWN, never RUNNING:
+            // restarting a MANUAL_STOPPED/TRAFFIC_BLOCKED fleet on a
+            // read error breaks the interlock.
+            trial_notes.push(format!(
+                "probe: desired_state unreadable ({e}); state unknown, no units driven"
+            ));
+            return Ok(trial_notes);
+        }
+    };
     let mut notes = Vec::new();
     if desired == "MANUAL_STOPPED" {
         for unit in units {
@@ -5292,12 +6037,20 @@ pub fn probe_tick(
             }
             if present(unit) {
                 if live {
-                    let _ = if systemd {
+                    // ds24: never claim stopped when stop failed.
+                    let stopped = if systemd {
                         exec.run(&["systemctl", "stop", unit])
                     } else {
                         exec.run(&["rc-service", unit, "stop"])
                     };
-                    notes.push(format!("probe: MANUAL_STOPPED, stopped ghost {unit}"));
+                    match stopped {
+                        Ok(()) => {
+                            notes.push(format!("probe: MANUAL_STOPPED, stopped ghost {unit}"))
+                        }
+                        Err(e) => notes.push(format!(
+                            "probe: MANUAL_STOPPED, stopping ghost {unit} FAILED ({e})"
+                        )),
+                    }
                 } else {
                     notes.push(format!(
                         "probe: MANUAL_STOPPED, ghost {unit} stop skipped offline"
@@ -5336,12 +6089,21 @@ pub fn probe_tick(
     // restart per unit per 5 minutes, at most 3 per hour. systemd
     // Restart=always already retries; probe must not hammer.
     let restart_state_path = dir.join(".probe-restarts.json");
-    let mut restart_state: Value = read_regular(&restart_state_path, 1 << 20)
-        .ok()
-        .flatten()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .filter(|v: &Value| v.is_object())
-        .unwrap_or_else(|| json!({}));
+    let (mut restart_state, restart_state_unknown): (Value, bool) =
+        match read_regular(&restart_state_path, 1 << 20) {
+            Ok(None) => (json!({}), false),
+            Ok(Some(b)) => match serde_json::from_slice::<Value>(&b) {
+                Ok(v) if v.is_object() => (v, false),
+                _ => (json!({}), true),
+            },
+            Err(_) => (json!({}), true),
+        };
+    if restart_state_unknown {
+        notes.push(
+            "probe: restart budget state unreadable/corrupt FAILED; restarts suppressed, state kept"
+                .into(),
+        );
+    }
     let mut restart_state_dirty = false;
     let mut failed: Vec<String> = Vec::new();
     for unit in units {
@@ -5369,14 +6131,19 @@ pub fn probe_tick(
             ));
             continue;
         }
-        let active = if systemd {
+        let active: Option<bool> = if systemd {
             exec.run_status(&["systemctl", "is-active", unit], b"")
                 .map(|(ok, out)| ok && out.trim() == "active")
-                .unwrap_or(false)
+                .ok()
         } else {
             exec.run_status(&["rc-service", unit, "status"], b"")
                 .map(|(ok, _)| ok)
-                .unwrap_or(false)
+                .ok()
+        };
+        let Some(active) = active else {
+            // Query failure != inactive: never restart on unknown.
+            notes.push(format!("probe {unit}: state unknown (status query failed)"));
+            continue;
         };
         // Only judge sockets ss actually reported on; a failed ss
         // leg makes that protocol unknown, not missing.
@@ -5434,7 +6201,10 @@ pub fn probe_tick(
                 })
                 .unwrap_or_default();
             let last_restart = history.iter().max().copied();
-            if last_restart.is_some_and(|t| now - t < 300) || history.len() >= 3 {
+            if restart_state_unknown
+                || last_restart.is_some_and(|t| now - t < 300)
+                || history.len() >= 3
+            {
                 notes.push(format!(
                     "probe {unit}: restart suppressed (cooldown/budget: {} in last hour)",
                     history.len()
@@ -5458,7 +6228,9 @@ pub fn probe_tick(
         }
     }
     if restart_state_dirty {
-        let _ = write_state(
+        // ds24: losing the restart history silently voids the
+        // cooldown/budget; surface the failure.
+        if let Err(e) = write_state(
             &restart_state_path,
             format!(
                 "{}\n",
@@ -5467,7 +6239,11 @@ pub fn probe_tick(
             )
             .as_bytes(),
             0o600,
-        );
+        ) {
+            notes.push(format!(
+                "probe: restart state persist FAILED ({e}); cooldown/budget history may be lost"
+            ));
+        }
     }
     if notes.is_empty() {
         notes.push("probe: no managed units".into());
@@ -5513,11 +6289,66 @@ pub fn geo_tick(root: &Path, exec: &mut dyn Executor, live: bool) -> io::Result<
     };
     let before = geo_bytes(root);
     let mut notes = crate::toolbox::geo_update(root, exec)?;
-    if geo_bytes(root) == before {
+    // ds24: a previous tick whose restart failed left a pending
+    // marker; unchanged bytes must still retry those restarts,
+    // or the cores keep old geo data forever.
+    let pending = root.join("etc/ddr/.geo-restart-pending");
+    if geo_bytes(root) == before && !pending.exists() {
         notes.push("geo: data unchanged; restart not needed".into());
         return Ok(notes);
     }
     let init = crate::schema::Init::detect(root);
+    let (restart_notes, failures) = geo_restart_cores(root, exec, init);
+    notes.extend(restart_notes);
+    if failures.is_empty() {
+        let _ = fs::remove_file(&pending);
+        Ok(notes)
+    } else {
+        // Persist the retry obligation before reporting failure.
+        if let Err(e) = write_state(&pending, b"pending\n", 0o600) {
+            notes.push(format!(
+                "geo: restart-pending marker write FAILED ({e}); retry not guaranteed"
+            ));
+        }
+        Err(invalid_data(format!(
+            "{} | geo data updated but restarting {} failed (running cores still use old geo data); will retry next geo tick",
+            notes.join(" | "),
+            failures.join(", ")
+        )))
+    }
+}
+
+/// Restart deployed cores for new geo data (ds24). Only
+/// A-Box-owned units of the active init family that are
+/// currently active are restarted: a foreign same-named unit is
+/// never driven, and a stopped core (MANUAL_STOPPED /
+/// TRAFFIC_BLOCKED / MAINTENANCE, or simply inactive) is never
+/// resurrected -- it reads the new data on its next start.
+/// Every core is attempted; failures are collected, not fatal
+/// to the remaining cores.
+fn geo_restart_cores(
+    root: &Path,
+    exec: &mut dyn Executor,
+    init: crate::schema::Init,
+) -> (Vec<String>, Vec<String>) {
+    let mut notes = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    let systemd = matches!(init, crate::schema::Init::Systemd);
+    let desired = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.desired_state"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .map(|t| t.trim().to_string())
+    .unwrap_or_default();
+    if matches!(
+        desired.as_str(),
+        "MANUAL_STOPPED" | "TRAFFIC_BLOCKED" | "MAINTENANCE"
+    ) {
+        notes.push(format!(
+            "geo: desired={desired}; cores not restarted (new geo data loads on next start)"
+        ));
+        return (notes, failures);
+    }
     for (unit, rel) in [
         ("xray", "usr/local/etc/xray/config.json"),
         ("hysteria", "etc/hysteria/config.yaml"),
@@ -5527,6 +6358,31 @@ pub fn geo_tick(root: &Path, exec: &mut dyn Executor, live: bool) -> io::Result<
         if !root.join(rel).is_file() {
             continue;
         }
+        if !owns_service(root, unit, systemd) {
+            if unit_file_present(root, unit, systemd) {
+                notes.push(format!(
+                    "geo: {unit} unit present but not A-Box managed; skipped"
+                ));
+            } else {
+                notes.push(format!("geo: {unit} config present but no unit; skipped"));
+            }
+            continue;
+        }
+        let active = if systemd {
+            exec.run_status(&["systemctl", "is-active", unit], b"")
+                .map(|(ok, out)| ok && out.trim() == "active")
+                .unwrap_or(false)
+        } else {
+            exec.run_status(&["rc-service", unit, "status"], b"")
+                .map(|(ok, _)| ok)
+                .unwrap_or(false)
+        };
+        if !active {
+            notes.push(format!(
+                "geo: {unit} not active; restart skipped (new geo data loads on next start)"
+            ));
+            continue;
+        }
         let argv: Vec<&str> = match init {
             crate::schema::Init::Systemd => vec!["systemctl", "restart", unit],
             crate::schema::Init::OpenRc => vec!["rc-service", unit, "restart"],
@@ -5534,13 +6390,12 @@ pub fn geo_tick(root: &Path, exec: &mut dyn Executor, live: bool) -> io::Result<
         match exec.run(&argv) {
             Ok(()) => notes.push(format!("geo: {unit} restarted for new geo data")),
             Err(e) => {
-                return Err(invalid_data(format!(
-                    "geo data updated but restarting {unit} failed (running core still uses old geo data): {e}"
-                )))
+                notes.push(format!("geo: {unit} restart FAILED ({e})"));
+                failures.push(unit.to_string());
             }
         }
     }
-    Ok(notes)
+    (notes, failures)
 }
 
 /// TRAFFIC tick: monthly cap enforcement. Bash truth: limit in
@@ -5559,26 +6414,44 @@ pub fn traffic_tick(
     let Some(_lock) = try_flock(&dir.join(".traffic.lock"))? else {
         return Ok(vec!["traffic: another run holds the lock; skipped".into()]);
     };
-    let env = crate::envfile::parse_env(
-        &crate::safe_open::read_capped_string(
-            root.join("etc/ddr/.env"),
-            crate::safe_open::CAP_CONFIG_BYTES,
-        )
-        .unwrap_or_default(),
-    );
-    let limit_gb: f64 = env.get("TRAFFIC_LIMIT_GB").parse().unwrap_or(0.0);
+    let read_state_string = |path: &Path| -> io::Result<String> {
+        match crate::safe_open::read_capped_string(path, crate::safe_open::CAP_CONFIG_BYTES) {
+            Ok(t) => Ok(t),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+            Err(e) => Err(e),
+        }
+    };
+    let env = crate::envfile::parse_env(&read_state_string(&root.join("etc/ddr/.env"))?);
+    let limit_raw = env.get("TRAFFIC_LIMIT_GB").trim();
+    let limit_gb: f64 = if limit_raw.is_empty() {
+        0.0
+    } else {
+        match limit_raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => v,
+            _ => {
+                return Err(invalid_data(format!(
+                    "traffic: invalid TRAFFIC_LIMIT_GB {limit_raw:?}; refusing to guess"
+                )))
+            }
+        }
+    };
     if limit_gb <= 0.0 {
         return Ok(vec!["traffic: no limit configured".into()]);
     }
     let mode = {
-        let m = env.get("TRAFFIC_LIMIT_MODE");
-        if m.is_empty() { "total" } else { m }.to_string()
+        let m = env.get("TRAFFIC_LIMIT_MODE").trim();
+        match m {
+            "" | "total" => "total".to_string(),
+            "rx" | "tx" => m.to_string(),
+            _ => {
+                return Err(invalid_data(format!(
+                    "traffic: invalid TRAFFIC_LIMIT_MODE {m:?}; refusing to guess"
+                )))
+            }
+        }
     };
     let state_path = root.join("etc/ddr/.traffic-block-state");
-    let blocked_period =
-        crate::safe_open::read_capped_string(&state_path, crate::safe_open::CAP_CONFIG_BYTES)
-            .map(|t| t.trim().to_string())
-            .unwrap_or_default();
+    let blocked_period = read_state_string(&state_path)?.trim().to_string();
     let (period, _hhmm) = local_period_hhmm(exec, live, now);
     let used_gb: Option<f64> = if let Some(f) = fixture {
         let v: Value = serde_json::from_slice(&crate::safe_open::read_capped(
@@ -5664,10 +6537,7 @@ pub fn traffic_tick(
     // are A-Box-owned units of the active init family only
     // (N-36 marker gate), shadowsocks included.
     let desired_path = root.join("etc/ddr/.desired_state");
-    let desired_now =
-        crate::safe_open::read_capped_string(&desired_path, crate::safe_open::CAP_CONFIG_BYTES)
-            .map(|t| t.trim().to_string())
-            .unwrap_or_default();
+    let desired_now = read_state_string(&desired_path)?.trim().to_string();
     let traffic_owned_desired = matches!(desired_now.as_str(), "" | "RUNNING" | "TRAFFIC_BLOCKED");
     let drive_units = |exec: &mut dyn Executor, action: &str, notes: &mut Vec<String>| {
         for unit in ["xray", "sing-box", "hysteria", "shadowsocks"] {
@@ -5692,12 +6562,31 @@ pub fn traffic_tick(
     };
     match act {
         Act::Resume => {
-            let _ = fs::remove_file(&state_path);
-            notes.push(format!("traffic: new period {period}; resuming services"));
+            // ds24: clear the desired-state interlock FIRST and
+            // check both removals. If the block-state went first
+            // and desired removal failed (or the process died
+            // between), blocked_period reads empty next tick,
+            // Act::None never reconciles, and TRAFFIC_BLOCKED
+            // sticks forever. Desired-first is self-healing: a
+            // surviving block-state re-enters Resume next tick.
+            let mut desired_cleared = true;
             if desired_now == "TRAFFIC_BLOCKED" {
-                let _ = fs::remove_file(&desired_path);
+                if let Err(e) = fs::remove_file(&desired_path) {
+                    desired_cleared = false;
+                    notes.push(format!(
+                        "traffic: clearing TRAFFIC_BLOCKED desired state FAILED ({e}); block state kept for retry"
+                    ));
+                }
             }
-            if traffic_owned_desired {
+            if desired_cleared {
+                if let Err(e) = fs::remove_file(&state_path) {
+                    notes.push(format!(
+                        "traffic: clearing block state FAILED ({e}); will retry next tick"
+                    ));
+                }
+            }
+            notes.push(format!("traffic: new period {period}; resuming services"));
+            if traffic_owned_desired && desired_cleared {
                 if live {
                     drive_units(exec, "start", &mut notes);
                 } else {
@@ -5757,6 +6646,21 @@ pub fn traffic_tick(
             }
         }
         Act::None => {
+            // ds24: orphan interlock -- no block-state and not
+            // over limit, yet desired still says TRAFFIC_BLOCKED
+            // (interrupted resume / failed removal). Reconcile
+            // instead of leaving probe skipping services forever.
+            if desired_now == "TRAFFIC_BLOCKED" {
+                match fs::remove_file(&desired_path) {
+                    Ok(()) => notes.push(
+                        "traffic: orphan TRAFFIC_BLOCKED desired state cleared (no active block)"
+                            .into(),
+                    ),
+                    Err(e) => notes.push(format!(
+                        "traffic: clearing orphan TRAFFIC_BLOCKED desired state FAILED ({e})"
+                    )),
+                }
+            }
             notes.push(match used_gb {
                 Some(u) => format!("traffic: used {u:.2} GiB / {limit_gb} GiB"),
                 None => "traffic: usage unknown (offline or vnstat unavailable)".into(),
@@ -5772,7 +6676,10 @@ mod loop3_tests {
 
     #[test]
     fn sni_candidates_embedded_library_ranked_and_filtered() {
-        assert_eq!(crate::sni_library::SNI_LIBRARY.len(), 4088);
+        // Live-verified pool (scripts/refresh-sni-library.py):
+        // size moves with each refresh, so assert the refresh
+        // gate floor, never an exact frozen count.
+        assert!(crate::sni_library::SNI_LIBRARY.len() >= 100);
         let dir = std::env::temp_dir().join(format!("abox-loop3-lib-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
@@ -5780,7 +6687,11 @@ mod loop3_tests {
         // Embedded library alone yields a full ranked pool: no
         // infra prefixes, no duplicates, penalties non-decreasing
         // within the library segment.
-        assert!(cands.len() > 3000, "{}", cands.len());
+        assert!(
+            cands.len() * 2 >= crate::sni_library::SNI_LIBRARY.len(),
+            "{}",
+            cands.len()
+        );
         assert!(cands
             .iter()
             .all(|c| { !SNI_INFRA_PREFIXES.contains(&c.split('.').next().unwrap_or("")) }));
@@ -5845,6 +6756,7 @@ mod leg_g_tests {
             core: "xray".into(),
             tag: "vless-in".into(),
             sni: "old.example.com".into(),
+            port: 443,
         };
         apply_sni_switch(&root, &target, "new.example.com").unwrap();
         let cfg = crate::safe_open::read_capped_string(
@@ -6068,6 +6980,7 @@ mod leg_g_tests {
             core: "xray".into(),
             tag: "vless-in".into(),
             sni: "old.example.com".into(),
+            port: 443,
         };
         let err = apply_sni_switch(&root, &target, "new.example.com")
             .unwrap_err()
@@ -6111,7 +7024,7 @@ mod leg_g_tests {
         let marker = root.join("etc/ddr/users.d/xray-vless-in.json.sync-pending");
         std::os::unix::fs::symlink("/etc/hostname", &marker).unwrap();
         let mut exec = crate::apply::RecordExecutor::new();
-        let (notes, _changed, _newly) = user_guard_eval(
+        let (notes, _changed, _newly, _markers, _failure) = user_guard_eval(
             &root,
             &mut exec,
             false,
@@ -6143,20 +7056,20 @@ mod leg_g_tests {
         // 3.5, 2026-12-16): -brief never emits the ALPN line and
         // writes to stderr, which made tier A unreachable live.
         let good = "Verification: OK\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nProtocol: TLSv1.3\nALPN protocol: h2\nVerify return code: 0 (ok)\n";
-        assert_eq!(classify_sni_probe_output(good), "A");
+        assert_eq!(classify_sni_probe_output(good, true), "A");
         // TLS1.2 / no-h2 / garbage never pass (old B/C hole).
         let tls12 = "Verification: OK\nNew, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256\nProtocol: TLSv1.2\nALPN protocol: h2\n";
-        assert_eq!(classify_sni_probe_output(tls12), "D");
+        assert_eq!(classify_sni_probe_output(tls12, true), "D");
         let no_h2 = "Verification: OK\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nProtocol: TLSv1.3\nNo ALPN negotiated\n";
-        assert_eq!(classify_sni_probe_output(no_h2), "D");
-        assert_eq!(classify_sni_probe_output("total garbage\n"), "N");
-        assert_eq!(classify_sni_probe_output(""), "N");
-        assert_eq!(classify_sni_probe_output("connect:errno=111\n"), "D");
+        assert_eq!(classify_sni_probe_output(no_h2, true), "D");
+        assert_eq!(classify_sni_probe_output("total garbage\n", true), "N");
+        assert_eq!(classify_sni_probe_output("", true), "N");
+        assert_eq!(classify_sni_probe_output("connect:errno=111\n", false), "D");
         // The live argv must pass validate_argv (RecordExecutor
         // validates): the old shape was refused and read N with
         // an empty log.
         let mut exec = crate::apply::RecordExecutor::new().respond("openssl s_client", good);
-        let tier = sni_probe_tier(&mut exec, true, "good.example.com", &BTreeMap::new());
+        let tier = sni_probe_tier(&mut exec, true, "good.example.com", 443, &BTreeMap::new());
         assert_eq!(tier, "A");
         let log = crate::apply::Executor::log(&exec);
         assert_eq!(log.len(), 1, "{log:?}");
@@ -6166,6 +7079,234 @@ mod leg_g_tests {
             log[0].contains("-verify_hostname good.example.com"),
             "{log:?}"
         );
+    }
+
+    #[test]
+    fn ds22_sni_probe_cert_subject_cannot_fake_tier_a() {
+        // Hostile cert subject carrying all three pass strings,
+        // while the real handshake is TLS1.2, no ALPN, verify
+        // failed: must not classify A.
+        let evil = "subject=O = TLSv1.3, OU = alpn: h2, CN = Verification: OK\nissuer=CN = evil\nVerification error: self-signed certificate\nNew, TLSv1.2, Cipher is ECDHE-RSA-AES128-GCM-SHA256\nNo ALPN negotiated\nVerify return code: 21 (unable to verify the first certificate)\n";
+        assert_eq!(classify_sni_probe_output(evil, false), "D");
+        // Anchored pass lines but the process failed and no
+        // anchored verify-return-code-0 line: not a pass.
+        let failed_proc =
+            "Verification: OK\nNew, TLSv1.3, Cipher is TLS_AES_256_GCM_SHA384\nALPN protocol: h2\n";
+        assert_eq!(classify_sni_probe_output(failed_proc, false), "D");
+        assert_eq!(classify_sni_probe_output(failed_proc, true), "A");
+    }
+
+    #[test]
+    fn ds22_apply_sni_switch_env_other_value_refused_and_rolled_back() {
+        let root = tempdir("ds22-env-other");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","streamSettings":{"realitySettings":{"dest":"old.example.com:443","serverNames":["old.example.com"]}}}]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/.env",
+            "VISION_SNI=other.example.com\nVLESS_SNI=old.example.com\n",
+        );
+        write(
+            &root,
+            "etc/ddr/standalone-links.d/vision.link",
+            "vless://u@203.0.113.9:443?security=reality&sni=old.example.com#Vision\n",
+        );
+        let target = PatrolTarget {
+            core: "xray".into(),
+            tag: "vless-in".into(),
+            sni: "old.example.com".into(),
+            port: 443,
+        };
+        let err = apply_sni_switch(&root, &target, "new.example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("VISION_SNI"), "{err}");
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains("old.example.com") && !cfg.contains("new.example.com"),
+            "{cfg}"
+        );
+        let link = fs::read_to_string(root.join("etc/ddr/standalone-links.d/vision.link")).unwrap();
+        assert!(link.contains("sni=old.example.com"), "{link}");
+        let env = fs::read_to_string(root.join("etc/ddr/.env")).unwrap();
+        assert!(env.contains("other.example.com"), "{env}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds22_apply_sni_switch_link_without_sni_refused() {
+        let root = tempdir("ds22-link-nosni");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","streamSettings":{"realitySettings":{"dest":"old.example.com:443","serverNames":["old.example.com"]}}}]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/standalone-links.d/vision.link",
+            "vless://u@203.0.113.9:443?security=reality#Vision\n",
+        );
+        let target = PatrolTarget {
+            core: "xray".into(),
+            tag: "vless-in".into(),
+            sni: "old.example.com".into(),
+            port: 443,
+        };
+        let err = apply_sni_switch(&root, &target, "new.example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("vision.link"), "{err}");
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains("old.example.com") && !cfg.contains("new.example.com"),
+            "{cfg}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds22_autoupdate_status_comment_and_read_error() {
+        let root = tempdir("ds22-au-status");
+        let mut exec = crate::apply::RecordExecutor::new();
+        // Commented-out enable line is not enabled.
+        write(
+            &root,
+            AUTOUPDATE_APT_REL,
+            "# APT::Periodic::Unattended-Upgrade \"1\";\n// APT::Periodic::Unattended-Upgrade \"1\";\n",
+        );
+        assert_eq!(
+            autoupdate_status(&root, &mut exec, false, Distro::Debian),
+            Some(false)
+        );
+        write(
+            &root,
+            AUTOUPDATE_APT_REL,
+            "APT::Periodic::Update-Package-Lists \"1\";\nAPT::Periodic::Unattended-Upgrade \"1\";\n",
+        );
+        assert_eq!(
+            autoupdate_status(&root, &mut exec, false, Distro::Debian),
+            Some(true)
+        );
+        // Missing file = off; unreadable (a directory) = unknown.
+        fs::remove_file(root.join(AUTOUPDATE_APT_REL)).unwrap();
+        assert_eq!(
+            autoupdate_status(&root, &mut exec, false, Distro::Debian),
+            Some(false)
+        );
+        fs::create_dir_all(root.join(AUTOUPDATE_APT_REL)).unwrap();
+        assert_eq!(
+            autoupdate_status(&root, &mut exec, false, Distro::Debian),
+            None
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds22_autoupdate_off_delete_failure_is_error_not_off() {
+        let root = tempdir("ds22-au-off");
+        // A directory where the file should be: remove_file fails.
+        fs::create_dir_all(root.join(AUTOUPDATE_APT_REL)).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let err = autoupdate_set(&root, &mut exec, false, Distro::Debian, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("20auto-upgrades"), "{err}");
+        assert!(root.join(AUTOUPDATE_APT_REL).exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds22_patrol_restart_failure_keeps_fails_and_rolls_back() {
+        let root = tempdir("ds22-patrol-restart");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","streamSettings":{"network":"tcp","security":"reality","realitySettings":{"dest":"old.example.com:443","serverNames":["old.example.com"]}}}],"outbounds":[]}"#,
+        );
+        write(&root, "etc/ddr/.sni-last-successful", "new.example.com\n");
+        write(
+            &root,
+            "etc/ddr/optbatch/sni-patrol.json",
+            "{\"fails\":{\"xray/vless-in\":2},\"last_check\":0}\n",
+        );
+        let fixture: BTreeMap<String, String> = [
+            ("old.example.com".to_string(), "D".to_string()),
+            ("new.example.com".to_string(), "A".to_string()),
+        ]
+        .into_iter()
+        .collect();
+        let mut exec =
+            crate::apply::RecordExecutor::new().fail_on("systemctl restart", "unit failed");
+        let notes =
+            reality_patrol(&root, &mut exec, true, 1_700_000_000, true, &fixture, true).unwrap();
+        let joined = notes.join("\n");
+        assert!(joined.contains("restart FAILED"), "{joined}");
+        assert!(!joined.contains("Reality SNI switched"), "{joined}");
+        // Config rolled back to the SNI the running service uses.
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains("old.example.com") && !cfg.contains("new.example.com"),
+            "{cfg}"
+        );
+        // Fails not cleared, no switch cooldown stamped.
+        let state = fs::read_to_string(root.join("etc/ddr/optbatch/sni-patrol.json")).unwrap();
+        assert!(state.contains("\"xray/vless-in\": 3"), "{state}");
+        assert!(!state.contains("last_switch_by_key"), "{state}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds22_switch_and_restart_rolls_back_and_keeps_sync_notes() {
+        let root = tempdir("ds22-swap-tx");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","streamSettings":{"realitySettings":{"dest":"old.example.com:443","serverNames":["old.example.com"]}}}]}"#,
+        );
+        write(&root, "etc/ddr/.env", "VISION_SNI=old.example.com\n");
+        write(
+            &root,
+            "etc/ddr/standalone-links.d/vision.link",
+            "vless://u@203.0.113.9:443?security=reality&sni=old.example.com#Vision\n",
+        );
+        let target = PatrolTarget {
+            core: "xray".into(),
+            tag: "vless-in".into(),
+            sni: "old.example.com".into(),
+            port: 443,
+        };
+        // Restart failure: error, everything back on the old SNI.
+        let mut exec =
+            crate::apply::RecordExecutor::new().fail_on("systemctl restart", "unit failed");
+        let err = sni_switch_and_restart(&root, &mut exec, true, &target, "new.example.com")
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("restart FAILED"), "{err}");
+        assert!(err.contains("rolled back to old.example.com"), "{err}");
+        // Sync notes ride in the error, not discarded.
+        assert!(err.contains("subscription refresh skipped"), "{err}");
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains("old.example.com") && !cfg.contains("new.example.com"),
+            "{cfg}"
+        );
+        let link = fs::read_to_string(root.join("etc/ddr/standalone-links.d/vision.link")).unwrap();
+        assert!(link.contains("sni=old.example.com"), "{link}");
+        let env = fs::read_to_string(root.join("etc/ddr/.env")).unwrap();
+        assert!(env.contains("VISION_SNI=old.example.com"), "{env}");
+        // Success: sync notes (incl. subscription skip) returned.
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes =
+            sni_switch_and_restart(&root, &mut exec, true, &target, "new.example.com").unwrap();
+        let joined = notes.join("\n");
+        assert!(joined.contains("subscription refresh skipped"), "{joined}");
+        assert!(joined.contains("xray restarted"), "{joined}");
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(cfg.contains("new.example.com"), "{cfg}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -6545,5 +7686,1396 @@ mod audit19_bootstrap {
         let kept = victim.join("keep").exists();
         let _ = std::fs::remove_dir_all(&base);
         assert!(kept, "stage_dir deleted through symlinked etc/ddr");
+    }
+}
+
+// DeepSeek shard-20 regression fixtures (RED first, 2026-12-19)
+#[cfg(test)]
+mod ds20_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!("abox-ds20-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn ds20_cf_candidate_known_version_metadata_digest_must_match_trusted() {
+        // Self-consistent metadata (tag+asset+notes agree) for a
+        // vetted version but with a digest that is NOT the vetted
+        // one must not become the candidate.
+        let fake = "a".repeat(64);
+        let json = format!(
+            r#"{{"draft":false,"prerelease":false,"tag_name":"2026.12.2","assets":[{{"name":"cloudflared-linux-amd64","digest":"sha256:{fake}"}}],"body":"cloudflared-linux-amd64: {fake}"}}"#
+        );
+        let cand = cf_candidate(CF_PIN_VERSION, "pin", "amd64", Some(&json)).unwrap();
+        assert_ne!(cand.sha256, fake, "unvetted digest accepted: {cand:?}");
+        assert_eq!(
+            cand.sha256,
+            cf_trusted_sha256(CF_PIN_VERSION, "amd64").unwrap()
+        );
+    }
+
+    #[test]
+    fn ds20_install_refuses_when_installed_binary_unhashable() {
+        // Installed regular binary too large to hash (>512 MiB):
+        // identify fails; that must fail closed, never replace.
+        let root = tempdir("unhashable");
+        let bin = root.join(CF_BIN_REL);
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        let f = fs::File::create(&bin).unwrap();
+        f.set_len((512 << 20) + 1).unwrap();
+        drop(f);
+        let fixture = root.join("cf.bin");
+        fs::write(&fixture, b"fake-cloudflared").unwrap();
+        let sha = crate::cert::sha256_hex_reader(&b"fake-cloudflared"[..]).unwrap();
+        let opts = BootstrapOpts {
+            arch: Some("amd64".into()),
+            live: false,
+            from_file: Some(fixture),
+            version: Some("2026.12.2".into()),
+            sha256: Some(sha),
+            release_json: None,
+            exact_release_json: None,
+            consent: false,
+        };
+        let mut exec = crate::apply::RecordExecutor::new();
+        let res = install_cloudflared(&root, &mut exec, &opts, false, true);
+        let len_after = fs::metadata(&bin).unwrap().len();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            res.is_err(),
+            "unhashable installed binary replaced: {res:?}"
+        );
+        assert_eq!(len_after, (512 << 20) + 1, "installed binary touched");
+    }
+
+    #[test]
+    fn ds20_cf_restart_status_query_failure_stays_pending() {
+        let root = tempdir("restart");
+        fs::create_dir_all(root.join("etc/systemd/system")).unwrap();
+        fs::write(root.join("etc/systemd/system/argo.service"), "[Unit]\n").unwrap();
+        // Status query itself fails: unknown, not inactive -> pending.
+        let mut exec =
+            crate::apply::RecordExecutor::new().fail_on("systemctl is-active", "dbus down");
+        let failed = cf_restart_units(&root, &mut exec, true, None, true);
+        assert_eq!(
+            failed,
+            vec!["argo".to_string()],
+            "query failure dropped retry"
+        );
+        // Explicitly inactive: skipped, no restart attempted.
+        let mut exec =
+            crate::apply::RecordExecutor::new().respond("systemctl is-active", "inactive");
+        let failed = cf_restart_units(&root, &mut exec, true, None, true);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(
+            !exec.log().iter().any(|l| l.contains("restart")),
+            "inactive unit restarted: {:?}",
+            exec.log()
+        );
+        // Active: restarted.
+        let mut exec = crate::apply::RecordExecutor::new().respond("systemctl is-active", "active");
+        let failed = cf_restart_units(&root, &mut exec, true, None, true);
+        assert!(failed.is_empty(), "{failed:?}");
+        assert!(
+            exec.log().iter().any(|l| l == "systemctl restart argo"),
+            "active unit not restarted: {:?}",
+            exec.log()
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds20_read_regular_honors_caller_max() {
+        // Caller max (512 MiB) above the global CAP_LARGE (256 MiB):
+        // a file within caller max must read; the bound enforced
+        // must be the caller's, on the opened handle.
+        let root = tempdir("readmax");
+        let p = root.join("big.bin");
+        let f = fs::File::create(&p).unwrap();
+        f.set_len((256 << 20) + 1).unwrap();
+        drop(f);
+        let got = read_regular(&p, 512 << 20);
+        let small = root.join("small.bin");
+        fs::write(&small, b"12345").unwrap();
+        let over = read_regular(&small, 4);
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(
+            got.unwrap().map(|b| b.len()),
+            Some((256 << 20) + 1),
+            "within caller max refused"
+        );
+        assert!(over.is_err(), "over caller max accepted");
+    }
+}
+
+#[cfg(test)]
+mod arena_b_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!("abox-arena-b-{tag}-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn reality_cfg(root: &Path, sni: &str, dest: &str, names: &str) {
+        write(
+            root,
+            "usr/local/etc/xray/config.json",
+            &format!(
+                r#"{{"inbounds":[{{"tag":"vision","port":443,"protocol":"vless","streamSettings":{{"network":"tcp","security":"reality","realitySettings":{{"dest":"{dest}","serverNames":{names}}}}}}}]}}"#
+            ),
+        );
+        let _ = sni;
+    }
+    #[derive(Default)]
+    struct Stub {
+        log: Vec<String>,
+        status_err: bool,
+    }
+    impl Executor for Stub {
+        fn run(&mut self, argv: &[&str]) -> io::Result<()> {
+            self.log.push(argv.join(" "));
+            Ok(())
+        }
+        fn run_stdin(&mut self, argv: &[&str], _s: &[u8]) -> io::Result<String> {
+            self.log.push(argv.join(" "));
+            Ok(String::new())
+        }
+        fn run_status(&mut self, argv: &[&str], _s: &[u8]) -> io::Result<(bool, String)> {
+            self.log.push(argv.join(" "));
+            if argv.contains(&"is-active") && self.status_err {
+                return Err(io::Error::other("dbus unavailable"));
+            }
+            if argv.first() == Some(&"ss") {
+                return Ok((true, String::new()));
+            }
+            Ok((false, "inactive".into()))
+        }
+        fn run_status_stderr(
+            &mut self,
+            argv: &[&str],
+            _s: &[u8],
+        ) -> io::Result<(bool, String, String)> {
+            self.log.push(argv.join(" "));
+            Ok((false, "connect:errno=111\n".into(), String::new()))
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+    }
+    fn managed_xray(root: &Path) {
+        write(
+            root,
+            "etc/systemd/system/xray.service",
+            "[Unit]\n# Managed by A-Box\n",
+        );
+    }
+
+    #[test]
+    fn arena_b_sni_fails_bound_to_sni() {
+        let root = tempdir("fails-bound");
+        reality_cfg(
+            &root,
+            "old.example.com",
+            "old.example.com:443",
+            r#"["old.example.com"]"#,
+        );
+        write(
+            &root,
+            "etc/ddr/optbatch/sni-patrol.json",
+            r#"{"last_check":0,"fails":{"xray/vision":2},"fails_sni":{"xray/vision":"previous.example.com"},"last_switch":0}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/A-Box-sni-candidates.txt",
+            "lib.example.com\n",
+        );
+        let fixture: BTreeMap<String, String> = [
+            ("old.example.com".into(), "D".into()),
+            ("lib.example.com".into(), "A".into()),
+        ]
+        .into_iter()
+        .collect();
+        let mut exec = Stub::default();
+        let notes =
+            reality_patrol(&root, &mut exec, false, 1_700_000_000, true, &fixture, true).unwrap();
+        assert!(notes.iter().any(|n| n.contains("fails=1")), "{notes:?}");
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains("old.example.com"),
+            "must not switch on inherited fails: {cfg}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_server_names_preserve_alternates() {
+        let root = tempdir("servernames");
+        reality_cfg(
+            &root,
+            "old.example.com",
+            "old.example.com:443",
+            r#"["old.example.com","alt.example.com"]"#,
+        );
+        let target = PatrolTarget {
+            core: "xray".into(),
+            tag: "vision".into(),
+            sni: "old.example.com".into(),
+            port: 443,
+        };
+        apply_sni_switch(&root, &target, "new.example.com").unwrap();
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(cfg.contains("new.example.com"), "{cfg}");
+        assert!(
+            cfg.contains("alt.example.com"),
+            "alternate serverName dropped: {cfg}"
+        );
+        assert!(!cfg.contains("old.example.com"), "{cfg}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_candidate_cursor_advances_past_first_batch() {
+        let root = tempdir("cursor");
+        reality_cfg(
+            &root,
+            "old.example.com",
+            "old.example.com:443",
+            r#"["old.example.com"]"#,
+        );
+        let cands = sni_candidates(&root, &["old.example.com"]);
+        let pick = cands[20].clone();
+        write(
+            &root,
+            "etc/ddr/optbatch/sni-patrol.json",
+            r#"{"last_check":0,"fails":{"xray/vision":2},"candidate_cursor":{"xray/vision":20},"last_switch":0}"#,
+        );
+        let fixture: BTreeMap<String, String> = [
+            ("old.example.com".into(), "D".into()),
+            (pick.clone(), "A".into()),
+        ]
+        .into_iter()
+        .collect();
+        let mut exec = Stub::default();
+        let notes =
+            reality_patrol(&root, &mut exec, true, 1_700_000_000, true, &fixture, true).unwrap();
+        let cfg = fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            cfg.contains(&pick),
+            "cursor candidate {pick} not reached: {notes:?} {cfg}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_sni_probe_uses_dest_port() {
+        let root = tempdir("destport");
+        reality_cfg(
+            &root,
+            "old.example.com",
+            "old.example.com:8443",
+            r#"["old.example.com"]"#,
+        );
+        let mut exec = Stub::default();
+        let _ = reality_patrol(
+            &root,
+            &mut exec,
+            true,
+            1_700_000_000,
+            true,
+            &BTreeMap::new(),
+            true,
+        )
+        .unwrap();
+        assert!(
+            exec.log
+                .iter()
+                .any(|l| l.contains("-connect old.example.com:8443")),
+            "probe must use dest port: {:?}",
+            exec.log
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_probe_unreadable_desired_state_no_restart() {
+        let root = tempdir("probe-desired");
+        managed_xray(&root);
+        let p = root.join("etc/ddr/.desired_state");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, [0xff, 0xfe]).unwrap();
+        let mut exec = Stub::default();
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        assert!(
+            !exec.log.iter().any(|l| l.contains("restart")),
+            "{:?} {notes:?}",
+            exec.log
+        );
+        assert!(notes.iter().any(|n| n.contains("desired")), "{notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_probe_status_query_failure_is_unknown_not_inactive() {
+        let root = tempdir("probe-status");
+        managed_xray(&root);
+        let mut exec = Stub {
+            status_err: true,
+            ..Default::default()
+        };
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        assert!(
+            !exec.log.iter().any(|l| l.contains("restart")),
+            "{:?} {notes:?}",
+            exec.log
+        );
+        assert!(notes.iter().any(|n| n.contains("unknown")), "{notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_probe_corrupt_restart_budget_not_reset() {
+        let root = tempdir("probe-budget");
+        managed_xray(&root);
+        write(&root, "etc/ddr/optbatch/.probe-restarts.json", "{corrupt");
+        let mut exec = Stub::default();
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        assert!(
+            !exec.log.iter().any(|l| l.contains("restart")),
+            "{:?} {notes:?}",
+            exec.log
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/ddr/optbatch/.probe-restarts.json")).unwrap(),
+            "{corrupt",
+            "corrupt budget state must not be overwritten/reset"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn arena_b_traffic_invalid_limit_and_unreadable_state_fail_closed() {
+        // NaN limit must not silently mean "no limit / never over".
+        let root = tempdir("traffic-nan");
+        write(&root, "etc/ddr/.env", "TRAFFIC_LIMIT_GB=NaN\n");
+        let mut exec = Stub::default();
+        assert!(traffic_tick(&root, &mut exec, false, 1_700_000_000, true, None).is_err());
+        // Unreadable block-state must not read as "not blocked".
+        let root2 = tempdir("traffic-blocked");
+        write(&root2, "etc/ddr/.env", "TRAFFIC_LIMIT_GB=10\n");
+        let p = root2.join("etc/ddr/.traffic-block-state");
+        fs::write(&p, [0xff, 0xfe]).unwrap();
+        let mut exec = Stub::default();
+        assert!(traffic_tick(&root2, &mut exec, false, 1_700_000_000, true, None).is_err());
+        // Unreadable desired_state must not be treated as traffic-owned/empty.
+        let root3 = tempdir("traffic-desired");
+        write(&root3, "etc/ddr/.env", "TRAFFIC_LIMIT_GB=10\n");
+        let p = root3.join("etc/ddr/.desired_state");
+        fs::write(&p, [0xff, 0xfe]).unwrap();
+        let fixture = root3.join("used.json");
+        fs::write(&fixture, r#"{"used_gb":99}"#).unwrap();
+        let mut exec = Stub::default();
+        assert!(traffic_tick(
+            &root3,
+            &mut exec,
+            false,
+            1_700_000_000,
+            true,
+            Some(&fixture)
+        )
+        .is_err());
+        assert_eq!(
+            fs::read(&p).unwrap(),
+            vec![0xff, 0xfe],
+            "desired_state overwritten"
+        );
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&root2);
+        let _ = fs::remove_dir_all(&root3);
+    }
+}
+
+#[cfg(test)]
+mod ds23_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds23-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn read(root: &Path, rel: &str) -> String {
+        fs::read_to_string(root.join(rel)).unwrap()
+    }
+
+    // 1: one malformed registry must not discard a valid
+    // registry's committed blocked change: tick still syncs the
+    // valid core (and retries pending markers), then fails.
+    #[test]
+    fn ds23_malformed_registry_does_not_block_valid_sync() {
+        let root = tempdir("malformed-sync");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"guest"}]}}],"outbounds":[]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json",
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"","expire_at":1,"period":"2026-12"}]}"#,
+        );
+        write(&root, "etc/ddr/users.d/broken.json", "{not json");
+        let mut exec = crate::apply::RecordExecutor::new();
+        let err = guard_tick(
+            &root,
+            &mut exec,
+            false,
+            1_700_000_000,
+            true,
+            Some("2026-12"),
+            Some("12:00"),
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("malformed"), "{err}");
+        // Valid core was synced despite the malformed sibling:
+        // the expired guest is gone from the live config.
+        let cfg = read(&root, "usr/local/etc/xray/config.json");
+        assert!(!cfg.contains("guest"), "valid sync discarded: {cfg}");
+        assert!(err.contains("synced xray/vless-in"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds23_malformed_registry_does_not_block_pending_retry() {
+        let root = tempdir("malformed-pending");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"guest"}]}}],"outbounds":[]}"#,
+        );
+        // Already blocked (no eval change); leftover marker only.
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json",
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"expired","expire_at":1,"period":"2026-12"}]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json.sync-pending",
+            "",
+        );
+        write(&root, "etc/ddr/users.d/broken.json", "{not json");
+        let mut exec = crate::apply::RecordExecutor::new();
+        let err = guard_tick(
+            &root,
+            &mut exec,
+            false,
+            1_700_000_000,
+            true,
+            Some("2026-12"),
+            Some("12:00"),
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("malformed"), "{err}");
+        let cfg = read(&root, "usr/local/etc/xray/config.json");
+        assert!(!cfg.contains("guest"), "pending retry discarded: {cfg}");
+        assert!(
+            !root
+                .join("etc/ddr/users.d/xray__vless-in.json.sync-pending")
+                .exists(),
+            "marker not cleared after successful retry sync"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 2: marker plant fails (symlink sabotage) and restart then
+    // fails: tick must re-plant the retry marker instead of
+    // leaving the committed blocked change with no retry record.
+    struct UnlinkMarkerFailRestart {
+        marker: PathBuf,
+        log: Vec<String>,
+    }
+    impl Executor for UnlinkMarkerFailRestart {
+        fn run_stdin(&mut self, argv: &[&str], _stdin: &[u8]) -> io::Result<String> {
+            self.log.push(argv.join(" "));
+            if argv == ["systemctl", "restart", "xray"] {
+                // Sabotage gone by restart time; restart fails.
+                let _ = fs::remove_file(&self.marker);
+                return Err(invalid_data("boom"));
+            }
+            Ok(String::new())
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+    }
+
+    #[test]
+    fn ds23_marker_replanted_when_restart_fails() {
+        let root = tempdir("marker-replant");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"guest"}]}}],"outbounds":[]}"#,
+        );
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json",
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"","expire_at":1,"period":"2026-12"}]}"#,
+        );
+        let marker = root.join("etc/ddr/users.d/xray__vless-in.json.sync-pending");
+        std::os::unix::fs::symlink("/etc/hostname", &marker).unwrap();
+        let mut exec = UnlinkMarkerFailRestart {
+            marker: marker.clone(),
+            log: Vec::new(),
+        };
+        let err = guard_tick(
+            &root,
+            &mut exec,
+            true,
+            1_700_000_000,
+            true,
+            Some("2026-12"),
+            Some("12:00"),
+            None,
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("restart FAILED"), "{err}");
+        assert!(
+            marker.is_file() && !marker.is_symlink(),
+            "no retry marker re-planted after restart failure"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 3: quota block must clear when the admin raises/removes the
+    // quota, even with no stats (hot-removed user); a still-over
+    // quota keeps the block.
+    #[test]
+    fn ds23_quota_block_clears_when_quota_raised_or_removed() {
+        for (quota, want_blocked) in [(0.0, ""), (10.0, ""), (1.0, "quota")] {
+            let root = tempdir("quota-unlock");
+            write(
+                &root,
+                "etc/ddr/users.d/xray__vless-in.json",
+                &format!(
+                    r#"{{"core":"xray","tag":"vless-in","protocol":"vless","users":[{{"name":"guest","email":"guest","blocked":"quota","quota_gb":{quota},"used_up":2147483648,"used_down":0,"last_up":0,"last_down":0,"period":"2026-12"}}]}}"#
+                ),
+            );
+            let mut exec = crate::apply::RecordExecutor::new();
+            let _ = user_guard_eval(
+                &root,
+                &mut exec,
+                false,
+                1_700_000_000,
+                Some("2026-12"),
+                Some("12:00"),
+                None,
+            )
+            .unwrap();
+            let reg: Value =
+                serde_json::from_str(&read(&root, "etc/ddr/users.d/xray__vless-in.json")).unwrap();
+            assert_eq!(
+                reg["users"][0]["blocked"].as_str().unwrap_or("?"),
+                want_blocked,
+                "quota_gb={quota}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    // 4: malformed live stats / negative counters must not be
+    // silently treated as empty stats or deduct from usage.
+    #[test]
+    fn ds23_malformed_or_negative_xray_stats_rejected() {
+        for (tag, stdout) in [
+            ("garbage", "not json at all"),
+            ("nostat", r#"{"other":[]}"#),
+            (
+                "negative",
+                r#"{"stat":[{"name":"user>>>guest>>>traffic>>>uplink","value":-500}]}"#,
+            ),
+            (
+                "float",
+                r#"{"stat":[{"name":"user>>>guest>>>traffic>>>uplink","value":1.5}]}"#,
+            ),
+        ] {
+            let root = tempdir(tag);
+            write(
+                &root,
+                "etc/ddr/users.d/xray__vless-in.json",
+                r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"","quota_gb":1,"used_up":1000,"used_down":0,"last_up":1000,"last_down":0,"period":"2026-12"}]}"#,
+            );
+            let mut exec =
+                crate::apply::RecordExecutor::new().respond("xray api statsquery", stdout);
+            let (notes, _, _, _, _) = user_guard_eval(
+                &root,
+                &mut exec,
+                true,
+                1_700_000_000,
+                Some("2026-12"),
+                Some("12:00"),
+                None,
+            )
+            .unwrap();
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("stats") && n.contains("invalid")),
+                "{tag}: malformed stats not reported: {notes:?}"
+            );
+            let reg: Value =
+                serde_json::from_str(&read(&root, "etc/ddr/users.d/xray__vless-in.json")).unwrap();
+            assert_eq!(
+                reg["users"][0]["used_up"].as_i64(),
+                Some(1000),
+                "{tag}: usage deducted/changed by malformed stats"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        // Fixture path: negative counter likewise rejected.
+        let root = tempdir("fixture-negative");
+        write(
+            &root,
+            "etc/ddr/users.d/xray__vless-in.json",
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"guest","email":"guest","blocked":"","quota_gb":1,"used_up":1000,"used_down":0,"last_up":1000,"last_down":0,"period":"2026-12"}]}"#,
+        );
+        let fixture = root.join("stats.json");
+        fs::write(&fixture, r#"{"guest":{"up":-500,"down":0}}"#).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let (notes, _, _, _, _) = user_guard_eval(
+            &root,
+            &mut exec,
+            false,
+            1_700_000_000,
+            Some("2026-12"),
+            Some("12:00"),
+            Some(&fixture),
+        )
+        .unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("stats") && n.contains("invalid")),
+            "fixture: {notes:?}"
+        );
+        let reg: Value =
+            serde_json::from_str(&read(&root, "etc/ddr/users.d/xray__vless-in.json")).unwrap();
+        assert_eq!(reg["users"][0]["used_up"].as_i64(), Some(1000));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 5: fold must surface persisted cumulative for users absent
+    // from the snapshot (same period), not 0.
+    #[test]
+    fn ds23_hy2_fold_surfaces_absent_persisted_user() {
+        let root = tempdir("hy2-absent");
+        let dir = root.join(OPT_STATE_REL);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("hy2-traffic.json"),
+            r#"{"alice":{"up":900,"down":100,"last_up":900,"last_down":100,"month":"2026-12"}}"#,
+        )
+        .unwrap();
+        let snap: BTreeMap<String, (i64, i64)> =
+            [("bob".to_string(), (10, 20))].into_iter().collect();
+        let out = hy2_cumulative_fold(&root, &snap, "2026-12").unwrap();
+        assert_eq!(out.get("alice"), Some(&(900, 100)), "{out:?}");
+        assert_eq!(out.get("bob"), Some(&(10, 20)), "{out:?}");
+        // Prior-period persisted entry reads as 0 this period.
+        let out = hy2_cumulative_fold(&root, &snap, "2027-01").unwrap();
+        assert_eq!(out.get("alice"), Some(&(0, 0)), "{out:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 6: non-object per-user counters are malformed, not (0,0).
+    #[test]
+    fn ds23_hy2_non_object_counters_rejected() {
+        let root = tempdir("hy2-nonobject");
+        let mut exec = crate::apply::RecordExecutor::new();
+        for body in [
+            r#"{"alice":"x"}"#,
+            r#"{"alice":[1,2]}"#,
+            r#"{"alice":5}"#,
+            r#"{"alice":null}"#,
+        ] {
+            let fixture = root.join("stats.json");
+            fs::write(&fixture, body).unwrap();
+            assert!(
+                hy2_stats_snapshot(&root, &mut exec, false, Some(&fixture)).is_err(),
+                "non-object counters accepted: {body}"
+            );
+        }
+        // Missing rx/tx keys keep the existing default-0 semantics.
+        let fixture = root.join("stats.json");
+        fs::write(&fixture, r#"{"alice":{"rx":7}}"#).unwrap();
+        let out = hy2_stats_snapshot(&root, &mut exec, false, Some(&fixture)).unwrap();
+        assert_eq!(out.get("alice"), Some(&(7, 0)));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 7: autoupdate OFF / rollback failures are reported, never
+    // claimed as OFF / rolled back.
+    struct AlpineSabotageExec {
+        periodic: PathBuf,
+        log: Vec<String>,
+    }
+    impl Executor for AlpineSabotageExec {
+        fn run_stdin(&mut self, argv: &[&str], _stdin: &[u8]) -> io::Result<String> {
+            self.log.push(argv.join(" "));
+            if argv.first() == Some(&"rc-update") {
+                // Replace the periodic script with a directory so
+                // the rollback remove_file fails; cron unverifiable.
+                let _ = fs::remove_file(&self.periodic);
+                fs::create_dir_all(&self.periodic).unwrap();
+                return Err(invalid_data("no crond"));
+            }
+            Ok(String::new())
+        }
+        fn run_status(&mut self, argv: &[&str], _stdin: &[u8]) -> io::Result<(bool, String)> {
+            self.log.push(argv.join(" "));
+            Ok((false, String::new()))
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+    }
+
+    #[test]
+    fn ds23_autoupdate_off_failures_not_claimed_off() {
+        // RHEL live: systemctl disable fails.
+        let root = tempdir("au-rhel-off");
+        let mut exec = crate::apply::RecordExecutor::new()
+            .fail_on("systemctl disable --now dnf-automatic.timer", "boom");
+        let err = autoupdate_set(&root, &mut exec, true, Distro::Rhel, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("FAILED"), "{err}");
+        assert!(!err.contains("updates OFF"), "{err}");
+        // RHEL offline: cannot confirm OFF.
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes = autoupdate_set(&root, &mut exec, false, Distro::Rhel, false).unwrap();
+        assert!(
+            !notes.join(" ").contains("security updates OFF"),
+            "{notes:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // Debian OFF: config path is a directory, removal fails.
+        let root = tempdir("au-debian-off");
+        fs::create_dir_all(root.join(AUTOUPDATE_APT_REL)).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let err = autoupdate_set(&root, &mut exec, false, Distro::Debian, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("FAILED"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+
+        // Alpine OFF: periodic path is a directory.
+        let root = tempdir("au-alpine-off");
+        fs::create_dir_all(root.join(AUTOUPDATE_PERIODIC_REL)).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let err = autoupdate_set(&root, &mut exec, false, Distro::Alpine, false)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("FAILED"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+
+        // Alpine ON rollback: cron unverifiable and rollback
+        // removal fails -> must say rollback FAILED / not rolled back.
+        let root = tempdir("au-alpine-rollback");
+        let mut exec = AlpineSabotageExec {
+            periodic: root.join(AUTOUPDATE_PERIODIC_REL),
+            log: Vec::new(),
+        };
+        let err = autoupdate_set(&root, &mut exec, true, Distro::Alpine, true)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("rollback FAILED") || err.contains("NOT rolled back"),
+            "{err}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    // 8: malformed window (leading +) is never inside.
+    #[test]
+    fn ds23_window_plus_sign_malformed() {
+        assert!(!window_contains("+9:00-17:00", "08:00"));
+        assert!(!window_contains("09:00-17:00", "+8:00"));
+        assert!(!window_contains("09:00-+7:00", "10:00"));
+        assert!(window_contains("09:00-17:00", "10:00"));
+        assert!(!window_contains("09:00-17:00", "08:00"));
+        assert!(window_contains("22:00-06:00", "23:30"));
+    }
+}
+
+#[cfg(test)]
+mod ds24_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds24-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    #[test]
+    fn ds24_expected_sockets_string_range_and_ss_udp() {
+        let root = tempdir("sockets");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"ss-in","protocol":"shadowsocks","port":"8388, 9000-9002"}]}"#,
+        );
+        let got = expected_sockets(&root);
+        for p in [8388u16, 9000, 9001, 9002] {
+            for proto in ["tcp", "udp"] {
+                assert!(
+                    got.contains(&("xray".into(), proto.into(), p)),
+                    "missing {p}/{proto} in {got:?}"
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds24_manual_stopped_stop_failure_reported() {
+        let root = tempdir("ghost");
+        write(&root, "etc/ddr/.desired_state", "MANUAL_STOPPED\n");
+        write(
+            &root,
+            "etc/systemd/system/xray.service",
+            "# Managed by A-Box\n[Unit]\n",
+        );
+        let mut exec = crate::apply::RecordExecutor::new().fail_on("systemctl stop xray", "boom");
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        let joined = notes.join(" ");
+        assert!(joined.contains("FAILED"), "{notes:?}");
+        assert!(!joined.contains("stopped ghost"), "{notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds24_restart_state_write_failure_reported() {
+        let root = tempdir("restart-state");
+        write(
+            &root,
+            "etc/systemd/system/xray.service",
+            "# Managed by A-Box\n[Unit]\n",
+        );
+        let dir = root.join(OPT_STATE_REL);
+        fs::create_dir_all(&dir).unwrap();
+        std::os::unix::fs::symlink("/etc/hostname", dir.join(".probe-restarts.json")).unwrap();
+        let mut exec =
+            crate::apply::RecordExecutor::new().respond("systemctl is-active", "inactive\n");
+        let notes = probe_tick(&root, &mut exec, true, true).unwrap();
+        let joined = notes.join(" ");
+        assert!(
+            joined.contains("restart") && joined.contains("FAILED") && joined.contains("state"),
+            "{notes:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds24_traffic_orphan_blocked_desired_reconciled() {
+        let root = tempdir("orphan");
+        write(&root, "etc/ddr/.env", "TRAFFIC_LIMIT_GB=100\n");
+        write(&root, "etc/ddr/.desired_state", "TRAFFIC_BLOCKED\n");
+        let fixture = root.join("traffic.json");
+        fs::write(&fixture, r#"{"used_gb": 1.0}"#).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes =
+            traffic_tick(&root, &mut exec, false, 1_797_292_800, true, Some(&fixture)).unwrap();
+        assert!(
+            !root.join("etc/ddr/.desired_state").exists(),
+            "orphan TRAFFIC_BLOCKED kept: {notes:?}"
+        );
+        assert!(notes.join(" ").contains("TRAFFIC_BLOCKED"), "{notes:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds24_geo_restart_gates_and_continues_on_failure() {
+        // Foreign unit + config: never restarted.
+        let root = tempdir("geo-foreign");
+        write(&root, "usr/local/etc/xray/config.json", "{}");
+        write(
+            &root,
+            "etc/systemd/system/xray.service",
+            "[Unit]\nforeign\n",
+        );
+        let mut exec =
+            crate::apply::RecordExecutor::new().respond("systemctl is-active", "active\n");
+        let (notes, failures) = geo_restart_cores(&root, &mut exec, crate::schema::Init::Systemd);
+        assert!(failures.is_empty(), "{notes:?}");
+        assert!(
+            !crate::apply::Executor::log(&exec)
+                .iter()
+                .any(|l| l.contains("restart")),
+            "{:?}",
+            crate::apply::Executor::log(&exec)
+        );
+        // MANUAL_STOPPED: owned+active cores are not resurrected.
+        write(&root, "etc/ddr/.desired_state", "MANUAL_STOPPED\n");
+        write(
+            &root,
+            "etc/systemd/system/xray.service",
+            "# Managed by A-Box\n[Unit]\n",
+        );
+        let mut exec =
+            crate::apply::RecordExecutor::new().respond("systemctl is-active", "active\n");
+        let (notes, failures) = geo_restart_cores(&root, &mut exec, crate::schema::Init::Systemd);
+        assert!(
+            failures.is_empty() && notes.join(" ").contains("MANUAL_STOPPED"),
+            "{notes:?}"
+        );
+        assert!(
+            !crate::apply::Executor::log(&exec)
+                .iter()
+                .any(|l| l.contains("restart")),
+            "{:?}",
+            crate::apply::Executor::log(&exec)
+        );
+        let _ = fs::remove_dir_all(&root);
+
+        // First core restart fails: remaining cores still tried,
+        // failure collected (pending-marker retry in geo_tick).
+        let root = tempdir("geo-continue");
+        for (rel, unit) in [
+            ("usr/local/etc/xray/config.json", "xray"),
+            ("etc/sing-box/config.json", "sing-box"),
+        ] {
+            write(&root, rel, "{}");
+            write(
+                &root,
+                &format!("etc/systemd/system/{unit}.service"),
+                "# Managed by A-Box\n[Unit]\n",
+            );
+        }
+        let mut exec = crate::apply::RecordExecutor::new()
+            .respond("systemctl is-active", "active\n")
+            .fail_on("systemctl restart xray", "boom");
+        let (notes, failures) = geo_restart_cores(&root, &mut exec, crate::schema::Init::Systemd);
+        assert_eq!(failures, vec!["xray".to_string()], "{notes:?}");
+        assert!(
+            notes.join(" ").contains("sing-box restarted"),
+            "later core not restarted after xray failure: {notes:?}"
+        );
+        // Inactive owned core: skipped, not started.
+        let mut exec =
+            crate::apply::RecordExecutor::new().respond("systemctl is-active", "inactive\n");
+        let (notes, failures) = geo_restart_cores(&root, &mut exec, crate::schema::Init::Systemd);
+        assert!(failures.is_empty(), "{notes:?}");
+        assert!(
+            !crate::apply::Executor::log(&exec)
+                .iter()
+                .any(|l| l.contains("restart")),
+            "{:?}",
+            crate::apply::Executor::log(&exec)
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds24_argo_link_write_failure_blocks_subscription() {
+        let root = tempdir("argo-link");
+        write(
+            &root,
+            "etc/ddr/.argo-state",
+            "mode=temp\nuuid=11111111-1111-4111-8111-111111111111\nvmess_port=10001\nvless_port=10002\nvmess_domain=old-lake-1111.trycloudflare.com\nvless_domain=old-lake-2222.trycloudflare.com\n",
+        );
+        let state = root.join("etc/ddr/.argo-state");
+        let f = fs::File::options().write(true).open(&state).unwrap();
+        f.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000))
+            .unwrap();
+        drop(f);
+        write(
+            &root,
+            "etc/ddr/argo-vmess.log",
+            "2026-12-14T00:00:00Z INF https://new-lake-3333.trycloudflare.com\n",
+        );
+        fs::create_dir_all(root.join("etc/ddr/standalone-links.d")).unwrap();
+        std::os::unix::fs::symlink(
+            "/etc/hostname",
+            root.join("etc/ddr/standalone-links.d/argo.link"),
+        )
+        .unwrap();
+        let mut exec = crate::apply::RecordExecutor::new().respond("curl", "200");
+        let notes = refresh_argo_temp_domains(&root, &mut exec, true);
+        let joined = notes.join(" ");
+        assert!(
+            joined.contains("argo link") && joined.contains("FAILED"),
+            "{notes:?}"
+        );
+        assert!(
+            !joined.contains("subscription refreshed")
+                && !joined.contains("subscription refresh skipped"),
+            "subscription must not publish stale argo link: {notes:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod ds21_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    const KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f fixture\n";
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-ds21-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    fn mode(root: &Path, rel: &str, m: u32) {
+        fs::set_permissions(root.join(rel), fs::Permissions::from_mode(m)).unwrap();
+    }
+    fn plant_key(root: &Path, home_rel: &str) {
+        write(root, &format!("{home_rel}/.ssh/authorized_keys"), KEY);
+        mode(root, home_rel, 0o755);
+        mode(root, &format!("{home_rel}/.ssh"), 0o700);
+        mode(root, &format!("{home_rel}/.ssh/authorized_keys"), 0o600);
+    }
+    fn plant_trial(root: &Path, file_abs: &str, absent: bool, snapshot: Option<&str>) {
+        write(
+            root,
+            "etc/ddr/optbatch/trial.json",
+            &format!(
+                "{{\"label\":\"t\",\"file\":\"{file_abs}\",\"mode\":\"600\",\"absent\":{absent},\"deadline\":1600000000}}\n"
+            ),
+        );
+        if let Some(s) = snapshot {
+            write(root, "etc/ddr/optbatch/trial-snapshot", s);
+        }
+    }
+
+    #[test]
+    fn ds21_alpine_crontabs_read_error_not_overwritten() {
+        let root = tempdir("alpine-readerr");
+        write(&root, "etc/alpine-release", "3.20\n");
+        let p = root.join("etc/crontabs/root");
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        let orig: &[u8] = b"0 3 * * * foreign-job \xff\xfe\n";
+        fs::write(&p, orig).unwrap();
+        let err = install_trial_timer(&root).unwrap_err().to_string();
+        assert!(err.contains("crontabs"), "{err}");
+        assert_eq!(fs::read(&p).unwrap(), orig, "shared crontab overwritten");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_alpine_marker_without_command_repaired() {
+        for (tag, existing) in [
+            ("marker-only", "# Managed by A-Box (trial rollback timer)\n0 3 * * * foreign\n"),
+            (
+                "corrupt-cmd",
+                "# Managed by A-Box (trial rollback timer)\n0 3 * * * /usr/local/bin/abox-rs guard trial-check --root / --live\n0 4 * * * foreign\n",
+            ),
+        ] {
+            let root = tempdir(tag);
+            write(&root, "etc/alpine-release", "3.20\n");
+            write(&root, "etc/crontabs/root", existing);
+            install_trial_timer(&root).unwrap();
+            let body = fs::read_to_string(root.join("etc/crontabs/root")).unwrap();
+            let canonical = "* * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1";
+            assert_eq!(
+                body.lines().filter(|l| *l == canonical).count(),
+                1,
+                "{tag}: {body}"
+            );
+            assert!(body.contains("foreign"), "{tag}: {body}");
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+
+    #[test]
+    fn ds21_trial_begin_snapshots_after_expired_rollback() {
+        let root = tempdir("begin-after-rollback");
+        // Expired trial whose snapshot is the original file; the
+        // target is currently absent (deleted during the trial).
+        plant_trial(
+            &root,
+            "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
+            false,
+            Some("orig\n"),
+        );
+        let mut exec = crate::apply::RecordExecutor::new();
+        trial_begin(
+            &root,
+            &mut exec,
+            false,
+            1_700_000_000,
+            "next",
+            "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
+            10,
+        )
+        .unwrap();
+        // Rolling back the NEW trial must restore "orig" (the state
+        // after the expired rollback), not delete it as absent.
+        trial_rollback_now(&root, &mut exec, false, 1_700_000_000).unwrap();
+        let drop = root.join("etc/ssh/sshd_config.d/00-a-box-key-only.conf");
+        assert_eq!(fs::read_to_string(&drop).unwrap(), "orig\n");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_absent_rollback_remove_failure_keeps_state() {
+        let root = tempdir("absent-remove-fail");
+        plant_trial(
+            &root,
+            "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
+            true,
+            None,
+        );
+        // Target became a directory: remove_file must fail loudly.
+        fs::create_dir_all(root.join("etc/ssh/sshd_config.d/00-a-box-key-only.conf")).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        assert!(trial_check(&root, &mut exec, false, 1_700_000_000).is_err());
+        assert!(
+            root.join("etc/ddr/optbatch/trial.json").exists(),
+            "trial state cleared despite failed rollback delete"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_sshd_reload_failure_keeps_trial_state_and_timer() {
+        let root = tempdir("reload-fail");
+        plant_trial(
+            &root,
+            "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
+            false,
+            Some("orig\n"),
+        );
+        write(
+            &root,
+            "etc/ssh/sshd_config.d/00-a-box-key-only.conf",
+            "PasswordAuthentication no\n",
+        );
+        write(
+            &root,
+            "etc/cron.d/abox-ssh-trial",
+            "# Managed by A-Box (trial rollback timer)\n* * * * * root /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1\n",
+        );
+        let mut exec = crate::apply::RecordExecutor::new().fail_on("sshd -t", "bad config");
+        let err = trial_check(&root, &mut exec, true, 1_700_000_000)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("sshd"), "{err}");
+        // File restored, but state/snapshot/timer retained for retry.
+        assert_eq!(
+            fs::read_to_string(root.join("etc/ssh/sshd_config.d/00-a-box-key-only.conf")).unwrap(),
+            "orig\n"
+        );
+        for rel in [
+            "etc/ddr/optbatch/trial.json",
+            "etc/ddr/optbatch/trial-snapshot",
+            "etc/cron.d/abox-ssh-trial",
+        ] {
+            assert!(root.join(rel).exists(), "{rel} cleared on reload failure");
+        }
+        // Retry once sshd is healthy: succeeds and clears everything.
+        let mut exec = crate::apply::RecordExecutor::new();
+        trial_check(&root, &mut exec, true, 1_700_000_060).unwrap();
+        for rel in [
+            "etc/ddr/optbatch/trial.json",
+            "etc/ddr/optbatch/trial-snapshot",
+            "etc/cron.d/abox-ssh-trial",
+        ] {
+            assert!(!root.join(rel).exists(), "{rel} not cleared after retry");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_nologin_or_absent_user_not_fallback_counted() {
+        // ubuntu exists in passwd but cannot log in: its key must
+        // not be counted via the fallback path.
+        let root = tempdir("nologin");
+        write(
+            &root,
+            "etc/passwd",
+            "root:x:0:0:root:/root:/usr/sbin/nologin\nubuntu:x:1000:1000::/home/ubuntu:/usr/sbin/nologin\nalice:x:1001:1001::/home/alice:/bin/bash\n",
+        );
+        plant_key(&root, "home/ubuntu");
+        plant_key(&root, "root");
+        assert_eq!(ssh_valid_key_users(&root), Vec::<String>::new());
+        let _ = fs::remove_dir_all(&root);
+        // passwd readable, root/ubuntu absent entirely: stray keys
+        // under their default homes do not count.
+        let root = tempdir("absent-user");
+        write(
+            &root,
+            "etc/passwd",
+            "alice:x:1001:1001::/home/alice:/bin/bash\n",
+        );
+        plant_key(&root, "home/ubuntu");
+        plant_key(&root, "root");
+        assert_eq!(ssh_valid_key_users(&root), Vec::<String>::new());
+        // alice with a key does count (positive control).
+        plant_key(&root, "home/alice");
+        assert_eq!(ssh_valid_key_users(&root), vec!["alice".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+        // passwd absent (sandbox fixture): root fallback preserved.
+        let root = tempdir("no-passwd");
+        plant_key(&root, "root");
+        assert_eq!(ssh_valid_key_users(&root), vec!["root".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_cert_authority_and_unknown_options_rejected() {
+        let blob = KEY.split_whitespace().nth(1).unwrap();
+        assert!(valid_authorized_key_line(KEY.trim()));
+        assert!(!valid_authorized_key_line(&format!(
+            "cert-authority ssh-ed25519 {blob} ca"
+        )));
+        assert!(!valid_authorized_key_line(&format!(
+            "bogus-option ssh-ed25519 {blob} x"
+        )));
+        assert!(!valid_authorized_key_line(&format!(
+            "command=\"id\" ssh-ed25519 {blob} x"
+        )));
+        assert!(!valid_authorized_key_line(&format!(
+            "from=\"10.0.0.0/8\" ssh-ed25519 {blob} x"
+        )));
+        // Known login-preserving flag options still count.
+        assert!(valid_authorized_key_line(&format!(
+            "restrict,pty ssh-ed25519 {blob} x"
+        )));
+    }
+
+    #[test]
+    fn ds21_home_group_writable_rejected() {
+        let root = tempdir("home-gw");
+        plant_key(&root, "root");
+        mode(&root, "root", 0o775); // group-writable home: StrictModes refuses
+        assert_eq!(ssh_valid_key_users(&root), Vec::<String>::new());
+        mode(&root, "root", 0o755);
+        assert_eq!(ssh_valid_key_users(&root), vec!["root".to_string()]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ds21_pubkey_disabled_effective_config_rolls_back() {
+        for (tag, eff, should_pass) in [
+            (
+                "pubkey-no",
+                "passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication no\npermitrootlogin yes\n",
+                false,
+            ),
+            (
+                "authmethods-and",
+                "passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\npermitrootlogin yes\nauthenticationmethods publickey,password\n",
+                false,
+            ),
+            (
+                "pubkey-yes",
+                "passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\npermitrootlogin yes\nauthenticationmethods any\n",
+                true,
+            ),
+        ] {
+            let root = tempdir(tag);
+            plant_key(&root, "root");
+            let mut exec = crate::apply::RecordExecutor::new().respond("sshd -T", eff);
+            let res = ssh_key_only_trial(&root, &mut exec, true, 1_700_000_000);
+            let drop = root.join("etc/ssh/sshd_config.d/00-a-box-key-only.conf");
+            if should_pass {
+                res.unwrap();
+                let body = fs::read_to_string(&drop).unwrap();
+                assert!(body.contains("PubkeyAuthentication yes"), "{body}");
+            } else {
+                assert!(res.is_err(), "{tag} must refuse/roll back");
+                assert!(!drop.exists(), "{tag}: drop-in left in place");
+                assert!(
+                    !root.join("etc/ddr/optbatch/trial.json").exists(),
+                    "{tag}: trial state left pending after rollback"
+                );
+            }
+            let _ = fs::remove_dir_all(&root);
+        }
+    }
+}
+
+#[cfg(test)]
+mod ds21_strict_modes_tests {
+    use super::strict_modes_path_ok;
+    #[test]
+    fn ds21_strict_modes_owner_and_group_write() {
+        // Production: owner must be the user or root, no group/other write.
+        assert!(strict_modes_path_ok(0o755, 1000, 1000, true));
+        assert!(strict_modes_path_ok(0o700, 0, 1000, true));
+        assert!(!strict_modes_path_ok(0o755, 1001, 1000, true));
+        assert!(!strict_modes_path_ok(0o775, 1000, 1000, true));
+        assert!(!strict_modes_path_ok(0o757, 1000, 1000, true));
+        // Sandbox: ownership is the fixture runner's, mode still judged.
+        assert!(strict_modes_path_ok(0o755, 1001, 1000, false));
+        assert!(!strict_modes_path_ok(0o775, 1001, 1000, false));
     }
 }

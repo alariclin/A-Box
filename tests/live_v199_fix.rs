@@ -118,22 +118,31 @@ fn d3_swap_remove_offline_plan_and_foreign_refusal() {
 fn fresh_deploy_identity_before_hy2_cert() {
     let src =
         fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/main.rs")).unwrap();
-    let deploy = src
-        .split("fn deploy_converge")
-        .nth(1)
+    // Scope to the deploy_converge body only: everything after the
+    // next top-level fn must not satisfy these assertions (a later
+    // function/comment mentioning the same names is not the belt).
+    let start = src
+        .find("fn deploy_converge")
         .expect("deploy_converge present");
+    let rest = &src[start..];
+    let end = rest[1..].find("\nfn ").map(|i| i + 1).unwrap_or(rest.len());
+    let deploy = &rest[..end];
     let identity = deploy
-        .find("ensure_service_identity")
-        .expect("identity ensure in deploy_converge");
+        .find("ensure_service_identity(")
+        .expect("identity ensure call in deploy_converge");
     let cert = deploy
-        .find("ensure_hy2_self_signed_cert")
-        .expect("cert ensure in deploy_converge");
+        .find("ensure_hy2_self_signed_cert(")
+        .expect("cert ensure call in deploy_converge");
     assert!(
         identity < cert,
         "service identities must be ensured before the hy2 cert pair"
     );
-    assert!(
-        deploy.matches("ensure_hy2_self_signed_cert").count() >= 2,
-        "post-apply_units cert ownership belt missing"
-    );
+    let apply = deploy
+        .find("service::apply_units(")
+        .expect("apply_units call in deploy_converge");
+    assert!(cert < apply, "first cert ensure must precede apply_units");
+    let belt = deploy
+        .rfind("ensure_hy2_self_signed_cert(")
+        .expect("cert ensure call in deploy_converge");
+    assert!(belt > apply, "post-apply_units cert ownership belt missing");
 }

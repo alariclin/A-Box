@@ -975,10 +975,11 @@ fn run_controlled_inner(
     let Some(prog) = argv.first() else {
         return Err(invalid("empty argv"));
     };
-    if direct {
+    let base = if direct {
         if !prog.starts_with('/') || argv.len() != 1 {
             return Err(invalid(format!("direct staged argv refused: {argv:?}")));
         }
+        prog.rsplit('/').next().unwrap_or(prog.as_str())
     } else {
         let base = if prog.starts_with('/') {
             let (dir, base) = prog.rsplit_once('/').unwrap_or(("", prog.as_str()));
@@ -996,7 +997,8 @@ fn run_controlled_inner(
                 "program not in toolbox allowlist (python3|bash|timedatectl): {prog}"
             )));
         }
-    }
+        base
+    };
     if argv
         .iter()
         .any(|a| a.bytes().any(|b| b == 0 || (b < 0x20 && b != b'\t')))
@@ -1006,7 +1008,9 @@ fn run_controlled_inner(
     // Argument-shape gate: program-name allowlist alone would let
     // bash -c / python3 -c run arbitrary inline code.
     let args = &argv[1..];
-    let shape_ok = match base {
+    // Direct staged binary: argv shape was pinned by the caller
+    // (single absolute path, re-hashed); no interpreter shape.
+    let shape_ok = direct || match base {
         "bash" => match args.first().map(String::as_str) {
             Some("-n") => args.len() == 2 && !args[1].starts_with('-'),
             Some(first) => !first.starts_with('-'),

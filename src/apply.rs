@@ -2927,20 +2927,12 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
             "no earlier retained generation (blocklisted generations are never restored)",
         ));
     };
-    let gen_version = crate::safe_open::read_capped_string(
-        hist.join(gen.to_string()).join("version"),
-        crate::safe_open::CAP_LARGE_BYTES,
-    )
-    .ok()
-    .map(|t| t.trim().to_string())
-    .filter(|v| !v.is_empty());
     // ds15: both reads fail closed (see ota_current_binary /
     // ota_blocked_hashes): an unreadable current binary must not
     // escape blocklisting, and an unreadable blocklist must not
     // be overwritten with only the new hash.
     let current = ota_current_binary(root)?;
     let mut blocked_list = blocked_hashes;
-    let data = read_regular_no_symlink(&hist.join(gen.to_string()).join("binary"))?;
     // Arena-A: missing version = legacy generation (None);
     // unreadable or empty version is corrupt and refuses, never
     // conflated into deleting .ota-version.
@@ -2964,14 +2956,6 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
             )))
         }
     };
-    let current =
-        crate::safe_open::read_capped(root.join(OTA_TARGET_REL), crate::safe_open::CAP_LARGE_BYTES)
-            .ok();
-    let mut blocked = crate::safe_open::read_capped_string(
-        root.join("etc/ddr/.ota-blocked"),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .unwrap_or_default();
     if let Some(cur) = &current {
         let sha = tx::sha256_hex(cur);
         if !blocked_list.iter().any(|l| l == &sha) {

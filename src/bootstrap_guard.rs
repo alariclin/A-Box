@@ -7118,6 +7118,7 @@ mod leg_g_tests {
             core: "xray".into(),
             tag: "vless-in".into(),
             sni: "old.example.com".into(),
+            port: 443,
         };
         let err = apply_sni_switch(&root, &target, "new.example.com")
             .unwrap_err()
@@ -7152,6 +7153,7 @@ mod leg_g_tests {
             core: "xray".into(),
             tag: "vless-in".into(),
             sni: "old.example.com".into(),
+            port: 443,
         };
         let err = apply_sni_switch(&root, &target, "new.example.com")
             .unwrap_err()
@@ -7274,6 +7276,7 @@ mod leg_g_tests {
             core: "xray".into(),
             tag: "vless-in".into(),
             sni: "old.example.com".into(),
+            port: 443,
         };
         // Restart failure: error, everything back on the old SNI.
         let mut exec =

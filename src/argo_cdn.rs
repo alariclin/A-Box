@@ -2747,6 +2747,7 @@ mod arena_a_tests {
             is_ca: false,
             issuer: "CN=Origin CA".into(),
             subject: "CN=cdn.example.invalid".into(),
+            signature_self_signed: Some(false),
             cert_pubkey_sha256: "AB".repeat(32),
             key_pubkey_sha256: "ab".repeat(32),
         };

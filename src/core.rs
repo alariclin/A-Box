@@ -933,6 +933,11 @@ pub fn zip_extract_member(zip: &[u8], member: &str) -> io::Result<Vec<u8>> {
 /// never consulted); the parameter exists so tests can point at a
 /// fake BusyBox unzip by absolute path (ds123) -- a PATH-injected
 /// fake could never be reached through the trusted resolution.
+#[cfg(test)]
+fn extract_binary(spec: &AssetSpec, archive: &Path) -> io::Result<Vec<u8>> {
+    extract_binary_with_unzip(spec, archive, "unzip")
+}
+
 fn extract_binary_with_unzip(spec: &AssetSpec, archive: &Path, unzip: &str) -> io::Result<Vec<u8>> {
     let Some(member) = &spec.member else {
         // Raw asset: the file itself is the binary.
@@ -1297,9 +1302,9 @@ fn install_core_inner(
     // Verify-and-stage in one pass; extract only the staged
     // private copy (deepseek-31 #1 TOCTOU).
     let (_stage_dir, staged) = stage_verified_archive(spec, archive, expected_sha256)?;
-    let bytes = extract_binary(spec, &staged)?;
-    verify_sha256(archive, expected_sha256)?;
-    let bytes = extract_binary_with_unzip(spec, archive, unzip)?;
+    // Extract only the staged private copy (ds31 TOCTOU), with
+    // the caller-supplied unzip fallback (ds123).
+    let bytes = extract_binary_with_unzip(spec, &staged, unzip)?;
     if bytes.len() < 4 || &bytes[..4] != b"\x7fELF" {
         return Err(invalid_data("extracted member is not an ELF binary"));
     }

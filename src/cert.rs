@@ -2943,7 +2943,7 @@ pub fn generate_self_signed_cert_atomically(
             f.set_permissions(fs::Permissions::from_mode(mode))?;
             f.sync_all()?;
         }
-        fsync_dir(dir)?;
+        fsync_dir(&dir)?;
         // Re-derive the pin from the landed cert: what clients
         // pin must be what is on disk, not what was in the temp
         // dir.
@@ -2953,7 +2953,7 @@ pub fn generate_self_signed_cert_atomically(
                 format!("installed cert unreadable (temp pin was {pin})"),
             )
         })?;
-        fsync_dir(dir)?;
+        fsync_dir(&dir)?;
         Ok(landed)
     })();
     if let Err(e) = commit {

@@ -1271,6 +1271,7 @@ fn write_snapshot_entries(
 
 /// Parsed .dns-state. rsha/dsha: digests of managed resolv.conf /
 /// dnscrypt bytes (ds36); absent in legacy/Bash-written state.
+#[derive(Debug, PartialEq)]
 struct DnsState {
     mode: String,
     v4: String,
@@ -2956,13 +2957,13 @@ mod arena_d_tests {
         assert_eq!(parse_dns_state(r#"{"mode":"bogus","v4":[],"v6":[]}"#), None);
         assert_eq!(parse_dns_state("mode=bogus;v4=1.1.1.1;v6="), None);
         assert_eq!(
-            parse_dns_state("mode=plain;v4=1.1.1.1;v6=").unwrap().0,
+            parse_dns_state("mode=plain;v4=1.1.1.1;v6=").unwrap().mode,
             "plain"
         );
         assert_eq!(
             parse_dns_state(r#"{"mode":"doh","v4":["1.1.1.1"],"v6":[]}"#)
                 .unwrap()
-                .0,
+                .mode,
             "doh"
         );
     }

@@ -1495,12 +1495,18 @@ pub fn uninstall_plan(
     }
     if family == "full" || family == "all" {
         for rel in schema::runtime_cleanup_paths(root) {
-            lines.push(format!("full: would remove {}", rel.display()));
             let abs = root.join(&rel);
-            if ancestor_unsafe(root, &rel) || !is_regular_nofollow(&abs) {
-                lines.push(format!("full: KEPT {rel} (symlinked/non-regular)"));
+            let unsafe_rel = rel
+                .to_str()
+                .map(|s| ancestor_unsafe(root, s))
+                .unwrap_or(true);
+            if unsafe_rel || !is_regular_nofollow(&abs) {
+                lines.push(format!(
+                    "full: KEPT {} (symlinked/non-regular)",
+                    rel.display()
+                ));
             } else {
-                lines.push(format!("full: would remove {rel}"));
+                lines.push(format!("full: would remove {}", rel.display()));
             }
         }
     }

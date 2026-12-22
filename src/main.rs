@@ -3388,6 +3388,8 @@ fn users_add_sync_error(
             ),
         ),
     }
+}
+
 /// Argo tunnel removal (N-12), executor-injected (ds125) so
 /// the genuine-disable-failure abort is unit-provable with a
 /// RecordExecutor -- the integration leg used to open the host

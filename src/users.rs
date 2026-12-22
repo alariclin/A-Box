@@ -1334,8 +1334,21 @@ pub fn user_links_filtered(
                     .and_then(|i| i.get("congestion_control").and_then(|v| v.as_str()))
                     .unwrap_or("bbr"),
             );
+            // v206: pin the self-signed cert fingerprint as
+            // pcs= when the live inbound's cert is readable
+            // (Hy2 pinSHA256 parity); absent pin keeps the
+            // allow_insecure-only link, never a fabricated pin.
+            let pcs = ib
+                .as_ref()
+                .and_then(|i| i.pointer("/tls/certificate_path"))
+                .and_then(|v| v.as_str())
+                .map(|p| p.trim_start_matches('/').to_string())
+                .filter(|p| !p.is_empty())
+                .and_then(|rel| crate::cert::hy2_cert_pin_colon(&root.join(rel)))
+                .map(|pin| format!("&pcs={}", core::pct_encode(&pin)))
+                .unwrap_or_default();
             format!(
-                "tuic://{uuid}:{}@{host}:{port}?congestion_control={cc}&alpn=h3&sni={}&allow_insecure=1#A-Box-{frag}",
+                "tuic://{uuid}:{}@{host}:{port}?congestion_control={cc}&alpn=h3&sni={}&allow_insecure=1{pcs}#A-Box-{frag}",
                 core::pct_encode(secret),
                 core::pct_encode(sni)
             )

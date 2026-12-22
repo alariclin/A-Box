@@ -6570,6 +6570,21 @@ fn wired_cmd(
                         )?;
                         notes.push(format!("tuic self-signed cert generated pin={pin}"));
                     }
+                    // v206 TUIC decision: pin the self-signed
+                    // cert in the share link (pcs=) and carry
+                    // the SPKI pin for sing-box export. Pin
+                    // verification coverage is client-dependent
+                    // (Mihomo/Surge verify pcs; Shadowrocket /
+                    // v2rayN link import unverified) -- say so,
+                    // never claim every client is MITM-proof.
+                    spec.cert_pin = cert::hy2_cert_pin_colon(&root.join(&crt_rel));
+                    spec.spki_pin = cert::cert_file_spki_sha256_base64(&root.join(&crt_rel));
+                    if spec.cert_pin.is_some() {
+                        notes.push(
+                            "tuic link carries pcs fingerprint pin (verified by Mihomo/Surge-class clients; other clients keep allow_insecure behaviour)"
+                                .into(),
+                        );
+                    }
                     let link = spec.link()?.into_iter().collect::<Vec<_>>();
                     notes.extend(winbounds(
                         root,
@@ -8940,7 +8955,8 @@ fn wired_cmd(
                         .unwrap_or_default();
                     // sing-box inbounds count too (its hy2/ss legs
                     // have no xray config / hysteria yaml).
-                    if let Some(scfg) = wcfg_strict_opt(root, sb)? {
+                    let scfg = wcfg_strict_opt(root, sb)?;
+                    if let Some(scfg) = &scfg {
                         if let Some(a) = scfg.get("inbounds").and_then(|v| v.as_array()) {
                             tags.extend(
                                 a.iter()
@@ -9066,6 +9082,72 @@ fn wired_cmd(
                                 Some(secrets.hy2_obfs.clone())
                             },
                         });
+                    }
+                    // TUIC node (v206): from the live sing-box
+                    // tuic inbound + its self-signed cert pin.
+                    // No readable pin = no node (never export
+                    // skip-cert-verify without the fingerprint).
+                    if let Some(ib) = scfg
+                        .as_ref()
+                        .and_then(|c| c.get("inbounds"))
+                        .and_then(|v| v.as_array())
+                        .and_then(|a| {
+                            a.iter().find(|ib| {
+                                ib.get("type").and_then(|v| v.as_str()) == Some("tuic")
+                            })
+                        })
+                    {
+                        let user = ib
+                            .get("users")
+                            .and_then(|v| v.as_array())
+                            .and_then(|a| a.first());
+                        let uuid = user
+                            .and_then(|u| u.get("uuid"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let password = user
+                            .and_then(|u| u.get("password"))
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .to_string();
+                        let cert_rel = ib
+                            .pointer("/tls/certificate_path")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or_default()
+                            .trim_start_matches('/')
+                            .to_string();
+                        let fingerprint = if cert_rel.is_empty() {
+                            None
+                        } else {
+                            cert::hy2_cert_pin_colon(&root.join(&cert_rel))
+                        };
+                        if let Some(fingerprint) = fingerprint {
+                            if !uuid.is_empty() && !password.is_empty() {
+                                nodes.push(ops::ClashNode::Tuic {
+                                    name: "TUIC".into(),
+                                    server: server.clone(),
+                                    port: ib
+                                        .get("listen_port")
+                                        .and_then(|v| v.as_u64())
+                                        .and_then(|p| u16::try_from(p).ok())
+                                        .unwrap_or(443),
+                                    uuid,
+                                    password,
+                                    sni: ib
+                                        .pointer("/tls/server_name")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("www.microsoft.com")
+                                        .to_string(),
+                                    congestion_control: ib
+                                        .get("congestion_control")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("bbr")
+                                        .to_string(),
+                                    fingerprint,
+                                });
+                            }
+                        }
                     }
                     if nodes.is_empty() {
                         return Err(werr(

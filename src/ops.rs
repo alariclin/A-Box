@@ -180,6 +180,19 @@ pub enum ClashNode {
         fingerprint: Option<String>,
         obfs_password: Option<String>,
     },
+    Tuic {
+        name: String,
+        server: String,
+        port: u16,
+        uuid: String,
+        password: String,
+        sni: String,
+        congestion_control: String,
+        /// Whole-certificate fingerprint of the self-signed
+        /// cert; required (skip-cert-verify without it is
+        /// MITM-open, same gate as self-signed Hy2).
+        fingerprint: String,
+    },
     Ss {
         name: String,
         server: String,
@@ -195,6 +208,7 @@ impl ClashNode {
             ClashNode::Vision { name, .. }
             | ClashNode::Xhttp { name, .. }
             | ClashNode::Hy2 { name, .. }
+            | ClashNode::Tuic { name, .. }
             | ClashNode::Ss { name, .. } => name,
         }
     }
@@ -203,6 +217,7 @@ impl ClashNode {
             ClashNode::Vision { server, port, .. }
             | ClashNode::Xhttp { server, port, .. }
             | ClashNode::Hy2 { server, port, .. }
+            | ClashNode::Tuic { server, port, .. }
             | ClashNode::Ss { server, port, .. } => (server, *port),
         }
     }
@@ -263,6 +278,26 @@ impl ClashNode {
                             ));
                         }
                     },
+                }
+            }
+            ClashNode::Tuic {
+                uuid,
+                password,
+                sni,
+                fingerprint,
+                ..
+            } => {
+                if uuid.is_empty() || password.is_empty() {
+                    return Err(format!("node {}: empty uuid/password", self.name()));
+                }
+                if sni.trim().is_empty() {
+                    return Err(format!("node {}: empty sni", self.name()));
+                }
+                if fingerprint.trim().is_empty() {
+                    return Err(format!(
+                        "node {}: self-signed TUIC node without fingerprint pin",
+                        self.name()
+                    ));
                 }
             }
             ClashNode::Ss {
@@ -350,6 +385,30 @@ impl ClashNode {
                         ));
                     }
                 }
+            }
+            ClashNode::Tuic {
+                name,
+                server,
+                port,
+                uuid,
+                password,
+                sni,
+                congestion_control,
+                fingerprint,
+            } => {
+                // Mihomo TUIC: skip-cert-verify + fingerprint
+                // pins the self-signed cert (verified together,
+                // same shape as its Hy2 node).
+                out.push_str(&format!(
+                    "  - name: {}\n    type: tuic\n    server: {}\n    port: {port}\n    uuid: {}\n    password: {}\n    udp: true\n    sni: {}\n    alpn:\n      - h3\n    congestion-controller: {}\n    skip-cert-verify: true\n    fingerprint: {}\n",
+                    yaml_quote(name),
+                    yaml_quote(server),
+                    yaml_quote(uuid),
+                    yaml_quote(password),
+                    yaml_quote(sni),
+                    yaml_plain_or_quote(congestion_control),
+                    yaml_quote(fingerprint),
+                ));
             }
             ClashNode::Ss {
                 name,
@@ -3037,6 +3096,36 @@ mod tests {
             short_id: "0123456789abcdef".into(),
             mlkem: true,
         }
+    }
+
+    #[test]
+    fn tuic_clash_node_pinned() {
+        let node = ClashNode::Tuic {
+            name: "TUIC".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: "secret".into(),
+            sni: "example.com".into(),
+            congestion_control: "bbr".into(),
+            fingerprint: "AA:BB:CC".into(),
+        };
+        let yaml = render_clash_yaml(&[node], None).unwrap();
+        assert!(yaml.contains("type: tuic"), "{yaml}");
+        assert!(yaml.contains("skip-cert-verify: true"), "{yaml}");
+        assert!(yaml.contains("fingerprint: \"AA:BB:CC\""), "{yaml}");
+        // No fingerprint = refuse, never MITM-open export.
+        let bare = ClashNode::Tuic {
+            name: "TUIC".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: "secret".into(),
+            sni: "example.com".into(),
+            congestion_control: "bbr".into(),
+            fingerprint: String::new(),
+        };
+        assert!(render_clash_yaml(&[bare], None).is_err());
     }
 
     #[test]

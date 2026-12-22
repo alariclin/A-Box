@@ -179,6 +179,17 @@ pub struct TuicSpec {
     pub key_path: String,
     pub listen: String,
     pub server: String, // for the share link; may be empty
+    /// Whole-certificate SHA256 fingerprint (colon-hex) of the
+    /// self-signed cert, when the caller has generated/read it.
+    /// Emitted as the TUIC link `pcs=` pin (Mihomo/Surge/Chute/
+    /// Exclave verify it alongside allow_insecure; clients that
+    /// ignore pcs behave exactly as before -- never claim every
+    /// client is MITM-proof).
+    pub cert_pin: Option<String>,
+    /// Base64 SPKI SHA256 for sing-box client export
+    /// (`certificate_public_key_sha256`); a different value
+    /// from `cert_pin`, computed separately by the caller.
+    pub spki_pin: Option<String>,
 }
 
 impl TuicSpec {
@@ -195,6 +206,8 @@ impl TuicSpec {
             key_path,
             listen: "::".into(),
             server: String::new(),
+            cert_pin: None,
+            spki_pin: None,
         }
     }
 
@@ -244,15 +257,21 @@ impl TuicSpec {
     }
 
     /// tuic://<uuid>:<pass>@<host>:<port>?congestion_control=<cc>
-    /// &alpn=h3&sni=<sni>&allow_insecure=1#TUIC  (Bash verbatim;
-    /// allow_insecure because the cert is self-signed).
+    /// &alpn=h3&sni=<sni>&allow_insecure=1[&pcs=<cert-pin>]#TUIC
+    /// allow_insecure because the cert is self-signed; pcs pins
+    /// the certificate fingerprint for clients that verify it
+    /// (Hy2 insecure=1+pinSHA256 parity, v206 decision).
     pub fn link(&self) -> io::Result<Option<String>> {
         self.validate()?;
         if self.server.is_empty() {
             return Ok(None);
         }
+        let pcs = match &self.cert_pin {
+            Some(pin) if !pin.trim().is_empty() => format!("&pcs={}", pct_encode(pin.trim())),
+            _ => String::new(),
+        };
         Ok(Some(format!(
-            "tuic://{}:{}@{}:{}?congestion_control={}&alpn=h3&sni={}&allow_insecure=1#TUIC",
+            "tuic://{}:{}@{}:{}?congestion_control={}&alpn=h3&sni={}&allow_insecure=1{pcs}#TUIC",
             self.uuid,
             pct_encode(&self.password),
             uri_host(&self.server)?,
@@ -260,6 +279,36 @@ impl TuicSpec {
             self.congestion_control,
             self.sni.to_ascii_lowercase()
         )))
+    }
+
+    /// sing-box client outbound for this node. Self-signed TLS
+    /// stays `insecure: true` (no CA chain to verify) but the
+    /// SPKI pin anchors the exact key when known; without a
+    /// known pin the field is omitted, never faked from the
+    /// certificate fingerprint.
+    pub fn singbox_outbound(&self) -> io::Result<Value> {
+        self.validate()?;
+        let mut tls = json!({
+            "enabled": true,
+            "server_name": self.sni.to_ascii_lowercase(),
+            "insecure": true,
+            "alpn": ["h3"]
+        });
+        if let Some(pin) = &self.spki_pin {
+            if !pin.trim().is_empty() {
+                tls["certificate_public_key_sha256"] = json!([pin.trim()]);
+            }
+        }
+        Ok(json!({
+            "type": "tuic",
+            "tag": "tuic-out",
+            "server": self.server,
+            "server_port": self.port,
+            "uuid": self.uuid,
+            "password": self.password,
+            "congestion_control": self.congestion_control,
+            "tls": tls
+        }))
     }
 }
 
@@ -1106,6 +1155,33 @@ mod tests {
         assert_ne!(k1, k2);
         let (k3, _) = tuic_cert_paths("weird/tag");
         assert!(k3.contains("tuic-weird_tag-"), "{k3}");
+    }
+
+    #[test]
+    fn tuic_link_pcs_and_singbox_spki_pin() {
+        // v206 TUIC decision: self-signed + fingerprint pin,
+        // Hy2 parity. Link carries pcs=<cert fingerprint>;
+        // sing-box outbound carries the SPKI pin (different
+        // value, base64) -- never the cert fingerprint copied.
+        let mut s = tuic();
+        s.cert_pin = Some("AA:BB:CC".into());
+        s.spki_pin = Some("dGVzdA==".into());
+        let link = s.link().unwrap().unwrap();
+        assert!(link.contains("&allow_insecure=1&pcs=AA%3ABB%3ACC#TUIC"), "{link}");
+        let out = s.singbox_outbound().unwrap();
+        assert_eq!(out["type"], json!("tuic"));
+        assert_eq!(out["tls"]["insecure"], json!(true));
+        assert_eq!(
+            out["tls"]["certificate_public_key_sha256"],
+            json!(["dGVzdA=="])
+        );
+        // No pin known: link stays allow_insecure-only (compat),
+        // outbound omits the SPKI field rather than faking it.
+        let s2 = tuic();
+        assert!(!s2.link().unwrap().unwrap().contains("pcs="));
+        assert!(s2.singbox_outbound().unwrap()["tls"]
+            .get("certificate_public_key_sha256")
+            .is_none());
     }
 
     #[test]

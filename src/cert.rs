@@ -835,6 +835,42 @@ pub fn cert_pin_colon(pem_or_der: &[u8]) -> Option<String> {
     Some(colon_hex(&sha256(&der)))
 }
 
+/// SPKI pin for sing-box clients: base64 SHA-256 of the
+/// subjectPublicKeyInfo TLV (`certificate_public_key_sha256`).
+/// This is a DIFFERENT value from the whole-certificate
+/// fingerprint (`cert_pin_colon` / TUIC link `pcs=` / Mihomo
+/// `fingerprint`): copying one into the other's field pins
+/// nothing. `None` unless the input parses as one X.509
+/// certificate with a well-formed SPKI.
+pub fn cert_spki_sha256_base64(pem_or_der: &[u8]) -> Option<String> {
+    let der = der_of(pem_or_der)?;
+    let (tag, _, end) = tlv(&der, 0)?;
+    if tag != 0x30 || end != der.len() {
+        return None;
+    }
+    validity_epochs(&der)?;
+    let (fields, i) = tbs_fields(&der)?;
+    let spki = fields[i + 5];
+    if spki.0 != 0x30 {
+        return None;
+    }
+    let spki_parts = der_children(&der, spki.2, spki.3)?;
+    if spki_parts.len() != 2 || spki_parts[0].0 != 0x30 || spki_parts[1].0 != 0x03 {
+        return None;
+    }
+    if spki_parts[1].3 - spki_parts[1].2 < 2 || der[spki_parts[1].2] > 7 {
+        return None;
+    }
+    Some(crate::core::base64_encode(&sha256(&der[spki.1..spki.3])))
+}
+
+/// File form of [`cert_spki_sha256_base64`]; symlinks and
+/// non-regular files are refused, never followed.
+pub fn cert_file_spki_sha256_base64(path: &Path) -> Option<String> {
+    let bytes = read_regular_nofollow_capped(path, 1 << 20).ok()?;
+    cert_spki_sha256_base64(&bytes)
+}
+
 /// Accept a pin as colon-hex or as the plain 64-hex form stored in
 /// Bash `.env` (`HY2_CERT_SHA256_FP`); return canonical colon-hex.
 /// Anything else is `None` (callers must refuse, not emit it raw).
@@ -3068,6 +3104,37 @@ mod tests {
             b"-----BEGIN CERTIFICATE-----\naGVsbG8=\n-----END CERTIFICATE-----\n"
         )
         .is_none());
+    }
+
+    #[test]
+    fn spki_pin_matches_openssl_and_differs_from_cert_pin() {
+        // sing-box certificate_public_key_sha256 is the SPKI
+        // hash, NOT the whole-cert fingerprint: both values
+        // must exist and must differ, and the SPKI value must
+        // equal openssl's pubkey-DER SHA256 (base64).
+        let root = tempdir("spki");
+        let pin = generate_into_pure(&root, "tuic.example.com", "").unwrap();
+        let cert = root.join("cert.pem");
+        let spki = cert_file_spki_sha256_base64(&cert).unwrap();
+        assert_eq!(spki.len(), 44, "{spki}");
+        assert_ne!(spki, pin);
+        let pubkey_pem = run_openssl(
+            &["x509", "-in", cert.to_str().unwrap(), "-pubkey", "-noout"],
+            None,
+        )
+        .unwrap();
+        let spki_der = run_openssl(
+            &["pkey", "-pubin", "-outform", "der"],
+            Some(&pubkey_pem),
+        )
+        .unwrap();
+        assert_eq!(
+            spki,
+            crate::core::base64_encode(&sha256(&spki_der)),
+            "SPKI pin must be the openssl pubkey DER hash"
+        );
+        assert!(cert_spki_sha256_base64(b"not a cert").is_none());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -4854,59 +4854,6 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         return Err(e);
     }
     let _ = wallos_remove_tree(&old_data);
-    // ds82: keep the outgoing prev-data until the new prev
-    // state/compose are written; a write failure swaps the old
-    // prev-data back instead of leaving new data paired with the
-    // old prev state (a rollback target that never existed).
-    let old_prev_state = crate::safe_open::read_capped(
-        root.join(WALLOS_PREV_STATE),
-        crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .ok();
-    let old_prev_compose = crate::safe_open::read_capped(
-        root.join(WALLOS_PREV_COMPOSE),
-        crate::safe_open::CAP_LARGE_BYTES,
-    )
-    .ok();
-    let prev_data = root.join(WALLOS_PREV_DATA);
-    let trash = root.join(format!("opt/wallos/.prev-data.old-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&trash);
-    let had_prev = prev_data.exists();
-    if had_prev {
-        std::fs::rename(&prev_data, &trash)?;
-    }
-    let commit = (|| -> std::io::Result<()> {
-        std::fs::rename(&staging, &prev_data)?;
-        tx::atomic_write(&root.join(WALLOS_PREV_STATE), cur_state.as_bytes(), 0o600)?;
-        match &cur_compose {
-            Some(bytes) => {
-                tx::atomic_write(&root.join(WALLOS_PREV_COMPOSE), bytes, 0o600)?;
-            }
-            None => {
-                let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
-            }
-        }
-        Ok(())
-    })();
-    if let Err(e) = commit {
-        let _ = std::fs::remove_dir_all(&prev_data);
-        let _ = std::fs::remove_dir_all(&staging);
-        if had_prev {
-            let _ = std::fs::rename(&trash, &prev_data);
-        }
-        let restore = |rel: &str, bytes: &Option<Vec<u8>>| match bytes {
-            Some(b) => {
-                let _ = tx::atomic_write(&root.join(rel), b, 0o600);
-            }
-            None => {
-                let _ = std::fs::remove_file(root.join(rel));
-            }
-        };
-        restore(WALLOS_PREV_STATE, &old_prev_state);
-        restore(WALLOS_PREV_COMPOSE, &old_prev_compose);
-        return Err(e);
-    }
-    let _ = std::fs::remove_dir_all(&trash);
     Ok(true)
 }
 

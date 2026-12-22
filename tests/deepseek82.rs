@@ -19,7 +19,7 @@ fn root(name: &str) -> PathBuf {
     r
 }
 
-fn cli(root: &PathBuf, args: &[&str]) -> (bool, String) {
+fn cli(root: &std::path::Path, args: &[&str]) -> (bool, String) {
     let out = Command::new(env!("CARGO_BIN_EXE_abox-rs"))
         .args(args)
         .arg("--root")
@@ -36,13 +36,13 @@ fn cli(root: &PathBuf, args: &[&str]) -> (bool, String) {
     )
 }
 
-fn write(r: &PathBuf, rel: &str, data: &str) {
+fn write(r: &std::path::Path, rel: &str, data: &str) {
     let p = r.join(rel);
     fs::create_dir_all(p.parent().unwrap()).unwrap();
     fs::write(p, data).unwrap();
 }
 
-fn wallos_install(r: &PathBuf, port: &str, version: &str) {
+fn wallos_install(r: &std::path::Path, port: &str, version: &str) {
     let (ok, out) = cli(
         r,
         &[

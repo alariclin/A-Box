@@ -1929,9 +1929,6 @@ fn restored_owner(root: &Path, rel: &str, core: &str) -> Option<(u32, u32)> {
 /// covering the cert pair too. Sandbox roots / missing accounts
 /// are a no-op; a failed chown as root is an error (the service
 /// would be locked out of its own 0600 config/key).
-#[allow(dead_code)]
-// ds15: restore now chowns pre-commit via
-// write_owned; kept for standalone test harnesses mounting apply.rs
 /// Arena-A: CORE from the restored .env. Missing .env reads as
 /// unknown (native default); an unreadable .env is an error, not
 /// silently the native-Hysteria owner (which would lock sing-box
@@ -1949,6 +1946,9 @@ fn restored_core(env: io::Result<String>) -> io::Result<String> {
     }
 }
 
+// ds15: restore now chowns pre-commit via write_owned; kept
+// for standalone test harnesses mounting apply.rs.
+#[allow(dead_code)]
 pub fn chown_restored_file(root: &Path, rel: &str) -> io::Result<bool> {
     if root != Path::new("/") {
         return Ok(false);

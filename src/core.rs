@@ -1193,6 +1193,9 @@ pub fn install_core_allow_unverified(
 /// BusyBox unzip in tests). cfg(test) only, so no production
 /// binary can be pointed at an untrusted unzip.
 #[cfg(test)]
+// Used by integration harnesses mounting core.rs; unused in
+// the bin's own unit-test build.
+#[allow(dead_code)]
 pub fn install_core_allow_unverified_with_unzip(
     root: &Path,
     spec: &AssetSpec,

@@ -27,7 +27,7 @@ fn root(tag: &str) -> PathBuf {
     dir
 }
 
-fn seed(r: &PathBuf, backend: &str, port: u16, src: &str) {
+fn seed(r: &std::path::Path, backend: &str, port: u16, src: &str) {
     fs::write(
         r.join(REGISTRY_REL),
         format!(

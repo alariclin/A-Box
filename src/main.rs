@@ -6530,6 +6530,12 @@ fn wired_cmd(
                                 .into(),
                         );
                     }
+                    // sing-box client export carries the SPKI
+                    // pin (certificate_public_key_sha256).
+                    notes.push(format!(
+                        "tuic sing-box outbound: {}",
+                        spec.singbox_outbound()?
+                    ));
                     let link = spec.link()?.into_iter().collect::<Vec<_>>();
                     notes.extend(winbounds(
                         root,

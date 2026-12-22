@@ -1003,9 +1003,9 @@ fn scalar_mul_add_mod(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
         }
         // ds38: fixed-trip carry propagation (was while carry>0,
         // secret-dependent trip count in sign()).
-        for idx in (i + 4)..8 {
-            let t = u128::from(prod[idx]) + carry;
-            prod[idx] = t as u64;
+        for slot in prod.iter_mut().skip(i + 4) {
+            let t = u128::from(*slot) + carry;
+            *slot = t as u64;
             carry = t >> 64;
         }
     }
@@ -1020,9 +1020,9 @@ fn scalar_mul_add_mod(a: &[u8; 32], b: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
         carry = t >> 8;
     }
     // ds38: fixed-trip carry propagation (see above).
-    for idx in 32..64 {
-        let t = u16::from(wide[idx]) + carry;
-        wide[idx] = t as u8;
+    for slot in wide.iter_mut().skip(32) {
+        let t = u16::from(*slot) + carry;
+        *slot = t as u8;
         carry = t >> 8;
     }
     scalar_reduce64(&wide)

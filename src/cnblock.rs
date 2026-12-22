@@ -1165,13 +1165,13 @@ fn strip_ss_acl(text: &str) -> String {
     out
 }
 
+/// (rel, bytes, mode, note) file set folded into one Tx.
+type WiringFiles = Vec<(String, Vec<u8>, u32, String)>;
+
 /// Compute SS unit --acl wiring without writing: (rel, new text,
 /// mode, note) per changed unit. sync_configs folds these into its
 /// single Tx (N-04 atomicity).
-fn ss_unit_wiring(
-    root: &Path,
-    acl_arg: Option<&str>,
-) -> io::Result<Vec<(String, Vec<u8>, u32, String)>> {
+fn ss_unit_wiring(root: &Path, acl_arg: Option<&str>) -> io::Result<WiringFiles> {
     let mut out = Vec::new();
     for rel in [
         "etc/systemd/system/shadowsocks.service",

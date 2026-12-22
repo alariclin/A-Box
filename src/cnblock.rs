@@ -2,16 +2,14 @@
 //!
 //! Policy truth = etc/ddr/.cn-block-policy.json (schema.rs). Every
 //! core artifact derives from the same Loyalsoldier geoip/geosite
-//! .dat pair:
-//! - Xray: private CIDRs -> (head rules) -> exact whitelist (full:)
-//!   + shared suffix exemptions (domain:) -> geosite:cn -> geoip:cn
-//!   [-> HK/TW/MO], domainStrategy IPOnDemand
-//! - sing-box: private -> whitelist (domain + domain_suffix) ->
-//!   local rule-set abox-cn [-> abox-hktwmo], derived JSON
-//!   rule-sets in etc/ddr/cn-block/
-//! - Hysteria2: acl inline direct(whitelist bare exact) +
-//!   direct(suffix:<shared table>) before
-//!   reject(geosite:cn)/reject(geoip:cn), same .dat files
+//! .dat pair. Xray: private CIDRs, head rules, exact whitelist
+//! (full:) plus shared suffix exemptions (domain:), then
+//! geosite:cn and geoip:cn, then HK/TW/MO, IPOnDemand.
+//! sing-box: private, whitelist (domain + domain_suffix), local
+//! rule-set abox-cn and abox-hktwmo derived JSON rule-sets.
+//! Hysteria2: acl inline direct(whitelist bare exact) plus
+//! direct(suffix:shared table) before reject(geosite:cn) and
+//! reject(geoip:cn), same .dat files.
 //! - shadowsocks-rust: ss-cn.acl exported from the .dat pair with
 //!   generation-time subtraction of whitelist/exempt domain rules
 //!   (SS ACL has no domain-before-IP order, so the CIDR layer can
@@ -280,7 +278,7 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    let had_seg = rules.iter().any(|r| is_xray_segment_rule(r));
+    let had_seg = rules.iter().any(is_xray_segment_rule);
     let rest: Vec<Value> = rules
         .into_iter()
         .filter(|r| !is_xray_segment_rule(r) && !is_xray_wl_rule(r, &universe))
@@ -535,7 +533,7 @@ const HY2_ACL_BEGIN: &str = "# A-Box cn-block begin (managed)\n";
 const HY2_ACL_END: &str = "# A-Box cn-block end\n";
 /// Suffix exemptions are the shared EXEMPT_SUFFIXES table,
 /// rendered direct(suffix:<s>) -- Hy2 never widens on its own.
-
+///
 /// Hysteria2 acl block (yaml fragment) under policy.
 pub fn hy2_acl_yaml(policy: &Value) -> String {
     let mut out = String::from(HY2_ACL_BEGIN);

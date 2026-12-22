@@ -1460,8 +1460,9 @@ mod tests {
                 assert_ne!(cols[2], cols[0], "{key} en == zh");
             }
         }
-        assert_eq!(V202_MSGS.len(), 162);
-        assert_eq!(V202_MSGS.len(), 166);
-        assert_eq!(V202_MSGS.len(), 163);
+        // Union of ds85 (+2), ds87 (+6), ds88 (+3), ds122 (+3)
+        // over the 160 base; key sets are disjoint (verified
+        // 2026-12-22), so the merged table holds 174 keys.
+        assert_eq!(V202_MSGS.len(), 174);
     }
 }

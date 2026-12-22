@@ -1303,13 +1303,12 @@ fn parse_dns_state(text: &str) -> Option<DnsState> {
             }
         };
         return Some(DnsState {
-            mode: v["mode"].as_str().unwrap_or("plain").to_string(),
-            v4: join("v4"),
-            v6: join("v6"),
+            mode: mode.to_string(),
+            v4: join("v4")?,
+            v6: join("v6")?,
             rsha: None,
             dsha: None,
         });
-        return Some((mode.to_string(), join("v4")?, join("v6")?));
     }
     let get = |k: &str| {
         t.split(';').find_map(|part| {
@@ -1318,22 +1317,17 @@ fn parse_dns_state(text: &str) -> Option<DnsState> {
                 .map(|v| v.trim().trim_matches(['\'', '"']).to_string())
         })
     };
+    let mode = get("mode")?;
+    if !matches!(mode.as_str(), "plain" | "dot" | "doh") {
+        return None;
+    }
     Some(DnsState {
-        mode: get("mode")?,
+        mode,
         v4: get("v4").unwrap_or_default(),
         v6: get("v6").unwrap_or_default(),
         rsha: get("rsha").filter(|h| !h.is_empty()),
         dsha: get("dsha").filter(|h| !h.is_empty()),
     })
-    let mode = get("mode")?;
-    if !matches!(mode.as_str(), "plain" | "dot" | "doh") {
-        return None;
-    }
-    Some((
-        mode,
-        get("v4").unwrap_or_default(),
-        get("v6").unwrap_or_default(),
-    ))
 }
 
 fn resolv_is_symlink(root: &Path) -> bool {

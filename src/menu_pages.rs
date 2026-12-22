@@ -1444,10 +1444,7 @@ mod tests {
         assert_eq!(trx("zh", "ssh_settings_title"), "ssh_settings_title");
         // diagnostics() is the only other title = option 1 page.
         let diag = diagnostics();
-        assert_eq!(
-            diag.title.resolve("zh"),
-            diag.options[0].1.resolve("zh")
-        );
+        assert_eq!(diag.title.resolve("zh"), diag.options[0].1.resolve("zh"));
     }
 
     #[test]

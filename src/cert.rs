@@ -3123,11 +3123,8 @@ mod tests {
             None,
         )
         .unwrap();
-        let spki_der = run_openssl(
-            &["pkey", "-pubin", "-outform", "der"],
-            Some(&pubkey_pem),
-        )
-        .unwrap();
+        let spki_der =
+            run_openssl(&["pkey", "-pubin", "-outform", "der"], Some(&pubkey_pem)).unwrap();
         assert_eq!(
             spki,
             crate::core::base64_encode(&sha256(&spki_der)),

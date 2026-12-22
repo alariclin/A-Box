@@ -9092,9 +9092,8 @@ fn wired_cmd(
                         .and_then(|c| c.get("inbounds"))
                         .and_then(|v| v.as_array())
                         .and_then(|a| {
-                            a.iter().find(|ib| {
-                                ib.get("type").and_then(|v| v.as_str()) == Some("tuic")
-                            })
+                            a.iter()
+                                .find(|ib| ib.get("type").and_then(|v| v.as_str()) == Some("tuic"))
                         })
                     {
                         let user = ib
@@ -19793,7 +19792,9 @@ mod ds78_tests {
         std::fs::write(src.join("sub/f.txt"), "data").unwrap();
         std::os::unix::fs::symlink("/etc/hostname", src.join("link")).unwrap();
         let (mut m, mut t) = (0usize, 0u64);
-        assert!(wallos_copy_tree(&src, &root.join("dst"), "src", &mut m, &mut t, &mut None).is_err());
+        assert!(
+            wallos_copy_tree(&src, &root.join("dst"), "src", &mut m, &mut t, &mut None).is_err()
+        );
         std::fs::remove_file(src.join("link")).unwrap();
         let (mut m, mut t) = (0usize, 0u64);
         wallos_copy_tree(&src, &root.join("dst2"), "src", &mut m, &mut t, &mut None).unwrap();

@@ -111,9 +111,15 @@ mod tests {
         let v = parse_jsonc("// comment\r{\"a\":1}\r").expect("CR-only JSONC must parse");
         assert_eq!(v["a"], 1);
         // CRLF: both terminator bytes survive stripping.
-        assert_eq!(strip_comments("// c\r\n{\"a\":1}").unwrap(), "\r\n{\"a\":1}");
+        assert_eq!(
+            strip_comments("// c\r\n{\"a\":1}").unwrap(),
+            "\r\n{\"a\":1}"
+        );
         // LF behaviour unchanged; '//' inside a string untouched.
-        assert_eq!(strip_comments("// c\n{\"a\":\"//x\"}").unwrap(), "\n{\"a\":\"//x\"}");
+        assert_eq!(
+            strip_comments("// c\n{\"a\":\"//x\"}").unwrap(),
+            "\n{\"a\":\"//x\"}"
+        );
     }
 }
 

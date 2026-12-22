@@ -628,7 +628,9 @@ mod audit19_ota {
             fn run_stdin(&mut self, _a: &[&str], _s: &[u8]) -> io::Result<String> {
                 panic!("curl must not run for zero cap")
             }
-            fn log(&self) -> Vec<String> { Vec::new() }
+            fn log(&self) -> Vec<String> {
+                Vec::new()
+            }
         }
         let dest = std::env::temp_dir().join("abox-ds98-zero-cap");
         assert!(curl_download(&mut NoExec, "https://example.com/x", &dest, 0, 10).is_err());

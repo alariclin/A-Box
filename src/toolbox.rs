@@ -1010,16 +1010,19 @@ fn run_controlled_inner(
     let args = &argv[1..];
     // Direct staged binary: argv shape was pinned by the caller
     // (single absolute path, re-hashed); no interpreter shape.
-    let shape_ok = direct || match base {
-        "bash" => match args.first().map(String::as_str) {
-            Some("-n") => args.len() == 2 && !args[1].starts_with('-'),
-            Some(first) => !first.starts_with('-'),
-            None => false,
-        },
-        "python3" => args.first().is_some_and(|f| !f.starts_with('-')),
-        "timedatectl" => args.len() == 2 && args[0] == "set-timezone" && !args[1].starts_with('-'),
-        _ => false,
-    };
+    let shape_ok = direct
+        || match base {
+            "bash" => match args.first().map(String::as_str) {
+                Some("-n") => args.len() == 2 && !args[1].starts_with('-'),
+                Some(first) => !first.starts_with('-'),
+                None => false,
+            },
+            "python3" => args.first().is_some_and(|f| !f.starts_with('-')),
+            "timedatectl" => {
+                args.len() == 2 && args[0] == "set-timezone" && !args[1].starts_with('-')
+            }
+            _ => false,
+        };
     if !shape_ok {
         return Err(invalid(format!(
             "argv shape refused for {base}: only script-file / set-timezone forms allowed"

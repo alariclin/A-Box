@@ -1167,7 +1167,10 @@ mod tests {
         s.cert_pin = Some("AA:BB:CC".into());
         s.spki_pin = Some("dGVzdA==".into());
         let link = s.link().unwrap().unwrap();
-        assert!(link.contains("&allow_insecure=1&pcs=AA%3ABB%3ACC#TUIC"), "{link}");
+        assert!(
+            link.contains("&allow_insecure=1&pcs=AA%3ABB%3ACC#TUIC"),
+            "{link}"
+        );
         let out = s.singbox_outbound().unwrap();
         assert_eq!(out["type"], json!("tuic"));
         assert_eq!(out["tls"]["insecure"], json!(true));

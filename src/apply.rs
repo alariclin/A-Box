@@ -360,11 +360,17 @@ pub fn config_state_files(
     if cmd == "deploy" {
         if let Some(dep) = m.get("deploy").filter(|v| v.is_object()) {
             let rel = "etc/ddr/.env";
-            let cur = crate::safe_open::read_capped_string(
+            // Arena-A: only a missing .env reads as empty; an
+            // unreadable one must not be edited as empty and
+            // written back over the existing variables.
+            let cur = match crate::safe_open::read_capped_string(
                 root.join(rel),
                 crate::safe_open::CAP_CONFIG_BYTES,
-            )
-            .unwrap_or_default();
+            ) {
+                Ok(t) => t,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => String::new(),
+                Err(e) => return Err(e),
+            };
             let mut pairs: Vec<(String, String)> = Vec::new();
             let mut push = |k: &str, v: Option<&Value>| {
                 if let Some(v) = v {
@@ -429,8 +435,19 @@ pub fn config_state_files(
                     push(key, Some(v));
                 }
             }
-            let out = env_lossless_edit_checked(&cur, &pairs)?;
-            files.push((rel.to_string(), out.into_bytes(), 0o600));
+            // Arena-A: an empty/unrecognized deploy is refused,
+            // not written back as a (possibly new empty) .env
+            // reported as success.
+            if pairs.is_empty() && !dep.get("cn_block").is_some_and(|v| v.is_boolean()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "deploy manifest carries no recognized settings (no files changed)",
+                ));
+            }
+            if !pairs.is_empty() {
+                let out = env_lossless_edit_checked(&cur, &pairs)?;
+                files.push((rel.to_string(), out.into_bytes(), 0o600));
+            }
             if let Some(cb) = dep.get("cn_block").filter(|v| v.is_boolean()) {
                 let rel2 = crate::schema::POLICY_REL;
                 // Merge on top of the policy file set above when both
@@ -529,10 +546,7 @@ pub fn apply_config(root: &Path, cmd: &str, m: &Value) -> io::Result<Vec<String>
             }
             Ok(changed)
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(err_with_rollback(e, tx.rollback())),
     }
 }
 
@@ -567,7 +581,34 @@ pub fn env_lossless_edit_checked(cur: &str, pairs: &[(String, String)]) -> io::R
 }
 
 pub fn env_lossless_edit(cur: &str, pairs: &[(String, String)]) -> String {
-    let mut lines: Vec<String> = cur.lines().map(|s| s.to_string()).collect();
+    // Arena-A: preserve each line's own ending (CRLF stays CRLF)
+    // and the file's trailing-newline style; an edit with no
+    // applicable pair returns the input byte-for-byte.
+    let mut lines: Vec<(String, String)> = Vec::new(); // (content, ending)
+    let mut rest = cur;
+    while !rest.is_empty() {
+        match rest.find('\n') {
+            Some(i) => {
+                let (line, tail) = rest.split_at(i + 1);
+                let (content, ending) = match line.strip_suffix("\r\n") {
+                    Some(c) => (c, "\r\n"),
+                    None => (line.strip_suffix('\n').unwrap_or(line), "\n"),
+                };
+                lines.push((content.to_string(), ending.to_string()));
+                rest = tail;
+            }
+            None => {
+                lines.push((rest.to_string(), String::new()));
+                rest = "";
+            }
+        }
+    }
+    let default_ending = if lines.iter().any(|(_, e)| e == "\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut changed = false;
     for (k, v) in pairs {
         let key_ok = !k.is_empty()
             && k.bytes()
@@ -577,11 +618,12 @@ pub fn env_lossless_edit(cur: &str, pairs: &[(String, String)]) -> String {
         if !key_ok || v.contains(['\n', '\r', '\0']) {
             continue;
         }
+        changed = true;
         let quoted = format!("'{}'", v.replace('\'', "'\\''"));
         let new_line = format!("{k}={quoted}");
         let prefix = format!("{k}=");
         let mut found = false;
-        lines.retain_mut(|line| {
+        lines.retain_mut(|(line, _ending)| {
             let t = line.trim_start();
             if !t.starts_with('#') && t.starts_with(&prefix) {
                 if found {
@@ -593,14 +635,27 @@ pub fn env_lossless_edit(cur: &str, pairs: &[(String, String)]) -> String {
             true
         });
         if !found {
-            lines.push(new_line);
+            // Appending to a file with no trailing newline: give
+            // the previous last line an ending, keep the new last
+            // line unterminated like the original style. A fresh
+            // empty file gets a terminated line.
+            let ending = match lines.last_mut() {
+                Some((_, e)) if e.is_empty() => {
+                    *e = default_ending.to_string();
+                    String::new()
+                }
+                _ => default_ending.to_string(),
+            };
+            lines.push((new_line, ending));
         }
     }
-    let mut out = lines.join("\n");
-    if !out.is_empty() {
-        out.push('\n');
+    if !changed {
+        return cur.to_string();
     }
-    out
+    lines
+        .iter()
+        .map(|(c, e)| format!("{c}{e}"))
+        .collect::<String>()
 }
 
 /// Backup bundle file set (v4). v3 bundles (state files only)
@@ -829,6 +884,47 @@ pub fn hmac_sha256_hex(key: &[u8], data: &[u8]) -> String {
     let mut outer = opad;
     outer.extend_from_slice(&inner_hash);
     tx::sha256_hex(&outer)
+}
+
+/// Arena-A: adjacent recovery key path; a trailing slash on the
+/// bundle dir must not move the key inside the bundle
+/// (`bundle/.key` vs `bundle.key`).
+fn adjacent_key_path(src: &Path) -> std::path::PathBuf {
+    let raw = src.as_os_str().to_string_lossy();
+    let trimmed = raw.trim_end_matches('/');
+    let base = if trimmed.is_empty() {
+        raw.as_ref()
+    } else {
+        trimmed
+    };
+    std::path::PathBuf::from(format!("{base}.key"))
+}
+
+/// Arena-A: bundle basename as UTF-8, refusing non-UTF8 names
+/// instead of lossy-converting them into a different path.
+fn bundle_name_str(src: &Path) -> io::Result<String> {
+    match src.file_name() {
+        Some(n) => n.to_str().map(String::from).ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "backup bundle name is not valid UTF-8; refusing lossy path conversion",
+            )
+        }),
+        None => Ok(String::new()),
+    }
+}
+
+/// Arena-A: a failed write plus a failed rollback is reported as
+/// both, never as the write error alone (the tree may be left
+/// half-applied and the operator must know).
+fn err_with_rollback(e: io::Error, rb: io::Result<()>) -> io::Error {
+    match rb {
+        Ok(()) => e,
+        Err(rb) => io::Error::new(
+            e.kind(),
+            format!("{e}; rollback also failed: {rb} (tree may be partially applied)"),
+        ),
+    }
 }
 
 fn ct_eq(a: &str, b: &str) -> bool {
@@ -1091,10 +1187,7 @@ fn backup_authenticate(
     }
     // No trust key: separated recovery key first; adjacent .key
     // only when the separated one is entirely absent.
-    let bundle_name = src
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let bundle_name = bundle_name_str(src)?;
     let separated = root
         .join(RECOVERY_KEYS_REL)
         .join(format!("{bundle_name}.key"));
@@ -1102,9 +1195,7 @@ fn backup_authenticate(
     let recovery = if separated.exists() || fs::symlink_metadata(&separated).is_ok() {
         separated
     } else {
-        let mut adjacent = src.as_os_str().to_owned();
-        adjacent.push(".key");
-        std::path::PathBuf::from(adjacent)
+        adjacent_key_path(src)
     };
     // H-15: adjacent recovery key ancestor symlink refusal
     // (leaf O_NOFOLLOW alone did not cover a symlinked parent).
@@ -1283,7 +1374,20 @@ fn stage_backup(src: &Path) -> io::Result<StagedBackup> {
     if !matches!(version, 3 | 4) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "backup version"));
     }
-    let files = manifest["files"].as_array().cloned().unwrap_or_default();
+    // Arena-A: a missing/wrong-type/empty files list is a corrupt
+    // manifest, not an empty backup that restores as success.
+    let files = manifest["files"].as_array().cloned().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup manifest files is missing or not an array",
+        )
+    })?;
+    if files.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup manifest lists no files",
+        ));
+    }
     if files.len() > 10_000 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1293,10 +1397,25 @@ fn stage_backup(src: &Path) -> io::Result<StagedBackup> {
     let mut staged: Vec<(String, Vec<u8>)> = Vec::new();
     let mut staged_total: u64 = 0;
     for f in &files {
+        if !f.is_object()
+            || f["path"].as_str().is_none_or(|p| p.is_empty())
+            || f["sha256"]
+                .as_str()
+                .is_none_or(|h| h.len() != 64 || hex_decode(h).is_none())
+            || f.get("size").is_some_and(|v| v.as_u64().is_none())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "backup manifest entry is malformed (path/sha256/size)",
+            ));
+        }
         let rel = f["path"].as_str().unwrap_or("");
         let user_file = rel
             .strip_prefix("etc/ddr/users.d/")
-            .is_some_and(|n| n.ends_with(".json") && !n.contains('/') && !n.contains(".."));
+            // Arena-A: `a..b.json` is a plain filename (no slash,
+            // no parent component); create accepted it, restore
+            // must too. Traversal needs a slash or exact `..`.
+            .is_some_and(|n| n.ends_with(".json") && !n.contains('/') && n != "..");
         // Legacy Rust bundles carried invented names; accept them
         // on restore only (load_secrets migrates .secrets.json,
         // the rest are inert), never write them in new bundles.
@@ -1522,6 +1641,30 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
     // rename(staging->dest), remove(old); a crash between the
     // renames leaves the old bundle intact under its .old- name,
     // never a mixed bundle at dest.
+    // Arena-A: create enforces the same caps restore does, so a
+    // bundle is never written that restore would self-reject.
+    if staged.len() > 10_000 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup would exceed the 10000-file restore cap; refusing to create",
+        ));
+    }
+    let staged_total: u64 = staged.iter().map(|(_, d)| d.len() as u64).sum();
+    if staged_total > 512 << 20 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "backup would exceed the 512MiB restore cap; refusing to create",
+        ));
+    }
+    // Preflight the destination tree: a pre-planted symlink at any
+    // component under dest (etc/, etc/ddr/, manifest, sidecars)
+    // refuses before writing, not midway through the bundle.
+    // H-15: a dest inside the root first ensures its managed
+    // ancestors (root/A-Box-backups 0700, etc/ddr 0711, ancestor
+    // symlinks refused -- a symlinked backup home must not
+    // redirect the bundle outside). The bundle dir itself is
+    // 0700 when we create it (it holds credential files); a
+    // pre-existing operator dest keeps its mode.
     if let Ok(rel) = dest.strip_prefix(root) {
         if let Some(rel) = rel.to_str() {
             if !rel.is_empty() {
@@ -1643,7 +1786,7 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
     // value on re-create; atomic_write keeps it 0600. The keys
     // directory under root is symlink-checked like every other
     // backup path (N27).
-    if let Some(name) = dest.file_name().map(|n| n.to_string_lossy().into_owned()) {
+    if let Ok(name) = bundle_name_str(dest) {
         if !name.is_empty() && !name.contains('/') {
             let dir = root.join(RECOVERY_KEYS_REL);
             refuse_symlink_under(root, &dir)?;
@@ -1737,10 +1880,7 @@ pub fn backup_restore_with_auth(
             tx.commit()?;
             Ok(changed)
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(err_with_rollback(e, tx.rollback())),
     }
 }
 
@@ -1791,24 +1931,33 @@ fn restored_owner(root: &Path, rel: &str, core: &str) -> Option<(u32, u32)> {
 /// would be locked out of its own 0600 config/key).
 #[allow(dead_code)] // ds15: restore now chowns pre-commit via
                     // write_owned; kept for standalone test harnesses mounting apply.rs
+/// Arena-A: CORE from the restored .env. Missing .env reads as
+/// unknown (native default); an unreadable .env is an error, not
+/// silently the native-Hysteria owner (which would lock sing-box
+/// out of its own cert pair).
+fn restored_core(env: io::Result<String>) -> io::Result<String> {
+    match env {
+        Ok(t) => Ok(t
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("CORE="))
+            .next_back()
+            .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
+            .unwrap_or_default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(e),
+    }
+}
+
 pub fn chown_restored_file(root: &Path, rel: &str) -> io::Result<bool> {
     if root != Path::new("/") {
         return Ok(false);
     }
     // The restored .env names the active core (restore commits it
     // before this chown pass).
-    let core = crate::safe_open::read_capped_string(
+    let core = restored_core(crate::safe_open::read_capped_string(
         root.join("etc/ddr/.env"),
         crate::safe_open::CAP_CONFIG_BYTES,
-    )
-    .ok()
-    .and_then(|t| {
-        t.lines()
-            .filter_map(|l| l.trim().strip_prefix("CORE="))
-            .next_back()
-            .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
-    })
-    .unwrap_or_default();
+    ))?;
     let Some(user) = restore_owner_user_for_core(rel, &core) else {
         return Ok(false);
     };
@@ -1865,10 +2014,7 @@ fn backup_verify_inner(root: &Path, src: &Path, strict: bool) -> io::Result<Vec<
                     "backup HMAC sidecar missing (v4 bundles must be authenticated)",
                 ));
             }
-            let bundle_name = src
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_default();
+            let bundle_name = bundle_name_str(src)?;
             let separated = root
                 .join(RECOVERY_KEYS_REL)
                 .join(format!("{bundle_name}.key"));
@@ -1879,9 +2025,7 @@ fn backup_verify_inner(root: &Path, src: &Path, strict: bool) -> io::Result<Vec<
                 refuse_symlink_under(root, &separated)?;
                 separated
             } else {
-                let mut adjacent = src.as_os_str().to_owned();
-                adjacent.push(".key");
-                let adjacent = std::path::PathBuf::from(adjacent);
+                let adjacent = adjacent_key_path(src);
                 if let Some(parent) = adjacent.parent() {
                     if parent != root
                         && fs::symlink_metadata(parent)
@@ -2271,6 +2415,39 @@ fn ota_history_slot(
     cur_version: &str,
 ) -> io::Result<i64> {
     let hist = root.join("etc/ddr/core-history/abox");
+    // Arena-A: an identical generation already retained (rollback
+    // then re-update of the same version) is reused, not
+    // duplicated into a second slot.
+    if let Ok(rd) = fs::read_dir(&hist) {
+        let mut gens: Vec<i64> = rd
+            .flatten()
+            .filter_map(|e| e.file_name().to_string_lossy().parse::<i64>().ok())
+            .collect();
+        gens.sort();
+        for g in gens {
+            if g == cur_seq {
+                continue;
+            }
+            let same = crate::safe_open::read_capped(
+                hist.join(g.to_string()).join("binary"),
+                crate::safe_open::CAP_LARGE_BYTES,
+            )
+            .map(|b| b == cur)
+            .unwrap_or(false);
+            if !same {
+                continue;
+            }
+            let gv = crate::safe_open::read_capped_string(
+                hist.join(g.to_string()).join("version"),
+                crate::safe_open::CAP_LARGE_BYTES,
+            )
+            .map(|t| t.trim().to_string())
+            .unwrap_or_default();
+            if gv.is_empty() || cur_version.is_empty() || gv == cur_version {
+                return Ok(g);
+            }
+        }
+    }
     let mut slot = cur_seq;
     loop {
         // N-55: only NotFound is an empty slot; any other read
@@ -2308,7 +2485,15 @@ fn ota_history_slot(
         let version_ok =
             existing_v.is_empty() || cur_version.is_empty() || existing_v == cur_version;
         match existing {
-            None => return Ok(slot),
+            // Arena-A: version without binary is a retained
+            // generation record, not an empty slot to overwrite.
+            None if existing_v.is_empty() || existing_v == cur_version => return Ok(slot),
+            None if slot + 1 < seq => slot += 1,
+            None => {
+                return Err(ota_invalid(format!(
+                    "ota history slot {slot} records version {existing_v:?} without a binary and no free slot below seq {seq}; refusing to overwrite retained history"
+                )));
+            }
             Some(bytes) if bytes == cur && version_ok => return Ok(slot),
             Some(_) if slot + 1 < seq => slot += 1,
             Some(_) => {
@@ -2656,10 +2841,7 @@ pub fn apply_ota_with_keys(
             tx.commit()?;
             Ok(changed)
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(err_with_rollback(e, tx.rollback())),
     }
 }
 
@@ -2674,14 +2856,24 @@ pub fn apply_ota_with_keys(
 /// claiming the bad version).
 pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
     let hist = root.join("etc/ddr/core-history/abox");
-    let mut gens: Vec<i64> = fs::read_dir(&hist)
-        .map(|rd| {
-            rd.flatten()
-                .filter_map(|e| e.file_name().to_string_lossy().parse::<i64>().ok())
-                .filter(|g| hist.join(g.to_string()).join("binary").is_file())
-                .collect()
-        })
-        .unwrap_or_default();
+    // Arena-A: only a missing history dir reads as no
+    // generations; other read errors fail closed.
+    let mut gens: Vec<i64> = match fs::read_dir(&hist) {
+        Ok(rd) => {
+            let mut v = Vec::new();
+            for e in rd {
+                let e = e?;
+                if let Ok(g) = e.file_name().to_string_lossy().parse::<i64>() {
+                    if hist.join(g.to_string()).join("binary").is_file() {
+                        v.push(g);
+                    }
+                }
+            }
+            v
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(e),
+    };
     gens.sort();
     // N-41: corrupt high-water state refuses rollback too --
     // guessing cur_seq=0 could restore the live/bad generation.
@@ -2748,6 +2940,38 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
     // be overwritten with only the new hash.
     let current = ota_current_binary(root)?;
     let mut blocked_list = blocked_hashes;
+    let data = read_regular_no_symlink(&hist.join(gen.to_string()).join("binary"))?;
+    // Arena-A: missing version = legacy generation (None);
+    // unreadable or empty version is corrupt and refuses, never
+    // conflated into deleting .ota-version.
+    let gen_version = match crate::safe_open::read_capped_string(
+        hist.join(gen.to_string()).join("version"),
+        crate::safe_open::CAP_LARGE_BYTES,
+    ) {
+        Ok(t) => {
+            let v = t.trim().to_string();
+            if v.is_empty() {
+                return Err(ota_invalid(format!(
+                    "ota history generation {gen} version file is empty/corrupt; refusing rollback"
+                )));
+            }
+            Some(v)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(ota_invalid(format!(
+                "ota history generation {gen} version unreadable ({e}); refusing rollback"
+            )))
+        }
+    };
+    let current =
+        crate::safe_open::read_capped(root.join(OTA_TARGET_REL), crate::safe_open::CAP_LARGE_BYTES)
+            .ok();
+    let mut blocked = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.ota-blocked"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .unwrap_or_default();
     if let Some(cur) = &current {
         let sha = tx::sha256_hex(cur);
         if !blocked_list.iter().any(|l| l == &sha) {
@@ -2785,10 +3009,7 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
             tx.commit()?;
             Ok(vec![OTA_TARGET_REL.into()])
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(err_with_rollback(e, tx.rollback())),
     }
 }
 
@@ -2800,7 +3021,27 @@ mod leg_b_tests {
 
     static SEQ: AtomicU32 = AtomicU32::new(0);
 
-    fn root(tag: &str) -> PathBuf {
+    /// Arena-A: test temp roots clean themselves up on drop
+    /// (previously every leg_b test leaked its temp dir).
+    struct TempRoot(PathBuf);
+    impl std::ops::Deref for TempRoot {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl AsRef<Path> for TempRoot {
+        fn as_ref(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempRoot {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn root(tag: &str) -> TempRoot {
         let n = SEQ.fetch_add(1, Ordering::SeqCst);
         let d = std::env::temp_dir().join(format!(
             "abox-legb-{tag}-{}-{n}-{:x}",
@@ -2811,7 +3052,7 @@ mod leg_b_tests {
                 .unwrap_or(0)
         ));
         fs::create_dir_all(d.join("etc/ddr")).unwrap();
-        d
+        TempRoot(d)
     }
     fn write(root: &Path, rel: &str, data: &[u8]) {
         let p = root.join(rel);
@@ -3157,6 +3398,12 @@ mod leg_b_tests {
         fs::rename(bundle.join("etc"), &real_etc).unwrap();
         std::os::unix::fs::symlink(&real_etc, bundle.join("etc")).unwrap();
         assert!(backup_verify_with_root(&r3, &bundle).is_err());
+        // Arena-A: restore the real etc/ first, so the bundle-dir
+        // symlink assertion below is discriminating (previously the
+        // inner etc symlink alone made it fail).
+        fs::remove_file(bundle.join("etc")).unwrap();
+        fs::rename(&real_etc, bundle.join("etc")).unwrap();
+        assert!(backup_verify_with_root(&r3, &bundle).is_ok());
         // Symlinked bundle dir itself refuses too.
         let link = r3.join("bundle-link");
         std::os::unix::fs::symlink(&bundle, &link).unwrap();
@@ -3453,6 +3700,191 @@ mod ds14_tests {
             b"CORE='xray'\n"
         );
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod arena_a_tests {
+    use super::*;
+    use std::path::PathBuf;
+    fn troot(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-arena-a-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(d.join("etc/ddr")).unwrap();
+        d
+    }
+    fn wr(root: &Path, rel: &str, data: &[u8]) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, data).unwrap();
+    }
+    #[test]
+    fn arena_a_env_read_failure_and_empty_deploy_refused() {
+        let r = troot("envfail");
+        // .env is a directory: read fails non-NotFound, must not edit empty.
+        fs::create_dir_all(r.join("etc/ddr/.env")).unwrap();
+        let m = json!({"deploy":{"core":"xray"}});
+        assert!(
+            apply_config(&r, "deploy", &m).is_err(),
+            "env read failure swallowed"
+        );
+        let r2 = troot("emptydep");
+        assert!(apply_config(&r2, "deploy", &json!({"deploy":{}})).is_err());
+        assert!(
+            !r2.join("etc/ddr/.env").exists(),
+            "empty deploy created .env"
+        );
+        assert!(apply_config(&r2, "deploy", &json!({"deploy":{"unknown":1}})).is_err());
+        let _ = fs::remove_dir_all(&r);
+        let _ = fs::remove_dir_all(&r2);
+    }
+    #[test]
+    fn arena_a_env_crlf_and_no_trailing_newline_lossless() {
+        let cur = "A='1'\r\nB='2'\r\n";
+        let out = env_lossless_edit(cur, &[("A".into(), "9".into())]);
+        assert_eq!(out, "A='9'\r\nB='2'\r\n");
+        let cur2 = "A='1'\nB='2'";
+        assert_eq!(
+            env_lossless_edit(cur2, &[("A".into(), "9".into())]),
+            "A='9'\nB='2'"
+        );
+        assert_eq!(env_lossless_edit(cur2, &[]), cur2);
+        // Append keeps no-trailing-newline style.
+        assert_eq!(
+            env_lossless_edit(cur2, &[("C".into(), "3".into())]),
+            "A='1'\nB='2'\nC='3'"
+        );
+    }
+    #[test]
+    fn arena_a_adjacent_key_trailing_slash_and_nonutf8() {
+        assert_eq!(
+            adjacent_key_path(Path::new("/tmp/bundle/")),
+            PathBuf::from("/tmp/bundle.key")
+        );
+        assert_eq!(
+            adjacent_key_path(Path::new("/tmp/bundle")),
+            PathBuf::from("/tmp/bundle.key")
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStrExt;
+            let p = PathBuf::from(std::ffi::OsStr::from_bytes(b"/tmp/bund\xffle"));
+            assert!(
+                bundle_name_str(&p).is_err(),
+                "non-UTF8 bundle name lossy-accepted"
+            );
+        }
+    }
+    #[test]
+    fn arena_a_manifest_files_type_and_user_dotdot() {
+        let r = troot("manifest");
+        let src = r.join("bundle");
+        fs::create_dir_all(&src).unwrap();
+        for bad in [
+            json!({"version":4}),
+            json!({"version":4,"files":{}}),
+            json!({"version":4,"files":[]}),
+            json!({"version":4,"files":[{"path":123,"sha256":"x"}]}),
+            json!({"version":4,"files":[{"path":"etc/ddr/.env"}]}),
+        ] {
+            fs::write(src.join("manifest.json"), bad.to_string()).unwrap();
+            assert!(
+                stage_backup(&src).is_err(),
+                "corrupt manifest accepted: {bad}"
+            );
+        }
+        // a..b.json user file: create accepts, restore must too.
+        wr(&r, "etc/ddr/users.d/a..b.json", b"{}");
+        wr(&r, "etc/ddr/.env", b"CORE='xray'\n");
+        let dest = r.join("bundle2");
+        backup_create(&r, &dest).unwrap();
+        let staged = stage_backup(&dest).unwrap();
+        assert!(staged
+            .files
+            .iter()
+            .any(|(p, _)| p == "etc/ddr/users.d/a..b.json"));
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn arena_a_create_limits_match_restore() {
+        let r = troot("limits");
+        wr(&r, "etc/ddr/.env", b"CORE='xray'\n");
+        for i in 0..10_001 {
+            wr(&r, &format!("etc/ddr/users.d/u{i}.json"), b"{}");
+        }
+        assert!(
+            backup_create(&r, &r.join("bundle")).is_err(),
+            "create over restore file cap"
+        );
+        assert!(!r.join("bundle/manifest.json").exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn arena_a_history_slot_version_only_not_empty_and_dedup() {
+        let r = troot("hist");
+        wr(&r, "etc/ddr/core-history/abox/0/version", b"1.0\n");
+        // Slot 0 has version but no binary: not free for a different gen.
+        assert_eq!(ota_history_slot(&r, 0, 5, b"bin-b", "2.0").unwrap(), 1);
+        // Identical generation already retained at slot 3: reuse, no dup.
+        wr(&r, "etc/ddr/core-history/abox/3/binary", b"bin-b");
+        wr(&r, "etc/ddr/core-history/abox/3/version", b"2.0\n");
+        assert_eq!(ota_history_slot(&r, 6, 9, b"bin-b", "2.0").unwrap(), 3);
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn arena_a_rollback_history_read_errors_fail_closed() {
+        let r = troot("rbhist");
+        wr(&r, "etc/ddr/.ota-seq", b"6\n");
+        wr(&r, "etc/ddr/.ota-version", b"2.0.0\n");
+        wr(&r, OTA_TARGET_REL, b"bad");
+        // history path is a file, not a dir: read_dir error != empty.
+        wr(&r, "etc/ddr/core-history/abox", b"not a dir");
+        let e = rollback_to_legacy(&r).unwrap_err().to_string();
+        assert!(
+            !e.contains("no earlier"),
+            "history read error as empty: {e}"
+        );
+        // Empty version file is corrupt, not legacy-missing.
+        fs::remove_file(r.join("etc/ddr/core-history/abox")).unwrap();
+        wr(&r, "etc/ddr/core-history/abox/5/binary", b"good");
+        wr(&r, "etc/ddr/core-history/abox/5/version", b"\n");
+        assert!(
+            rollback_to_legacy(&r).is_err(),
+            "empty gen version conflated with missing"
+        );
+        // Version path is a directory: unreadable != missing.
+        fs::remove_file(r.join("etc/ddr/core-history/abox/5/version")).unwrap();
+        fs::create_dir_all(r.join("etc/ddr/core-history/abox/5/version")).unwrap();
+        assert!(rollback_to_legacy(&r).is_err());
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn arena_a_restored_core_env_unreadable_fails() {
+        assert_eq!(
+            restored_core(Ok("CORE='singbox'\n".into())).unwrap(),
+            "singbox"
+        );
+        assert_eq!(
+            restored_core(Err(io::Error::from(io::ErrorKind::NotFound))).unwrap(),
+            ""
+        );
+        assert!(restored_core(Err(io::Error::from(io::ErrorKind::PermissionDenied))).is_err());
+    }
+    #[test]
+    fn arena_a_rollback_error_not_discarded() {
+        let e = io::Error::other("write failed");
+        let combined = err_with_rollback(e, Err(io::Error::other("rollback failed")));
+        assert!(
+            combined.to_string().contains("rollback failed"),
+            "{combined}"
+        );
+        assert!(combined.to_string().contains("write failed"), "{combined}");
     }
 }
 

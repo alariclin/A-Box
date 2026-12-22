@@ -243,10 +243,17 @@ impl ArgoConfig {
                     return err("argo: temp mode must not carry a fixed domain");
                 }
             }
-            ArgoMode::Fixed => match &self.fixed_domain {
-                Some(d) if valid_domain(d) => {}
-                _ => return err("argo: fixed mode requires a valid domain"),
-            },
+            ArgoMode::Fixed => {
+                // Arena-A: temp domains in fixed mode were silently
+                // dropped by render_state; refuse instead.
+                if self.vmess_domain.is_some() || self.vless_domain.is_some() {
+                    return err("argo: fixed mode must not carry temp domains");
+                }
+                match &self.fixed_domain {
+                    Some(d) if valid_domain(d) => {}
+                    _ => return err("argo: fixed mode requires a valid domain"),
+                }
+            }
         }
         Ok(())
     }
@@ -440,8 +447,10 @@ pub fn build_argo_links(
     if !valid_domain(vmess_domain) || !valid_domain(vless_domain) {
         return err("argo: link domains must be valid domains");
     }
-    if !valid_uuid(uuid) {
-        return err("argo: link uuid is invalid");
+    // Arena-A: server inbounds require v4; links must too, or a
+    // v1 uuid renders links the server will never accept.
+    if !valid_uuid_v4(uuid) {
+        return err("argo: link uuid must be a version-4 UUID");
     }
     let vm = format!(
         "{{\"v\":\"2\",\"ps\":\"VMess-Argo\",\"add\":{},\"port\":\"443\",\"id\":{},\"aid\":\"0\",\"scy\":\"auto\",\"net\":\"ws\",\"type\":\"none\",\"host\":{},\"path\":{},\"tls\":\"tls\",\"sni\":{},\"fp\":\"chrome\"}}",
@@ -520,8 +529,8 @@ pub fn log_line_epoch(line: &str) -> Option<i64> {
             return None;
         }
     }
-    let offset: i64 = match b.get(i) {
-        Some(b'Z') => 0,
+    let (offset, end): (i64, usize) = match b.get(i) {
+        Some(b'Z') => (0, i + 1),
         Some(sign @ (b'+' | b'-')) => {
             let oh = num(i + 1, 2)?;
             if b.get(i + 3) != Some(&b':') {
@@ -539,14 +548,15 @@ pub fn log_line_epoch(line: &str) -> Option<i64> {
                 return None;
             }
             let v = oh * 3600 + om * 60;
-            if *sign == b'-' {
-                -v
-            } else {
-                v
-            }
+            (if *sign == b'-' { -v } else { v }, i + 6)
         }
         _ => return None,
     };
+    // Arena-A: trailing junk glued to Z/offset (`...Zjunk`) is a
+    // malformed timestamp, not a fresh log line.
+    if b.get(end).is_some_and(|c| !c.is_ascii_whitespace()) {
+        return None;
+    }
     Some(days_from_civil(y, mo, d) * 86400 + h * 3600 + mi * 60 + sec - offset)
 }
 
@@ -912,13 +922,17 @@ impl XhttpCdnConfig {
     /// sourced, every value revalidated on read.
     pub fn render_state(&self) -> Result<String> {
         self.validate()?;
+        // Arena-A: ALPN/LISTEN ride along or a round-trip silently
+        // resets them to defaults.
         Ok(format!(
-            "DOMAIN={}\nPORT={}\nPATH={}\nUUID={}\nENABLED={}\n",
+            "DOMAIN={}\nPORT={}\nPATH={}\nUUID={}\nENABLED={}\nALPN={}\nLISTEN={}\n",
             self.domain,
             self.port,
             self.path,
             self.uuid,
-            if self.enabled { 1 } else { 0 }
+            if self.enabled { 1 } else { 0 },
+            self.alpn,
+            self.listen
         ))
     }
 
@@ -945,6 +959,13 @@ impl XhttpCdnConfig {
         cfg.port = port_s.parse().unwrap_or(0);
         cfg.path = get("PATH").unwrap_or_default();
         cfg.enabled = enabled;
+        // Legacy state without ALPN/LISTEN keeps defaults.
+        if let Some(a) = get("ALPN") {
+            cfg.alpn = a;
+        }
+        if let Some(l) = get("LISTEN") {
+            cfg.listen = l;
+        }
         cfg.validate()?;
         Ok(cfg)
     }
@@ -1162,15 +1183,16 @@ pub fn validate_cdn_cert_facts(f: &CdnCertFacts) -> Result<()> {
         f.san_present,
         &f.outside_san_dns,
     )?;
-    let hex64 = |s: &str| {
-        s.len() == 64
-            && s.bytes()
-                .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    };
+    // Arena-A: hex digests are case-insensitive; uppercase hex
+    // from an extractor is the same digest, not unreadable.
+    let hex64 = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
     if !hex64(&f.cert_pubkey_sha256) || !hex64(&f.key_pubkey_sha256) {
         return err("xhttp-cdn: cannot read public keys for comparison");
     }
-    if f.cert_pubkey_sha256 != f.key_pubkey_sha256 {
+    if !f
+        .cert_pubkey_sha256
+        .eq_ignore_ascii_case(&f.key_pubkey_sha256)
+    {
         return err("xhttp-cdn: certificate and key do not match");
     }
     Ok(())
@@ -1235,7 +1257,10 @@ pub fn parse_wgcf_profile(text: &str) -> Result<WgcfProfile> {
         let Some((key, value)) = line.split_once('=') else {
             continue;
         };
-        let (key, value) = (key.trim(), value.trim());
+        // Arena-A: wg-quick trailing comments (# / ;) are not
+        // part of the value (Address lines especially).
+        let value = value.split(['#', ';']).next().unwrap_or("").trim();
+        let (key, value) = (key.trim(), value);
         match key {
             "PrivateKey" if priv_k.is_none() => {
                 priv_k = Some(value.split_whitespace().next().unwrap_or("").to_string())
@@ -1286,11 +1311,20 @@ pub fn parse_wgcf_profile(text: &str) -> Result<WgcfProfile> {
         let Some((h, p)) = rest.split_once("]:") else {
             return err("warp: wgcf Endpoint is malformed");
         };
+        // Arena-A: brackets are IPv6-only syntax.
+        if h.parse::<std::net::Ipv6Addr>().is_err() {
+            return err("warp: wgcf Endpoint bracketed host is not IPv6");
+        }
         (h.to_string(), p.to_string())
     } else {
         let Some((h, p)) = endpoint.rsplit_once(':') else {
             return err("warp: wgcf Endpoint is malformed");
         };
+        // Arena-A: a colon left in the host is an unbracketed
+        // IPv6 endpoint, ambiguous and written raw downstream.
+        if h.contains(':') {
+            return err("warp: wgcf Endpoint IPv6 host must be bracketed");
+        }
         (h.to_string(), p.to_string())
     };
     if host.is_empty() || !(valid_domain(&host) || host.parse::<std::net::IpAddr>().is_ok()) {
@@ -1677,16 +1711,15 @@ impl RoutingRule {
                 )
             })
             .collect();
+        // Arena-A: unified state format (apply::routing_rule_norm)
+        // carries only plain/full domain values in `domains`;
+        // typed tokens live in `match`.
         let domains: Vec<String> = self
             .tokens
             .iter()
-            .map(|t| match t {
-                MatchToken::All => "all".to_string(),
-                MatchToken::Geosite(v) => format!("geosite:{v}"),
-                MatchToken::Geoip(v) => format!("geoip:{v}"),
-                MatchToken::DomainFull(v) => format!("full:{v}"),
-                MatchToken::DomainKeyword(v) => format!("keyword:{v}"),
-                MatchToken::IpCidr(v) | MatchToken::DomainSuffix(v) => v.clone(),
+            .filter_map(|t| match t {
+                MatchToken::DomainFull(v) | MatchToken::DomainSuffix(v) => Some(v.clone()),
+                _ => None,
             })
             .collect();
         format!(
@@ -1910,6 +1943,13 @@ mod tests {
         // Everything stale relative to a later anchor: no capture.
         let late = log_line_epoch("2026-12-11T11:00:00Z").unwrap();
         assert_eq!(capture_trycloudflare_domain(log, late), None);
+        // Arena-A: api.* banner LAST must not capture (previously
+        // a later real banner masked a broken exclusion).
+        let api_last = "2026-12-11T10:05:00Z INF https://old-one.trycloudflare.com\n2026-12-11T10:06:00Z INF https://api.trycloudflare.com\n";
+        assert_eq!(
+            capture_trycloudflare_domain(api_last, anchor).as_deref(),
+            Some("old-one.trycloudflare.com")
+        );
         // A mere mention without the https:// banner does not capture.
         let mention = "2026-12-11T10:06:00Z INF see other.trycloudflare.com docs\n";
         assert_eq!(capture_trycloudflare_domain(mention, anchor), None);
@@ -1976,11 +2016,15 @@ mod tests {
         let got = poll_capture_trycloudflare_domain(5, Duration::ZERO, || {
             calls += 1;
             if calls == 2 {
-                std::fs::write(
-                    &log2,
-                    "2026-12-11T10:07:00Z INF https://bold-lake-5678.trycloudflare.com\n",
-                )
-                .unwrap();
+                // Arena-A: really append (was fs::write truncate,
+                // which never exercised append growth).
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&log2)
+                    .unwrap();
+                f.write_all(b"2026-12-11T10:07:00Z INF https://bold-lake-5678.trycloudflare.com\n")
+                    .unwrap();
             }
             capture_trycloudflare_domain_from_log_file(&log2, anchor)
         })
@@ -2228,9 +2272,14 @@ mod tests {
         assert!(parse_wgcf_profile("[Interface]\nAddress = 172.16.0.2/32\n").is_err());
         let bad_addr = wgcf_text().replace("172.16.0.2/32", "999.16.0.2/32");
         assert!(parse_wgcf_profile(&bad_addr).is_err());
-        let bad_key = wgcf_text().replace(WG_KEY, "short");
+        // Arena-A: WG_KEY stays in the input (valid private key)
+        // while the peer key is bad, so the no-leak assert can
+        // actually fail (previously replace removed WG_KEY first).
+        let bad_key = format!(
+            "[Interface]\nPrivateKey = {WG_KEY}\nAddress = 172.16.0.2/32\n[Peer]\nPublicKey = short\nEndpoint = engage.cloudflareclient.com:2408\n"
+        );
         let e = parse_wgcf_profile(&bad_key).unwrap_err();
-        assert!(!e.contains(WG_KEY));
+        assert!(!e.contains(WG_KEY), "{e}");
     }
 
     #[test]
@@ -2253,9 +2302,11 @@ mod tests {
         assert!(parse_match_csv(",,").is_err());
         assert!(parse_match_csv("all,geosite:cn").is_err());
         assert!(parse_match_csv("geosite:CN").is_err()); // lowercase only
-        assert!(
-            parse_match_csv("geoip:cn@!cn").is_ok() || parse_match_csv("geosite:cn@ads").is_ok()
-        );
+                                                         // Arena-A: each grammar asserted separately (the old ||
+                                                         // passed if either worked).
+        assert!(parse_match_csv("geoip:cn").is_ok());
+        assert!(parse_match_csv("geosite:cn@ads").is_ok());
+        assert!(parse_match_csv("geoip:cn@!cn").is_err());
         assert!(parse_match_csv("keyword:tracker").is_ok());
         assert!(parse_match_csv("2001:db8::/32").is_ok());
         assert!(parse_match_csv("10.0.0.0/33").is_err());
@@ -2489,6 +2540,13 @@ mod fixc_tests {
         let pre = unit.find("start_pre()").unwrap();
         let exp = unit.find("export TUNNEL_TOKEN").unwrap();
         assert!(exp > pre, "{unit}");
+        // Arena-A: scope, not just order: no export before
+        // start_pre, and the export sits inside its brace block
+        // (before depend()).
+        assert!(!unit[..pre].contains("export TUNNEL_TOKEN"), "{unit}");
+        let close = unit[pre..].find("\n}\n").map(|i| pre + i).unwrap();
+        assert!(exp < close, "{unit}");
+        assert_eq!(unit.matches("export TUNNEL_TOKEN").count(), 1, "{unit}");
         assert!(unit.contains("[ -n \"$TUNNEL_TOKEN\" ]"), "{unit}");
         assert!(cert_host_covered(
             "example.com",
@@ -2624,5 +2682,117 @@ mod fixc_tests {
         assert!(truncate_log_to_tail(&link, 4).is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"0123456789ABCDEF");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod arena_a_tests {
+    use super::*;
+    const U4: &str = "123e4567-e89b-42d3-a456-426614174000";
+    const U1: &str = "123e4567-e89b-12d3-a456-426614174000";
+    #[test]
+    fn arena_a_fixed_mode_rejects_temp_domains() {
+        let cfg = ArgoConfig {
+            mode: ArgoMode::Fixed,
+            uuid: U4.into(),
+            vmess_port: 28080,
+            vless_port: 28081,
+            vmess_domain: Some("calm-river-1234.trycloudflare.com".into()),
+            vless_domain: None,
+            fixed_domain: Some("argo.example.invalid".into()),
+            protocol: CfProtocol::Quic,
+        };
+        assert!(cfg.validate().is_err());
+        assert!(cfg.render_state().is_err());
+    }
+    #[test]
+    fn arena_a_links_require_uuid_v4() {
+        assert!(build_argo_links("a.example.invalid", "b.example.invalid", U1).is_err());
+        assert!(build_argo_links("a.example.invalid", "b.example.invalid", U4).is_ok());
+    }
+    #[test]
+    fn arena_a_timestamp_trailing_junk_rejected() {
+        assert_eq!(log_line_epoch("1970-01-01T00:00:00Zjunk"), None);
+        assert_eq!(log_line_epoch("1970-01-01T00:00:00+00:00junk"), None);
+        assert_eq!(log_line_epoch("1970-01-01T00:00:00Z INF"), Some(0));
+        assert_eq!(log_line_epoch("1970-01-01T00:00:00.5Z"), Some(0));
+    }
+    #[test]
+    fn arena_a_xhttp_state_round_trip_alpn_listen() {
+        let mut c = XhttpCdnConfig::new("cdn.example.invalid", U4);
+        c.alpn = "http/1.1".into();
+        c.listen = "127.0.0.1".into();
+        let text = c.render_state().unwrap();
+        assert_eq!(XhttpCdnConfig::parse_state(&text).unwrap(), c);
+        // Legacy state without the new keys still parses with defaults.
+        let legacy = format!(
+            "DOMAIN=cdn.example.invalid\nPORT=2083\nPATH=/xhttp-cdn\nUUID={U4}\nENABLED=1\n"
+        );
+        let p = XhttpCdnConfig::parse_state(&legacy).unwrap();
+        assert_eq!(p.alpn, "h2");
+        assert_eq!(p.listen, "0.0.0.0");
+    }
+    #[test]
+    fn arena_a_pubkey_digest_uppercase_hex() {
+        let mut f = CdnCertFacts {
+            domain: "cdn.example.invalid".into(),
+            san_dns: vec!["cdn.example.invalid".into()],
+            cn: "cdn.example.invalid".into(),
+            san_present: true,
+            outside_san_dns: vec![],
+            not_before_epoch: 100,
+            not_after_epoch: 200,
+            now_epoch: 150,
+            ssl_server_yes: true,
+            is_ca: false,
+            issuer: "CN=Origin CA".into(),
+            subject: "CN=cdn.example.invalid".into(),
+            cert_pubkey_sha256: "AB".repeat(32),
+            key_pubkey_sha256: "ab".repeat(32),
+        };
+        assert!(validate_cdn_cert_facts(&f).is_ok());
+        f.key_pubkey_sha256 = "cd".repeat(32);
+        assert!(validate_cdn_cert_facts(&f).is_err());
+    }
+    #[test]
+    fn arena_a_wgcf_trailing_comments_and_endpoint_brackets() {
+        let key = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+        let text = format!(
+            "[Interface]\nPrivateKey = {key} # mine\nAddress = 172.16.0.2/32 # v4\nAddress = 2606:4700::2/128 ; v6\n[Peer]\nPublicKey = {key} ; peer\nEndpoint = engage.cloudflareclient.com:2408 # ep\n"
+        );
+        let p = parse_wgcf_profile(&text).unwrap();
+        assert_eq!(p.address_v4, "172.16.0.2/32");
+        assert_eq!(p.address_v6.as_deref(), Some("2606:4700::2/128"));
+        assert_eq!(p.endpoint, "engage.cloudflareclient.com:2408");
+        // Unbracketed IPv6 and bracketed non-IPv6 endpoints refused.
+        let bad1 = text.replace("engage.cloudflareclient.com:2408", "2606:4700::1:2408");
+        assert!(
+            parse_wgcf_profile(&bad1).is_err(),
+            "unbracketed v6 accepted"
+        );
+        let bad2 = text.replace(
+            "engage.cloudflareclient.com:2408",
+            "[engage.cloudflareclient.com]:2408",
+        );
+        assert!(
+            parse_wgcf_profile(&bad2).is_err(),
+            "bracketed domain accepted"
+        );
+    }
+    #[test]
+    fn arena_a_domains_field_plain_and_full_only() {
+        let r = build_routing_rule(
+            "geosite:netflix,full:api.example.com,keyword:tracker,example.org,geoip:us,10.0.0.0/8",
+            "warp-out",
+            "custom",
+            7,
+            0,
+        )
+        .unwrap();
+        let state = r.render_state_json();
+        assert!(
+            state.contains(r#""domains":["api.example.com","example.org"]"#),
+            "{state}"
+        );
     }
 }

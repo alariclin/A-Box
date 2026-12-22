@@ -4429,6 +4429,79 @@ mod leg_g_tests {
 }
 
 #[cfg(test)]
+mod ds31_tests {
+    use super::*;
+
+    fn stored_zip(member: &str, data: &[u8], comment: &[u8]) -> Vec<u8> {
+        let crc = crc32(data);
+        let mut z = Vec::new();
+        let push16 = |z: &mut Vec<u8>, v: u16| z.extend_from_slice(&v.to_le_bytes());
+        let push32 = |z: &mut Vec<u8>, v: u32| z.extend_from_slice(&v.to_le_bytes());
+        // local header
+        push32(&mut z, 0x0403_4b50);
+        push16(&mut z, 20);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push32(&mut z, crc);
+        push32(&mut z, data.len() as u32);
+        push32(&mut z, data.len() as u32);
+        push16(&mut z, member.len() as u16);
+        push16(&mut z, 0);
+        z.extend_from_slice(member.as_bytes());
+        z.extend_from_slice(data);
+        let cd_off = z.len();
+        // central directory
+        push32(&mut z, 0x0201_4b50);
+        push16(&mut z, 20);
+        push16(&mut z, 20);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push32(&mut z, crc);
+        push32(&mut z, data.len() as u32);
+        push32(&mut z, data.len() as u32);
+        push16(&mut z, member.len() as u16);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push32(&mut z, 0);
+        push32(&mut z, 0);
+        z.extend_from_slice(member.as_bytes());
+        let cd_size = z.len() - cd_off;
+        // EOCD + comment
+        push32(&mut z, 0x0605_4b50);
+        push16(&mut z, 0);
+        push16(&mut z, 0);
+        push16(&mut z, 1);
+        push16(&mut z, 1);
+        push32(&mut z, cd_size as u32);
+        push32(&mut z, cd_off as u32);
+        push16(&mut z, comment.len() as u16);
+        z.extend_from_slice(comment);
+        z
+    }
+
+    #[test]
+    fn ds31_zip_comment_fake_eocd_not_selected() {
+        // Comment embeds PK\x05\x06 + 18 zero bytes + tail: the
+        // embedded signature is not a valid EOCD (its comment_len
+        // does not reach EOF) and must be skipped.
+        let mut comment = b"PK\x05\x06".to_vec();
+        comment.extend_from_slice(&[0u8; 18]);
+        comment.extend_from_slice(b"tail");
+        let z = stored_zip("xray", b"\x7fELFhello", &comment);
+        assert_eq!(zip_extract_member(&z, "xray").unwrap(), b"\x7fELFhello");
+        // Plain comment still works.
+        let z = stored_zip("xray", b"\x7fELFhello", b"release notes");
+        assert_eq!(zip_extract_member(&z, "xray").unwrap(), b"\x7fELFhello");
+    }
+}
+
+#[cfg(test)]
 mod ds31_tests2 {
     use super::*;
     use std::os::unix::fs::PermissionsExt;

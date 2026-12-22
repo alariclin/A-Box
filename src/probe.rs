@@ -694,6 +694,7 @@ pub fn sni_choose_public_ip(
 
 /// curl argv exactly as Bash builds it (pinned --resolve to the
 /// already-validated public IP, no proxy, HEAD, metrics TSV).
+#[allow(dead_code)] // caller is the probe unit tests, not the bin
 pub fn sni_curl_args(
     domain: &str,
     target_ip: IpAddr,
@@ -701,10 +702,25 @@ pub fn sni_curl_args(
     tls13: bool,
     http2: bool,
 ) -> Vec<String> {
+    sni_curl_args_at(domain, target_ip, 443, timeout_s, tls13, http2)
+}
+
+/// `sni_curl_args` against an explicit port. Production always
+/// probes :443 (the wrapper above); the port form exists so the
+/// local-TLS e2e test can bind an ephemeral port instead of the
+/// privileged :443, which non-root CI/sandbox users cannot bind.
+pub fn sni_curl_args_at(
+    domain: &str,
+    target_ip: IpAddr,
+    port: u16,
+    timeout_s: u64,
+    tls13: bool,
+    http2: bool,
+) -> Vec<String> {
     let resolve = if target_ip.is_ipv6() {
-        format!("{domain}:443:[{target_ip}]")
+        format!("{domain}:{port}:[{target_ip}]")
     } else {
-        format!("{domain}:443:{target_ip}")
+        format!("{domain}:{port}:{target_ip}")
     };
     let mut args: Vec<String> = vec![
         "curl".into(),
@@ -729,7 +745,11 @@ pub fn sni_curl_args(
         "/dev/null".into(),
         "-w".into(),
         "%{http_code}\t%{time_connect}\t%{time_appconnect}\t%{time_starttransfer}\t%{time_total}\t%{http_version}\t%{remote_ip}".into(),
-        format!("https://{domain}/"),
+        if port == 443 {
+            format!("https://{domain}/")
+        } else {
+            format!("https://{domain}:{port}/")
+        },
     ]);
     args
 }
@@ -872,6 +892,20 @@ pub fn sni_stage1_probe(
     pinned_ip: Option<IpAddr>,
     is_public: &dyn Fn(IpAddr) -> bool,
 ) -> Option<(IpAddr, SniMetrics)> {
+    sni_stage1_probe_at(domain, 443, timeout_s, tls13, http2, pinned_ip, is_public)
+}
+
+/// `sni_stage1_probe` against an explicit port (see
+/// `sni_curl_args_at`: production :443, tests ephemeral).
+pub fn sni_stage1_probe_at(
+    domain: &str,
+    port: u16,
+    timeout_s: u64,
+    tls13: bool,
+    http2: bool,
+    pinned_ip: Option<IpAddr>,
+    is_public: &dyn Fn(IpAddr) -> bool,
+) -> Option<(IpAddr, SniMetrics)> {
     // ds99: the pinned-IP path must not bypass the domain shape
     // gate -- `domain` lands in the curl URL and --resolve, so
     // an unshaped name is a URL/host injection surface.
@@ -883,7 +917,7 @@ pub fn sni_stage1_probe(
         Some(_) => return None,
         None => sni_resolve_public_ip(domain, is_public)?,
     };
-    let args = sni_curl_args(domain, target, timeout_s, tls13, http2);
+    let args = sni_curl_args_at(domain, target, port, timeout_s, tls13, http2);
     // curl's own --max-time is timeout+4; the process deadline
     // adds slack for startup so a hung curl cannot stall a batch.
     let (out, _) =
@@ -998,15 +1032,26 @@ pub fn parse_sni_openssl_output(out: &str) -> (bool, String, Option<String>) {
 /// Missing openssl = unknown triple (Bash), any other failure
 /// = failed triple, never a fabricated pass.
 pub fn sni_openssl_check(domain: &str, target_ip: IpAddr, timeout_s: u64) -> SniStage2 {
+    sni_openssl_check_at(domain, target_ip, 443, timeout_s)
+}
+
+/// `sni_openssl_check` against an explicit port (see
+/// `sni_curl_args_at`: production :443, tests ephemeral).
+pub fn sni_openssl_check_at(
+    domain: &str,
+    target_ip: IpAddr,
+    port: u16,
+    timeout_s: u64,
+) -> SniStage2 {
     // ds99: same shape gate as stage 1 before `domain` becomes
     // the openssl SNI / SAN comparison name.
     if !sni_probe_domain_shape(domain) {
         return SniStage2::failed();
     }
     let connect = if target_ip.is_ipv6() {
-        format!("[{target_ip}]:443")
+        format!("[{target_ip}]:{port}")
     } else {
-        format!("{target_ip}:443")
+        format!("{target_ip}:{port}")
     };
     let args: Vec<String> = vec![
         "openssl".into(),

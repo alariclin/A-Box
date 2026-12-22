@@ -1187,13 +1187,16 @@ fn sni_run_and_probe_sni_honest_failures() {
 
 /// Real stage-1 + stage-2 probe against a local TLS server
 /// (self-signed CA leaf, SAN www.example.com, ALPN h2, TLS1.3).
-/// Skips ONLY when openssl is missing or :443 is already bound
-/// by a foreign process; cert/server failures after that fail
-/// the test (ds128). The public-IP screen is injected open
-/// here only, production always passes valid_public_ip.
+/// Skips ONLY when openssl is missing; cert/server failures
+/// after that fail the test (ds128). The server binds an
+/// ephemeral port (port 0): :443 is privileged, so non-root
+/// CI/sandbox users cannot bind it (bind failure at spawn),
+/// and a fixed port also collides with foreign listeners.
+/// The public-IP screen is injected open here only,
+/// production always passes valid_public_ip.
 #[test]
 fn sni_stage1_stage2_local_tls_e2e() {
-    // Serialize env mutation + :443 use; restore env on Drop
+    // Serialize env mutation; restore env on Drop
     // (incl. panic) so parallel tests are not polluted.
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1215,9 +1218,6 @@ fn sni_stage1_stage2_local_tls_e2e() {
     }
     if Command::new("openssl").arg("version").output().is_err() {
         return; // openssl missing: the only cert-stage skip
-    }
-    if std::net::TcpStream::connect("127.0.0.1:443").is_ok() {
-        return; // foreign listener on :443: skip, never probe it
     }
     let r = root("sni-e2e");
     let run = |args: &[&str]| {
@@ -1294,17 +1294,26 @@ fn sni_stage1_stage2_local_tls_e2e() {
         bundle.extend_from_slice(&sys);
     }
     fs::write(r.join("bundle.pem"), &bundle).unwrap();
+    // Pin modes independent of umask: hardened_command only
+    // forwards CURL_CA_BUNDLE when the bundle and its ancestors
+    // are not group/other writable (valid_ca_bundle). A group-
+    // writable umask (e.g. 0007) otherwise silently drops the
+    // override for non-root users and curl rejects the test CA.
+    fs::set_permissions(&r, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(r.join("bundle.pem"), fs::Permissions::from_mode(0o644)).unwrap();
     let _env = EnvGuard(std::env::var_os("CURL_CA_BUNDLE"));
     std::env::set_var("CURL_CA_BUNDLE", r.join("bundle.pem"));
 
-    // Python HTTPS server: binds first, then writes ready-<alpn>
-    // so readiness proves OUR child owns the listener (a bare
-    // connect could hit a foreign process). HEAD for curl -I,
-    // ALPN from argv for the stage-2 s_client check.
+    // Python HTTPS server: binds an ephemeral port (0) first,
+    // then atomically publishes ready-<alpn> containing the
+    // actual port, so readiness proves OUR child owns the
+    // listener (a bare connect could hit a foreign process)
+    // and hands the port back. HEAD for curl -I, ALPN from
+    // argv for the stage-2 s_client check.
     fs::write(
         r.join("srv.py"),
         concat!(
-            "import ssl,http.server,sys\n",
+            "import ssl,http.server,sys,os\n",
             "ctx=ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n",
             "ctx.load_cert_chain('leaf.crt','leaf.key')\n",
             "ctx.set_alpn_protocols(sys.argv[1].split(','))\n",
@@ -1313,43 +1322,65 @@ fn sni_stage1_stage2_local_tls_e2e() {
             " def do_HEAD(self):\n",
             "  self.send_response(200);self.send_header('Content-Length','0');self.end_headers()\n",
             " def log_message(self,*a): pass\n",
-            "s=http.server.ThreadingHTTPServer(('127.0.0.1',443),H)\n",
+            "s=http.server.ThreadingHTTPServer(('127.0.0.1',0),H)\n",
             "s.socket=ctx.wrap_socket(s.socket,server_side=True)\n",
-            "open('ready-'+sys.argv[1].replace(',','_').replace('/','_'),'w').write('ok')\n",
+            "ready='ready-'+sys.argv[1].replace(',','_').replace('/','_')\n",
+            "open(ready+'.tmp','w').write(str(s.server_address[1]))\n",
+            "os.replace(ready+'.tmp',ready)\n",
             "s.serve_forever()\n"
         ),
     )
     .unwrap();
-    let spawn = |alpn: &str| -> ChildGuard {
-        let ready = r.join(format!("ready-{}", alpn.replace([',', '/'], "_")));
-        let _ = fs::remove_file(&ready);
-        let mut server = Command::new("python3")
-            .args(["srv.py", alpn])
-            .current_dir(&r)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("spawn python3 TLS server");
-        for _ in 0..50 {
-            if ready.exists() {
-                assert!(
-                    server.try_wait().unwrap().is_none(),
-                    "TLS server died after ready"
-                );
-                return ChildGuard(server);
+    // Spawn with bounded retries: a child that exits before
+    // ready or never publishes its port is retried on a fresh
+    // ephemeral port (stderr kept in a log for the panic
+    // message instead of being swallowed); only exhausting
+    // every attempt fails the test.
+    let spawn = |alpn: &str| -> (ChildGuard, u16) {
+        let tag = alpn.replace([',', '/'], "_");
+        let ready = r.join(format!("ready-{tag}"));
+        let log = r.join(format!("srv-{tag}.log"));
+        let mut last = String::new();
+        for attempt in 1..=3 {
+            let _ = fs::remove_file(&ready);
+            let stderr = fs::File::create(&log).expect("create TLS server log");
+            let mut server = Command::new("python3")
+                .args(["srv.py", alpn])
+                .current_dir(&r)
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(stderr)
+                .spawn()
+                .expect("spawn python3 TLS server");
+            // Up to 10s per attempt for the port file; a
+            // partially visible file just retries the read.
+            for _ in 0..100 {
+                if let Ok(text) = fs::read_to_string(&ready) {
+                    if let Ok(port) = text.trim().parse::<u16>() {
+                        if port != 0 && server.try_wait().unwrap().is_none() {
+                            return (ChildGuard(server), port);
+                        }
+                    }
+                }
+                if let Some(status) = server.try_wait().unwrap() {
+                    last = format!("attempt {attempt}: exited {status} before ready");
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            assert!(
-                server.try_wait().unwrap().is_none(),
-                "TLS server exited before ready (bind failure?)"
-            );
-            std::thread::sleep(std::time::Duration::from_millis(100));
+            if last.is_empty() || !last.starts_with(&format!("attempt {attempt}")) {
+                last = format!("attempt {attempt}: never became ready in 10s");
+                let _ = server.kill();
+                let _ = server.wait();
+            }
         }
-        panic!("TLS server never became ready");
+        let stderr = fs::read_to_string(&log).unwrap_or_default();
+        panic!("TLS server failed to start ({last}); stderr: {stderr}");
     };
-    let server = spawn("http/1.1");
-    let (ip, m) = probe::sni_stage1_probe(
+    let (server, port) = spawn("http/1.1");
+    let (ip, m) = probe::sni_stage1_probe_at(
         "www.example.com",
+        port,
         5,
         true,
         false,
@@ -1361,23 +1392,16 @@ fn sni_stage1_stage2_local_tls_e2e() {
     assert_eq!(m.http_code, 200, "{m:?}");
     assert!(m.app_s > 0.0);
     drop(server);
-    // Port must free before rebinding; failure here is a real
-    // failure now, not a silent skip.
-    let mut freed = false;
-    for _ in 0..50 {
-        if std::net::TcpStream::connect("127.0.0.1:443").is_err() {
-            freed = true;
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
-    assert!(freed, ":443 never freed after stage-1 server exit");
-    let _server = spawn("h2,http/1.1");
-    let check = probe::sni_openssl_check("www.example.com", "127.0.0.1".parse().unwrap(), 5);
+    // Fresh ephemeral port for stage 2: no fixed-port rebind,
+    // so no wait-for-free / TIME_WAIT race between stages.
+    let (_server, port) = spawn("h2,http/1.1");
+    let check =
+        probe::sni_openssl_check_at("www.example.com", "127.0.0.1".parse().unwrap(), port, 5);
     assert_eq!(check.tls13, Some(true), "{check:?}");
     assert_eq!(check.alpn, "h2", "{check:?}");
     assert_eq!(check.san, Some(true), "{check:?}");
     // Wrong SNI name must not pass SAN.
-    let bad = probe::sni_openssl_check("other.example.net", "127.0.0.1".parse().unwrap(), 5);
+    let bad =
+        probe::sni_openssl_check_at("other.example.net", "127.0.0.1".parse().unwrap(), port, 5);
     assert_eq!(bad.san, Some(false), "{bad:?}");
 }

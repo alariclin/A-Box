@@ -146,12 +146,14 @@ jobs:
         include:
           - arch: x86_64
             target: x86_64-unknown-linux-musl
-            # Measured 3,901,800 B at v194; gate = measured +15%.
-            max_size: 4500000
+            # Measured 4,765,960 B on 2026-12-22 (v206, with
+            # -C passes=mergefunc); gate = measured +~5%.
+            max_size: 5000000
           - arch: aarch64
             target: aarch64-unknown-linux-musl
-            # Measured 3,376,192 B at v194; gate = measured +15%.
-            max_size: 3900000
+            # Measured ~4,102,720 B on 2026-12-22 (v206, with
+            # -C passes=mergefunc); gate = measured +~5%.
+            max_size: 4300000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
         with:

@@ -47,6 +47,9 @@ mod schema;
 #[path = "../src/service.rs"]
 mod service;
 #[allow(dead_code)]
+#[path = "../src/singbox_geo.rs"]
+mod singbox_geo;
+#[allow(dead_code)]
 #[path = "../src/sni_library.rs"]
 mod sni_library;
 #[allow(dead_code)]

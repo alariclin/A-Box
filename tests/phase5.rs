@@ -336,8 +336,18 @@ fn cnblock_inject_strip_idempotent() {
     let rules = cfg["routing"]["rules"].as_array().unwrap();
     // private, bittorrent head, whitelist, geosite:cn, geoip:cn, google
     assert_eq!(rules.len(), 6);
-    assert_eq!(rules[2]["domain"].as_array().unwrap().len(), 60);
+    // 60 exact full: + 18 shared suffix domain: exemptions.
+    assert_eq!(rules[2]["domain"].as_array().unwrap().len(), 60 + 18);
     assert!(rules[2]["domain"][0].as_str().unwrap().starts_with("full:"));
+    assert_eq!(
+        rules[2]["domain"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d.as_str().unwrap().starts_with("domain:"))
+            .count(),
+        18
+    );
     assert_eq!(cfg["routing"]["domainStrategy"], json!("IPOnDemand"));
     cnblock::inject_xray(&mut cfg, false, &policy).unwrap();
     assert_eq!(
@@ -668,6 +678,9 @@ mod envfile;
 #[allow(dead_code)]
 #[path = "../src/health.rs"]
 mod health;
+#[allow(dead_code)]
+#[path = "../src/singbox_geo.rs"]
+mod singbox_geo;
 #[allow(dead_code)]
 #[path = "../src/toolbox.rs"]
 mod toolbox;

@@ -48,6 +48,7 @@ mod proto2;
 mod safe_open;
 mod schema;
 mod service;
+mod singbox_geo;
 mod sni_library;
 mod state;
 mod toolbox;
@@ -1453,6 +1454,7 @@ fn deploy_converge(
     }
     // cn-block injection in memory.
     let mut need_artifacts = false;
+    let mut geo_rule_set_files: Vec<(String, Vec<u8>, u32)> = Vec::new();
     for (rel, data) in cfg_files.iter_mut() {
         match rel.as_str() {
             "usr/local/etc/xray/config.json" => {
@@ -1474,6 +1476,22 @@ fn deploy_converge(
                 let mut cfg = jsonc::parse_jsonc(&text)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
                 cnblock::inject_singbox(&mut cfg, cn_on, &policy, "/etc/ddr/cn-block")?;
+                // Stock-config migration (sing-box 1.14): a
+                // pre-existing config carried verbatim may hold
+                // the legacy WireGuard outbound shape and/or
+                // geosite/geoip rule-set references with no
+                // definitions -- both crash 1.14 at startup.
+                // Migrate the endpoint, derive definitions
+                // from the Loyalsoldier dat, clean up what
+                // cannot be derived (notes, never silent).
+                changed.extend(singbox_geo::migrate_legacy_warp(&mut cfg)?);
+                let ensured = singbox_geo::ensure_geo_rule_sets(
+                    root,
+                    &mut cfg,
+                    &std::collections::BTreeSet::new(),
+                )?;
+                geo_rule_set_files.extend(ensured.files);
+                changed.extend(ensured.notes);
                 *data = format!(
                     "{}\n",
                     serde_json::to_string_pretty(&cfg).map_err(std::io::Error::other)?
@@ -1511,6 +1529,10 @@ fn deploy_converge(
     for (rel, data) in cfg_files {
         files.retain(|(r, _, _)| r != &rel);
         files.push((rel, data, 0o600));
+    }
+    for (rel, data, mode) in geo_rule_set_files {
+        files.retain(|(r, _, _)| r != &rel);
+        files.push((rel, data, mode));
     }
     // --- one Tx for everything ---
     let mut tx = tx::Tx::begin(root)?;
@@ -5104,6 +5126,54 @@ fn winbounds(
             replaced += 1;
         }
     }
+    // cn-block sync on the merged config, in memory, same Tx
+    // (v206): wcfg fabricates a bare default when the core has
+    // no config yet, so adding e.g. a TUIC inbound (sing-box)
+    // or standalone VLESS-ENC inbounds (Xray) under an enabled
+    // policy used to write a config with no private reject, no
+    // whitelist and no abox-cn rule-set -- the new inbound
+    // bypassed the mainland block until some later sync.
+    // Inject/strip here exactly as sync_configs would, before
+    // anything is written: a corrupt policy refuses (never
+    // reads as off), and a sing-box config that will reference
+    // a missing derived rule-set derives it into the same Tx
+    // or fails closed before commit (deploy-path precedent).
+    if schema::cn_block_state(root) == "unknown" {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "cn-block policy exists but is unreadable/corrupt; refusing to merge inbounds",
+        ));
+    }
+    let policy = schema::load_policy(root);
+    let cn_on = schema::policy_enabled(&policy);
+    if singbox {
+        cnblock::inject_singbox(&mut cfg, cn_on, &policy, "/etc/ddr/cn-block")?;
+    } else {
+        cnblock::inject_xray(&mut cfg, cn_on, &policy)?;
+    }
+    let mut derived: Vec<(String, Vec<u8>, u32)> = Vec::new();
+    if singbox
+        && cn_on
+        && (!root.join("etc/ddr/cn-block/abox-cn.json").is_file()
+            || (schema::policy_bool(&policy, "block_hktwmo", false)
+                && !root.join("etc/ddr/cn-block/abox-hktwmo.json").is_file()))
+    {
+        let (files, _summary) =
+            cnblock::derived_files(root, "usr/local/share/xray").map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!(
+                        "cn_block is on but its derived artifacts are unavailable ({e}); \
+                         inbound merge aborted before commit, cn_block policy preserved -- \
+                         install geo data / run cn-block derive, or turn cn_block off explicitly"
+                    ),
+                )
+            })?;
+        derived = files
+            .into_iter()
+            .map(|(rel, data)| (rel, data, 0o644))
+            .collect();
+    }
     let mut files = vec![
         (
             rel.to_string(),
@@ -5130,8 +5200,17 @@ fn winbounds(
         ),
     ];
     files.extend(extra.iter().cloned());
+    for (rel, data, mode) in derived {
+        if !files.iter().any(|(r, _, _)| r == &rel) {
+            files.push((rel, data, mode));
+        }
+    }
     let mut notes = wwrite(root, &files)?;
     notes.push(format!("inbounds replaced={replaced}"));
+    notes.push(format!(
+        "{rel}: cn-block {}",
+        if cn_on { "on" } else { "off" }
+    ));
     let _ = tx::chown_service_config(root, rel);
     Ok(notes)
 }
@@ -5964,12 +6043,19 @@ fn routing_sync(
         .collect();
     let mut xcfg = wcfg(root, xr, false)?;
     let mut scfg = wcfg(root, sb, true)?;
+    let sb_present = root.join(sb).exists();
+    let mut notes: Vec<String> = Vec::new();
     if drop_warp_outbound {
-        for cfg in [&mut xcfg, &mut scfg] {
-            if let Some(arr) = cfg.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
-                arr.retain(|o| o.get("tag").and_then(|v| v.as_str()) != Some("warp-out"));
-            }
-        }
+        // Both namespaces: xray outbound, sing-box endpoint
+        // (and any legacy sing-box outbound).
+        singbox_geo::remove_warp(&mut xcfg)?;
+        singbox_geo::remove_warp(&mut scfg)?;
+    } else if sb_present {
+        // Stock sing-box config may still carry the pre-1.14
+        // WireGuard outbound shape, which 1.14 refuses to
+        // decode; migrate it to endpoints[] on every routing
+        // rewrite instead of re-emitting a crashing config.
+        notes.extend(singbox_geo::migrate_legacy_warp(&mut scfg)?);
     }
     let (abs_x, abs_s) = schema::load_absorbed(root);
     let cur_x: Vec<Value> = xcfg
@@ -6014,6 +6100,20 @@ fn routing_sync(
         .as_object_mut()
         .ok_or_else(|| werr("route not object"))?
         .insert("rules".into(), json!(ms.rules));
+    // Every geosite/geoip rule-set the spliced sing-box rules
+    // reference must be defined (local source derived from the
+    // Loyalsoldier dat) or sing-box 1.14 dies at startup with
+    // "rule-set not found" while `check` passes. Lenient here:
+    // routing_sync replays existing state (delete/move/remove),
+    // so underivable stock references are cleaned up with
+    // notes rather than blocking the operation.
+    let mut geo_files: Vec<(String, Vec<u8>, u32)> = Vec::new();
+    if sb_present {
+        let ensured =
+            singbox_geo::ensure_geo_rule_sets(root, &mut scfg, &std::collections::BTreeSet::new())?;
+        geo_files = ensured.files;
+        notes.extend(ensured.notes);
+    }
     let new_state = schema::routing_state_with_rules(routing_state, new_rules);
     let mut write_set: Vec<(String, Vec<u8>, u32)> = Vec::new();
     let mut restart: Vec<&str> = Vec::new();
@@ -6053,7 +6153,8 @@ fn routing_sync(
     for (rel, bytes) in schema::applied_records(&new_state, &mx.absorbed, &ms.absorbed) {
         write_set.push((rel, bytes, 0o600));
     }
-    let mut notes = wwrite(root, &write_set)?;
+    write_set.extend(geo_files);
+    notes.extend(wwrite(root, &write_set)?);
     if restart.is_empty() {
         notes.push("routing state saved; no core config present to splice into".into());
     }
@@ -7611,6 +7712,13 @@ fn wired_cmd(
             if !s_present {
                 notes.push("sing-box config absent; warp rules applied to xray only".into());
             }
+            if s_present {
+                // Stock pre-1.14 WireGuard outbound -> endpoint
+                // before the presence check below, so an existing
+                // WARP counts (and stops crashing sing-box 1.14)
+                // without needing --profile again.
+                notes.extend(singbox_geo::migrate_legacy_warp(&mut scfg)?);
+            }
             if pairs.iter().any(|(_, o)| o == "warp-out") {
                 match arg("--profile") {
                     Some(f) => {
@@ -7620,19 +7728,10 @@ fn wired_cmd(
                                 crate::safe_open::CAP_CONFIG_BYTES,
                             )?)
                             .map_err(werr)?;
-                        let xo: Value = serde_json::from_str(&prof.render_xray_outbound_json())
-                            .map_err(|e| werr(e.to_string()))?;
-                        let so: Value = serde_json::from_str(&prof.render_singbox_outbound_json())
-                            .map_err(|e| werr(e.to_string()))?;
-                        let mut targets: Vec<(&mut Value, Value)> = Vec::new();
                         if x_present {
-                            targets.push((&mut xcfg, xo));
-                        }
-                        if s_present {
-                            targets.push((&mut scfg, so));
-                        }
-                        for (cfg, ob) in targets {
-                            let arr = cfg
+                            let xo: Value = serde_json::from_str(&prof.render_xray_outbound_json())
+                                .map_err(|e| werr(e.to_string()))?;
+                            let arr = xcfg
                                 .as_object_mut()
                                 .ok_or_else(|| werr("core config not object"))?
                                 .entry("outbounds")
@@ -7642,10 +7741,20 @@ fn wired_cmd(
                             arr.retain(|o| {
                                 o.get("tag").and_then(|v| v.as_str()) != Some("warp-out")
                             });
-                            arr.push(ob);
+                            arr.push(xo);
+                        }
+                        if s_present {
+                            // sing-box 1.14: WireGuard lives in
+                            // endpoints[], not outbounds[]; the
+                            // splice clears any legacy warp-out
+                            // outbound (duplicate-tag crash).
+                            let so: Value =
+                                serde_json::from_str(&prof.render_singbox_endpoint_json())
+                                    .map_err(|e| werr(e.to_string()))?;
+                            notes.extend(singbox_geo::splice_warp_endpoint(&mut scfg, so)?);
                         }
                         notes.push(format!(
-                            "warp-out outbound from wgcf profile endpoint={}",
+                            "warp-out from wgcf profile endpoint={} (xray outbound / sing-box endpoint)",
                             prof.endpoint
                         ));
                     }
@@ -7655,21 +7764,14 @@ fn wired_cmd(
                         // reference into the other (and a
                         // sing-box-only warp-out is not
                         // "missing" just because xray lacks it).
-                        let has_warp = |cfg: &Value| {
-                            cfg.get("outbounds")
-                                .and_then(|v| v.as_array())
-                                .map(|a| {
-                                    a.iter().any(|o| {
-                                        o.get("tag").and_then(|v| v.as_str()) == Some("warp-out")
-                                    })
-                                })
-                                .unwrap_or(false)
-                        };
+                        // singbox_geo::has_warp reads endpoints[]
+                        // too (sing-box 1.14) as well as the
+                        // legacy outbound form.
                         let mut missing: Vec<&str> = Vec::new();
-                        if x_present && !has_warp(&xcfg) {
+                        if x_present && !singbox_geo::has_warp(&xcfg) {
                             missing.push("xray");
                         }
-                        if s_present && !has_warp(&scfg) {
+                        if s_present && !singbox_geo::has_warp(&scfg) {
                             missing.push("sing-box");
                         }
                         if !missing.is_empty() {
@@ -7734,6 +7836,26 @@ fn wired_cmd(
                 .as_object_mut()
                 .ok_or_else(|| werr("route not object"))?
                 .insert("rules".into(), json!(ms.rules));
+            // Define every geosite/geoip rule-set the spliced
+            // sing-box rules reference (local source derived
+            // from the Loyalsoldier dat) or sing-box 1.14 dies
+            // at startup ("rule-set not found") while `check`
+            // passes. Strict for this owner's new rules: an
+            // underivable category (dat missing / typo) refuses
+            // before anything is written; stock foreign
+            // references are cleaned up with notes.
+            let mut geo_files: Vec<(String, Vec<u8>, u32)> = Vec::new();
+            if s_present {
+                let must_tags = singbox_geo::rule_set_refs_from_rules(
+                    &new_state_rules
+                        .iter()
+                        .filter_map(|r| r.get("singbox_rule").cloned())
+                        .collect::<Vec<_>>(),
+                );
+                let ensured = singbox_geo::ensure_geo_rule_sets(root, &mut scfg, &must_tags)?;
+                geo_files = ensured.files;
+                notes.extend(ensured.notes);
+            }
             // Bash truth: .routing-state (outbounds/presets kept)
             // + per-core applied records carrying absorbed sets.
             let new_state = schema::routing_state_with_rules(routing_state, kept);
@@ -7772,6 +7894,7 @@ fn wired_cmd(
             for (rel, bytes) in schema::applied_records(&new_state, &mx.absorbed, &ms.absorbed) {
                 write_set.push((rel, bytes, 0o600));
             }
+            write_set.extend(geo_files);
             notes.extend(wwrite(root, &write_set)?);
             notes.push(format!("warp rules owner={owner} count={} (managed rules rebuilt; foreign routing rules preserved)", rules.len()));
             let mut restart_units: Vec<&str> = Vec::new();
@@ -19730,6 +19853,264 @@ mod ds79_tests {
         let r = root("remove");
         let notes = run(&r, "tuic", &["remove"], schema::Init::Systemd).unwrap();
         assert!(notes.join(" ").contains("tuic removed"), "{notes:?}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    // Minimal Loyalsoldier-shaped geo pair for derived_files:
+    // geosite CN suffix example.cn, geoip CN 203.0.113.0/24.
+    fn geo_field(num: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![(num << 3) | 2];
+        let mut len = payload.len();
+        loop {
+            let b = (len & 0x7f) as u8;
+            len >>= 7;
+            if len == 0 {
+                v.push(b);
+                break;
+            }
+            v.push(b | 0x80);
+        }
+        v.extend_from_slice(payload);
+        v
+    }
+    fn seed_geo_pair(r: &Path) {
+        let mut dom = vec![0x08, 2u8]; // type=Domain
+        dom.extend(geo_field(2, b"example.cn"));
+        let mut site_entry = geo_field(1, b"CN");
+        site_entry.extend(geo_field(2, &dom));
+        let geosite = geo_field(1, &site_entry);
+        let mut cidr = geo_field(1, &[203, 0, 113, 0]);
+        cidr.extend([0x10, 24]);
+        let mut ip_entry = geo_field(1, b"CN");
+        ip_entry.extend(geo_field(2, &cidr));
+        let geoip = geo_field(1, &ip_entry);
+        for (rel, data) in [
+            ("usr/local/share/xray/geosite.dat", geosite),
+            ("usr/local/share/xray/geoip.dat", geoip),
+        ] {
+            let p = r.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, data).unwrap();
+        }
+    }
+
+    #[test]
+    fn v206_winbounds_tuic_fresh_config_gets_cn_block() {
+        // No sing-box config + cn-block policy on + add TUIC:
+        // the generated config must carry private reject ->
+        // whitelist direct -> abox-cn reject, in that order,
+        // with the derived rule-set present on disk. Before the
+        // winbounds sync this wrote wcfg's bare default and the
+        // TUIC inbound bypassed the mainland block entirely.
+        let r = root("tuic-cn");
+        write(
+            &r,
+            "etc/ddr/.cn-block-policy.json",
+            "{\"version\":1,\"cn_block\":true}",
+        );
+        seed_geo_pair(&r);
+        assert!(!r.join("etc/sing-box/config.json").exists());
+        let notes = run(
+            &r,
+            "tuic",
+            &[
+                "deploy",
+                "--port",
+                "9443",
+                "--uuid",
+                UUID,
+                "--password",
+                "test-password-123",
+                "--server",
+                "203.0.113.7",
+            ],
+            schema::Init::Systemd,
+        )
+        .unwrap();
+        assert!(
+            notes
+                .join(" ")
+                .contains("etc/sing-box/config.json: cn-block on"),
+            "{notes:?}"
+        );
+        let cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            cfg["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ib| ib["type"] == json!("tuic") && ib["tag"] == json!(proto2::TUIC_TAG)),
+            "{cfg}"
+        );
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let pos = |pred: &dyn Fn(&Value) -> bool| {
+            rules
+                .iter()
+                .position(pred)
+                .unwrap_or_else(|| panic!("rule missing in {rules:?}"))
+        };
+        let priv_at = pos(&|rule| {
+            rule["action"] == json!("reject")
+                && rule["ip_cidr"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("127.0.0.0/8")))
+                && rule["ip_cidr"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("192.168.0.0/16")))
+        });
+        let wl_at = pos(&|rule| {
+            rule["outbound"] == json!("direct")
+                && rule["domain"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("fonts.googleapis.com")))
+        });
+        let cn_at = pos(&|rule| {
+            rule["action"] == json!("reject")
+                && rule["rule_set"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("abox-cn")))
+        });
+        assert!(priv_at < wl_at && wl_at < cn_at, "{rules:?}");
+        assert!(
+            cfg["route"]["rule_set"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|rs| {
+                    rs["tag"] == json!("abox-cn")
+                        && rs["path"] == json!("/etc/ddr/cn-block/abox-cn.json")
+                }),
+            "{cfg}"
+        );
+        let derived = std::fs::read_to_string(r.join("etc/ddr/cn-block/abox-cn.json")).unwrap();
+        assert!(derived.contains("example.cn"), "{derived}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn v206_winbounds_tuic_cn_on_without_geo_fails_closed() {
+        // Policy on, no config, no geo pair, no derived
+        // rule-set: refuse before commit instead of writing an
+        // unblocked (or dangling-rule-set) sing-box config.
+        let r = root("tuic-cn-nogeo");
+        write(
+            &r,
+            "etc/ddr/.cn-block-policy.json",
+            "{\"version\":1,\"cn_block\":true}",
+        );
+        let err = run(
+            &r,
+            "tuic",
+            &[
+                "deploy",
+                "--port",
+                "9443",
+                "--uuid",
+                UUID,
+                "--password",
+                "test-password-123",
+                "--server",
+                "203.0.113.7",
+            ],
+            schema::Init::Systemd,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("derived artifacts are unavailable"), "{err}");
+        assert!(
+            !r.join("etc/sing-box/config.json").exists(),
+            "config written despite cn-block derivation failure"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn v206_winbounds_vless_enc_standalone_gets_cn_block() {
+        // Standalone VLESS-ENC (no Xray config yet) under an
+        // enabled policy: same winbounds sync, Xray flavour --
+        // private block -> full: whitelist direct -> geosite:cn
+        // / geoip:cn block, in that order.
+        let r = root("enc-cn");
+        write(
+            &r,
+            "etc/ddr/.cn-block-policy.json",
+            "{\"version\":1,\"cn_block\":true}",
+        );
+        assert!(!r.join("usr/local/etc/xray/config.json").exists());
+        let notes = run(
+            &r,
+            "vless-enc",
+            &[
+                "deploy",
+                "--decryption",
+                "mlkem768x25519plus.native.600s.testdec",
+                "--encryption",
+                "mlkem768x25519plus.native.0rtt.testenc",
+                "--uuid",
+                UUID,
+                "--server",
+                "203.0.113.7",
+            ],
+            schema::Init::Systemd,
+        )
+        .unwrap();
+        assert!(
+            notes
+                .join(" ")
+                .contains("usr/local/etc/xray/config.json: cn-block on"),
+            "{notes:?}"
+        );
+        let cfg: Value = serde_json::from_str(
+            &std::fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            cfg["inbounds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|ib| ib["tag"] == json!("vision-enc")),
+            "{cfg}"
+        );
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let pos = |pred: &dyn Fn(&Value) -> bool| {
+            rules
+                .iter()
+                .position(pred)
+                .unwrap_or_else(|| panic!("rule missing in {rules:?}"))
+        };
+        let priv_at = pos(&|rule| {
+            rule["outboundTag"] == json!("block")
+                && rule["ip"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("10.0.0.0/8")))
+        });
+        let wl_at = pos(&|rule| {
+            rule["outboundTag"] == json!("direct")
+                && rule["domain"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("full:fonts.googleapis.com")))
+        });
+        let site_at = pos(&|rule| {
+            rule["outboundTag"] == json!("block")
+                && rule["domain"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("geosite:cn")))
+        });
+        let ip_at = pos(&|rule| {
+            rule["outboundTag"] == json!("block")
+                && rule["ip"]
+                    .as_array()
+                    .is_some_and(|a| a.contains(&json!("geoip:cn")))
+        });
+        assert!(
+            priv_at < wl_at && wl_at < site_at && site_at < ip_at,
+            "{rules:?}"
+        );
+        assert_eq!(cfg["routing"]["domainStrategy"], json!("IPOnDemand"));
         let _ = std::fs::remove_dir_all(&r);
     }
 }

@@ -165,11 +165,13 @@ pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
                             let euid = unsafe { libc::geteuid() };
                             // ds71: group/world-writable ancestor
                             // lets another local user swap the tree
-                            // (sticky world-writable /tmp excepted:
-                            // sticky bars deleting others' entries).
+                            // (sticky writable /tmp excepted: sticky
+                            // bars deleting others' entries, whatever
+                            // writable bits are set -- /tmp is 1777,
+                            // so both group- and world-write are on).
                             let mode = m.permissions().mode();
                             let writable = mode & 0o022;
-                            let sticky_tmp = mode & 0o1000 != 0 && writable == 0o002;
+                            let sticky_tmp = mode & 0o1000 != 0;
                             if m.file_type().is_symlink()
                                 || !m.is_dir()
                                 || (m.uid() != 0 && m.uid() != euid)
@@ -4029,10 +4031,85 @@ mod legf_tests {
             vec!["/usr/sbin/sysctl", "--system"],
             vec!["/sbin/sysctl", "--system"],
             vec!["xray", "vlessenc"],
-            vec!["/usr/local/bin/xray", "vlessenc"],
             vec!["timedatectl", "set-ntp", "true"],
         ] {
             assert!(validate_argv(&ok).is_ok(), "{ok:?}");
+        }
+        // Managed absolute path shape: a fictional sandbox prefix
+        // (no such ancestor exists, so the ds71 trust walk skips
+        // it and only the shape is judged) passes on any host.
+        // The canonical /usr/local/bin/xray cannot be asserted
+        // unconditionally: validate_argv also judges the host
+        // filesystem there (CI runners ship /usr/local/bin
+        // group/world-writable, Debian /usr/local 2775), and an
+        // untrusted ancestor/file must refuse -- that is the
+        // production rule, not a shape failure. Assert the
+        // canonical verdict matches the host trust state exactly:
+        // trusted host => ok, untrusted host => untrusted error.
+        let fictional = format!("/abox-n9-fixture-{}/usr/local/bin/xray", std::process::id());
+        assert!(
+            std::fs::symlink_metadata(format!("/abox-n9-fixture-{}", std::process::id()))
+                .is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+            "fictional fixture prefix unexpectedly exists"
+        );
+        assert!(
+            validate_argv(&[&fictional, "vlessenc"]).is_ok(),
+            "{fictional}"
+        );
+        assert!(
+            validate_argv(&[&fictional, "vlessenc", "extra"]).is_err(),
+            "{fictional} extra arg must refuse"
+        );
+        let canonical_trusted = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let euid = unsafe { libc::geteuid() };
+            let ancestor_ok = |p: &str| match std::fs::symlink_metadata(p) {
+                Ok(m) => {
+                    let mode = m.permissions().mode();
+                    !m.file_type().is_symlink()
+                        && m.is_dir()
+                        && (m.uid() == 0 || m.uid() == euid)
+                        && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+                }
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+            };
+            let file_ok = match std::fs::symlink_metadata("/usr/local/bin/xray") {
+                Ok(m0) => {
+                    let m = if m0.file_type().is_symlink() {
+                        std::fs::metadata("/usr/local/bin/xray").ok()
+                    } else {
+                        Some(m0)
+                    };
+                    m.is_some_and(|m| {
+                        m.is_file()
+                            && (m.uid() == 0 || m.uid() == euid)
+                            && m.permissions().mode() & 0o022 == 0
+                    })
+                }
+                Err(e) => e.kind() == io::ErrorKind::NotFound,
+            };
+            ["/", "/usr", "/usr/local", "/usr/local/bin"]
+                .iter()
+                .all(|p| ancestor_ok(p))
+                && file_ok
+        };
+        match validate_argv(&["/usr/local/bin/xray", "vlessenc"]) {
+            Ok(()) => assert!(
+                canonical_trusted,
+                "canonical xray accepted on an untrusted host path"
+            ),
+            Err(e) => {
+                assert!(
+                    !canonical_trusted,
+                    "canonical xray refused on a trusted host path: {e}"
+                );
+                assert!(
+                    e.to_string().contains("untrusted")
+                        || e.to_string().contains("unresolvable")
+                        || e.to_string().contains("unreadable"),
+                    "canonical xray refusal is not a trust refusal: {e}"
+                );
+            }
         }
         for bad in [
             vec!["chmod", "777", "/swapfile"],
@@ -4635,6 +4712,59 @@ mod audit19_live {
         let r = validate_argv(&[&prog, "vlessenc"]);
         let _ = std::fs::remove_dir_all(&base);
         assert!(r.is_err(), "group-writable ancestor must refuse, got {r:?}");
+    }
+    #[test]
+    fn ds71_managed_sticky_writable_ancestor_allowed() {
+        // /tmp-style ancestor: sticky + group/world-writable
+        // (1777). Sticky bars other users deleting the tree, so
+        // the ds71 writable-ancestor refusal must not fire --
+        // the old predicate excepted only writable == 0o002 and
+        // refused every real /tmp (1777, writable bits 0o022).
+        // Fixture chain below /tmp is fully controlled (owner =
+        // euid, modes set explicitly, umask-proof); / and /tmp
+        // themselves are judged by the same trust predicate so
+        // an exotic host still asserts the exact verdict.
+        let base =
+            std::path::PathBuf::from(format!("/tmp/abox-ds71-sticky-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let bin = base.join("usr/local/bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("xray"), b"fake").unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for d in [
+                base.clone(),
+                base.join("usr"),
+                base.join("usr/local"),
+                bin.clone(),
+            ] {
+                std::fs::set_permissions(&d, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o1777)).unwrap();
+            std::fs::set_permissions(bin.join("xray"), std::fs::Permissions::from_mode(0o755))
+                .unwrap();
+        }
+        let prog = bin.join("xray").to_string_lossy().into_owned();
+        let r = validate_argv(&[&prog, "vlessenc"]);
+        let host_ancestors_trusted = {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let euid = unsafe { libc::geteuid() };
+            ["/", "/tmp"].iter().all(|p| {
+                std::fs::symlink_metadata(p).is_ok_and(|m| {
+                    let mode = m.permissions().mode();
+                    !m.file_type().is_symlink()
+                        && m.is_dir()
+                        && (m.uid() == 0 || m.uid() == euid)
+                        && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+                })
+            })
+        };
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(
+            r.is_ok(),
+            host_ancestors_trusted,
+            "sticky 1777 ancestor verdict mismatch: {r:?}"
+        );
     }
 }
 

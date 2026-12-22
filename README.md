@@ -50,7 +50,7 @@ A-Box deploys and maintains proxy and network services on a Linux VPS: it instal
 Run this on your VPS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/d9f05f66335bd93c672d50e022e834a9f32f68bf/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/793d1e6a837756ab2fcf108de8bb11b2c4cefd60/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 - Third-party mirrors are transport only, not an official endpoint: download, byte-compare against the official source above (`cmp`), and only then run. The installer verifies the signed download before running it, and says so on screen if it must downgrade the check (missing `python3`/`openssl`).
@@ -150,7 +150,7 @@ Item 1, **A-Check**, is the IP-reputation checker from the companion [A-Check](h
 
 **Core versions.** Xray, sing-box, Hysteria and shadowsocks-rust all default to the latest official stable release (`auto-stable`; draft/prerelease tags excluded). There is no cooling-off period; adoption still requires SHA-256 manifest verification, a binary version probe, a config check and a health gate. After an upstream download failure in `auto-stable` mode, automatic recovery re-selects a version: it tries the same-tag versioned mirror first, then the current verified mirror version, which may be older. If no usable upstream or mirror candidate exists, installation is refused; there is no automatic fixed-pin fallback. An explicit version can be requested in menu 14 or with `core --name <core> --version X.Y.Z`; for an explicit request, mirror recovery must match the selected tag exactly and never silently switches versions. For these four cores there is no `pinned` policy and no `ABOX_*_VERSION` / `ABOX_*_UPDATE_POLICY` environment override (the cloudflared fallback pin below is the exception). Xray >= `v26.9.8` has a REALITY ML-KEM ClientHello requirement that can break client interoperability, so client handshakes must still be verified when adopting a new Xray release. Argo cloudflared installs the latest stable release after digest/checksum cross-verification, falling back to the verified pin `2026.12.2`; the Wallos HTTPS frontend Caddy is not bundled — if you install it yourself, use Caddy `2.11.9` or newer. Ed25519 signature verification is enforced where signatures are published (see `docs/SIGNING.md`). Superseded assets in `core-binaries` are pruned on mirror refresh; historical compatibility-pin mappings do not guarantee availability, so this release is not a multi-version rollback store.
 
-**SNI candidates.** The repository ships a seed list of 4,088 candidate hostnames (`data/sni-candidates.txt`, embedded in the Rust binary). The toolbox can test them from the target VPS (full or mini test) and records the results. A listed hostname is only a candidate: it is not a guarantee that it works from your network or suits a specific REALITY deployment. The workflow fails closed when no valid list is available.
+**SNI candidates.** The repository ships a seed list of 746 candidate hostnames (`data/sni-candidates.txt`, embedded in the Rust binary). The toolbox can test them from the target VPS (full or mini test) and records the results. A listed hostname is only a candidate: it is not a guarantee that it works from your network or suits a specific REALITY deployment. The workflow fails closed when no valid list is available.
 
 ## Command line
 

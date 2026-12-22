@@ -1362,8 +1362,13 @@ impl WgcfProfile {
         )
     }
 
-    /// sing-box wireguard outbound (endpoint host unbracketed).
-    pub fn render_singbox_outbound_json(&self) -> String {
+    /// sing-box WireGuard endpoint object for the top-level
+    /// `endpoints[]` array (endpoint host unbracketed). NOT an
+    /// outbound: sing-box 1.14 removed the wireguard outbound
+    /// type and rejects this shape under `outbounds[]`
+    /// (`unknown field "address"`, verified 1.14.10
+    /// 2026-12-22); splice via singbox_geo::splice_warp_endpoint.
+    pub fn render_singbox_endpoint_json(&self) -> String {
         format!(
             "{{\"type\":\"wireguard\",\"tag\":\"warp-out\",\"address\":{},\"private_key\":{},\"mtu\":1280,\"peers\":[{{\"address\":{},\"port\":{},\"public_key\":{},\"persistent_keepalive_interval\":25,\"allowed_ips\":[\"0.0.0.0/0\",\"::/0\"]}}]}}",
             json_str_array(&self.addresses()),
@@ -2261,7 +2266,7 @@ mod tests {
         let p = parse_wgcf_profile(&text).unwrap();
         assert_eq!(p.endpoint_host, "2606:4700:d0::a29f:c001");
         assert_eq!(p.endpoint, "[2606:4700:d0::a29f:c001]:2408");
-        let s = p.render_singbox_outbound_json();
+        let s = p.render_singbox_endpoint_json();
         assert!(s.contains("\"address\":\"2606:4700:d0::a29f:c001\""));
         let x = p.render_xray_outbound_json();
         assert!(x.contains("\"endpoint\":\"[2606:4700:d0::a29f:c001]:2408\""));
@@ -2289,7 +2294,7 @@ mod tests {
         assert!(x.contains("\"protocol\":\"wireguard\",\"tag\":\"warp-out\""));
         assert!(x.contains("\"mtu\":1280"));
         assert!(x.contains("\"keepAlive\":25"));
-        let s = p.render_singbox_outbound_json();
+        let s = p.render_singbox_endpoint_json();
         assert!(s.contains("\"type\":\"wireguard\",\"tag\":\"warp-out\""));
         assert!(s.contains("\"persistent_keepalive_interval\":25"));
         assert!(s.contains("\"allowed_ips\":[\"0.0.0.0/0\",\"::/0\"]"));

@@ -50,7 +50,7 @@ A-Box 用於在 Linux VPS 上部署和維護代理與網路服務：安裝和設
 在 VPS 上執行這一行即可：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/d9f05f66335bd93c672d50e022e834a9f32f68bf/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/793d1e6a837756ab2fcf108de8bb11b2c4cefd60/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 - 第三方鏡像僅作傳輸通道、不是官方入口：先下載，與上面官方來源逐位元組比對（`cmp`）通過後才執行。安裝程式執行前會校驗簽名下載；缺少 `python3`/`openssl` 需降級校驗時會在螢幕上明示。
@@ -150,7 +150,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 **核心版本。** Xray、sing-box、Hysteria 與 shadowsocks-rust 均預設跟隨官方最新穩定版（`auto-stable`，排除草稿／預發佈標籤）。不設冷卻期；採用前仍須通過 SHA-256 清單校驗、二進位版本探測、設定檢查與健康檢查關卡。`auto-stable` 模式下上游下載失敗後，自動復原會重新選版：先嘗試同標籤版本化鏡像，再嘗試目前經驗證的鏡像版本，後者可能較舊。上游與鏡像均無可用候選時，安裝程式拒絕安裝；不會自動回退到固定相容釘版。明確版本可在選單 14 或用 `core --name <core> --version X.Y.Z` 請求；明確指定時鏡像復原必須與所選標籤完全符合，絕不悄悄換版。這四核心沒有 `pinned` 策略，也沒有 `ABOX_*_VERSION` / `ABOX_*_UPDATE_POLICY` 環境覆寫（下文 cloudflared 的兜底釘版為例外）。Xray >= `v26.9.8` 對 REALITY ClientHello 有 ML-KEM 要求，可能破壞用戶端互通，因此採用新版 Xray 時仍須驗證用戶端握手。Argo 使用的 cloudflared 在 digest/checksums 交叉校驗後安裝最新穩定版，失敗時回退到已驗釘版 `2026.12.2`；Wallos 的 HTTPS 前端 Caddy 不內建——如自行安裝，請使用 Caddy `2.11.9` 或更新版本。已發佈簽章時強制執行 Ed25519 驗簽（見 `docs/SIGNING.md`）。`core-binaries` 中被取代的資產會在鏡像更新時刪除；歷史相容釘版對應關係不保證對應版本仍然可用，因此該發佈不是多版本回滾庫。
 
-**SNI 候選。** 倉庫自帶 4,088 條候選網域種子列表（`data/sni-candidates.txt`，已內嵌進 Rust 二進位）。工具箱可在目標 VPS 上實測優選（完整版或微型版）並保存記錄。列表裡的網域只是候選，不保證在你的網路可用、也不保證適合某個具體的 REALITY 部署。拿不到有效列表時該流程直接失敗，不硬湊。
+**SNI 候選。** 倉庫自帶 746 條候選網域種子列表（`data/sni-candidates.txt`，已內嵌進 Rust 二進位）。工具箱可在目標 VPS 上實測優選（完整版或微型版）並保存記錄。列表裡的網域只是候選，不保證在你的網路可用、也不保證適合某個具體的 REALITY 部署。拿不到有效列表時該流程直接失敗，不硬湊。
 
 ## 命令行
 

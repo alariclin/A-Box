@@ -47,13 +47,32 @@ pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result
         ));
     }
     let dir = "usr/local/share/xray";
+    // sing-box geosite/geoip rule-sets derived from this pair
+    // (etc/ddr/cn-block/geosite-*.json / geoip-*.json) refresh
+    // with it, or WARP/split routing keeps matching last
+    // month's categories. Derived from the new bytes in
+    // memory before any write; a category that vanished from
+    // the new pair keeps its existing file (note), it does not
+    // fail the geo install or break the running config.
+    let mut geo_derived: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut geo_notes: Vec<String> = Vec::new();
+    for tag in crate::singbox_geo::geo_tags_to_refresh(root) {
+        match crate::singbox_geo::derive_rule_set_bytes(&tag, geosite, geoip) {
+            Ok(bytes) => geo_derived.push((crate::singbox_geo::rule_set_rel(&tag), bytes)),
+            Err(e) => geo_notes.push(format!(
+                "rule-set {tag}: re-derive from new geo pair failed ({e}); \
+                 keeping existing {}",
+                crate::singbox_geo::rule_set_rel(&tag)
+            )),
+        }
+    }
     // Pair atomicity (ds110): snapshot the installed pair + derived
     // artifacts first; any failure after the first write restores
     // the snapshot, so a failed install never leaves a mixed
     // new/old pair or stale derived files behind. A snapshot read
     // error other than NotFound (symlink/dir/oversize target)
     // aborts before anything is written.
-    let targets: Vec<PathBuf> = [
+    let mut target_rels: Vec<String> = vec![
         format!("{dir}/geosite.dat"),
         format!("{dir}/geoip.dat"),
         "etc/ddr/cn-block/abox-cn.json".into(),
@@ -61,10 +80,9 @@ pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result
         "etc/ddr/cn-block/ss-cn.acl".into(),
         "etc/ddr/cn-block/ss-cn-hktwmo.acl".into(),
         "etc/ddr/cn-block/full.txt".into(),
-    ]
-    .iter()
-    .map(|rel| root.join(rel))
-    .collect();
+    ];
+    target_rels.extend(geo_derived.iter().map(|(rel, _)| rel.clone()));
+    let targets: Vec<PathBuf> = target_rels.iter().map(|rel| root.join(rel)).collect();
     let mut snapshot: Vec<Option<Vec<u8>>> = Vec::new();
     for t in &targets {
         match crate::safe_open::read_capped(t, crate::safe_open::CAP_LARGE_BYTES) {
@@ -88,6 +106,11 @@ pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result
             cn_ip.len()
         )];
         notes.extend(cnblock::derive_artifacts(root, dir)?);
+        for (rel, bytes) in &geo_derived {
+            tx::atomic_write(&root.join(rel), bytes, 0o644)?;
+            notes.push(format!("{rel} re-derived from new geo pair"));
+        }
+        notes.extend(geo_notes.iter().cloned());
         Ok(notes)
     })();
     let mut notes = match install {

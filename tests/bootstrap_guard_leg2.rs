@@ -191,12 +191,27 @@ fn warp_deploy_with_owned_wgcf_and_persisted_profile() {
         ],
     );
     assert!(o.status.success(), "{}", out(&o));
-    assert!(out(&o).contains("warp-out outbound"), "{}", out(&o));
+    assert!(
+        out(&o).contains("warp-out from wgcf profile"),
+        "{}",
+        out(&o)
+    );
     let x = fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
     assert!(x.contains("warp-out"), "{x}");
-    // Dual-core fixture: sing-box must get the outbound too.
-    let sb = fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
-    assert!(sb.contains("warp-out"), "{sb}");
+    // Dual-core fixture: sing-box gets warp-out as an endpoint
+    // (1.14 removed the WireGuard outbound type), not outbound.
+    let sb: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap())
+            .unwrap();
+    assert_eq!(sb["endpoints"][0]["tag"], "warp-out", "{sb}");
+    assert!(
+        sb["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|o| o["tag"] != "warp-out"),
+        "{sb}"
+    );
     // Private key never echoed on either stream.
     assert!(!out(&o).contains(key));
     assert!(!String::from_utf8_lossy(&o.stderr).contains(key));

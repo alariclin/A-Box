@@ -667,22 +667,26 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
         Off
     };
 
-    // WARP (N28): read the actual write path. The warp-out
-    // outbound is spliced into the live core configs
-    // (usr/local/etc/xray/config.json, etc/sing-box/config.json);
+    // WARP (N28): read the actual write path. warp-out is
+    // spliced into the live core configs
+    // (usr/local/etc/xray/config.json outbounds[],
+    // etc/sing-box/config.json endpoints[] since sing-box 1.14
+    // removed the WireGuard outbound; a legacy sing-box
+    // outbound still counts as present);
     // .routing-state only carries rules/presets and its legacy
     // "outbounds" array is never written by the WARP deploy, so
     // reading it left this cell permanently Off (or stale-On
     // after removal). Run = warp-out in a running core's config,
     // Stop = present but that core is down, Off = absent.
     let has_warp_out = |cfg: &Option<Value>| {
-        cfg.as_ref()
-            .and_then(|v| v.get("outbounds"))
-            .and_then(|v| v.as_array())
-            .is_some_and(|a| {
-                a.iter()
-                    .any(|o| o.get("tag").and_then(|t| t.as_str()) == Some("warp-out"))
+        cfg.as_ref().is_some_and(|v| {
+            ["outbounds", "endpoints"].iter().any(|key| {
+                v.get(key).and_then(|a| a.as_array()).is_some_and(|a| {
+                    a.iter()
+                        .any(|o| o.get("tag").and_then(|t| t.as_str()) == Some("warp-out"))
+                })
             })
+        })
     };
     let (warp_xray, warp_sb) = (has_warp_out(&xr_cfg), has_warp_out(&sb_cfg));
     d.cells[8] = if (warp_xray && xrun) || (warp_sb && srun) {
@@ -1998,11 +2002,18 @@ mod n28_tests {
             r#"{"inbounds":[],"outbounds":[{"tag":"direct","protocol":"freedom"}]}"#,
         );
         assert_eq!(collect(&r, "zh").cells[8], Off);
-        // sing-box live config counts too.
+        // sing-box live config counts too (legacy outbound form).
         write(
             &r,
             "etc/sing-box/config.json",
             r#"{"inbounds":[],"outbounds":[{"type":"wireguard","tag":"warp-out"}]}"#,
+        );
+        assert_eq!(collect(&r, "zh").cells[8], Stop);
+        // sing-box 1.14 form: warp-out lives in endpoints[].
+        write(
+            &r,
+            "etc/sing-box/config.json",
+            r#"{"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],"endpoints":[{"type":"wireguard","tag":"warp-out"}]}"#,
         );
         assert_eq!(collect(&r, "zh").cells[8], Stop);
         // Traffic: limit in .env (actual setup write path) lights

@@ -293,11 +293,22 @@ fn is_alpine(root: &Path) -> bool {
 /// root-owned and not group/world-writable (same bar as
 /// safe_open::resolve_trusted_program, checked here against root).
 fn identity_tool(root: &Path, name: &str) -> Option<std::path::PathBuf> {
+    identity_tool_owned_by(root, name, 0)
+}
+
+/// identity_tool with the required owner explicit. Production
+/// always passes 0 (above); the parameter exists so tests can
+/// exercise the search order / logical-path binding with a fake
+/// tool owned by the test euid -- a non-root CI runner cannot
+/// create the root-owned fixture the production bar demands,
+/// and asserting only the refusal there would leave the success
+/// path untested exactly where CI runs.
+fn identity_tool_owned_by(root: &Path, name: &str, owner_uid: u32) -> Option<std::path::PathBuf> {
     for dir in ["usr/sbin", "sbin", "usr/bin", "bin"] {
         let p = root.join(dir).join(name);
         if let Ok(m) = fs::metadata(&p) {
             if m.is_file()
-                && m.uid() == 0
+                && m.uid() == owner_uid
                 && m.permissions().mode() & 0o111 != 0
                 && m.permissions().mode() & 0o022 == 0
             {
@@ -1364,11 +1375,41 @@ mod ds107_tests {
     #[test]
     fn ds107_identity_tool_path_bound_and_validates() {
         // The validated absolute path is what run_identity_argv
-        // execs; validate_argv must accept that shape.
+        // execs; validate_argv must accept that shape. The fake
+        // tool is owned by whoever runs the test: root locally,
+        // the runner uid in CI. The search-order / path-binding
+        // success path is therefore exercised against the euid
+        // owner bar on every host, while the production wrapper
+        // (root-owned only) must accept the fake exactly when
+        // the test itself runs as root and refuse it otherwise.
         let r = root("identtool");
         write(&r, "usr/sbin/groupadd", b"#!/bin/sh\n");
-        let prog = identity_tool(&r, "groupadd").expect("root-owned fake tool");
+        write(&r, "bin/groupadd", b"#!/bin/sh\n");
+        write(&r, "usr/bin/userdel", b"#!/bin/sh\n");
+        let euid = unsafe { libc::geteuid() };
+        // usr/sbin wins over bin; the logical absolute path of
+        // the validated file is what gets exec'd.
+        let prog = identity_tool_owned_by(&r, "groupadd", euid).expect("euid-owned fake tool");
         assert_eq!(prog, std::path::PathBuf::from("/usr/sbin/groupadd"));
+        assert_eq!(
+            identity_tool_owned_by(&r, "userdel", euid),
+            Some(std::path::PathBuf::from("/usr/bin/userdel"))
+        );
+        // Production bar unchanged: root-owned only.
+        assert_eq!(
+            identity_tool(&r, "groupadd"),
+            (euid == 0).then(|| std::path::PathBuf::from("/usr/sbin/groupadd")),
+            "production identity_tool must refuse a non-root-owned tool"
+        );
+        // Group/world-writable tool refuses under either bar.
+        fs::set_permissions(
+            r.join("usr/sbin/groupadd"),
+            fs::Permissions::from_mode(0o775),
+        )
+        .unwrap();
+        fs::set_permissions(r.join("bin/groupadd"), fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(identity_tool_owned_by(&r, "groupadd", euid), None);
+        assert_eq!(identity_tool(&r, "groupadd"), None);
         crate::apply::live::validate_argv(&["/usr/sbin/groupadd", "--system", "abox-xray"])
             .unwrap();
         crate::apply::live::validate_argv(&["/usr/sbin/userdel", "abox-xray"]).unwrap();

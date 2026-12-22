@@ -2903,11 +2903,18 @@ mod ds110_tests {
     fn ds110_run_controlled_timeout_kills_grandchild() {
         let r = root("timeout-gc");
         let marker = r.join("heartbeat.txt");
-        let script = format!(
-            "(while :; do echo x >> {}; sleep 0.1; done) & wait",
-            marker.display()
-        );
-        let argv = vec!["bash".into(), "-c".into(), script];
+        // Script file, not bash -c: the ds111 argv-shape gate
+        // refuses inline code even for allowlisted bash.
+        let script_path = r.join("gc.sh");
+        fs::write(
+            &script_path,
+            format!(
+                "(while :; do echo x >> {}; sleep 0.1; done) & wait\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        let argv = vec!["bash".into(), script_path.to_string_lossy().into_owned()];
         let err = run_controlled(&argv, Duration::from_millis(400), false).unwrap_err();
         assert_eq!(err.kind(), io::ErrorKind::TimedOut);
         let size1 = fs::metadata(&marker).map(|m| m.len()).unwrap_or(0);

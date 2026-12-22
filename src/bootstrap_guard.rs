@@ -4166,7 +4166,7 @@ pub fn autoupdate_set(
             }
             if !failures.is_empty() {
                 return Err(io::Error::other(format!(
-                    "automatic security updates NOT turned off; could not remove {}",
+                    "FAILED to turn off automatic security updates; could not remove {}",
                     failures.join("; ")
                 )));
             }
@@ -4221,7 +4221,7 @@ pub fn autoupdate_set(
                 exec.run(&["systemctl", "disable", "--now", "dnf-automatic.timer"])
                     .map_err(|e| {
                         io::Error::other(format!(
-                            "automatic security updates NOT turned off; dnf-automatic.timer disable failed: {e}"
+                            "FAILED to turn off automatic security updates: dnf-automatic.timer disable failed: {e}; automatic updates may still be ON"
                         ))
                     })?;
                 notes.push("automatic security updates OFF".into());
@@ -4286,7 +4286,7 @@ pub fn autoupdate_set(
                 Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                 Err(e) => {
                     return Err(io::Error::other(format!(
-                        "automatic updates NOT turned off; could not remove {AUTOUPDATE_PERIODIC_REL}: {e}"
+                        "FAILED to turn off automatic updates: could not remove {AUTOUPDATE_PERIODIC_REL}: {e}; automatic updates may still be ON"
                     )));
                 }
             }
@@ -6100,7 +6100,7 @@ pub fn probe_tick(
         };
     if restart_state_unknown {
         notes.push(
-            "probe: restart budget state unreadable/corrupt; restarts suppressed, state kept"
+            "probe: restart budget state unreadable/corrupt FAILED; restarts suppressed, state kept"
                 .into(),
         );
     }

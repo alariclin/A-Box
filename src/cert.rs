@@ -835,6 +835,33 @@ pub fn cert_pin_colon(pem_or_der: &[u8]) -> Option<String> {
     Some(colon_hex(&sha256(&der)))
 }
 
+/// Standard base64 (local: standalone test harnesses mount
+/// cert.rs without the core module).
+fn base64_encode_local(data: &[u8]) -> String {
+    const T: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::new();
+    for chunk in data.chunks(3) {
+        let b = [
+            chunk[0],
+            *chunk.get(1).unwrap_or(&0),
+            *chunk.get(2).unwrap_or(&0),
+        ];
+        out.push(T[(b[0] >> 2) as usize] as char);
+        out.push(T[(((b[0] & 3) << 4) | (b[1] >> 4)) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            T[(((b[1] & 15) << 2) | (b[2] >> 6)) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            T[(b[2] & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 /// SPKI pin for sing-box clients: base64 SHA-256 of the
 /// subjectPublicKeyInfo TLV (`certificate_public_key_sha256`).
 /// This is a DIFFERENT value from the whole-certificate
@@ -861,7 +888,7 @@ pub fn cert_spki_sha256_base64(pem_or_der: &[u8]) -> Option<String> {
     if spki_parts[1].3 - spki_parts[1].2 < 2 || der[spki_parts[1].2] > 7 {
         return None;
     }
-    Some(crate::core::base64_encode(&sha256(&der[spki.1..spki.3])))
+    Some(base64_encode_local(&sha256(&der[spki.1..spki.3])))
 }
 
 /// File form of [`cert_spki_sha256_base64`]; symlinks and
@@ -3127,7 +3154,7 @@ mod tests {
             run_openssl(&["pkey", "-pubin", "-outform", "der"], Some(&pubkey_pem)).unwrap();
         assert_eq!(
             spki,
-            crate::core::base64_encode(&sha256(&spki_der)),
+            base64_encode_local(&sha256(&spki_der)),
             "SPKI pin must be the openssl pubkey DER hash"
         );
         assert!(cert_spki_sha256_base64(b"not a cert").is_none());

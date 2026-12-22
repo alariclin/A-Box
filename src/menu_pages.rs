@@ -1437,7 +1437,13 @@ mod tests {
             assert_ne!(title, "ssh_key_only_item", "{lang} title unresolved");
             assert_eq!(title, page.options[0].1.resolve(lang), "{lang}");
             let out = render(lang, Theme::plain(), &page);
-            assert!(out.contains(&title), "{lang} {out}");
+            // fa render bidi-isolates the Latin SSH fragment;
+            // compare with isolates stripped.
+            let plain: String = out
+                .chars()
+                .filter(|c| !matches!(c, '\u{2066}' | '\u{2069}'))
+                .collect();
+            assert!(plain.contains(&title), "{lang} {out}");
         }
         assert_eq!(page.title.resolve("zh"), entry.label_for("zh"));
         assert_eq!(page.title.resolve("zh-tw"), entry.label_for("zh-tw"));

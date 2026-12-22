@@ -3132,7 +3132,6 @@ fn wsvc_live(
     for argv in &argvs {
         let refs: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
         wlive_live(live, exec, &refs, &format!("{action} {unit}"), notes)?;
-        wlive_bool(live, exec, &refs, &format!("{action} {unit}"), notes)?;
     }
     Ok(())
 }
@@ -4166,7 +4165,6 @@ fn swap_delete(
                     && t != "# A-Box swap END"
                     && !(t.split_whitespace().next() == Some("/swapfile") && !t.starts_with('#'))
             })
-            .filter(|l| !first_field_is(l, ops::SWAPFILE_PATH) && !l.contains("A-Box swap"))
             .collect();
         let body = if kept.is_empty() {
             String::new()
@@ -18467,7 +18465,28 @@ mod n22_29_tests {
         r
     }
     fn elf(tag: &str) -> Vec<u8> {
-        let mut b = b"\x7fELF".to_vec();
+        // Complete ELF64 header (ds107 history validation
+        // rejects magic-only fixtures): ET_DYN, host e_machine,
+        // one program header inside the file; tag rides in the
+        // ident padding + tail so old/new bytes differ.
+        let mut b = vec![0u8; 64 + 56];
+        b[..4].copy_from_slice(b"\x7fELF");
+        b[4] = 2; // ELFCLASS64
+        b[5] = 1; // little-endian
+        b[6] = 1; // EI_VERSION
+        let machine: u16 = match std::env::consts::ARCH {
+            "aarch64" => 183,
+            "arm" => 40,
+            "riscv64" => 243,
+            _ => 62, // x86_64
+        };
+        b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
+        b[18..20].copy_from_slice(&machine.to_le_bytes());
+        b[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+        b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
+        b[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
+        b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
+        b[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
         b.extend_from_slice(tag.as_bytes());
         b
     }

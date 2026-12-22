@@ -494,12 +494,6 @@ fn n05_validator_accepts_own_call_shapes() {
         vec!["systemd", "--version"],
         vec!["fallocate", "-l", "2048M", "/swapfile"],
         vec!["fallocate", "-l", "2G", "/swapfile"],
-        vec![
-            "/usr/local/bin/sing-box",
-            "check",
-            "-c",
-            "/etc/sing-box/config.json",
-        ],
         // H-20 (v199 batch3): notify argv is fixed flags only;
         // payload rides the --config stdin.
         vec![
@@ -514,6 +508,90 @@ fn n05_validator_accepts_own_call_shapes() {
         ],
     ] {
         assert!(live::validate_argv(&ok).is_ok(), "{ok:?}");
+    }
+    // Managed absolute path shape (same pattern as n9): a
+    // fictional sandbox prefix (no such ancestor exists, so the
+    // ds71 trust walk skips it and only the shape is judged)
+    // passes on any host. The canonical /usr/local/bin/sing-box
+    // cannot be asserted unconditionally: validate_argv also
+    // judges the host filesystem there (CI runners ship
+    // /usr/local/bin group/world-writable, Debian /usr/local
+    // 2775), and an untrusted ancestor/file must refuse -- that
+    // is the production rule, not a shape failure. Assert the
+    // canonical verdict matches the host trust state exactly:
+    // trusted host => ok, untrusted host => untrusted error.
+    let fictional = format!(
+        "/abox-n05-fixture-{}/usr/local/bin/sing-box",
+        std::process::id()
+    );
+    assert!(
+        fs::symlink_metadata(format!("/abox-n05-fixture-{}", std::process::id()))
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound),
+        "fictional fixture prefix unexpectedly exists"
+    );
+    assert!(
+        live::validate_argv(&[&fictional, "check", "-c", "/etc/sing-box/config.json"]).is_ok(),
+        "{fictional}"
+    );
+    assert!(
+        live::validate_argv(&[&fictional, "run", "-c", "/etc/sing-box/config.json"]).is_err(),
+        "{fictional} run shape must refuse"
+    );
+    let canonical_trusted = {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let euid = unsafe { libc::geteuid() };
+        let ancestor_ok = |p: &str| match fs::symlink_metadata(p) {
+            Ok(m) => {
+                let mode = m.permissions().mode();
+                !m.file_type().is_symlink()
+                    && m.is_dir()
+                    && (m.uid() == 0 || m.uid() == euid)
+                    && (mode & 0o022 == 0 || mode & 0o1000 != 0)
+            }
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        let file_ok = match fs::symlink_metadata("/usr/local/bin/sing-box") {
+            Ok(m0) => {
+                let m = if m0.file_type().is_symlink() {
+                    fs::metadata("/usr/local/bin/sing-box").ok()
+                } else {
+                    Some(m0)
+                };
+                m.is_some_and(|m| {
+                    m.is_file()
+                        && (m.uid() == 0 || m.uid() == euid)
+                        && m.permissions().mode() & 0o022 == 0
+                })
+            }
+            Err(e) => e.kind() == std::io::ErrorKind::NotFound,
+        };
+        ["/", "/usr", "/usr/local", "/usr/local/bin"]
+            .iter()
+            .all(|p| ancestor_ok(p))
+            && file_ok
+    };
+    match live::validate_argv(&[
+        "/usr/local/bin/sing-box",
+        "check",
+        "-c",
+        "/etc/sing-box/config.json",
+    ]) {
+        Ok(()) => assert!(
+            canonical_trusted,
+            "canonical sing-box accepted on an untrusted host path"
+        ),
+        Err(e) => {
+            assert!(
+                !canonical_trusted,
+                "canonical sing-box refused on a trusted host path: {e}"
+            );
+            assert!(
+                e.to_string().contains("untrusted")
+                    || e.to_string().contains("unresolvable")
+                    || e.to_string().contains("unreadable"),
+                "canonical sing-box refusal is not a trust refusal: {e}"
+            );
+        }
     }
     // Still refused: other systemd/fallocate/sing-box shapes, and
     // control chars outside curl data values.

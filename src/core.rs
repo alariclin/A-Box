@@ -1223,7 +1223,14 @@ fn stage_verified_archive(
         return Err(invalid_data("file too large to verify"));
     }
     let dir = make_extract_temp_dir(spec.core.name())?;
-    let staged = dir.0.join("archive");
+    // Keep the original file name (extension included): unzip
+    // wrappers and tar sniffing key off it.
+    let staged_name = archive
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty() && !n.contains('/'))
+        .unwrap_or_else(|| "archive".into());
+    let staged = dir.0.join(staged_name);
     let mut dst = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -1485,28 +1492,30 @@ impl DeploySpec {
             "listen",
         ] {
             if let Some(v) = dep.get(k) {
-                if !v.is_string() {
+                // null = absent (manifest contract); other
+                // wrong types are errors.
+                if !v.is_string() && !v.is_null() {
                     return Err(invalid(format!("deploy.{k} must be a string")));
                 }
             }
         }
         if let Some(v) = dep.get("cn_block") {
-            if !v.is_boolean() {
+            if !v.is_boolean() && !v.is_null() {
                 return Err(invalid("deploy.cn_block must be a boolean"));
             }
         }
         if let Some(v) = dep.get("ports") {
-            if !v.is_object() {
+            if !v.is_object() && !v.is_null() {
                 return Err(invalid("deploy.ports must be an object"));
             }
         }
-        if let Some(a) = dep.get("acme") {
+        if let Some(a) = dep.get("acme").filter(|a| !a.is_null()) {
             if !a.is_object() {
                 return Err(invalid("deploy.acme must be an object"));
             }
             for k in ["type", "provider", "token"] {
                 if let Some(v) = a.get(k) {
-                    if !v.is_string() {
+                    if !v.is_string() && !v.is_null() {
                         return Err(invalid(format!("deploy.acme.{k} must be a string")));
                     }
                 }
@@ -2578,14 +2587,7 @@ pub mod subscription {
     pub fn read_existing(root: &Path) -> String {
         // Legacy Rust path etc/ddr/subscription.txt migrates on
         // first merge so an upgrade never loses issued links.
-        crate::safe_open::read_capped_string(root.join(TXT_REL), crate::safe_open::CAP_CONFIG_BYTES)
-            .or_else(|_| {
-                crate::safe_open::read_capped_string(
-                    root.join("etc/ddr/subscription.txt"),
-                    crate::safe_open::CAP_CONFIG_BYTES,
-                )
-            })
-            .unwrap_or_default()
+        read_existing_checked(root).unwrap_or_default()
     }
 
     /// (rel, bytes) pair: txt + base64 of the same text.

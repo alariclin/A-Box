@@ -1481,8 +1481,8 @@ fn bundle_dest_replaceable(dest: &Path) -> io::Result<()> {
                 | "manifest.json.sha256"
                 | "manifest.json.hmac"
                 | "etc/ddr/.secrets.json"
-                | "etc/ddr/subscription.txt"
-                | "etc/ddr/dns-state.json"
+                | "etc/ddr/subscription.txt" // legacy bundle member (ds15)
+                | "etc/ddr/dns-state.json" // legacy bundle member (ds15)
                 | "etc/ddr/dns-snapshot.json"
         ) || BACKUP_FILES.contains(&rel)
             || rel

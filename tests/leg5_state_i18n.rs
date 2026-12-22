@@ -227,7 +227,7 @@ fn no_invented_state_names_in_src() {
     // read/write near a legacy comment slipped through. Now any
     // other occurrence -- including a duplicate of an allowlisted
     // line in the same file -- fails.
-    let allow: [(&str, &str, &str); 8] = [
+    let allow: [(&str, &str, &str); 11] = [
         // apply.rs: restore-only legacy bundle whitelist.
         (
             "apply.rs",
@@ -238,6 +238,16 @@ fn no_invented_state_names_in_src() {
             "apply.rs",
             "etc/ddr/dns-state.json",
             "| \"etc/ddr/dns-state.json\"",
+        ),
+        (
+            "apply.rs",
+            "etc/ddr/subscription.txt",
+            "| \"etc/ddr/subscription.txt\" // legacy bundle member (ds15)",
+        ),
+        (
+            "apply.rs",
+            "etc/ddr/dns-state.json",
+            "| \"etc/ddr/dns-state.json\" // legacy bundle member (ds15)",
         ),
         // bootstrap_guard.rs: legacy trial cleanup + expiry read.
         (
@@ -270,7 +280,12 @@ fn no_invented_state_names_in_src() {
         (
             "main.rs",
             "etc/ddr/traffic-limit.json",
-            "match std::fs::remove_file(self.root().join(\"etc/ddr/traffic-limit.json\")) {",
+            "let legacy = self.root().join(\"etc/ddr/traffic-limit.json\");",
+        ),
+        (
+            "main.rs",
+            "etc/ddr/traffic-limit.json",
+            "\"etc/ddr/traffic-limit.json is not a regular file; remove it manually before saving the traffic limit\",",
         ),
     ];
     let src = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");

@@ -1081,7 +1081,13 @@ fn ufw_insert_positions() {
     assert!(!plan.steps.is_empty());
     for step in &plan.steps {
         assert_eq!(step.argv[0], "ufw", "{:?}", step.argv);
-        assert_eq!(step.argv[1], "prepend", "{:?}", step.argv);
+        // ds72: SSH delete+re-prepend steps carry --force delete;
+        // every rule-adding step is a prepend.
+        if step.argv.get(2).map(String::as_str) == Some("delete") {
+            assert_eq!(step.argv[1], "--force", "{:?}", step.argv);
+        } else {
+            assert_eq!(step.argv[1], "prepend", "{:?}", step.argv);
+        }
         assert!(!step.argv.iter().any(|a| a == "insert"), "{:?}", step.argv);
     }
     let joined: Vec<String> = plan.steps.iter().map(|s| s.argv.join(" ")).collect();
@@ -1095,6 +1101,14 @@ fn ufw_insert_positions() {
 #[test]
 fn hy2_link_encoding() {
     let r = root("hy2link");
+    // ds115: pin-less insecure links are refused; fixture cert
+    // (self-signed, test-only) so the pin leg can run.
+    write(
+        &r,
+        "etc/hysteria/server.crt",
+        b"-----BEGIN CERTIFICATE-----\nMIIBSDCB+6ADAgECAhQIYBPH0qgJkcMEYbitLAVHKszv8jAFBgMrZXAwGjEYMBYG\nA1UEAwwPaHkyLmV4YW1wbGUuY29tMB4XDTI2MTIyMjEyMjAzOFoXDTM2MTIxOTEy\nMjAzOFowGjEYMBYGA1UEAwwPaHkyLmV4YW1wbGUuY29tMCowBQYDK2VwAyEA6lex\ncI0YIgNj9SYGO6La32jMP1dSnC8BrEe607KxOI+jUzBRMB0GA1UdDgQWBBRis5OP\nVgbMbEi9K1s73YPVNNk4CTAfBgNVHSMEGDAWgBRis5OPVgbMbEi9K1s73YPVNNk4\nCTAPBgNVHRMBAf8EBTADAQH/MAUGAytlcANBAO7xFfTnGjFI6Vrcf7O5UtRvMFWt\n9SZvDzSoo4ZkXx6/1tvmI/Nmd7sJ3vOcqSBb6YQi0iFzq8IzX+zRhMNwMQ0=\n-----END CERTIFICATE-----\n",
+        0o644,
+    );
     users::add_user(
         &r,
         "hy2",

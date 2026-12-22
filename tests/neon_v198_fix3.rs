@@ -84,7 +84,7 @@ fn n19_users_default_protocol_from_live_inbound() {
     write(
         &r,
         "etc/sing-box/config.json",
-        r#"{"inbounds":[{"type":"hysteria2","tag":"hy2-in","listen_port":443,"users":[],"tls":{"reality":{"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}}}]}"#,
+        r#"{"inbounds":[{"type":"hysteria2","tag":"hy2-in","listen_port":443,"users":[]},{"type":"vless","tag":"vless-in","listen_port":443,"users":[],"tls":{"reality":{"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA","short_id":["0123abcd"]}}}]}"#,
     );
     let o = run(
         &r,

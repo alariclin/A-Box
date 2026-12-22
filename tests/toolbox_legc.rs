@@ -527,8 +527,8 @@ fn legc_upstream_pin_mismatch_falls_back_to_mirror() {
         ),
     ] {
         let r = root("pin-mismatch");
-        let manifest = b"asset fixture\n".to_vec();
-        let sums = sums_for(&[(asset, &mirror), ("test-tools-manifest.txt", &manifest)]);
+        let manifest = b"retrieved_at_utc=2026-12-18T00:00:00Z\nacheck.version=v4.17.1\n".to_vec();
+        let sums = full_sums(&manifest, &acheck_fixture(), &mirror);
         let mut exec = FakeExec::new();
         exec.files.insert(url.into(), upstream.clone());
         exec.files.insert(mirror_url("SHA256SUMS"), sums.clone());

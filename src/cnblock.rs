@@ -169,6 +169,7 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let had_seg = rules.iter().any(|r| seg.contains(r));
     let rest: Vec<Value> = rules
         .into_iter()
         .filter(|r| !seg.contains(r) && !is_xray_wl_rule(r, &universe))
@@ -177,9 +178,12 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         cfg["routing"]["rules"] = json!(rest);
         // Inject forced IPOnDemand; strip restores the Xray
         // default so disabling cn-block does not leave the
-        // strategy behind (ds127). A non-IPOnDemand value the
-        // operator set is left untouched.
-        if cfg["routing"]["domainStrategy"] == json!("IPOnDemand") {
+        // strategy behind (ds127) -- but only when the CN
+        // segment was actually present. A fresh deploy's base
+        // config carries IPOnDemand for the loopback ip guard
+        // (core.rs) with cn-block never on; stripping that
+        // would silently weaken the guard.
+        if had_seg && cfg["routing"]["domainStrategy"] == json!("IPOnDemand") {
             cfg["routing"]["domainStrategy"] = json!("AsIs");
         }
         return Ok(());

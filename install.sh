@@ -26,9 +26,9 @@
 set -u
 
 # shellcheck disable=SC2034  # compat surface: read by old client OTA + CI gates
-ABOX_BUILD='2026-12-22-rust-v206'
+ABOX_BUILD='2026-12-23-rust-v207'
 # shellcheck disable=SC2034  # compat surface: version-direction check
-ABOX_BUILD_EPOCH=20261222206
+ABOX_BUILD_EPOCH=20261223207
 # Verified fallback floor for cloudflared (read by
 # scripts/update-core-mirror.sh via sed; keep this exact format).
 # shellcheck disable=SC2034  # compat surface: sed-read by update-core-mirror.sh
@@ -164,13 +164,78 @@ parse_meta_degraded() {
     META_SIZE=$(meta_number_sed "$1" size)
 }
 
+
+# verify_ed25519_python WORKDIR PUB_B64 -- pure-python Ed25519
+# verify fallback (RFC 8032). OpenSSL 1.1.1 (Debian 10/11,
+# Ubuntu 20.04, Rocky/Alma 8) rejects the pkeyutl -rawin form,
+# which made bootstrap refuse a valid meta on those systems
+# (L0 2026-12-23). Still fail-closed on any error/mismatch.
+verify_ed25519_python() {
+    python3 - "$1" "$2" <<'PY'
+import base64, hashlib, os, sys
+workdir, pub_b64 = sys.argv[1], sys.argv[2]
+msg = open(os.path.join(workdir, "msg"), "rb").read()
+sig = open(os.path.join(workdir, "sig"), "rb").read()
+pk = base64.b64decode(pub_b64, validate=True)
+q = 2**255 - 19
+l = 2**252 + 27742317777372353535851937790883648493
+d = -121665 * pow(121666, q - 2, q) % q
+I = pow(2, (q - 1) // 4, q)
+def inv(x): return pow(x, q - 2, q)
+def xrecover(y):
+    xx = (y * y - 1) * inv(d * y * y + 1)
+    x = pow(xx, (q + 3) // 8, q)
+    if (x * x - xx) % q != 0: x = (x * I) % q
+    if x % 2 != 0: x = q - x
+    return x
+By = 4 * inv(5) % q
+B = [xrecover(By) % q, By]
+def edwards(P, Q):
+    x1, y1 = P; x2, y2 = Q
+    t = d * x1 * x2 * y1 * y2
+    return [(x1 * y2 + x2 * y1) * inv(1 + t) % q,
+            (y1 * y2 + x1 * x2) * inv(1 - t) % q]
+def scalarmult(P, e):
+    Q = [0, 1]
+    while e > 0:
+        if e & 1: Q = edwards(Q, P)
+        P = edwards(P, P); e >>= 1
+    return Q
+def decodepoint(s):
+    n = int.from_bytes(s, "little")
+    y = n & ((1 << 255) - 1); sign = n >> 255
+    x = xrecover(y)
+    if x % 2 != sign: x = q - x
+    return [x, y]
+if len(sig) != 64 or len(pk) != 32: sys.exit(1)
+S = int.from_bytes(sig[32:], "little")
+if S >= l: sys.exit(1)
+h = int.from_bytes(hashlib.sha512(sig[:32] + pk + msg).digest(), "little")
+ok = scalarmult(B, S) == edwards(decodepoint(sig[:32]),
+                                  scalarmult(decodepoint(pk), h))
+sys.exit(0 if ok else 1)
+PY
+}
+
+
+# verify_meta_crypto WORKDIR PUB_B64 -- openssl first, pure
+# python fallback (OpenSSL 1.1.1 systems).
+verify_meta_crypto() {
+    if have openssl && openssl pkeyutl -verify -pubin \
+        -inkey "$1/pub.pem" -rawin -in "$1/msg" \
+        -sigfile "$1/sig" >/dev/null 2>&1; then
+        return 0
+    fi
+    verify_ed25519_python "$1" "$2"
+}
+
 # verify_meta_signature META_FILE WORKDIR
 # Ed25519 over b"abox-ota-meta-v1\n" || canonical_json(meta-signature),
 # exactly the Rust verifier's bytes (src/ed25519.rs). python3 builds
 # the canonical bytes + signature file + pubkey PEM; openssl checks.
 # Returns 0 verified, 1 failed, 2 cannot verify (tools missing).
 verify_meta_signature() {
-    if ! have python3 || ! have openssl; then
+    if ! have python3; then
         return 2
     fi
     if [ -z "$META_SIGNATURE" ]; then
@@ -182,8 +247,7 @@ verify_meta_signature() {
         _label="${_entry%%:*}"
         _pub="${_entry#*:}"
         if python3 - "$1" "$2" "$_pub" <<'PY' && \
-           openssl pkeyutl -verify -pubin -inkey "$2/pub.pem" \
-               -rawin -in "$2/msg" -sigfile "$2/sig" >/dev/null 2>&1; then
+           verify_meta_crypto "$2" "$_pub"; then
 import base64, json, os, sys
 meta_path, workdir, pub_b64 = sys.argv[1], sys.argv[2], sys.argv[3]
 meta = json.load(open(meta_path, encoding="utf-8"))
@@ -313,7 +377,7 @@ main() {
     if [ "$_verify_rc" -eq 1 ]; then
         die "meta Ed25519 signature verification FAILED; refusing"
     elif [ "$_verify_rc" -eq 2 ]; then
-        log "WARNING: python3/openssl unavailable; signature NOT verified."
+        log "WARNING: python3 unavailable; signature NOT verified."
         log "WARNING: integrity rests on HTTPS + sha256 + pinned bootstrap only."
     fi
 

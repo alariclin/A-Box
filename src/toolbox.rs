@@ -1158,6 +1158,15 @@ fn run_controlled_inner(
     // Hand terminal foreground to the child group (inherit only,
     // and only when stdin is a tty); restored on every exit path.
     let mut fg_handed_over = false;
+    if inherit {
+        // Race: child may not have setpgid'ed itself yet when we
+        // tcsetpgrp; set it from the parent too (either wins, the
+        // loser gets a benign error). Without this the child can
+        // start as a background group and SIGTTIN-stop on tty read.
+        unsafe {
+            libc::setpgid(child_pid as libc::pid_t, child_pid as libc::pid_t);
+        }
+    }
     if inherit && unsafe { libc::isatty(0) } == 1 {
         unsafe {
             let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
@@ -2920,9 +2929,7 @@ pub fn restore_timezone(root: &Path) -> io::Result<Vec<String>> {
             // failure cannot leave the entry missing.
             use std::os::unix::ffi::OsStringExt;
             let tmp = tz_temp_sibling(&dest)?;
-            if let Err(e) = std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &tmp) {
-                return Err(e);
-            }
+            std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &tmp)?;
             if let Err(e) = fs::rename(&tmp, &dest) {
                 let _ = fs::remove_file(&tmp);
                 return Err(e);

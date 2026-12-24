@@ -18,6 +18,11 @@
 //!
 //! Inject/strip are idempotent: disabling restores the pre-inject
 //! rule list exactly (segment shapes match Bash cn_seg/is_wl_rule).
+//! NOTE (F6): cn-block OFF strips the whole private segment too,
+//! leaving only the base loopback head -- an authenticated proxy
+//! user can then reach LAN/metadata addresses. That is the
+//! operator's explicit off choice, documented here, not a
+//! silent default: keep cn-block on for private-space rejection.
 
 use crate::cn_whitelist::{CN_PACKS, WHITELIST_ESSENTIAL, WHITELIST_SUGGESTED};
 use crate::schema;
@@ -46,16 +51,50 @@ pub const PRIVATE_CIDRS: &[&str] = &[
     "100.64.0.0/10",
     "198.18.0.0/15",
     "224.0.0.0/4",
+    // F6/v207: reserved/documentation/translation space --
+    // 240/4 (incl. broadcast), 192.0.0.0/24, TEST-NETs, and the
+    // IPv4-embedding NAT64/6to4/Teredo prefixes (embedded
+    // private/metadata addresses reachable via translation).
+    "240.0.0.0/4",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "192.88.99.0/24",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+    "64:ff9b::/96",
+    "64:ff9b:1::/48",
+    "100::/64",
+    "2001::/32",
+    "2001:db8::/32",
+    "2002::/16",
+];
+/// Pre-v206 private segment shape: strip/re-inject must still
+/// recognise it or an upgraded config would stack segments and a
+/// strip would leave the old private rule behind.
+const PRIVATE_CIDRS_LEGACY: &[&str] = &[
+    // v206 shape (pre-F6 expansion); strip/re-inject recognition.
+    "0.0.0.0/8",
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
     "::/128",
     "::1/128",
     "fc00::/7",
     "fe80::/10",
     "ff00::/8",
 ];
-/// Pre-v206 private segment shape: strip/re-inject must still
-/// recognise it or an upgraded config would stack segments and a
-/// strip would leave the old private rule behind.
-const PRIVATE_CIDRS_LEGACY: &[&str] = &[
+/// Pre-v206 shape, also recognised on strip.
+const PRIVATE_CIDRS_LEGACY2: &[&str] = &[
     "127.0.0.0/8",
     "10.0.0.0/8",
     "172.16.0.0/12",
@@ -216,6 +255,7 @@ fn xray_segment() -> Vec<Value> {
 fn is_xray_segment_rule(r: &Value) -> bool {
     xray_segment().contains(r)
         || *r == json!({"type":"field","ip":PRIVATE_CIDRS_LEGACY,"outboundTag":"block"})
+        || *r == json!({"type":"field","ip":PRIVATE_CIDRS_LEGACY2,"outboundTag":"block"})
 }
 
 fn is_xray_wl_rule(r: &Value, universe: &BTreeSet<&str>) -> bool {
@@ -399,6 +439,7 @@ fn sb_segment() -> Vec<Value> {
 fn is_sb_segment_rule(r: &Value) -> bool {
     sb_segment().contains(r)
         || *r == json!({"ip_cidr":PRIVATE_CIDRS_LEGACY,"action":"reject"})
+        || *r == json!({"ip_cidr":PRIVATE_CIDRS_LEGACY2,"action":"reject"})
         || *r == json!({"ip_cidr":SB_PRIVATE_CIDRS_LEGACY,"action":"reject"})
 }
 
@@ -2697,7 +2738,7 @@ mod exempt_suffix_tests {
         ] {
             assert!(PRIVATE_CIDRS.contains(&cidr), "missing {cidr}");
         }
-        assert_eq!(PRIVATE_CIDRS.len(), 14);
+        assert_eq!(PRIVATE_CIDRS.len(), 26); // F6/v207 expansion
         assert_eq!(EXEMPT_SUFFIXES.len(), 18);
     }
 

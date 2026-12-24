@@ -551,19 +551,26 @@ fn ensure_identity_for_user(root: &Path, user: &str) -> io::Result<(Option<u32>,
                 ));
             };
             run_identity_argv(&prog, &argv)?;
-            let text = read_etc(root, "etc/passwd")?;
-            let (uid, pgid, shell_now) = parse_passwd_entry(&text, user).ok_or_else(|| {
-                io::Error::other(format!(
-                    "service user {user} still absent after creation attempt"
-                ))
-            })?;
-            // DS107-3: from here the account exists. If validation
-            // or the ownership record fails, roll the creation
-            // back; otherwise a retry sees an existing user,
-            // skips the record branch, and the account stays
-            // unrecorded (never removed by uninstall) forever.
-            let recorded = validate(uid, pgid, &shell_now, root)
-                .and_then(|()| record_created_user(root, user, uid));
+            // DS107-3 + v207: from here the account may exist.
+            // EVERY post-create step (re-read, parse, validate,
+            // record) goes through the rollback path; a read/parse
+            // failure used to leak an unrecorded account that a
+            // retry then treated as pre-existing forever.
+            let recorded = (|| -> io::Result<(u32, String)> {
+                let text = read_etc(root, "etc/passwd")?;
+                let (uid, pgid, shell_now) = parse_passwd_entry(&text, user).ok_or_else(|| {
+                    io::Error::other(format!(
+                        "service user {user} still absent after creation attempt"
+                    ))
+                })?;
+                validate(uid, pgid, &shell_now, root)?;
+                let rel = record_created_user(root, user, uid)?;
+                Ok((uid, rel))
+            })();
+            let (uid, recorded) = match recorded {
+                Ok((uid, rel)) => (uid, Ok(rel)),
+                Err(e) => (0, Err(e)),
+            };
             match recorded {
                 Ok(rel) => notes.push(rel),
                 Err(e) => {
@@ -571,13 +578,13 @@ fn ensure_identity_for_user(root: &Path, user: &str) -> io::Result<(Option<u32>,
                         Ok(()) => io::Error::new(
                             e.kind(),
                             format!(
-                                "{e}; created service user {user} (uid {uid}) rolled back, fix the cause and retry"
+                                "{e}; created service user {user} rolled back, fix the cause and retry"
                             ),
                         ),
                         Err(de) => io::Error::new(
                             e.kind(),
                             format!(
-                                "{e}; ALSO failed to roll back created service user {user} (uid {uid}): {de}; remove it manually or record it in etc/ddr/.created-service-users"
+                                "{e}; ALSO failed to roll back created service user {user}: {de}; remove it manually or record it in etc/ddr/.created-service-users"
                             ),
                         ),
                     });
@@ -786,6 +793,14 @@ pub fn apply_units(root: &Path, cores: &[&str], init: Init) -> io::Result<Vec<St
             // unit-write time (sync_configs rewires existing units).
             let args_owned;
             let args: &str = if svc.srv == "shadowsocks" {
+                // v207: unknown (corrupt/unreadable) policy must not
+                // read as disabled and silently drop --acl.
+                if schema::cn_block_state(root) == "unknown" {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "cn-block policy is unreadable/corrupt; refusing to rewrite shadowsocks unit (would drop --acl)",
+                    ));
+                }
                 let policy = schema::load_policy(root);
                 if schema::policy_enabled(&policy) {
                     let acl = if schema::policy_bool(&policy, "block_hktwmo", false) {
@@ -936,6 +951,17 @@ fn validate_history_elf(bytes: &[u8], gen_name: &str) -> io::Result<String> {
     if !matches!(class, 1 | 2) || !matches!(data, 1 | 2) || bytes[6] != 1 {
         return Err(bad("bad EI_CLASS/EI_DATA/EI_VERSION"));
     }
+    // v207: class/endianness must match this host, not merely be
+    // individually valid (32-bit/BE with host e_machine cannot run).
+    let want_class = if cfg!(target_pointer_width = "64") {
+        2
+    } else {
+        1
+    };
+    let want_data = if cfg!(target_endian = "little") { 1 } else { 2 };
+    if class != want_class || data != want_data {
+        return Err(bad("ELF class/endianness does not match host"));
+    }
     let u16_at = |off: usize| -> u16 {
         let b = [bytes[off], bytes[off + 1]];
         if data == 1 {
@@ -1004,6 +1030,40 @@ fn validate_history_elf(bytes: &[u8], gen_name: &str) -> io::Result<String> {
     if phoff < ehsize as u64 || ph_end > bytes.len() as u64 {
         return Err(bad("program header table outside file"));
     }
+    // v207: parse program headers; a header-only truncated ELF
+    // must not install. Require >=1 PT_LOAD with a non-empty file
+    // range inside the file, and every file-backed segment type
+    // (LOAD/DYNAMIC/INTERP/NOTE) in range.
+    let u64_at = |off: usize| -> u64 {
+        let mut b = [0u8; 8];
+        b.copy_from_slice(&bytes[off..off + 8]);
+        if data == 1 {
+            u64::from_le_bytes(b)
+        } else {
+            u64::from_be_bytes(b)
+        }
+    };
+    let mut loadable = false;
+    for i in 0..phnum as u64 {
+        let off = (phoff + i * phentsize as u64) as usize;
+        let (p_type, p_offset, p_filesz) = if class == 2 {
+            (u32_at(off), u64_at(off + 8), u64_at(off + 32))
+        } else {
+            (u32_at(off), u32_at(off + 4) as u64, u32_at(off + 16) as u64)
+        };
+        if matches!(p_type, 1 | 2 | 3 | 4) && p_filesz > 0 {
+            match p_offset.checked_add(p_filesz) {
+                Some(end) if end <= bytes.len() as u64 => {}
+                _ => return Err(bad("program segment outside file")),
+            }
+            if p_type == 1 {
+                loadable = true;
+            }
+        }
+    }
+    if !loadable {
+        return Err(bad("no loadable PT_LOAD segment"));
+    }
     let sha = tx::sha256_hex(bytes);
     if gen_name.len() == 16
         && gen_name.bytes().all(|b| b.is_ascii_hexdigit())
@@ -1026,6 +1086,11 @@ pub fn rollback_core(
 ) -> io::Result<Vec<String>> {
     let svc = core_service(core)?;
     let bin_rel = svc.bin.trim_start_matches('/');
+    // v207: recover FIRST (Tx::begin runs recover) and keep the
+    // tx open: recovery can modify/delete history/current, so
+    // snapshots taken before it may install a recovered-away
+    // generation or no-op without recovering.
+    let mut tx = Tx::begin(root)?;
     let gens = history_generations(root, core);
     if gens.is_empty() {
         return Err(io::Error::new(
@@ -1036,19 +1101,29 @@ pub fn rollback_core(
     let chosen = match selector {
         Some(sel) => select_generation(&gens, core, sel)?,
         None => {
-            // Newest by mtime of the binary file.
-            gens.iter()
-                .max_by_key(|(sha, _)| {
-                    fs::metadata(root.join(format!("etc/ddr/core-history/{core}/{sha}/binary")))
+            // Newest by mtime; v207: metadata failure aborts
+            // instead of silently picking an arbitrary generation.
+            let mut best: Option<(&(String, Option<String>), std::time::SystemTime)> = None;
+            for g in &gens {
+                let mtime =
+                    fs::metadata(root.join(format!("etc/ddr/core-history/{core}/{}/binary", g.0)))
                         .and_then(|m| m.modified())
-                        .ok()
-                })
-                .ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        format!("no retained history for {core}"),
-                    )
-                })?
+                        .map_err(|e| {
+                            io::Error::new(
+                                e.kind(),
+                                format!("cannot stat history generation {}: {e}", g.0),
+                            )
+                        })?;
+                if best.is_none_or(|(_, t)| mtime > t) {
+                    best = Some((g, mtime));
+                }
+            }
+            best.map(|(g, _)| g).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("no retained history for {core}"),
+                )
+            })?
         }
     };
     let hist_rel = format!("etc/ddr/core-history/{core}/{}/binary", chosen.0);
@@ -1091,7 +1166,6 @@ pub fn rollback_core(
         }
     }
     let mut notes = Vec::new();
-    let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
         if let Some(old) = &current {
             let old_sha = tx::sha256_hex(old);
@@ -1225,6 +1299,12 @@ mod ds107_tests {
         b[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
         b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
         b[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+                                                        // One PT_LOAD covering the whole file (v207 segment gate).
+        b[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type=PT_LOAD
+        b[68..72].copy_from_slice(&5u32.to_le_bytes()); // p_flags=R+X
+        b[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        b[96..104].copy_from_slice(&128u64.to_le_bytes()); // p_filesz
+        b[104..112].copy_from_slice(&128u64.to_le_bytes()); // p_memsz
         b
     }
     fn gen(root: &Path, name: &str, bytes: &[u8], version: Option<&str>) {
@@ -1343,6 +1423,20 @@ mod ds107_tests {
         assert!(validate_history_elf(&elf(3), "0123456789abcdef").is_err());
         let sha = tx::sha256_hex(&elf(3));
         assert!(validate_history_elf(&elf(3), &sha[..16]).is_ok());
+        // v207: segment past EOF / no PT_LOAD / wrong class refuse.
+        let mut seg = elf(3);
+        seg[96..104].copy_from_slice(&9999u64.to_le_bytes());
+        assert!(validate_history_elf(&seg, "gen-x").is_err());
+        let mut noload = elf(3);
+        noload[64..68].copy_from_slice(&0u32.to_le_bytes());
+        assert!(validate_history_elf(&noload, "gen-x").is_err());
+        let mut cls = elf(3);
+        cls[4] = if cfg!(target_pointer_width = "64") {
+            1
+        } else {
+            2
+        };
+        assert!(validate_history_elf(&cls, "gen-x").is_err());
     }
     #[test]
     fn ds107_record_preserves_and_upgrades() {

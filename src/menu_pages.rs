@@ -412,7 +412,9 @@ pub fn view_nodes() -> Page {
     .back(key("back_main"))
 }
 
-/// Main 13 show_usage manual page (body = manual_text).
+/// Main 13 show_usage manual title/back page; the body is
+/// printed by the caller via manual_text (main.rs page_help),
+/// so this page intentionally carries no notes of its own.
 pub fn help_manual() -> Page {
     Page::new(
         same("A-Box / Full Manual / Полное руководство / راهنمای کامل"),

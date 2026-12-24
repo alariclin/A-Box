@@ -14320,21 +14320,7 @@ impl MenuCtx<'_> {
                                 // content): UUID, *_PASS, SHORT_ID,
                                 // OBFS, tokens and friends must not
                                 // leak onto the terminal / logs.
-                                let key = line
-                                    .split('=')
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim()
-                                    .trim_start_matches("export ")
-                                    .to_ascii_uppercase();
-                                let secret = envfile::is_secret_key(&key)
-                                    || key.contains("PASS")
-                                    || key.contains("SECRET")
-                                    || key.contains("PRIVATE")
-                                    || key.contains("TOKEN")
-                                    || key.contains("OBFS")
-                                    || key == "UUID"
-                                    || key == "SHORT_ID";
+                                let (key, secret) = env_line_secret_key(line);
                                 if secret {
                                     println!("{key}=<redacted>");
                                 } else {
@@ -14614,6 +14600,9 @@ impl MenuCtx<'_> {
                             Err(e) => failures.push(format!("{rel}: {e}")),
                         }
                     }
+                    // b32: mutation is done; do not hold the
+                    // write lock across printing/pause.
+                    drop(_lock);
                     println!(
                         "{}",
                         self.theme.green(&format!(
@@ -14884,19 +14873,62 @@ impl MenuCtx<'_> {
                 ("TRAFFIC_LIMIT_MODE".to_string(), mode.to_string()),
             ],
         )?;
-        tx::atomic_write(&self.root().join("etc/ddr/.env"), out.as_bytes(), 0o600)?;
-        // N-28: legacy json removal failure is an error, not a
-        // silent "cleared" (NotFound = already gone).
-        match std::fs::remove_file(&legacy) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(std::io::Error::new(
-                e.kind(),
+        // b32: move the legacy file aside BEFORE committing
+        // .env. The metadata preflight cannot prove removability
+        // (immutable file, read-only dir): renaming first turns
+        // that failure into a clean abort with .env untouched,
+        // and any later failure can restore both files.
+        let legacy_aside = self.root().join(format!(
+            "etc/ddr/.traffic-limit.json.aside-{}",
+            std::process::id()
+        ));
+        if std::fs::symlink_metadata(&legacy_aside).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
                 format!(
-                    "traffic limit saved to .env but legacy traffic-limit.json removal failed: {e}"
+                    "stale {} from an interrupted save; inspect it before retrying",
+                    legacy_aside.display()
                 ),
-            )),
+            ));
         }
+        let moved_aside = match std::fs::rename(&legacy, &legacy_aside) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let env_path = self.root().join("etc/ddr/.env");
+        if let Err(e) = tx::atomic_write(&env_path, out.as_bytes(), 0o600) {
+            if moved_aside {
+                if let Err(re) = std::fs::rename(&legacy_aside, &legacy) {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("{e}; restoring legacy traffic-limit.json also failed: {re}"),
+                    ));
+                }
+            }
+            return Err(e);
+        }
+        if moved_aside {
+            // N-28: legacy removal failure is an error, not a
+            // silent "cleared"; roll .env back so the reported
+            // failure matches the on-disk state.
+            if let Err(e) = std::fs::remove_file(&legacy_aside) {
+                let mut msg = format!(
+                    "legacy traffic-limit.json removal failed: {e}; traffic limit not saved"
+                );
+                if let Err(re) = tx::atomic_write(&env_path, cur.as_bytes(), 0o600) {
+                    msg.push_str(&format!("; .env rollback also failed: {re}"));
+                }
+                if let Err(re) = std::fs::rename(&legacy_aside, &legacy) {
+                    msg.push_str(&format!(
+                        "; legacy file left at {} ({re})",
+                        legacy_aside.display()
+                    ));
+                }
+                return Err(std::io::Error::new(e.kind(), msg));
+            }
+        }
+        Ok(())
     }
 
     fn page_traffic(&mut self) -> bool {
@@ -15618,6 +15650,7 @@ impl MenuCtx<'_> {
     fn page_split_rules(&mut self, editor: bool) -> bool {
         loop {
             let rules = self.routing_rules();
+            let rendered = &rules;
             let mut notes: Vec<menu_pages::Text> = rules
                 .iter()
                 .enumerate()
@@ -15664,6 +15697,19 @@ impl MenuCtx<'_> {
                         continue;
                     };
                     let mut rules = self.routing_rules();
+                    // b32: the index refers to the RENDERED list;
+                    // if a concurrent edit changed it while the
+                    // prompt was open, deleting by index could
+                    // remove a different rule. Abort unchanged.
+                    if rules != *rendered {
+                        println!(
+                            "{}",
+                            self.theme
+                                .red(menu_pages::trx(&self.lang, "split_rule_fail"))
+                        );
+                        self.pause();
+                        continue;
+                    }
                     let i: usize = idx.parse().unwrap_or(0);
                     if i >= 1 && i <= rules.len() {
                         rules.remove(i - 1);
@@ -15714,6 +15760,15 @@ impl MenuCtx<'_> {
                         continue;
                     };
                     let mut rules = self.routing_rules();
+                    if rules != *rendered {
+                        println!(
+                            "{}",
+                            self.theme
+                                .red(i18n::tr(&self.lang, "v202_index_out_of_range"))
+                        );
+                        self.pause();
+                        continue;
+                    }
                     let i: usize = idx.parse().unwrap_or(0);
                     let j = if n == 3 {
                         i.wrapping_sub(1)
@@ -15746,6 +15801,97 @@ impl MenuCtx<'_> {
 /// Ok(true) = at least one removed, Ok(false) = both absent,
 /// Err = a real removal failure (both still attempted; absent
 /// is never reported as an error and an error never as absent).
+/// Canonical key + secret verdict for one .env display line
+/// (b32): an optional `export` keyword may be any case and be
+/// followed by arbitrary whitespace (`export\tUUID=...`,
+/// `export  UUID=...` are valid dotenv and must not bypass
+/// redaction), and UUID/SHORT_ID match as substrings so
+/// suffixed variants stay hidden too.
+fn env_line_secret_key(line: &str) -> (String, bool) {
+    let mut k = line.split('=').next().unwrap_or("").trim();
+    if k.len() > 6
+        && k[..6].eq_ignore_ascii_case("export")
+        && k[6..].starts_with(char::is_whitespace)
+    {
+        k = k[6..].trim_start();
+    }
+    let key = k.trim().to_ascii_uppercase();
+    let secret = envfile::is_secret_key(&key)
+        || key.contains("PASS")
+        || key.contains("SECRET")
+        || key.contains("PRIVATE")
+        || key.contains("TOKEN")
+        || key.contains("OBFS")
+        || key.contains("UUID")
+        || key.contains("SHORT_ID");
+    (key, secret)
+}
+
+/// Snapshot a small managed file for two-file rollback (b33/b34):
+/// Ok(None) only when genuinely absent; a directory, symlink or
+/// unreadable file aborts BEFORE any write instead of being
+/// discovered halfway through the pair.
+fn snapshot_small_file(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {
+            crate::safe_open::read_capped_nofollow(path, crate::safe_open::CAP_CONFIG_BYTES)
+                .map(Some)
+        }
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn restore_small_file(
+    path: &std::path::Path,
+    snap: &Option<Vec<u8>>,
+    mode: u32,
+) -> std::io::Result<()> {
+    match snap {
+        Some(bytes) => tx::atomic_write(path, bytes, mode),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// Write BOTH zram configs or neither (b33): snapshot both
+/// first (a non-regular/unreadable target aborts before any
+/// write), and if the second write fails restore the first
+/// file's previous content (or absence) so the generator conf
+/// and the recorded etc/ddr/zram.conf never disagree.
+fn write_zram_configs(root: &std::path::Path, size_mb: u64) -> std::io::Result<()> {
+    let gen = root.join("etc/systemd/zram-generator.conf");
+    let rec = root.join("etc/ddr/zram.conf");
+    let gen_snap = snapshot_small_file(&gen)?;
+    let _rec_snap = snapshot_small_file(&rec)?;
+    tx::atomic_write(
+        &gen,
+        ops::render_zram_generator_conf(size_mb, "zstd").as_bytes(),
+        0o644,
+    )?;
+    if let Err(e) = tx::atomic_write(
+        &rec,
+        ops::render_zram_conf(size_mb, "zstd").as_bytes(),
+        0o600,
+    ) {
+        return match restore_small_file(&gen, &gen_snap, 0o644) {
+            Ok(()) => Err(e),
+            Err(re) => Err(std::io::Error::new(
+                e.kind(),
+                format!("{e}; restoring zram-generator.conf also failed: {re}"),
+            )),
+        };
+    }
+    Ok(())
+}
+
 fn delete_zram_configs(root: &std::path::Path) -> std::io::Result<bool> {
     let mut removed = false;
     let mut first_err: Option<std::io::Error> = None;
@@ -15807,20 +15953,7 @@ impl MenuCtx<'_> {
                     };
                     let (mem_kb, _) = wmeminfo(self.root());
                     let size = ops::zram_size_mb(mem_kb);
-                    let conf = ops::render_zram_generator_conf(size, "zstd");
-                    let r = tx::atomic_write(
-                        &self.root().join("etc/systemd/zram-generator.conf"),
-                        conf.as_bytes(),
-                        0o644,
-                    )
-                    .and_then(|()| {
-                        // Recorded config the swap apply path parses.
-                        tx::atomic_write(
-                            &self.root().join("etc/ddr/zram.conf"),
-                            ops::render_zram_conf(size, "zstd").as_bytes(),
-                            0o600,
-                        )
-                    });
+                    let r = write_zram_configs(self.root(), size);
                     self.report(r.map(|_| {
                         vec![i18n::trf(
                             &self.lang,
@@ -16684,6 +16817,18 @@ impl MenuCtx<'_> {
                         continue;
                     }
                     let Some(_lock) = self.menu_write_lock() else {
+                        // b33: staging already holds the seeded
+                        // trust key; never leave it behind.
+                        if let Err(e) = remove_staging_checked(&staging) {
+                            println!(
+                                "{}",
+                                self.theme.red(&format!(
+                                    "staging cleanup failed, key material remains at {}: {e}",
+                                    staging.display()
+                                ))
+                            );
+                            self.pause();
+                        }
                         continue;
                     };
                     // Explicit legacy conversion = v3 opt-in (ds120).
@@ -16717,10 +16862,39 @@ impl MenuCtx<'_> {
                             }
                         }
                     }
-                    let _ = std::fs::remove_dir_all(&staging);
+                    // b35: if the recovery key could not be
+                    // copied out, staging holds its only copy --
+                    // preserve it and say where. Otherwise remove
+                    // it and surface any cleanup failure (b33):
+                    // restored secrets must not silently remain.
+                    let mut cleanup_note = String::new();
+                    if r.is_ok() && !key_saved {
+                        cleanup_note = format!(
+                            " staging preserved with the recovery key at {}",
+                            staging.display()
+                        );
+                    } else if let Err(e) = remove_staging_checked(&staging) {
+                        cleanup_note = format!(
+                            " staging cleanup failed, secrets remain at {}: {e}",
+                            staging.display()
+                        );
+                    }
+                    key_note.push_str(&cleanup_note);
                     match r {
                         // N-28: no key = red partial failure.
                         Ok(files) if !key_saved => println!(
+                            "{}",
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_convert_partial",
+                                &[
+                                    &(out_path.display()).to_string(),
+                                    &(files.len()).to_string(),
+                                    &(key_note).to_string()
+                                ]
+                            ))
+                        ),
+                        Ok(files) if !cleanup_note.is_empty() => println!(
                             "{}",
                             self.theme.red(&i18n::trf(
                                 &self.lang,
@@ -16750,7 +16924,7 @@ impl MenuCtx<'_> {
                                 self.theme.red(&i18n::trf(
                                     &self.lang,
                                     "v202_convert_failed",
-                                    &[&(e).to_string()]
+                                    &[&format!("{e}{cleanup_note}")]
                                 ))
                             )
                         }
@@ -17094,6 +17268,12 @@ impl MenuCtx<'_> {
                         let mut reg = users::load_registry(&root, core, tag)?.ok_or_else(|| {
                             std::io::Error::new(std::io::ErrorKind::NotFound, "registry")
                         })?;
+                        // b34: pre-change snapshot for rollback if
+                        // sync/restart fails after the registry
+                        // commit (running core would otherwise
+                        // keep enforcing the old, more permissive
+                        // limits with no way back).
+                        let prev_reg = reg.clone();
                         let mut found = false;
                         let mut hy2_login = String::new();
                         if let Some(us) = reg["users"].as_array_mut() {
@@ -17167,8 +17347,65 @@ impl MenuCtx<'_> {
                                 format!("user {name}"),
                             ));
                         }
+                        users::write_registry(&root, &reg)?;
+                        // b34: from here on, any failure rolls
+                        // the registry (and live config, via a
+                        // re-sync) back to prev_reg, so the
+                        // reported failure matches reality and a
+                        // lowered quota / shortened expiry never
+                        // silently leaves old limits enforced
+                        // under a "saved" registry. On restart
+                        // failure the running core still enforces
+                        // the old limits, which the rolled-back
+                        // config again matches.
+                        let rollback = |root: &std::path::Path| -> String {
+                            let mut extra = String::new();
+                            if let Err(re) = users::write_registry(root, &prev_reg) {
+                                extra.push_str(&format!("; registry rollback also failed: {re}"));
+                            } else if let Err(re) = users::sync_users(root, core, tag) {
+                                extra.push_str(&format!(
+                                    "; live-config rollback sync also failed: {re}"
+                                ));
+                            }
+                            extra
+                        };
+                        let mut notes = match users::sync_users(&root, core, tag) {
+                            Ok(notes) => notes,
+                            Err(e) => {
+                                let extra = rollback(&root);
+                                return Err(werr(format!(
+                                    "sync to live config failed, change rolled back: {e}{extra}"
+                                )));
+                            }
+                        };
+                        // Restart the core so quota/expiry/
+                        // window/reset take effect now, not at
+                        // the next unrelated restart. Offline
+                        // wsvc reports the exact would-run
+                        // argv instead of claiming a restart.
+                        let mut exec = make_executor(g);
+                        if let Err(e) = wsvc(
+                            g,
+                            &mut *exec,
+                            schema::Init::detect(&root),
+                            "restart",
+                            unit,
+                            &mut notes,
+                        ) {
+                            let extra = rollback(&root);
+                            return Err(werr(format!(
+                                "restarting {unit} failed, change rolled back (running core still enforces old limits): {e}{extra}"
+                            )));
+                        }
                         // N-57: menu reset also clears the hy2
-                        // cumulative ledger for this user.
+                        // cumulative ledger for this user. b34:
+                        // LAST, after registry+sync+restart all
+                        // succeeded -- clearing it first lost the
+                        // accounting when a later step failed and
+                        // the reset never persisted. If this final
+                        // clear fails, baseline_stale (set above)
+                        // re-baselines on next sighting instead
+                        // of re-billing the old counters.
                         if n == 6 && core == "hy2" {
                             bootstrap_guard::hy2_traffic_reset_user(
                                 &root,
@@ -17182,31 +17419,6 @@ impl MenuCtx<'_> {
                                 ))
                             })?;
                         }
-                        users::write_registry(&root, &reg)?;
-                        let mut notes = users::sync_users(&root, core, tag).map_err(|e| {
-                            werr(format!(
-                                "registry updated but sync to live config failed: {e}"
-                            ))
-                        })?;
-                        // Restart the core so quota/expiry/
-                        // window/reset take effect now, not at
-                        // the next unrelated restart. Offline
-                        // wsvc reports the exact would-run
-                        // argv instead of claiming a restart.
-                        let mut exec = make_executor(g);
-                        wsvc(
-                            g,
-                            &mut *exec,
-                            schema::Init::detect(&root),
-                            "restart",
-                            unit,
-                            &mut notes,
-                        )
-                        .map_err(|e| {
-                            werr(format!(
-                                "user change saved and synced, but restarting {unit} failed (running core still enforces old limits): {e}"
-                            ))
-                        })?;
                         Ok(notes)
                     })();
                     self.report(r);
@@ -17636,17 +17848,48 @@ impl MenuCtx<'_> {
                             break;
                         }
                     }
-                    for name in ["ab", "abox"] {
-                        if r.is_err() {
-                            break;
+                    // b34: snapshot both targets first; if the
+                    // second write fails, restore the first so
+                    // the reset is never half-applied.
+                    let mut snaps: Vec<Option<Vec<u8>>> = Vec::new();
+                    if r.is_ok() {
+                        for name in ["ab", "abox"] {
+                            match snapshot_small_file(
+                                &self.root().join(format!("usr/local/bin/{name}")),
+                            ) {
+                                Ok(snap) => snaps.push(snap),
+                                Err(e) => {
+                                    r = Err(e);
+                                    break;
+                                }
+                            }
                         }
-                        r = tx::atomic_write(
-                            &self.root().join(format!("usr/local/bin/{name}")),
-                            script.as_bytes(),
-                            0o755,
-                        );
-                        if r.is_err() {
-                            break;
+                    }
+                    if r.is_ok() {
+                        for (idx, name) in ["ab", "abox"].iter().enumerate() {
+                            r = tx::atomic_write(
+                                &self.root().join(format!("usr/local/bin/{name}")),
+                                script.as_bytes(),
+                                0o755,
+                            );
+                            if r.is_err() {
+                                if idx > 0 {
+                                    if let Err(re) = restore_small_file(
+                                        &self.root().join("usr/local/bin/ab"),
+                                        &snaps[0],
+                                        0o755,
+                                    ) {
+                                        let e = r.unwrap_err();
+                                        r = Err(std::io::Error::new(
+                                            e.kind(),
+                                            format!(
+                                                "{e}; restoring usr/local/bin/ab also failed: {re}"
+                                            ),
+                                        ));
+                                    }
+                                }
+                                break;
+                            }
                         }
                     }
                     self.report(
@@ -18043,6 +18286,17 @@ impl MenuCtx<'_> {
                             else {
                                 return true;
                             };
+                            // b34: 0 is the cancel sentinel at
+                            // every other deploy_qa prompt.
+                            if token == "0" {
+                                println!(
+                                    "{}",
+                                    self.theme
+                                        .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
+                                );
+                                self.pause();
+                                return false;
+                            }
                             if token.is_empty()
                                 || token.len() > 512
                                 || token.chars().any(|c| c.is_control())
@@ -18596,7 +18850,17 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
         "--self-test" => self_test(g),
         "--stop" | "--start" => {
             let action = if cmd == "--stop" { "stop" } else { "start" };
-            let units = managed_units(&g.root);
+            let units = match managed_units(&g.root) {
+                Ok(u) => u,
+                Err(e) => {
+                    return emit(
+                        g.json,
+                        4,
+                        cmd,
+                        &format!("cannot enumerate managed units: {e}"),
+                    )
+                }
+            };
             if units.is_empty() {
                 return emit(g.json, 0, cmd, "no A-Box managed units installed");
             }
@@ -18803,11 +19067,21 @@ fn load_notify_cfg(path: &std::path::Path) -> std::io::Result<Value> {
 /// OpenRC service kept running. Both trees are scanned; a
 /// unit present in both is acted on once, via the root's
 /// detected init.
-fn managed_units(root: &std::path::Path) -> Vec<(String, schema::Init)> {
-    let scan = |dir: &str, suffix: Option<&str>| -> Vec<String> {
+/// b35: fallible -- only a missing directory means "no units
+/// there". A read_dir/entry error must fail --stop/--start
+/// instead of reporting rc0 "no managed units" while services
+/// keep running (or stay stopped).
+fn managed_units(root: &std::path::Path) -> std::io::Result<Vec<(String, schema::Init)>> {
+    let scan = |dir: &str, suffix: Option<&str>| -> std::io::Result<Vec<String>> {
         let mut names = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(root.join(dir)) {
-            for e in rd.flatten() {
+        let rd = match std::fs::read_dir(root.join(dir)) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+            Err(e) => return Err(e),
+        };
+        {
+            for e in rd {
+                let e = e?;
                 let name = e.file_name().to_string_lossy().into_owned();
                 let unit = match suffix {
                     Some(sfx) => match name.strip_suffix(sfx) {
@@ -18830,10 +19104,10 @@ fn managed_units(root: &std::path::Path) -> Vec<(String, schema::Init)> {
                 }
             }
         }
-        names
+        Ok(names)
     };
-    let systemd = scan("etc/systemd/system", Some(".service"));
-    let openrc = scan("etc/init.d", None);
+    let systemd = scan("etc/systemd/system", Some(".service"))?;
+    let openrc = scan("etc/init.d", None)?;
     let detected = schema::Init::detect(root);
     let mut units: Vec<(String, schema::Init)> = Vec::new();
     for unit in &systemd {
@@ -18850,7 +19124,7 @@ fn managed_units(root: &std::path::Path) -> Vec<(String, schema::Init)> {
         }
     }
     units.sort_by(|a, b| a.0.cmp(&b.0));
-    units
+    Ok(units)
 }
 
 /// Bash --convert-legacy-backup: restore the legacy bundle into a
@@ -18943,10 +19217,26 @@ fn convert_target_refused(legacy: &std::path::Path, out: &std::path::Path) -> bo
 /// a fresh key in staging would produce a bundle under a
 /// different trust chain while reporting success (ds88).
 /// Returns false only on that abort condition.
+/// Remove conversion staging, surfacing failure (b33): the
+/// tree holds restored credentials/key material, so a failed
+/// removal must never read as success. NotFound = already gone.
+fn remove_staging_checked(staging: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(staging) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn seed_trust_key(root: &std::path::Path, staging: &std::path::Path) -> bool {
     let trust_src = root.join(apply::BACKUP_KEY_REL);
-    if std::fs::symlink_metadata(&trust_src).is_err() {
-        return true; // no existing key: fresh chain is intended
+    match std::fs::symlink_metadata(&trust_src) {
+        Ok(_) => {}
+        // b35: only NotFound means "no existing key". Any other
+        // error (EACCES/EIO/ENOTDIR...) on a present key must
+        // abort, never mint a fresh trust chain as success.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
     }
     copy_key_atomic(&trust_src, &staging.join(apply::BACKUP_KEY_REL))
 }
@@ -19042,11 +19332,36 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&staging);
+    // b35/b33: preserve staging when it holds the only copy
+    // of the recovery key; otherwise checked removal, with
+    // cleanup failure downgrading success to rc5 partial.
+    let mut cleanup_failed = false;
+    if r.is_ok() && !key_saved {
+        key_note.push_str(&format!(
+            "; staging preserved with the recovery key at {}",
+            staging.display()
+        ));
+    } else if let Err(e) = remove_staging_checked(&staging) {
+        cleanup_failed = true;
+        key_note.push_str(&format!(
+            "; staging cleanup failed, secrets remain at {}: {e}",
+            staging.display()
+        ));
+    }
     match r {
         // N-28: bundle without its separated key is a partial
         // failure (rc5), never a green rc0.
         Ok(files) if !key_saved => emit(
+            g.json,
+            5,
+            "--convert-legacy-backup",
+            &format!(
+                "legacy backup converted to manifest v4 + HMAC: {} ({} files){key_note}",
+                out_path.display(),
+                files.len()
+            ),
+        ),
+        Ok(files) if cleanup_failed => emit(
             g.json,
             5,
             "--convert-legacy-backup",
@@ -19070,7 +19385,7 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
             g.json,
             4,
             "--convert-legacy-backup",
-            &format!("conversion failed: {e}"),
+            &format!("conversion failed: {e}{key_note}"),
         ),
     }
 }
@@ -22830,6 +23145,82 @@ mod b26_b28_tests {
             log.matches("systemctl restart xray").count(),
             2,
             "xray not restarted back: {log}"
+mod ds_b32_b35_tests {
+    use super::*;
+
+    fn root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!("ds-b32b35-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(&r).unwrap();
+        r
+    }
+
+    // b32-1: export variants must not bypass .env redaction.
+    #[test]
+    fn b32_env_secret_key_export_variants() {
+        for line in [
+            "UUID=abc",
+            "export UUID=abc",
+            "export  UUID=abc",
+            "export\tUUID=abc",
+            "EXPORT UUID=abc",
+            "Export\tSHORT_ID=abc",
+            "  export   HY2_PASS=abc",
+            "UUID_OLD=abc",
+        ] {
+            assert!(env_line_secret_key(line).1, "must redact: {line:?}");
+        }
+        for line in ["CORE=xray", "export MODE=ALL", "EXPORTED=1"] {
+            assert!(!env_line_secret_key(line).1, "must show: {line:?}");
+        }
+        assert_eq!(env_line_secret_key("export\tUUID=abc").0, "UUID");
+    }
+
+    // b33-1: zram pair is all-or-nothing; a non-regular second
+    // target aborts before the first file is touched.
+    #[test]
+    fn b33_write_zram_configs_pair_atomic() {
+        let r = root("zram");
+        std::fs::create_dir_all(r.join("etc/systemd")).unwrap();
+        std::fs::create_dir_all(r.join("etc/ddr/zram.conf")).unwrap();
+        assert!(write_zram_configs(&r, 512).is_err());
+        assert!(
+            !r.join("etc/systemd/zram-generator.conf").exists(),
+            "first file must stay absent"
+        );
+        // Existing first file keeps its old content on abort.
+        std::fs::write(r.join("etc/systemd/zram-generator.conf"), "old\n").unwrap();
+        assert!(write_zram_configs(&r, 512).is_err());
+        assert_eq!(
+            std::fs::read_to_string(r.join("etc/systemd/zram-generator.conf")).unwrap(),
+            "old\n"
+        );
+        // Clean pair writes both.
+        std::fs::remove_dir_all(r.join("etc/ddr/zram.conf")).unwrap();
+        write_zram_configs(&r, 512).unwrap();
+        assert!(r.join("etc/systemd/zram-generator.conf").is_file());
+        assert!(r.join("etc/ddr/zram.conf").is_file());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    // b35-1: only NotFound means "no trust key".
+    #[test]
+    fn b35_seed_trust_key_only_notfound_is_absent() {
+        let r = root("seed");
+        let staging = r.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        assert!(seed_trust_key(&r, &staging), "absent key: fresh chain");
+        // etc as a regular file: metadata fails ENOTDIR, not
+        // NotFound -- must abort, never mint a fresh chain.
+        std::fs::write(r.join("etc"), "x").unwrap();
+        assert!(!seed_trust_key(&r, &staging));
+        std::fs::remove_file(r.join("etc")).unwrap();
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        std::fs::write(r.join(apply::BACKUP_KEY_REL), "key-bytes").unwrap();
+        assert!(seed_trust_key(&r, &staging));
+        assert_eq!(
+            std::fs::read_to_string(staging.join(apply::BACKUP_KEY_REL)).unwrap(),
+            "key-bytes"
         );
         let _ = std::fs::remove_dir_all(&r);
     }
@@ -23036,6 +23427,43 @@ mod b26_b28_tests {
                 );
             }
         }
+    // b35-3: managed_units distinguishes absent from unreadable.
+    #[test]
+    fn b35_managed_units_absent_vs_error() {
+        let r = root("units");
+        assert!(managed_units(&r).unwrap().is_empty());
+        std::fs::create_dir_all(r.join("etc/systemd")).unwrap();
+        std::fs::write(r.join("etc/systemd/system"), "not a dir").unwrap();
+        assert!(managed_units(&r).is_err(), "ENOTDIR must propagate");
+        std::fs::remove_file(r.join("etc/systemd/system")).unwrap();
+        std::fs::create_dir_all(r.join("etc/systemd/system")).unwrap();
+        std::fs::write(
+            r.join("etc/systemd/system/xray.service"),
+            "# Managed by A-Box\n[Unit]\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("etc/systemd/system/foreign.service"), "[Unit]\n").unwrap();
+        let units = managed_units(&r).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].0, "xray");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    // b33-3: staging cleanup failure surfaces; absent is fine.
+    #[test]
+    fn b33_remove_staging_checked() {
+        let r = root("staging");
+        assert!(remove_staging_checked(&r.join("nope")).is_ok());
+        let f = r.join("afile");
+        std::fs::write(&f, "x").unwrap();
+        assert!(
+            remove_staging_checked(&f).is_err(),
+            "file is not a dir tree"
+        );
+        let d = r.join("tree");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        assert!(remove_staging_checked(&d).is_ok());
+        assert!(!d.exists());
         let _ = std::fs::remove_dir_all(&r);
     }
 }

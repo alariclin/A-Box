@@ -1053,18 +1053,35 @@ pub fn sni_openssl_check_at(
     } else {
         format!("{target_ip}:{port}")
     };
-    let args: Vec<String> = vec![
+    // F2/v207: verify chain + hostname in stage 2 itself; SAN
+    // from an unverified cert let a cert swap between stages
+    // (or SNI-fingerprinted issuance) still tier A.
+    let mut args: Vec<String> = vec![
         "openssl".into(),
         "s_client".into(),
         "-connect".into(),
         connect,
         "-servername".into(),
         domain.into(),
+        "-verify_hostname".into(),
+        domain.into(),
+        "-verify_return_error".into(),
         "-alpn".into(),
         "h2,http/1.1".into(),
         "-tls1_3".into(),
         "-showcerts".into(),
     ];
+    // Honour a validated CA bundle override (same gate as
+    // hardened_command env) so private-CA setups verify too.
+    for k in ["SSL_CERT_FILE", "CURL_CA_BUNDLE"] {
+        if let Ok(v) = std::env::var(k) {
+            if crate::safe_open::valid_ca_bundle(&v) {
+                args.push("-CAfile".into());
+                args.push(v);
+                break;
+            }
+        }
+    }
     let out = match run_probe_process(&args, b"", Duration::from_secs(timeout_s.max(1)), &|_| {
         false
     }) {
@@ -1076,7 +1093,8 @@ pub fn sni_openssl_check_at(
         return SniStage2::failed();
     }
     let (tls13, alpn, cert) = parse_sni_openssl_output(&out);
-    let san = match cert {
+    let verified = out.contains("Verify return code: 0");
+    let san = match cert.filter(|_| verified) {
         Some(pem) => sni_san_matches_pem(domain, &pem),
         None => false,
     };

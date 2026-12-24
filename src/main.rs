@@ -2896,6 +2896,81 @@ fn first_field_is(line: &str, path: &str) -> bool {
     line.split_whitespace().next() == Some(path)
 }
 
+/// b29-1: validate the A-Box swap fstab block structure exactly
+/// before swap remove touches anything. Returns the stripped
+/// fstab, or None when there is no block and no /swapfile entry
+/// (nothing persistent points at the file). Any malformed marker
+/// structure (END before BEGIN, duplicates, unclosed, substring-
+/// only markers, foreign lines inside the block, a /swapfile
+/// entry outside the block) refuses: the old substring gate plus
+/// trim-match strip loop could discard every line after BEGIN
+/// through EOF or keep a stale entry.
+fn strip_abox_swap_block(fstab: &str) -> std::io::Result<Option<String>> {
+    let refuse = |why: &str| {
+        Err(werr(format!(
+            "swap remove refused: fstab A-Box swap block {why}; fix /etc/fstab manually (nothing changed)"
+        )))
+    };
+    let lines: Vec<&str> = fstab.lines().collect();
+    let mut begins: Vec<usize> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t == "# A-Box swap BEGIN" {
+            begins.push(i);
+        } else if line.contains("# A-Box swap BEGIN") {
+            return refuse("has a non-exact BEGIN marker line");
+        }
+        if t == "# A-Box swap END" {
+            ends.push(i);
+        } else if line.contains("# A-Box swap END") {
+            return refuse("has a non-exact END marker line");
+        }
+    }
+    let entry_outside = |skip: Option<(usize, usize)>| {
+        lines.iter().enumerate().any(|(i, l)| {
+            let inside = skip.is_some_and(|(b, e)| i > b && i < e);
+            !inside && !l.trim().starts_with('#') && first_field_is(l, ops::SWAPFILE_PATH)
+        })
+    };
+    match (begins.as_slice(), ends.as_slice()) {
+        ([], []) => {
+            if entry_outside(None) {
+                return refuse("is absent but a /swapfile entry exists outside it");
+            }
+            Ok(None)
+        }
+        ([b], [e]) if b < e => {
+            let interior: Vec<&str> = lines[b + 1..*e]
+                .iter()
+                .copied()
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            if interior.len() != 1
+                || interior[0].trim().starts_with('#')
+                || !first_field_is(interior[0], ops::SWAPFILE_PATH)
+            {
+                return refuse("does not contain exactly the expected /swapfile entry");
+            }
+            if entry_outside(Some((*b, *e))) {
+                return refuse("is present but another /swapfile entry exists outside it");
+            }
+            let kept: Vec<&str> = lines
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i < b || i > e)
+                .map(|(_, l)| *l)
+                .collect();
+            let mut out = kept.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            Ok(Some(out))
+        }
+        _ => refuse("markers are duplicated, unclosed, or out of order"),
+    }
+}
+
 /// DS81-1: read etc/fstab distinguishing missing from unreadable,
 /// and compute fstab_safe (regular file, root-owned, not
 /// group/other-writable) instead of hardcoding true. A read
@@ -4877,12 +4952,28 @@ fn wallos_remove_tree(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-/// Save the outgoing Wallos generation before install overwrites
-/// it. No-op (Ok(false)) when there is no current state or the
+/// b29-3: outgoing generation staged but not yet committed as
+/// the .prev rollback target. Install commits it only after the
+/// new container starts; a failed install discards the staging
+/// tree and the pre-existing .prev generation survives intact.
+struct WallosPrevStaging {
+    staging: std::path::PathBuf,
+    cur_state: String,
+    cur_compose: Option<Vec<u8>>,
+    old_state: Option<Vec<u8>>,
+    old_compose: Option<Vec<u8>>,
+    had_prev_data: bool,
+}
+
+/// Stage the outgoing Wallos generation before install overwrites
+/// it. No-op (Ok(None)) when there is no current state or the
 /// new state is identical (idempotent reinstall keeps the older
 /// rollback point). Data snapshot lands via a staging dir +
 /// rename so a failed copy never destroys the previous one.
-fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Result<bool> {
+fn wallos_stage_prev(
+    root: &std::path::Path,
+    new_state: &str,
+) -> std::io::Result<Option<WallosPrevStaging>> {
     let cur_state_path = root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE);
     // Only a genuinely absent state means "no current
     // generation"; unreadable/symlinked/oversize state fails
@@ -4893,7 +4984,7 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         crate::safe_open::CAP_CONFIG_BYTES,
     ) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(werr(format!(
                 "current wallos state unreadable, refusing overwrite: {e}"
@@ -4901,7 +4992,7 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         }
     };
     if cur_state == new_state {
-        return Ok(false);
+        return Ok(None);
     }
     // Validate the outgoing generation before trusting it as a
     // rollback target later.
@@ -4977,7 +5068,6 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
     // below restores the old rollback point instead of leaving
     // new data with old state/compose (ds78).
     let prev_data = root.join(WALLOS_PREV_DATA);
-    let old_data = root.join(format!("opt/wallos/.prev-data.old-{}", std::process::id()));
     let read_prev = |rel: &str| -> std::io::Result<Option<Vec<u8>>> {
         match crate::safe_open::read_capped_nofollow(
             root.join(rel),
@@ -5012,6 +5102,29 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
             return Err(e);
         }
     };
+    Ok(Some(WallosPrevStaging {
+        staging,
+        cur_state,
+        cur_compose,
+        old_state,
+        old_compose,
+        had_prev_data,
+    }))
+}
+
+/// Commit a staged outgoing generation as the .prev rollback
+/// target (install calls this only after docker run succeeds).
+fn wallos_commit_prev(root: &std::path::Path, staged: WallosPrevStaging) -> std::io::Result<()> {
+    let WallosPrevStaging {
+        staging,
+        cur_state,
+        cur_compose,
+        old_state,
+        old_compose,
+        had_prev_data,
+    } = staged;
+    let prev_data = root.join(WALLOS_PREV_DATA);
+    let old_data = root.join(format!("opt/wallos/.prev-data.old-{}", std::process::id()));
     // b25-2: a residual old_data that cannot be cleared aborts
     // before any mutation -- renaming prev_data onto a non-empty
     // residual fails, and the old recovery then deleted the
@@ -5121,7 +5234,28 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
             old_data.display()
         )));
     }
-    Ok(true)
+    Ok(())
+}
+
+/// Stage + commit in one step (kept for existing tests).
+#[cfg(test)]
+fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Result<bool> {
+    match wallos_stage_prev(root, new_state)? {
+        None => Ok(false),
+        Some(staged) => {
+            wallos_commit_prev(root, staged)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Discard a staged snapshot after a failed install; the
+/// pre-existing .prev generation was never touched.
+fn wallos_discard_staged(staged: Option<WallosPrevStaging>) -> std::io::Result<()> {
+    match staged {
+        None => Ok(()),
+        Some(staged) => wallos_remove_tree(&staged.staging),
+    }
 }
 
 /// Best-effort restart of the prior Wallos container after a
@@ -9677,11 +9811,10 @@ fn wired_cmd(
                             }
                             _ => {}
                         }
-                        if facts.fstab_has_abox_block && !fstab.contains("# A-Box swap END") {
-                            return Err(werr(
-                                "swap remove refused: fstab A-Box swap block has no END marker; fix /etc/fstab manually",
-                            ));
-                        }
+                        // b29-1: exact marker structure validated
+                        // before swapoff/unlink; malformed fstab
+                        // refuses with nothing changed.
+                        let stripped_fstab = strip_abox_swap_block(&fstab)?;
                         if !live_allowed(g) {
                             notes.push(
                                 "swap remove offline: would swapoff /swapfile (if active), delete it, strip the fstab A-Box swap block and the managed marker; nothing changed (needs --live + ABOX_RS_ALLOW_LIVE=1)"
@@ -9713,36 +9846,24 @@ fn wired_cmd(
                             } else {
                                 notes.push("swapoff skipped: /swapfile not active".into());
                             }
-                            let sf = root.join(ops::SWAPFILE_PATH.trim_start_matches('/'));
-                            if sf.exists() {
-                                std::fs::remove_file(&sf)?;
-                                notes.push("removed /swapfile".into());
-                            }
-                            if facts.fstab_has_abox_block {
-                                let mut kept: Vec<&str> = Vec::new();
-                                let mut in_block = false;
-                                for line in fstab.lines() {
-                                    if line.trim() == "# A-Box swap BEGIN" {
-                                        in_block = true;
-                                        continue;
-                                    }
-                                    if line.trim() == "# A-Box swap END" {
-                                        in_block = false;
-                                        continue;
-                                    }
-                                    if !in_block {
-                                        kept.push(line);
-                                    }
-                                }
-                                let mut new_fstab = kept.join("\n");
-                                if !new_fstab.is_empty() {
-                                    new_fstab.push('\n');
-                                }
+                            // b29-2: strip fstab BEFORE unlinking
+                            // the swapfile. If the fstab write
+                            // fails, the entry still points at an
+                            // existing file (retry re-runs swapoff
+                            // check); if the unlink then fails, the
+                            // marker remains and a retry sees no
+                            // block/entry and finishes the removal.
+                            if let Some(new_fstab) = stripped_fstab {
                                 notes.extend(wwrite(
                                     root,
                                     &[("etc/fstab".into(), new_fstab.into_bytes(), 0o644)],
                                 )?);
                                 notes.push("stripped fstab A-Box swap block".into());
+                            }
+                            let sf = root.join(ops::SWAPFILE_PATH.trim_start_matches('/'));
+                            if sf.exists() {
+                                std::fs::remove_file(&sf)?;
+                                notes.push("removed /swapfile".into());
                             }
                             std::fs::remove_file(&marker)?;
                             notes.push("removed etc/ddr/.swapfile.managed marker".into());
@@ -10155,17 +10276,33 @@ fn wired_cmd(
                 let state_text =
                     wallos_acme::wallos_state_text(&spec).map_err(|e| werr(e.to_string()))?;
                 // Prior state/compose bytes, restored if the
-                // container start fails after the write.
-                let prior_state = crate::safe_open::read_capped(
+                // container start fails after the write. b29-4:
+                // only NotFound means absent; any other read
+                // error aborts before docker rm, because the
+                // failure path would otherwise delete an existing
+                // unreadable/symlinked/oversized file as "None".
+                let read_prior = |rel: std::path::PathBuf,
+                                  cap: u64,
+                                  what: &str|
+                 -> std::io::Result<Option<Vec<u8>>> {
+                    match crate::safe_open::read_capped_nofollow(&rel, cap) {
+                        Ok(b) => Ok(Some(b)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(werr(format!(
+                            "wallos install: prior {what} unreadable ({e}); refusing to overwrite it"
+                        ))),
+                    }
+                };
+                let prior_state = read_prior(
                     root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
                     crate::safe_open::CAP_CONFIG_BYTES,
-                )
-                .ok();
-                let prior_compose = crate::safe_open::read_capped(
+                    "state",
+                )?;
+                let prior_compose = read_prior(
                     root.join("opt/wallos/docker-compose.yml"),
                     crate::safe_open::CAP_LARGE_BYTES,
-                )
-                .ok();
+                    "compose",
+                )?;
                 // Save the outgoing generation (state/compose +
                 // db/logos snapshot) before overwriting, so
                 // `wallos rollback` has a real target. ds82:
@@ -10174,7 +10311,10 @@ fn wired_cmd(
                 // snapshot failure (disk/permission/symlink in
                 // data) aborted with the service already down
                 // and nothing restarted it.
-                let saved_prev = wallos_snapshot_prev(root, &state_text)?;
+                // b29-3: stage only; commit as .prev after the
+                // new container starts, so a failed install does
+                // not destroy the pre-existing rollback target.
+                let staged_prev = wallos_stage_prev(root, &state_text)?;
                 // N-14: remove the same-name container BEFORE
                 // docker run (reinstall used to conflict), and
                 // before any state write so a docker failure
@@ -10217,38 +10357,69 @@ fn wired_cmd(
                     Err(e) => {
                         // Container already removed, state write
                         // failed: put the prior container back.
+                        // Staged snapshot discarded; .prev intact.
+                        let discard = match wallos_discard_staged(staged_prev) {
+                            Ok(()) => String::new(),
+                            Err(de) => format!("; staged snapshot cleanup also failed ({de})"),
+                        };
                         let outcome = wallos_restart_prior(g, exec, root, prior_state.as_deref());
                         return Err(werr(format!(
-                            "wallos install: state/compose write failed ({e}); {outcome}"
+                            "wallos install: state/compose write failed ({e}); {outcome}{discard}"
                         )));
                     }
                 }
-                if saved_prev {
-                    notes.push(
-                        "previous wallos generation saved (.abox-state.prev + .prev-data); `wallos rollback` restores it"
-                            .into(),
-                    );
-                }
+
                 let argv = wallos_run_argv(&spec);
                 let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
                 if let Err(e) = wlive(g, exec, &argv_ref, "docker run wallos", &mut notes) {
                     // State must not claim a version whose
                     // container never started: restore the
                     // prior generation's state/compose.
-                    let restore = |rel: &str, bytes: &Option<Vec<u8>>| match bytes {
-                        Some(b) => {
-                            let _ = tx::atomic_write(&root.join(rel), b, 0o600);
+                    let mut problems: Vec<String> = Vec::new();
+                    for (rel, bytes) in [
+                        ("opt/wallos/.abox-state", &prior_state),
+                        ("opt/wallos/docker-compose.yml", &prior_compose),
+                    ] {
+                        let r = match bytes {
+                            Some(b) => tx::atomic_write(&root.join(rel), b, 0o600),
+                            None => match std::fs::remove_file(root.join(rel)) {
+                                Ok(()) => Ok(()),
+                                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                                Err(e2) => Err(e2),
+                            },
+                        };
+                        if let Err(re) = r {
+                            problems.push(format!("restore {rel} failed ({re})"));
                         }
-                        None => {
-                            let _ = std::fs::remove_file(root.join(rel));
-                        }
-                    };
-                    restore("opt/wallos/.abox-state", &prior_state);
-                    restore("opt/wallos/docker-compose.yml", &prior_compose);
+                    }
+                    if let Err(de) = wallos_discard_staged(staged_prev) {
+                        problems.push(format!("staged snapshot cleanup failed ({de})"));
+                    }
                     let outcome = wallos_restart_prior(g, exec, root, prior_state.as_deref());
                     return Err(werr(format!(
-                        "wallos install: docker run failed ({e}); prior state/compose restored; {outcome} -- fix docker and re-run install"
+                        "wallos install: docker run failed ({e}); prior state/compose {}; {outcome} -- fix docker and re-run install",
+                        if problems.is_empty() {
+                            "restored".to_string()
+                        } else {
+                            format!("PARTIALLY restored: {}", problems.join("; "))
+                        }
                     )));
+                }
+                // New container started: now commit the staged
+                // outgoing generation as the rollback target. A
+                // commit failure does not fail the install (the
+                // container is running); the older .prev remains
+                // the rollback target and the note says so.
+                if let Some(staged) = staged_prev {
+                    match wallos_commit_prev(root, staged) {
+                        Ok(()) => notes.push(
+                            "previous wallos generation saved (.abox-state.prev + .prev-data); `wallos rollback` restores it"
+                                .into(),
+                        ),
+                        Err(e) => notes.push(format!(
+                            "wallos install: previous-generation snapshot commit failed ({e}); rollback target remains the older .prev generation"
+                        )),
+                    }
                 }
                 Ok(notes)
             }
@@ -10257,42 +10428,90 @@ fn wired_cmd(
                 // compose, db/logos data), then recreate the
                 // container from the restored spec. Reversible:
                 // rolling back again returns to this generation.
-                let prev_state = crate::safe_open::read_capped_string(root.join(WALLOS_PREV_STATE), crate::safe_open::CAP_CONFIG_BYTES)
-                    .map_err(|_| {
-                        werr("wallos rollback: no previous generation saved (.abox-state.prev absent; install a different version first)")
-                    })?;
+                let prev_state = match crate::safe_open::read_capped_string_nofollow(
+                    root.join(WALLOS_PREV_STATE),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(werr("wallos rollback: no previous generation saved (.abox-state.prev absent; install a different version first)"))
+                    }
+                    Err(e) => {
+                        return Err(werr(format!(
+                            "wallos rollback: previous state unreadable ({e}); nothing changed"
+                        )))
+                    }
+                };
                 let mut prev_spec = wallos_acme::wallos_spec_from_state(
                     &wallos_acme::wallos_parse_state(&prev_state),
                 )
                 .map_err(|e| werr(format!("wallos rollback: previous state invalid: {e}")))?;
                 prev_spec.dir = wallos_dir_for_root(root);
-                let cur_state = crate::safe_open::read_capped_string(
+                // b29-5: only NotFound means "no current
+                // generation". Any other read error aborts before
+                // the data swap; treating it as absent deleted
+                // .prev state/compose and, on compensation, the
+                // current state itself.
+                let read_opt = |rel: std::path::PathBuf,
+                                cap: u64,
+                                what: &str|
+                 -> std::io::Result<Option<Vec<u8>>> {
+                    match crate::safe_open::read_capped_nofollow(&rel, cap) {
+                        Ok(b) => Ok(Some(b)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(werr(format!(
+                            "wallos rollback: {what} unreadable ({e}); nothing changed"
+                        ))),
+                    }
+                };
+                let cur_state = match crate::safe_open::read_capped_string_nofollow(
                     root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
                     crate::safe_open::CAP_CONFIG_BYTES,
-                )
-                .ok();
+                ) {
+                    Ok(t) => Some(t),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        return Err(werr(format!(
+                            "wallos rollback: current state unreadable ({e}); nothing changed"
+                        )))
+                    }
+                };
+                let cur_compose = read_opt(
+                    root.join("opt/wallos/docker-compose.yml"),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                    "current compose",
+                )?;
+                let raw_prev_compose = read_opt(
+                    root.join(WALLOS_PREV_COMPOSE),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                    "previous compose",
+                )?;
                 // Regenerate from the root-corrected spec: a
                 // stored compose from a sandbox install may carry
                 // the host /opt/wallos volume (leg4 leak).
-                let prev_compose = wallos_acme::wallos_compose_yaml(&prev_spec)
-                    .map(|t| t.into_bytes())
-                    .unwrap_or_else(|_| {
-                        crate::safe_open::read_capped(
-                            root.join(WALLOS_PREV_COMPOSE),
-                            crate::safe_open::CAP_LARGE_BYTES,
-                        )
-                        .unwrap_or_default()
-                    });
-                let cur_compose = crate::safe_open::read_capped(
-                    root.join("opt/wallos/docker-compose.yml"),
-                    crate::safe_open::CAP_LARGE_BYTES,
-                )
-                .ok();
-                let raw_prev_compose = crate::safe_open::read_capped(
-                    root.join(WALLOS_PREV_COMPOSE),
-                    crate::safe_open::CAP_LARGE_BYTES,
-                )
-                .ok();
+                // b29-6: if regeneration fails, fall back only to
+                // a successfully read, non-empty stored compose;
+                // both failing aborts instead of writing an empty
+                // docker-compose.yml and reporting success.
+                let prev_compose = match wallos_acme::wallos_compose_yaml(&prev_spec) {
+                    Ok(t) if !t.trim().is_empty() => t.into_bytes(),
+                    Ok(_) => match &raw_prev_compose {
+                        Some(b) if !b.is_empty() => b.clone(),
+                        _ => {
+                            return Err(werr(
+                                "wallos rollback: regenerated compose is empty and no stored previous compose exists; nothing changed",
+                            ))
+                        }
+                    },
+                    Err(e) => match &raw_prev_compose {
+                        Some(b) if !b.is_empty() => b.clone(),
+                        _ => {
+                            return Err(werr(format!(
+                                "wallos rollback: cannot render previous compose ({e}) and no stored previous compose exists; nothing changed"
+                            )))
+                        }
+                    },
+                };
                 let has_prev_data = root.join(WALLOS_PREV_DATA).is_dir();
                 // ds82: the swap sequence is compensated. The
                 // old code chained db swap, logos swap, state
@@ -10676,17 +10895,26 @@ fn wired_cmd(
                 spec.dir = wallos_dir_for_root(root);
                 let mut repaired: Vec<String> = Vec::new();
                 for leaf in ["db", "logos"] {
+                    // b29-7: ensure unconditionally (as install
+                    // does). is_dir() follows symlinks, so a
+                    // symlinked leaf to a directory bypassed the
+                    // symlink refusal and the container started
+                    // on the redirected host directory.
                     let dir = root.join("opt/wallos").join(leaf);
-                    if !dir.is_dir() {
-                        crate::safe_open::ensure_dir_mode(
-                            root,
-                            &format!("opt/wallos/{leaf}"),
-                            &crate::safe_open::EnsureDir {
-                                mode: 0o755,
-                                chmod_existing: false,
-                                chown_root: false,
-                            },
-                        )?;
+                    let was_missing = matches!(
+                        std::fs::symlink_metadata(&dir),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    );
+                    crate::safe_open::ensure_dir_mode(
+                        root,
+                        &format!("opt/wallos/{leaf}"),
+                        &crate::safe_open::EnsureDir {
+                            mode: 0o755,
+                            chmod_existing: false,
+                            chown_root: false,
+                        },
+                    )?;
+                    if was_missing {
                         repaired.push(format!("recreated opt/wallos/{leaf}"));
                     }
                 }
@@ -20440,6 +20668,79 @@ mod ds78_tests {
         assert_eq!(
             std::fs::read_to_string(root.join("dst2/sub/f.txt")).unwrap(),
             "data"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b29_swap_fstab_block_structure_exact() {
+        let good = "/dev/sda1 / ext4 defaults 0 1\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\nUUID=x /data ext4 defaults 0 2\n";
+        assert_eq!(
+            strip_abox_swap_block(good).unwrap().unwrap(),
+            "/dev/sda1 / ext4 defaults 0 1\nUUID=x /data ext4 defaults 0 2\n"
+        );
+        // No block, no entry: nothing to strip.
+        assert_eq!(
+            strip_abox_swap_block("/dev/sda1 / ext4 defaults 0 1\n").unwrap(),
+            None
+        );
+        for bad in [
+            // END before BEGIN (old loop discarded to EOF)
+            "# A-Box swap END\n/dev/sda1 / ext4 defaults 0 1\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n",
+            // duplicate blocks
+            "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n",
+            // unclosed
+            "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n/dev/sda1 / ext4 defaults 0 1\n",
+            // substring-only END
+            "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END extra\n/dev/sda1 / ext4 defaults 0 1\n",
+            // substring-only BEGIN
+            "# A-Box swap BEGIN extra\n/swapfile none swap sw 0 0\n# A-Box swap END\n",
+            // foreign line inside block
+            "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n/dev/sdb1 /data ext4 defaults 0 2\n# A-Box swap END\n",
+            // entry outside block
+            "/swapfile none swap sw 0 0\n",
+            // extra entry outside a valid block
+            "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n/swapfile none swap sw 0 0\n",
+        ] {
+            assert!(strip_abox_swap_block(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn b29_staged_snapshot_discard_keeps_prev_commit_replaces() {
+        let root = scratch("b29-stage");
+        let w = root.join("opt/wallos");
+        std::fs::create_dir_all(w.join("db")).unwrap();
+        std::fs::create_dir_all(w.join("logos")).unwrap();
+        std::fs::write(w.join(".abox-state"), STATE1).unwrap();
+        std::fs::write(w.join("docker-compose.yml"), "compose1").unwrap();
+        std::fs::write(w.join("db/wallos.db"), "cur-data").unwrap();
+        std::fs::create_dir_all(root.join(WALLOS_PREV_DATA).join("db")).unwrap();
+        std::fs::write(root.join(WALLOS_PREV_DATA).join("db/wallos.db"), "old-prev").unwrap();
+        std::fs::write(root.join(WALLOS_PREV_STATE), "old-prev-state").unwrap();
+        // Failed install path: discard keeps old .prev whole.
+        let staged = wallos_stage_prev(&root, STATE2).unwrap();
+        assert!(staged.is_some());
+        wallos_discard_staged(staged).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_DATA).join("db/wallos.db")).unwrap(),
+            "old-prev"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_STATE)).unwrap(),
+            "old-prev-state"
+        );
+        // Successful install path: commit replaces .prev with the
+        // outgoing generation.
+        let staged = wallos_stage_prev(&root, STATE2).unwrap().unwrap();
+        wallos_commit_prev(&root, staged).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_DATA).join("db/wallos.db")).unwrap(),
+            "cur-data"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_STATE)).unwrap(),
+            STATE1
         );
         let _ = std::fs::remove_dir_all(&root);
     }

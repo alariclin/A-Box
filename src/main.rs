@@ -5467,6 +5467,39 @@ fn wallos_swap_data_leaf(root: &std::path::Path, leaf: &str) -> std::io::Result<
     Ok(())
 }
 
+/// b31-1: an explicit --server "N/A" (or blank) means unset,
+/// exactly like a LINK_IP of "N/A"; passing it through minted
+/// links/subscriptions for the literal host N/A.
+fn normalize_server_arg(v: Option<String>) -> String {
+    match v {
+        Some(s) if !s.trim().is_empty() && s.trim() != "N/A" => s.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// b31-3: `dns auto [--apply] [plain|dot|doh]` -- mode is the
+/// first non-flag positional, defaulting to plain.
+fn dns_auto_mode(args: &[String]) -> &str {
+    args.iter()
+        .skip(1)
+        .map(|a| a.as_str())
+        .find(|a| !a.starts_with('-'))
+        .unwrap_or("plain")
+}
+
+/// b31-4: health diag verdict code. Missing/malformed diag_json
+/// or an exit_code outside {0,1,3} is inconclusive (3), never
+/// success: cron must not see rc 0 for an absent verdict.
+fn diag_exit_code(lines: &[String]) -> i32 {
+    lines
+        .iter()
+        .find_map(|l| l.strip_prefix("diag_json="))
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.get("exit_code").and_then(|x| x.as_i64()))
+        .filter(|rc| matches!(rc, 0 | 1 | 3))
+        .unwrap_or(3) as i32
+}
+
 fn wport(v: Option<String>, default: u16) -> std::io::Result<u16> {
     match v {
         None => Ok(default),
@@ -12179,7 +12212,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 // refresh is an error (stale links must not keep
                 // serving revoked users silently).
                 let refresh = |notes: &mut Vec<String>| -> std::io::Result<()> {
-                    let server = arg("--server").unwrap_or_default();
+                    let server = normalize_server_arg(arg("--server"));
                     match toolbox::rebuild_subscription(&g.root, &server) {
                         Ok(n) => {
                             notes.extend(n);
@@ -12443,8 +12476,8 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // run: say so in notes instead of failing
                         // a sync that otherwise succeeded, and
                         // never claim the subscription is fresh.
-                        let server_resolvable =
-                            arg("--server").is_some_and(|s| !s.trim().is_empty()) || {
+                        let server_resolvable = !normalize_server_arg(arg("--server")).is_empty()
+                            || {
                                 let link = crate::envfile::parse_env(
                                     &crate::safe_open::read_capped_string(
                                         g.root.join("etc/ddr/.env"),
@@ -12481,15 +12514,17 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                     }
                     "links" => {
                         let secrets = core::load_secrets(&g.root);
-                        let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(443);
+                        // b31-2: explicit invalid/out-of-range
+                        // --port is an error, never silently 443.
+                        let port: u16 = wport(arg("--port"), 443)?;
                         // Bash derives the link host from .env
                         // LINK_IP when not passed (same fallback as
                         // subscription rebuild); --server overrides.
                         // N-28: an explicitly empty --server
                         // means "not given" (menu used to pass
                         // it), fall back to LINK_IP too.
-                        let server = arg("--server")
-                            .filter(|s| !s.trim().is_empty())
+                        let server = Some(normalize_server_arg(arg("--server")))
+                            .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| {
                                 crate::envfile::parse_env(
                                     &crate::safe_open::read_capped_string(
@@ -12501,7 +12536,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                 .get("LINK_IP")
                                 .to_string()
                             });
-                        let server = if server == "N/A" {
+                        let server = if server.trim() == "N/A" {
                             String::new()
                         } else {
                             server
@@ -12583,7 +12618,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 Ok(notes)
             }
             "subscription" => {
-                toolbox::rebuild_subscription(&g.root, &arg("--server").unwrap_or_default())
+                toolbox::rebuild_subscription(&g.root, &normalize_server_arg(arg("--server")))
             }
             "shortcut" => toolbox::install_shortcut(
                 &g.root,
@@ -12637,10 +12672,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // Bash dns_*_prefer: measure for real;
                         // apply only with --apply (the menu asks
                         // first, exactly like Bash).
-                        let mode = dns::BenchMode::parse(
-                            args.get(1).map(|s| s.as_str()).unwrap_or("plain"),
-                        )
-                        .ok_or_else(|| {
+                        let mode = dns::BenchMode::parse(dns_auto_mode(args)).ok_or_else(|| {
                             std::io::Error::new(
                                 std::io::ErrorKind::InvalidInput,
                                 "dns auto [plain|dot|doh] [--apply]",
@@ -12938,12 +12970,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
     // is suppressed (N-32: cron-quiet must not swallow the rc).
     let diag_rc = |lines: &[String]| -> i32 {
         if cmd == "health" && matches!(args.first().map(|s| s.as_str()), Some("diag") | None) {
-            lines
-                .iter()
-                .find_map(|l| l.strip_prefix("diag_json="))
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|v| v.get("exit_code").and_then(|x| x.as_i64()))
-                .unwrap_or(0) as i32
+            diag_exit_code(lines)
         } else {
             0
         }
@@ -13516,18 +13543,50 @@ impl MenuCtx<'_> {
                 libc::raise(sig);
             }
         }
+        // Block SIGINT/SIGTERM while SAVED/handlers/termios are
+        // being installed or torn down (b31-6): the handler reads
+        // SAVED concurrently with the main thread's writes, a
+        // data race that can restore a torn termios. A signal
+        // arriving while blocked is delivered after unblock,
+        // by then with the default disposition restored.
+        unsafe fn block_signals() -> libc::sigset_t {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            let mut old: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigprocmask(libc::SIG_BLOCK, &set, &mut old);
+            old
+        }
+        unsafe fn unblock_signals(old: &libc::sigset_t) {
+            libc::sigprocmask(libc::SIG_SETMASK, old, std::ptr::null_mut());
+        }
         let mut saved: Option<libc::termios> = None;
         unsafe {
             if libc::isatty(libc::STDIN_FILENO) == 1 {
+                // b31-5: on a TTY, echo must provably be off
+                // before reading. tcgetattr/tcsetattr failure
+                // aborts the prompt instead of reading the
+                // secret with echo enabled.
+                let old_mask = block_signals();
                 let mut t: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(libc::STDIN_FILENO, &mut t) == 0 {
-                    saved = Some(t);
-                    *SAVED.0.get() = Some(t);
-                    libc::signal(libc::SIGINT, restore_and_reraise as *const () as usize);
-                    libc::signal(libc::SIGTERM, restore_and_reraise as *const () as usize);
-                    t.c_lflag &= !libc::ECHO;
-                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+                if libc::tcgetattr(libc::STDIN_FILENO, &mut t) != 0 {
+                    unblock_signals(&old_mask);
+                    eprintln!("cannot read terminal settings; secret prompt aborted (echo state unproven)");
+                    return None;
                 }
+                let orig = t;
+                t.c_lflag &= !libc::ECHO;
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) != 0 {
+                    unblock_signals(&old_mask);
+                    eprintln!("cannot disable terminal echo; secret prompt aborted");
+                    return None;
+                }
+                saved = Some(orig);
+                *SAVED.0.get() = Some(orig);
+                libc::signal(libc::SIGINT, restore_and_reraise as *const () as usize);
+                libc::signal(libc::SIGTERM, restore_and_reraise as *const () as usize);
+                unblock_signals(&old_mask);
             }
         }
         // Raw path: a secret containing control characters must
@@ -13537,10 +13596,14 @@ impl MenuCtx<'_> {
         let r = self.ask_plain(&p).map(|l| l.trim().to_string());
         if let Some(t) = saved {
             unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
-                *SAVED.0.get() = None;
+                let old_mask = block_signals();
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) != 0 {
+                    eprintln!("warning: failed to restore terminal echo");
+                }
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                *SAVED.0.get() = None;
+                unblock_signals(&old_mask);
             }
             println!();
         }
@@ -13548,9 +13611,11 @@ impl MenuCtx<'_> {
     }
 
     fn invalid(&self, input: &str) {
+        // b31-7: never echo raw control sequences to the root
+        // terminal, whichever caller forgot to sanitize.
         println!(
             "{}",
-            menu_pages::invalid_line(&self.lang, self.theme, input)
+            menu_pages::invalid_line(&self.lang, self.theme, &sanitize_menu_input(input))
         );
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
@@ -13574,7 +13639,7 @@ impl MenuCtx<'_> {
             let Some(raw) = self.ask_plain(&prompt) else {
                 return Flow::Eof;
             };
-            let line = menu::normalize_digits(raw.trim());
+            let line = menu::normalize_digits(sanitize_menu_input(raw.trim()).trim());
             if line.is_empty() || line == "0" {
                 return Flow::Back;
             }
@@ -17761,7 +17826,7 @@ impl MenuCtx<'_> {
             let Some(raw) = self.ask_plain(&prompt) else {
                 return true;
             };
-            let line = menu::normalize_digits(raw.trim());
+            let line = menu::normalize_digits(sanitize_menu_input(raw.trim()).trim());
             if line.is_empty() {
                 return false;
             }
@@ -17866,7 +17931,7 @@ fn menu(g: &Global) -> i32 {
         let Some(raw) = ctx.ask_plain(&prompt) else {
             return 0;
         };
-        let line = menu::normalize_digits(raw.trim());
+        let line = menu::normalize_digits(sanitize_menu_input(raw.trim()).trim());
         // r/R one-click Reality == deploy xray VISION Q&A (the
         // menu row was removed 2026-12-11; the key still works).
         let choice = if line == "r" || line == "R" {
@@ -20836,6 +20901,42 @@ mod ds78_tests {
             "data"
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b31_server_na_and_dns_auto_and_diag_rc() {
+        assert_eq!(normalize_server_arg(None), "");
+        assert_eq!(normalize_server_arg(Some("N/A".into())), "");
+        assert_eq!(normalize_server_arg(Some("  N/A ".into())), "");
+        assert_eq!(
+            normalize_server_arg(Some(" 203.0.113.7 ".into())),
+            "203.0.113.7"
+        );
+        let a: Vec<String> = ["auto", "--apply"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(dns_auto_mode(&a), "plain");
+        let a: Vec<String> = ["auto", "--apply", "dot"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(dns_auto_mode(&a), "dot");
+        let a: Vec<String> = ["auto", "doh", "--apply"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(dns_auto_mode(&a), "doh");
+        // diag verdict: absent/malformed/out-of-range is 3, never 0.
+        assert_eq!(diag_exit_code(&[]), 3);
+        assert_eq!(diag_exit_code(&["diag_json=not-json".into()]), 3);
+        assert_eq!(diag_exit_code(&[r#"diag_json={"exit_code":7}"#.into()]), 3);
+        assert_eq!(diag_exit_code(&[r#"diag_json={"exit_code":0}"#.into()]), 0);
+        assert_eq!(diag_exit_code(&[r#"diag_json={"exit_code":1}"#.into()]), 1);
+        assert_eq!(diag_exit_code(&[r#"diag_json={"exit_code":3}"#.into()]), 3);
+        // explicit bad --port errors instead of defaulting to 443
+        assert!(wport(Some("0".into()), 443).is_err());
+        assert!(wport(Some("70000".into()), 443).is_err());
+        assert!(wport(Some("abc".into()), 443).is_err());
+        assert_eq!(wport(None, 443).unwrap(), 443);
+        assert_eq!(wport(Some("8443".into()), 443).unwrap(), 8443);
     }
 
     #[test]

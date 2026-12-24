@@ -6,9 +6,11 @@
 #   1. detects the CPU arch (x86_64 / aarch64),
 #   2. downloads ota-meta-<arch>.json from the fixed `abox-ota`
 #      GitHub Release,
-#   3. verifies the meta (Ed25519 signature when python3+openssl
-#      are available; otherwise it says so and falls back to
-#      HTTPS + sha256 + the README commit pin),
+#   3. verifies the meta (Ed25519 signature via openssl, with a
+#      hardened pure-Python fallback for OpenSSL 1.1.1; without
+#      python3 it says so and falls back to HTTPS + sha256 +
+#      the README commit pin), and refuses meta older than this
+#      bootstrap's build epoch (anti-rollback floor),
 #   4. downloads abox-rs-<version>-<arch>, checks sha256+size,
 #   5. installs it to /usr/local/bin/abox-rs (root) or
 #      ~/.local/bin/abox-rs (non-root) and execs it with "$@".
@@ -60,25 +62,40 @@ die() {
     exit 1
 }
 
-# download URL DEST -- curl preferred, wget (incl. BusyBox) fallback.
+# download URL DEST [MAX_BYTES] -- curl preferred, wget fallback.
 download() {
     _url="$1"
     _dest="$2"
+    _max="${3:-}"
     if have curl; then
         case "$_url" in
             https://*)
                 curl -fsSL --proto '=https' --proto-redir '=https' \
+                    ${_max:+--max-filesize "$_max"} \
                     --connect-timeout 15 --retry 2 -o "$_dest" "$_url"
                 ;;
             *)
                 # Non-HTTPS only happens with an explicit
                 # ABOX_OTA_BASE_URL override (mirror / local test).
-                curl -fsSL --connect-timeout 15 --retry 2 \
+                curl -fsSL ${_max:+--max-filesize "$_max"} \
+                    --connect-timeout 15 --retry 2 \
                     -o "$_dest" "$_url"
                 ;;
         esac
     elif have wget; then
-        wget -q -O "$_dest" "$_url"
+        case "$_url" in
+            https://*)
+                # G7: no https->http redirect downgrade when the
+                # wget build supports --https-only.
+                if wget --help 2>&1 | grep -q -- '--https-only'; then
+                    wget -q --https-only -O "$_dest" "$_url"
+                else
+                    log "WARNING: wget lacks --https-only; redirect downgrade possible (signature+sha256 still gate)"
+                    wget -q -O "$_dest" "$_url"
+                fi
+                ;;
+            *) wget -q -O "$_dest" "$_url" ;;
+        esac
     else
         log "ERROR: neither curl nor wget found"
         return 1
@@ -186,6 +203,7 @@ def xrecover(y):
     xx = (y * y - 1) * inv(d * y * y + 1)
     x = pow(xx, (q + 3) // 8, q)
     if (x * x - xx) % q != 0: x = (x * I) % q
+    if (x * x - xx) % q != 0: sys.exit(1)  # no square root: not on curve
     if x % 2 != 0: x = q - x
     return x
 By = 4 * inv(5) % q
@@ -204,8 +222,12 @@ def scalarmult(P, e):
 def decodepoint(s):
     n = int.from_bytes(s, "little")
     y = n & ((1 << 255) - 1); sign = n >> 255
+    if y >= q: sys.exit(1)  # non-canonical encoding
     x = xrecover(y)
     if x % 2 != sign: x = q - x
+    # On-curve + small-order rejection (ZIP215/RFC8032 hardening):
+    if (-x * x + y * y - 1 - d * x * x * y * y) % q != 0: sys.exit(1)
+    if scalarmult([x, y], 8) == [0, 1]: sys.exit(1)
     return [x, y]
 if len(sig) != 64 or len(pk) != 32: sys.exit(1)
 S = int.from_bytes(sig[32:], "little")
@@ -289,9 +311,11 @@ PY
 # and returns nonzero; the caller decides fallback vs die.
 attempt_install() {
     _dir="$1"
-    _staged="$_dir/.abox-rs.tmp.$$"
-    if mkdir -p "$_dir" 2>/dev/null \
-        && cp "$PKG" "$_staged" 2>/dev/null \
+    mkdir -p "$_dir" 2>/dev/null || return 1
+    # G7: unpredictable staged name, created O_EXCL by mktemp --
+    # a pre-planted symlink at a guessed name is never followed.
+    _staged=$(mktemp "$_dir/.abox-rs.tmp.XXXXXX" 2>/dev/null) || return 1
+    if cp "$PKG" "$_staged" 2>/dev/null \
         && chmod 755 "$_staged" 2>/dev/null \
         && mv -f "$_staged" "$_dir/abox-rs" 2>/dev/null; then
         return 0
@@ -319,8 +343,10 @@ main() {
 
     META_FILE="$WORKDIR/ota-meta-$ARCH.json"
     log "fetching $ABOX_OTA_BASE_URL/ota-meta-$ARCH.json"
-    download "$ABOX_OTA_BASE_URL/ota-meta-$ARCH.json" "$META_FILE" \
+    download "$ABOX_OTA_BASE_URL/ota-meta-$ARCH.json" "$META_FILE" 1048576 \
         || die "failed to download ota-meta-$ARCH.json"
+    [ "$(file_size "$META_FILE")" -le 1048576 ] 2>/dev/null \
+        || die "downloaded meta exceeds 1 MiB cap"
     [ -s "$META_FILE" ] || die "downloaded meta is empty"
 
     if have python3; then
@@ -364,11 +390,27 @@ main() {
         ''|*[!0-9]*) die "meta size malformed: '$META_SIZE'" ;;
     esac
     _now=$(date +%s 2>/dev/null || printf '')
+    case "$_now" in
+        ''|*[!0-9]*) die "cannot read current time (date +%s failed); refusing meta" ;;
+    esac
     case "$META_EXPIRES" in
         ''|*[!0-9]*) die "meta expires malformed: '$META_EXPIRES'" ;;
     esac
-    if [ -n "$_now" ] && [ "$_now" -gt "$META_EXPIRES" ]; then
+    if [ "$_now" -gt "$META_EXPIRES" ]; then
         die "meta expired (expires=$META_EXPIRES now=$_now); a fresh meta must be published"
+    fi
+    # G1 anti-rollback floor: a replayed older signed meta (still
+    # inside its expiry window) must not downgrade this pinned
+    # bootstrap. seq defaults to build_epoch at publish time.
+    case "$META_BUILD_EPOCH" in
+        ''|*[!0-9]*) die "meta build_epoch malformed: '$META_BUILD_EPOCH'" ;;
+    esac
+    case "$META_SEQ" in
+        ''|*[!0-9]*) die "meta seq malformed: '$META_SEQ'" ;;
+    esac
+    if [ "$META_BUILD_EPOCH" -lt "$ABOX_BUILD_EPOCH" ] \
+        || [ "$META_SEQ" -lt "$ABOX_BUILD_EPOCH" ]; then
+        die "meta epoch=$META_BUILD_EPOCH seq=$META_SEQ is older than this bootstrap (epoch $ABOX_BUILD_EPOCH); refusing downgrade replay"
     fi
     log "meta: version=$META_VERSION build=$META_BUILD epoch=$META_BUILD_EPOCH seq=$META_SEQ size=$META_SIZE"
 
@@ -405,7 +447,7 @@ main() {
     ASSET="abox-rs-$META_VERSION-$ARCH"
     PKG="$WORKDIR/$ASSET"
     log "downloading $ABOX_OTA_BASE_URL/$ASSET"
-    download "$ABOX_OTA_BASE_URL/$ASSET" "$PKG" \
+    download "$ABOX_OTA_BASE_URL/$ASSET" "$PKG" "$META_SIZE" \
         || die "failed to download $ASSET"
     _actual_size=$(file_size "$PKG")
     [ "$_actual_size" = "$META_SIZE" ] \

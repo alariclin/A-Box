@@ -2820,10 +2820,12 @@ fn gate_ip6_steps(root: &Path, spec: &FwSpec, steps: Vec<FwStep>) -> Vec<FwStep>
 /// cleanup was unrecoverable: the new registry no longer named
 /// the revoked source or old backend, so a retry never rebuilt
 /// the deletion and the stale allow/drop survived forever.
-/// Phase "post" replays before the new plan (a re-added source
-/// is then re-installed by the plan); phase "pre" (old-backend
-/// teardown) replays after the plan so the new SSH accept lands
-/// before the old one is removed.
+/// Both phases replay after the new plan (b21-3): deletions
+/// that conflict with the merged desired state are dropped
+/// first (pending_conflicts_with_desired), so nothing replayed
+/// can remove a just-installed restriction, and a plan failure
+/// leaves the old restrictions standing instead of an open
+/// window. Phase "pre" is the old-backend teardown.
 fn is_pending_row(row: &str) -> bool {
     row.starts_with("pending-pre|") || row.starts_with("pending-post|")
 }
@@ -2837,6 +2839,50 @@ fn pending_row(phase: &str, step: &FwStep) -> Option<String> {
         return None;
     }
     Some(format!("pending-{phase}|{}", step.argv.join("|")))
+}
+
+/// Structural parse of a firewalld rich rule in the exact
+/// generated template:
+/// `rule priority="P" family="F" [source address="S"] port
+/// port="N" protocol="tcp|udp" accept|drop`.
+/// Returns (priority, family, source, port, protocol, action).
+/// (priority, family, source, port, protocol, action)
+type RichRule<'a> = (&'a str, &'a str, Option<&'a str>, u16, &'a str, &'a str);
+
+fn parse_firewalld_rich_rule(rule: &str) -> Option<RichRule<'_>> {
+    let t: Vec<&str> = rule.split_whitespace().collect();
+    fn quoted<'a>(tok: &'a str, key: &str) -> Option<&'a str> {
+        tok.strip_prefix(key)?
+            .strip_prefix('=')?
+            .strip_prefix('"')?
+            .strip_suffix('"')
+    }
+    let (prio_t, fam_t, source, port_t, proto_t, action) = match t.as_slice() {
+        ["rule", prio, fam, "source", addr, "port", port, proto, action] => (
+            *prio,
+            *fam,
+            Some(quoted(addr, "address")?),
+            *port,
+            *proto,
+            *action,
+        ),
+        ["rule", prio, fam, "port", port, proto, action] => {
+            (*prio, *fam, None, *port, *proto, *action)
+        }
+        _ => return None,
+    };
+    let port: u16 = quoted(port_t, "port")?.parse().ok()?;
+    if port == 0 {
+        return None;
+    }
+    Some((
+        quoted(prio_t, "priority")?,
+        quoted(fam_t, "family")?,
+        source,
+        port,
+        quoted(proto_t, "protocol")?,
+        action,
+    ))
 }
 
 /// Only the exact cleanup argv shapes this module generates may
@@ -2855,20 +2901,43 @@ fn valid_pending_argv(argv: &[String]) -> bool {
                 | "ip6tables-nft"
         ),
         ["nft", "delete", "table", "inet", "abox"] => true,
-        // Exact generated shape only: a planted
-        // `ufw --force delete allow 22/tcp` must not replay.
-        ["ufw", "--force", "delete", action, "proto", proto, "from", _src, "to", "any", "port", port] => {
-            matches!(*action, "allow" | "deny")
-                && matches!(*proto, "tcp" | "udp")
+        // Exact generated shapes only (b21-5): allow deletes
+        // always name a concrete validated source, deny deletes
+        // always `from any`. A planted `allow from any` (which
+        // would delete an SSH/admin allow) never replays.
+        ["ufw", "--force", "delete", action, "proto", proto, "from", src, "to", "any", "port", port] => {
+            matches!(*proto, "tcp" | "udp")
                 && port.parse::<u16>().is_ok_and(|n| n > 0)
+                && match *action {
+                    "allow" => validate_source(src).is_ok(),
+                    "deny" => *src == "any",
+                    _ => false,
+                }
         }
-        // Never the SSH accept (priority -100): generated
-        // removals always keep it.
-        ["firewall-cmd", arg] => {
-            arg.starts_with("--remove-rich-rule=") && !arg.contains("priority=\"-100\"")
-        }
-        ["firewall-cmd", "--permanent", arg] => {
-            arg.starts_with("--remove-rich-rule=") && !arg.contains("priority=\"-100\"")
+        // Exact generated rich-rule templates only (b21-6):
+        // source accept at -50, drop at -40 (current) or 100
+        // (legacy). Never the SSH accept (priority -100), never
+        // an arbitrary admin rich rule.
+        ["firewall-cmd", arg] | ["firewall-cmd", "--permanent", arg] => {
+            let Some(rule) = arg.strip_prefix("--remove-rich-rule=") else {
+                return false;
+            };
+            match parse_firewalld_rich_rule(rule) {
+                Some((prio, family, source, _port, proto, action)) => {
+                    matches!(proto, "tcp" | "udp")
+                        && match (prio, action, source) {
+                            ("-50", "accept", Some(src)) => {
+                                validate_source(src).is_ok()
+                                    && family == if src.contains(':') { "ipv6" } else { "ipv4" }
+                            }
+                            ("-40" | "100", "drop", None) => {
+                                matches!(family, "ipv4" | "ipv6")
+                            }
+                            _ => false,
+                        }
+                }
+                None => false,
+            }
         }
         _ => false,
     }
@@ -2886,25 +2955,91 @@ fn pending_steps(rows: &[String], phase: &str) -> Vec<FwStep> {
         .collect()
 }
 
-/// Backend family a journal step acts on (iptables variants are
-/// one family), for dropping a teardown obligation that the
-/// current apply has re-adopted by switching back.
+/// Backend identity a journal step acts on, iptables variant
+/// included (b21-4): legacy and nft are different rule stores,
+/// so a legacy teardown obligation is NOT discharged by an
+/// apply that re-adopts the nft variant (or vice versa).
 fn pending_step_family(step: &FwStep) -> Option<&'static str> {
     match step.argv.first().map(String::as_str) {
         Some("nft") => Some("nftables"),
         Some("ufw") => Some("ufw"),
         Some("firewall-cmd") => Some("firewalld"),
-        Some(b) if b.contains("tables") => Some("iptables"),
+        Some("iptables-legacy" | "ip6tables-legacy") => Some("iptables-legacy"),
+        Some("iptables-nft" | "ip6tables-nft") => Some("iptables-nft"),
+        Some("iptables" | "ip6tables") => Some("iptables"),
         _ => None,
     }
 }
 
 fn backend_family(backend: FwBackend) -> &'static str {
-    match backend {
-        FwBackend::Iptables(_) => "iptables",
-        FwBackend::Nftables => "nftables",
-        FwBackend::Ufw => "ufw",
-        FwBackend::Firewalld => "firewalld",
+    backend.name()
+}
+
+/// Does this journal step act on the backend the current
+/// operation re-adopts (so replaying it would tear down the
+/// fresh rules and it must be discharged instead)? Exact
+/// variant identity, except the unknown iptables variant: its
+/// bin may alias either store, so a teardown naming it (or
+/// named against it) cannot be proven to target only the old
+/// store -- discharging may orphan the old chain (fail-closed)
+/// while replaying could delete the fresh one (fail-open).
+fn pending_family_matches_backend(step: &FwStep, backend: FwBackend) -> bool {
+    let Some(fam) = pending_step_family(step) else {
+        return false;
+    };
+    let cur = backend_family(backend);
+    if fam == cur {
+        return true;
+    }
+    let iptablesish = |f: &str| f.starts_with("iptables");
+    iptablesish(fam) && iptablesish(cur) && (fam == "iptables" || cur == "iptables")
+}
+
+/// Does replaying this journal deletion destroy a restriction
+/// the desired spec still wants (b21-2/b21-3)? A pending deny/
+/// drop delete for a still-restricted port, an allow/accept
+/// delete for a still-kept source, or a same-backend chain/
+/// table teardown while restrictions remain must be dropped,
+/// not replayed: the plan/retained set is the desired state,
+/// and replaying first left an open window when the re-assert
+/// then failed (ufw) or never ran (partial remove).
+fn pending_conflicts_with_desired(step: &FwStep, backend: FwBackend, desired: &FwSpec) -> bool {
+    let a: Vec<&str> = step.argv.iter().map(String::as_str).collect();
+    match a.as_slice() {
+        ["ufw", "--force", "delete", action, "proto", _proto, "from", src, "to", "any", "port", port] =>
+        {
+            if backend != FwBackend::Ufw {
+                return false;
+            }
+            let Ok(port) = port.parse::<u16>() else {
+                return false;
+            };
+            match *action {
+                "deny" => desired.restricted_ports().contains(&port),
+                "allow" => desired.sources_for(port).iter().any(|s| s == src),
+                _ => false,
+            }
+        }
+        ["firewall-cmd", arg] | ["firewall-cmd", "--permanent", arg] => {
+            if backend != FwBackend::Firewalld {
+                return false;
+            }
+            let Some(rule) = arg.strip_prefix("--remove-rich-rule=") else {
+                return false;
+            };
+            match parse_firewalld_rich_rule(rule) {
+                Some((_prio, _fam, source, port, _proto, action)) => match action {
+                    "drop" => desired.restricted_ports().contains(&port),
+                    "accept" => {
+                        source.is_some_and(|src| desired.sources_for(port).iter().any(|s| s == src))
+                    }
+                    _ => false,
+                },
+                None => false,
+            }
+        }
+        // Chain/table teardown (iptables ABOX, nft inet abox).
+        _ => desired.restricted() && pending_family_matches_backend(step, backend),
     }
 }
 
@@ -2947,11 +3082,20 @@ pub fn apply_firewall_live(
 
     // Journal replay from a previous failed apply. A pending
     // teardown aimed at the backend this apply re-adopts (switch
-    // back) is discharged, not executed against the fresh rules.
-    let pending_post_old = pending_steps(&old.other_rows, "post");
+    // back, same iptables variant) is discharged, not executed
+    // against the fresh rules; a different variant's teardown
+    // is still owed (b21-4). Pending post-cleanup that would
+    // delete a restriction the merged spec still wants is
+    // dropped outright (b21-3): replaying it before the plan
+    // opened the port, and a plan failure before the deny/drop
+    // re-landed left it open behind a restricted registry.
+    let pending_post_old: Vec<FwStep> = pending_steps(&old.other_rows, "post")
+        .into_iter()
+        .filter(|st| !pending_conflicts_with_desired(st, backend, &merged))
+        .collect();
     let pending_pre_old: Vec<FwStep> = pending_steps(&old.other_rows, "pre")
         .into_iter()
-        .filter(|st| pending_step_family(st) != Some(backend_family(backend)))
+        .filter(|st| !pending_family_matches_backend(st, backend))
         .collect();
     let kept_other: Vec<String> = old
         .other_rows
@@ -3155,12 +3299,14 @@ pub fn apply_firewall_live(
             return Err(e);
         }
     }
-    // Order: replayed post-cleanup, new plan (SSH first), old
-    // backend teardown (replayed + new), new post-cleanup.
-    let mut steps = pending_post_old;
-    steps.extend(plan.steps.iter().cloned());
+    // Order: new plan first (SSH first), then old-backend
+    // teardown (new + replayed), replayed post-cleanup, new
+    // post-cleanup. Replayed deletions run only once the
+    // desired restrictions have landed (b21-3).
+    let mut steps: Vec<FwStep> = plan.steps.to_vec();
     steps.extend(pre_steps);
     steps.extend(pending_pre_old);
+    steps.extend(pending_post_old);
     steps.extend(post_steps);
     let steps = gate_ip6_steps(root, &merged, rooted_steps(root, &steps));
     run_steps(exec, &steps, "firewall apply")?;
@@ -3231,16 +3377,25 @@ pub fn remove_firewall_live(
         )
     };
     // Journalled cleanup from a failed apply is still owed;
-    // replay it first (retained rules are re-asserted below),
+    // replay it after the retained set is re-asserted below,
     // then drop the journal rows from the retained registry.
+    // Cleanup that would delete a retained restriction is
+    // dropped, not replayed (b21-2): retained ufw rules are
+    // not re-asserted below (prepend duplicates), so replaying
+    // a retained deny delete silently opened the port behind
+    // a restricted registry.
     let kept_other: Vec<String> = reg
         .other_rows
         .iter()
         .filter(|r| !is_pending_row(r))
         .cloned()
         .collect();
-    let mut steps = pending_steps(&reg.other_rows, "post");
-    steps.extend(pending_steps(&reg.other_rows, "pre"));
+    let pending_replay: Vec<FwStep> = pending_steps(&reg.other_rows, "post")
+        .into_iter()
+        .chain(pending_steps(&reg.other_rows, "pre"))
+        .filter(|st| !pending_conflicts_with_desired(st, backend, &retained))
+        .collect();
+    let mut steps: Vec<FwStep> = Vec::new();
     steps.extend(generate_remove(backend, &removed));
     if backend == FwBackend::Firewalld {
         steps.extend(firewalld_legacy_drop_removes(&removed));
@@ -3249,14 +3404,19 @@ pub fn remove_firewall_live(
     // retained restrictions; re-apply them. firewalld likewise
     // re-asserts retained rules (already-enabled tolerated). ufw
     // retained rules were never touched and prepend would
-    // duplicate, so it is excluded.
-    let retained_plan = if retained.restricted() && backend != FwBackend::Ufw {
+    // duplicate, so its steps are excluded -- but its rules
+    // FILE is still regenerated from the retained set (b21-1),
+    // or ufw.rules kept naming the removed port.
+    let retained_plan = if retained.restricted() {
         let plan = generate(backend, &retained);
-        steps.extend(plan.steps.iter().cloned());
+        if backend != FwBackend::Ufw {
+            steps.extend(plan.steps.iter().cloned());
+        }
         Some(plan)
     } else {
         None
     };
+    steps.extend(pending_replay);
     let gate_spec = if retained.restricted() {
         &retained
     } else {
@@ -3969,23 +4129,15 @@ pub fn nft_ruleset_is_native(ruleset: &str) -> bool {
                 {
                     continue;
                 }
-                // iptables-nft compat base chains are UPPERCASE
-                // (INPUT/FORWARD/OUTPUT); a lowercase input chain
-                // in a non-compat table is native.
-                if chain.as_deref() == Some("input") {
-                    return true;
-                }
-                // inet table with any input-hooked base chain whose
-                // name is not a compat/firewalld shape.
-                if family == "inet"
-                    && chain
-                        .as_deref()
-                        .map(|c| {
-                            !matches!(c, "INPUT" | "FORWARD" | "OUTPUT")
-                                && !c.starts_with("filter_")
-                        })
-                        .unwrap_or(false)
-                {
+                // Compat/firewalld/own tables are excluded above
+                // by family+name, so any remaining input-hooked
+                // base chain is native whatever its name or case
+                // (b21-7: `table inet filter { chain INPUT ... }`
+                // and ip/ip6 non-compat tables with uppercase
+                // chains are legitimate native shapes; the
+                // iptables-nft compat tables are ip/ip6
+                // filter/nat/... and already excluded).
+                if chain.is_some() {
                     return true;
                 }
             }
@@ -4291,6 +4443,202 @@ mod legf_tests {
             "{log:?} {notes:?}"
         );
         assert!(!log.iter().any(|l| l.starts_with("ufw delete")), "{log:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b21_pending_shapes_exact() {
+        let v = |a: &[&str]| a.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        // Generated shapes replay.
+        assert!(valid_pending_argv(&v(&[
+            "ufw",
+            "--force",
+            "delete",
+            "allow",
+            "proto",
+            "tcp",
+            "from",
+            "203.0.113.7/32",
+            "to",
+            "any",
+            "port",
+            "443"
+        ])));
+        assert!(valid_pending_argv(&v(&[
+            "ufw", "--force", "delete", "deny", "proto", "udp", "from", "any", "to", "any", "port",
+            "443"
+        ])));
+        assert!(valid_pending_argv(&v(&[
+            "firewall-cmd",
+            "--remove-rich-rule=rule priority=\"-50\" family=\"ipv4\" source address=\"203.0.113.7/32\" port port=\"443\" protocol=\"tcp\" accept"
+        ])));
+        assert!(valid_pending_argv(&v(&[
+            "firewall-cmd",
+            "--permanent",
+            "--remove-rich-rule=rule priority=\"100\" family=\"ipv6\" port port=\"443\" protocol=\"udp\" drop"
+        ])));
+        // Planted shapes do not (b21-5/b21-6).
+        assert!(!valid_pending_argv(&v(&[
+            "ufw", "--force", "delete", "allow", "proto", "tcp", "from", "any", "to", "any",
+            "port", "22"
+        ])));
+        assert!(!valid_pending_argv(&v(&[
+            "ufw",
+            "--force",
+            "delete",
+            "deny",
+            "proto",
+            "tcp",
+            "from",
+            "203.0.113.7/32",
+            "to",
+            "any",
+            "port",
+            "443"
+        ])));
+        assert!(!valid_pending_argv(&v(&[
+            "firewall-cmd",
+            "--remove-rich-rule=rule priority=\"0\" family=\"ipv4\" port port=\"22\" protocol=\"tcp\" accept"
+        ])));
+        assert!(!valid_pending_argv(&v(&[
+            "firewall-cmd",
+            "--remove-rich-rule=rule priority=\"-50\" family=\"ipv4\" port port=\"443\" protocol=\"tcp\" accept"
+        ])));
+        assert!(!valid_pending_argv(&v(&[
+            "firewall-cmd",
+            "--remove-rich-rule=rule family=\"ipv4\" accept"
+        ])));
+    }
+
+    #[test]
+    fn b21_nft_native_uppercase_chain() {
+        // b21-7: native inet/ip tables with uppercase chain names.
+        assert!(nft_ruleset_is_native(
+            "table inet filter {\n chain INPUT {\n  type filter hook input priority 0; policy drop;\n }\n}\n"
+        ));
+        assert!(nft_ruleset_is_native(
+            "table ip myfilter {\n chain INPUT {\n  type filter hook input priority 0;\n }\n}\n"
+        ));
+        // Compat/firewalld/own tables stay non-native.
+        assert!(!nft_ruleset_is_native(
+            "table ip filter {\n chain INPUT {\n  type filter hook input priority 0;\n }\n}\n"
+        ));
+        assert!(!nft_ruleset_is_native(
+            "table inet firewalld {\n chain filter_INPUT {\n  type filter hook input priority 0;\n }\n}\n"
+        ));
+        assert!(!nft_ruleset_is_native(
+            "table inet abox {\n chain input {\n  type filter hook input priority -10;\n }\n}\n"
+        ));
+    }
+
+    #[test]
+    fn b21_apply_drops_pending_deny_delete_for_merged_port() {
+        // b21-3: journal holds a deny delete for 443, merged spec
+        // still restricts 443 -> the delete must not replay.
+        let dir = tmp_root("b21apply");
+        std::fs::write(
+            dir.join(REGISTRY_REL),
+            "# backend=ufw\nspecified-ip|ufw|443|tcp|203.0.113.7/32\npending-post|ufw|--force|delete|deny|proto|tcp|from|any|to|any|port|443\n",
+        )
+        .unwrap();
+        let spec = FwSpec::new(&[443], &["203.0.113.7/32".to_string()]).unwrap();
+        let mut exec = RecordExecutor::new();
+        apply_firewall_live(&dir, FwBackend::Ufw, &spec, &mut exec).unwrap();
+        let log = exec.log();
+        assert!(
+            !log.iter().any(|l| l.contains("delete deny")),
+            "pending deny delete replayed: {log:?}"
+        );
+        let reg = std::fs::read_to_string(dir.join(REGISTRY_REL)).unwrap();
+        assert!(!reg.contains("pending-"), "journal not cleared: {reg}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b21_remove_partial_keeps_retained_and_regenerates_ufw_rules() {
+        // b21-1+b21-2: removing 443 retains 8443; a journalled
+        // deny delete for retained 8443 must not replay, and
+        // ufw.rules must be regenerated without 443.
+        let dir = tmp_root("b21remove");
+        std::fs::create_dir_all(dir.join("etc/ddr/fw")).unwrap();
+        std::fs::write(
+            dir.join("etc/ddr/fw/ufw.rules"),
+            "ufw prepend deny proto tcp from any to any port 443\nufw prepend deny proto tcp from any to any port 8443\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join(REGISTRY_REL),
+            "# backend=ufw\nspecified-ip|ufw|443|tcp|203.0.113.7/32\nspecified-ip|ufw|8443|tcp|203.0.113.7/32\npending-post|ufw|--force|delete|deny|proto|tcp|from|any|to|any|port|8443\n",
+        )
+        .unwrap();
+        let spec = FwSpec::new(&[443], &["203.0.113.7/32".to_string()]).unwrap();
+        let mut exec = RecordExecutor::new();
+        remove_firewall_live(&dir, FwBackend::Ufw, &spec, &mut exec).unwrap();
+        let log = exec.log();
+        assert!(
+            !log.iter()
+                .any(|l| l.contains("delete deny") && l.contains("8443")),
+            "retained deny deleted: {log:?}"
+        );
+        assert!(
+            log.iter()
+                .any(|l| l.contains("delete deny") && l.contains("443")),
+            "removed deny not deleted: {log:?}"
+        );
+        let rules = std::fs::read_to_string(dir.join("etc/ddr/fw/ufw.rules")).unwrap();
+        assert!(rules.contains("8443"), "retained missing: {rules}");
+        assert!(!rules.contains("port 443"), "stale removed port: {rules}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn b21_pending_pre_legacy_teardown_survives_nft_apply() {
+        // b21-4: legacy teardown owed, current backend nft ->
+        // replayed, not discharged as same family. Same-variant
+        // teardown is discharged.
+        let dir = tmp_root("b21legacy");
+        std::fs::write(
+            dir.join(REGISTRY_REL),
+            "# backend=iptables-nft\nspecified-ip|iptables-nft|443|tcp|203.0.113.7/32\npending-pre|iptables-legacy|-D|INPUT|-j|ABOX\npending-pre|iptables-legacy|-F|ABOX\npending-pre|iptables-legacy|-X|ABOX\n",
+        )
+        .unwrap();
+        let spec = FwSpec::new(&[443], &["203.0.113.7/32".to_string()]).unwrap();
+        let mut exec = RecordExecutor::new();
+        apply_firewall_live(
+            &dir,
+            FwBackend::Iptables(IptablesVariant::Nft),
+            &spec,
+            &mut exec,
+        )
+        .unwrap();
+        let log = exec.log();
+        assert!(
+            log.iter().any(|l| l == "iptables-legacy -X ABOX"),
+            "legacy teardown discharged: {log:?}"
+        );
+        let reg = std::fs::read_to_string(dir.join(REGISTRY_REL)).unwrap();
+        assert!(!reg.contains("pending-"), "journal not cleared: {reg}");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let dir = tmp_root("b21samevariant");
+        std::fs::write(
+            dir.join(REGISTRY_REL),
+            "# backend=iptables-nft\nspecified-ip|iptables-nft|443|tcp|203.0.113.7/32\npending-pre|iptables-nft|-X|ABOX\n",
+        )
+        .unwrap();
+        let mut exec = RecordExecutor::new();
+        apply_firewall_live(
+            &dir,
+            FwBackend::Iptables(IptablesVariant::Nft),
+            &spec,
+            &mut exec,
+        )
+        .unwrap();
+        let log = exec.log();
+        assert!(
+            !log.iter().any(|l| l == "iptables-nft -X ABOX"),
+            "same-variant teardown replayed against fresh chain: {log:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

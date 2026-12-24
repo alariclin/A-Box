@@ -10674,6 +10674,12 @@ fn wired_cmd(
                         // is consumed by this restore.
                         let _ = std::fs::remove_file(root.join(WALLOS_PREV_STATE));
                         let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
+                    } else if cur_compose.is_none() {
+                        // Current generation has no compose: the
+                        // .prev slot must not keep the older
+                        // generation's compose beside its state.
+                        // Compensation restores raw_prev_compose.
+                        let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
                     }
                     notes.push(format!(
                         "wallos rolled back to image={} port={} version={:?}; data {}",

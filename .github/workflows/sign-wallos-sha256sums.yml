@@ -103,18 +103,19 @@ jobs:
             exit 1
           fi
           umask 077
-          python3 -c 'import base64,sys;raw=base64.b64decode(sys.argv[1],validate=True);assert len(raw)==32;der=bytes.fromhex("302e020100300506032b657004220420")+raw;sys.stdout.write("-----BEGIN PRIVATE KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PRIVATE KEY-----\n")' \
-            "$ABOX_SIGNING_PRIVKEY_B64" > /tmp/abox-sign-priv.pem
-          openssl pkeyutl -sign -inkey /tmp/abox-sign-priv.pem -rawin \
+          SIGN_KEY_FILE="$(mktemp /tmp/abox-sign-priv.XXXXXX)"; chmod 600 "$SIGN_KEY_FILE"
+          python3 -c 'import base64,os,sys;raw=base64.b64decode(os.environ["ABOX_SIGNING_PRIVKEY_B64"],validate=True);assert len(raw)==32;der=bytes.fromhex("302e020100300506032b657004220420")+raw;sys.stdout.write("-----BEGIN PRIVATE KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PRIVATE KEY-----\n")' \
+            "$ABOX_SIGNING_PRIVKEY_B64" > "$SIGN_KEY_FILE"
+          openssl pkeyutl -sign -inkey "$SIGN_KEY_FILE" -rawin \
             -in SHA256SUMS | base64 > SHA256SUMS.sig
           # Self-check 1: signature is 64 raw bytes and verifies with the
           # private key's own public half.
           openssl pkeyutl -verify -pubin \
-            -inkey <(openssl pkey -in /tmp/abox-sign-priv.pem -pubout) \
+            -inkey <(openssl pkey -in "$SIGN_KEY_FILE" -pubout) \
             -rawin -in SHA256SUMS -sigfile <(base64 -d SHA256SUMS.sig)
           # Self-check 2: the signing key's public half is the release-2026
           # key clients trust.
-          derived_pub=$(openssl pkey -in /tmp/abox-sign-priv.pem -pubout | python3 -c '
+          derived_pub=$(openssl pkey -in "$SIGN_KEY_FILE" -pubout | python3 -c '
           import base64,sys
           pem=sys.stdin.read()
           der=base64.b64decode("".join(l for l in pem.splitlines() if "---" not in l))
@@ -122,7 +123,7 @@ jobs:
           [[ "$derived_pub" == "$ABOX_SIGNING_PUBKEY_B64" ]] \
             || { echo "::error::signing key does not match release-2026 pubkey"; exit 1; }
           echo "Self-checks passed: valid 64-byte Ed25519 signature from release-2026 key."
-          shred -u /tmp/abox-sign-priv.pem 2>/dev/null || rm -f /tmp/abox-sign-priv.pem
+          shred -u "$SIGN_KEY_FILE" 2>/dev/null || rm -f "$SIGN_KEY_FILE"
 
       - name: Publish SHA256SUMS.sig to wallos-mirror release
         shell: bash

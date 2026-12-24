@@ -1051,7 +1051,7 @@ fn validate_history_elf(bytes: &[u8], gen_name: &str) -> io::Result<String> {
         } else {
             (u32_at(off), u32_at(off + 4) as u64, u32_at(off + 16) as u64)
         };
-        if matches!(p_type, 1 | 2 | 3 | 4) && p_filesz > 0 {
+        if (1..=4).contains(&p_type) && p_filesz > 0 {
             match p_offset.checked_add(p_filesz) {
                 Some(end) if end <= bytes.len() as u64 => {}
                 _ => return Err(bad("program segment outside file")),

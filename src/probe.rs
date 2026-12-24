@@ -1651,13 +1651,16 @@ pub fn reality_probe_client_config(
 /// `xhttp_path` is required for xhttp transport (b10-4: read it
 /// from the inbound's streamSettings.xhttpSettings.path; a
 /// missing path is an error, never a guessed default).
+// Pending bootstrap_guard caller migration (b10-2, see above);
+// exercised by unit tests until the caller switches.
+#[allow(dead_code)]
 pub struct RealityProbeClient {
     pub config: String,
     pub socks_user: String,
     pub socks_pass: String,
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, dead_code)]
 pub fn reality_probe_client_config_auth(
     core: &str,
     transport: &str,

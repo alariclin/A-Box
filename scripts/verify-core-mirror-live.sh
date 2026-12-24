@@ -63,7 +63,7 @@ API_BASE="${ABOX_GITHUB_API_BASE_URL:-$DEFAULT_API_BASE}"
 PUBKEY_B64="${ABOX_VERIFY_PUBKEY_B64:-$ANCHOR_PUBKEY_B64}"
 
 WORK="$(mktemp -d /tmp/abox-verify-live.XXXXXX)" || { echo '[FAIL] setup: cannot create temp dir' >&2; exit 1; }
-# shellcheck disable=SC2317  # invoked via trap
+# shellcheck disable=SC2317,SC2329  # invoked via trap
 cleanup() { rm -rf -- "$WORK"; }
 trap 'cleanup' EXIT
 

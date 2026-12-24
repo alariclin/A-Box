@@ -2995,7 +2995,7 @@ pub fn apply_firewall_live(
     // teardown (new + replayed), replayed post-cleanup, new
     // post-cleanup. Replayed deletions run only once the
     // desired restrictions have landed (b21-3).
-    let mut steps: Vec<FwStep> = plan.steps.iter().cloned().collect();
+    let mut steps: Vec<FwStep> = plan.steps.to_vec();
     steps.extend(pre_steps);
     steps.extend(pending_pre_old);
     steps.extend(pending_post_old);

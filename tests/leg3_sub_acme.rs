@@ -212,6 +212,21 @@ fn redeploy_preserves_addon_and_user_links_and_inbounds() {
 #[test]
 fn user_links_all_protocols() {
     let r = root("userlinks");
+    // v207: TUIC user links fail closed without a cert pin, so
+    // the fixture carries a live tuic inbound + real cert.
+    fs::create_dir_all(r.join("etc/sing-box")).unwrap();
+    cert::generate_self_signed_cert_atomically(
+        &r.join("etc/sing-box/tuic.key"),
+        &r.join("etc/sing-box/tuic.crt"),
+        "www.microsoft.com",
+        "",
+    )
+    .unwrap();
+    fs::write(
+        r.join("etc/sing-box/config.json"),
+        r#"{"inbounds":[{"type":"tuic","tag":"tuic-in","listen_port":8443,"congestion_control":"bbr","tls":{"certificate_path":"/etc/sing-box/tuic.crt"}}]}"#,
+    )
+    .unwrap();
     for (core_name, tag, protocol) in [
         ("xray", "trojan-landing", "trojan"),
         ("sing-box", "tuic-in", "tuic"),

@@ -167,14 +167,15 @@ jobs:
             exit 1
           fi
           umask 077
-          python3 -c 'import base64,sys;raw=base64.b64decode(sys.argv[1],validate=True);assert len(raw)==32;der=bytes.fromhex("302e020100300506032b657004220420")+raw;sys.stdout.write("-----BEGIN PRIVATE KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PRIVATE KEY-----\n")' \
-            "$ABOX_SIGNING_PRIVKEY_B64" > /tmp/abox-sign-priv.pem
+          SIGN_KEY_FILE="$(mktemp /tmp/abox-sign-priv.XXXXXX)"; chmod 600 "$SIGN_KEY_FILE"
+          python3 -c 'import base64,os,sys;raw=base64.b64decode(os.environ["ABOX_SIGNING_PRIVKEY_B64"],validate=True);assert len(raw)==32;der=bytes.fromhex("302e020100300506032b657004220420")+raw;sys.stdout.write("-----BEGIN PRIVATE KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PRIVATE KEY-----\n")' \
+            "$ABOX_SIGNING_PRIVKEY_B64" > "$SIGN_KEY_FILE"
           # Rebuild the release-2026 public key PEM from its raw 32 bytes
           # (same DER prefix as install.sh signature verification).
           python3 -c 'import base64,sys;raw=base64.b64decode(sys.argv[1],validate=True);assert len(raw)==32;der=bytes.fromhex("302a300506032b6570032100")+raw;sys.stdout.write("-----BEGIN PUBLIC KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PUBLIC KEY-----\n")' \
             "$ABOX_SIGNING_PUBKEY_B64" > /tmp/abox-verify-pub.pem
           for meta in current/CORE-VERSIONS current/SHA256SUMS; do
-            openssl pkeyutl -sign -inkey /tmp/abox-sign-priv.pem -rawin \
+            openssl pkeyutl -sign -inkey "$SIGN_KEY_FILE" -rawin \
               -in "$meta" | base64 > "$meta.sig"
             # Self-check 1: .sig decodes to exactly 64 raw bytes.
             [[ "$(base64 -d "$meta.sig" | wc -c)" -eq 64 ]] \
@@ -187,11 +188,11 @@ jobs:
           done
           # Self-check 3: the signing key's public half is the release-2026
           # key clients trust.
-          derived_pub=$(openssl pkey -in /tmp/abox-sign-priv.pem -pubout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | tail -c 32 | base64)
+          derived_pub=$(openssl pkey -in "$SIGN_KEY_FILE" -pubout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | tail -c 32 | base64)
           [[ "$derived_pub" == "$ABOX_SIGNING_PUBKEY_B64" ]] \
             || { echo "::error::signing key does not match release-2026 pubkey"; exit 1; }
           echo "Self-checks passed: valid 64-byte Ed25519 signatures from release-2026 key."
-          shred -u /tmp/abox-sign-priv.pem 2>/dev/null || rm -f /tmp/abox-sign-priv.pem
+          shred -u "$SIGN_KEY_FILE" 2>/dev/null || rm -f "$SIGN_KEY_FILE"
 
       - name: Publish .sig assets to core-binaries release (resume-safe)
         shell: bash

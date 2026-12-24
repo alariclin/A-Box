@@ -1607,40 +1607,6 @@ pub fn reality_probe_classify(log: &str, http_code: &str) -> RealityClass {
 /// Temporary probe client config (Bash reality_e2e_probe jq shapes):
 /// loopback SOCKS/mixed inbound -> Reality outbound to 127.0.0.1:port.
 ///
-/// b10-2/b10-4: this legacy entry keeps the unauthenticated
-/// inbound and the generated `/xhttp` path default because its
-/// sole caller (bootstrap_guard reality_e2e_probe_live, outside
-/// this batch's file scope) still curls without proxy credentials
-/// and does not pass the inbound xhttp path. New callers must use
-/// `reality_probe_client_config_auth`, which requires per-round
-/// SOCKS credentials and an explicit xhttp path; migrating the
-/// caller closes b10-2 and the path half of b10-4. The transport
-/// fail-closed half of b10-4 applies to both entries.
-#[allow(clippy::too_many_arguments)]
-pub fn reality_probe_client_config(
-    core: &str,
-    transport: &str,
-    inbound_port: u16,
-    socks_port: u16,
-    sni: &str,
-    public_key: &str,
-    short_id: &str,
-    uuid: &str,
-) -> io::Result<String> {
-    reality_probe_client_config_inner(
-        core,
-        transport,
-        Some("/xhttp"),
-        None,
-        inbound_port,
-        socks_port,
-        sni,
-        public_key,
-        short_id,
-        uuid,
-    )
-}
-
 /// Authenticated probe client (b10-2): the returned credentials
 /// must be presented by the probing curl (`--proxy-user u:p`
 /// alongside `--socks5-hostname 127.0.0.1:port`), so a local
@@ -1651,16 +1617,13 @@ pub fn reality_probe_client_config(
 /// `xhttp_path` is required for xhttp transport (b10-4: read it
 /// from the inbound's streamSettings.xhttpSettings.path; a
 /// missing path is an error, never a guessed default).
-// Pending bootstrap_guard caller migration (b10-2, see above);
-// exercised by unit tests until the caller switches.
-#[allow(dead_code)]
 pub struct RealityProbeClient {
     pub config: String,
     pub socks_user: String,
     pub socks_pass: String,
 }
 
-#[allow(clippy::too_many_arguments, dead_code)]
+#[allow(clippy::too_many_arguments)]
 pub fn reality_probe_client_config_auth(
     core: &str,
     transport: &str,
@@ -1681,7 +1644,7 @@ pub fn reality_probe_client_config_auth(
         core,
         transport,
         xhttp_path,
-        Some((&socks_user, &socks_pass)),
+        (&socks_user, &socks_pass),
         inbound_port,
         socks_port,
         sni,
@@ -1701,7 +1664,7 @@ fn reality_probe_client_config_inner(
     core: &str,
     transport: &str,
     xhttp_path: Option<&str>,
-    auth: Option<(&str, &str)>,
+    auth: (&str, &str),
     inbound_port: u16,
     socks_port: u16,
     sni: &str,
@@ -1739,14 +1702,11 @@ fn reality_probe_client_config_inner(
                 })?;
                 ss["xhttpSettings"] = serde_json::json!({"mode": "auto", "path": path});
             }
-            let settings = match auth {
-                Some((u, p)) => serde_json::json!({
-                    "auth": "password",
-                    "accounts": [{"user": u, "pass": p}],
-                    "udp": false
-                }),
-                None => serde_json::json!({"udp": false}),
-            };
+            let settings = serde_json::json!({
+                "auth": "password",
+                "accounts": [{"user": auth.0, "pass": auth.1}],
+                "udp": false
+            });
             serde_json::json!({
                 "log": {"loglevel": "warning"},
                 "inbounds": [{"tag": "probe-in", "listen": "127.0.0.1", "port": socks_port,
@@ -1770,13 +1730,11 @@ fn reality_probe_client_config_inner(
             ))
         }
         "sing-box" => {
-            let mut inbound = serde_json::json!({
+            let inbound = serde_json::json!({
                 "tag": "probe-in", "type": "mixed", "listen": "127.0.0.1",
-                "listen_port": socks_port
+                "listen_port": socks_port,
+                "users": [{"username": auth.0, "password": auth.1}]
             });
-            if let Some((u, p)) = auth {
-                inbound["users"] = serde_json::json!([{"username": u, "password": p}]);
-            }
             serde_json::json!({
                 "log": {"level": "warn", "timestamp": true},
                 "inbounds": [inbound],
@@ -2467,9 +2425,10 @@ while True:
             reality_probe_classify("dial timeout", "000"),
             RealityClass::Network
         );
-        let cfg = reality_probe_client_config(
+        let cfg = reality_probe_client_config_auth(
             "xray",
             "tcp",
+            None,
             443,
             1080,
             "www.example.com",
@@ -2477,14 +2436,16 @@ while True:
             "abcd",
             "11111111-1111-4111-8111-111111111111",
         )
-        .unwrap();
+        .unwrap()
+        .config;
         assert!(cfg.contains("xtls-rprx-vision") && cfg.contains("www.example.com"));
         // sing-box: tcp keeps Vision flow; a non-TCP transport the
         // probe cannot shape is an explicit error, never a silent
         // TCP+Vision config probing the wrong protocol.
-        let cfg = reality_probe_client_config(
+        let cfg = reality_probe_client_config_auth(
             "sing-box",
             "tcp",
+            None,
             443,
             1080,
             "www.example.com",
@@ -2492,13 +2453,15 @@ while True:
             "abcd",
             "11111111-1111-4111-8111-111111111111",
         )
-        .unwrap();
+        .unwrap()
+        .config;
         assert!(cfg.contains("xtls-rprx-vision"));
         for tr in ["ws", "grpc", "httpupgrade", "xhttp"] {
             assert!(
-                reality_probe_client_config(
+                reality_probe_client_config_auth(
                     "sing-box",
                     tr,
+                    None,
                     443,
                     1080,
                     "www.example.com",
@@ -2621,9 +2584,10 @@ mod ds99_tests {
         let uuid = "11111111-1111-4111-8111-111111111111";
         // xray ws/grpc: refused, not silently mis-shaped (b10-4).
         for tr in ["ws", "grpc", "httpupgrade"] {
-            assert!(reality_probe_client_config(
+            assert!(reality_probe_client_config_auth(
                 "xray",
                 tr,
+                None,
                 443,
                 1080,
                 "www.example.com",

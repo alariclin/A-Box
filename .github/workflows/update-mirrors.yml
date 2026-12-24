@@ -14,10 +14,10 @@ on:
         required: false
         default: ""
       acheck_version:
-        description: "A-Check release tag to mirror (Rust binaries), e.g. v4.17.4"
+        description: "A-Check release tag to mirror (Rust binaries), e.g. v4.17.6"
         type: string
         required: false
-        default: "v4.17.4"
+        default: "v4.17.6"
   schedule:
     - cron: '17 5 * * 1'
   pull_request:
@@ -412,7 +412,7 @@ jobs:
           # A-Check is Rust-only since v4.17.0; mirror the release
           # binaries (extracted from the upstream zips), never the
           # retired acheck.py (404 upstream since 2026-12-17).
-          acheck_version="${ACHECK_VERSION_INPUT:-v4.17.4}"
+          acheck_version="${ACHECK_VERSION_INPUT:-v4.17.6}"
           [[ "$acheck_version" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
             echo "::error::acheck_version must look like vX.Y.Z: $acheck_version"; exit 1
           }

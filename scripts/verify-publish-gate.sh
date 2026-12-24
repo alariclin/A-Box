@@ -238,7 +238,7 @@ if [[ "$BASELINE_AUTH" -eq 1 ]]; then
     echo "ERROR: prune plan failed; refusing to trust the new manifest"; exit 1; }
   awk '$1 == "DELETE" {print $2}' "$TMPD/prune-plan.txt" | sort -u > "$TMPD/planned.txt"
   : > "$TMPD/dropped.txt"
-  while read -r sum name extra || [[ -n "$sum" ]]; do
+  while read -r sum name _extra || [[ -n "$sum" ]]; do
     [[ -n "${sum:-}" ]] || continue
     [[ "$name" == "CORE-VERSIONS" ]] && continue
     if ! awk -v n="$name" '$2 == n {found=1; exit} END {exit !found}' "$VERIFIED/SHA256SUMS"; then

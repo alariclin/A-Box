@@ -305,12 +305,15 @@ fn n02_iptables_jump_reasserted_first_and_allow_appends() {
     let spec = FwSpec::new(&[443], &["203.0.113.7/32".into()]).unwrap();
     let plan = live::generate(FwBackend::Iptables(live::IptablesVariant::Unknown), &spec);
     let argvs: Vec<String> = plan.steps.iter().map(|s| s.argv.join(" ")).collect();
-    // Delete-then-insert at 1 (position re-asserted), never the old
+    // Insert-first at 1 then prune stale jumps by number
+    // (position re-asserted, b20), never delete-then-insert
+    // (INPUT without a jump between steps) and never the old
     // -C existence check that skipped a misplaced jump.
     assert!(
-        argvs.iter().any(|a| a == "iptables -D INPUT -j ABOX"),
+        !argvs.iter().any(|a| a == "iptables -D INPUT -j ABOX"),
         "{argvs:?}"
     );
+    assert!(argvs.iter().any(|a| a == "iptables -S INPUT"), "{argvs:?}");
     assert!(
         argvs.iter().any(|a| a == "iptables -I INPUT 1 -j ABOX"),
         "{argvs:?}"

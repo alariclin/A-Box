@@ -48,10 +48,13 @@ pub fn yaml_quote(s: &str) -> String {
             // line/paragraph separators are YAML line breaks:
             // emitting them raw lets a crafted name/password
             // break out of the scalar and inject mappings into
-            // the subscription (N-20).
+            // the subscription (N-20). U+FFFE/U+FFFF are outside
+            // YAML's printable set (BMP cap #xFFFD) and parsers
+            // reject them raw; the \u escape parses back fine
+            // in both YAML and JSON (b16).
             c if (c as u32) < 0x20
                 || (0x7f..0xa0).contains(&(c as u32))
-                || matches!(c, '\u{2028}' | '\u{2029}') =>
+                || matches!(c, '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}') =>
             {
                 out.push_str(&format!("\\u{:04x}", c as u32))
             }
@@ -71,22 +74,34 @@ pub fn yaml_plain_or_quote(s: &str) -> String {
     // N-31: hex (0x1a), underscored (1_000), octal (0o17) forms
     // are numeric to YAML parsers too -- but digit-led names
     // like 2022-blake3-aes-128-gcm are plain strings.
-    let hex_like = (s.starts_with("0x") || s.starts_with("0X"))
-        && s.len() > 2
-        && s[2..].bytes().all(|b| b.is_ascii_hexdigit() || b == b'_');
-    let oct_like = (s.starts_with("0o") || s.starts_with("0O"))
-        && s.len() > 2
-        && s[2..].bytes().all(|b| matches!(b, b'0'..=b'7' | b'_'));
+    // b16: signed forms re-parse as numbers too (-0x1, -0b101,
+    // -0o17, -1_000), so run the prefix/digit checks on the
+    // sign-stripped form; the plain charset allows '-', so an
+    // unquoted -0x1 in a proxy-group would re-parse as int -1
+    // and break name matching.
+    let unsigned = s.strip_prefix(['-', '+']).unwrap_or(s);
+    let hex_like = (unsigned.starts_with("0x") || unsigned.starts_with("0X"))
+        && unsigned.len() > 2
+        && unsigned[2..]
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'_');
+    let oct_like = (unsigned.starts_with("0o") || unsigned.starts_with("0O"))
+        && unsigned.len() > 2
+        && unsigned[2..]
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'7' | b'_'));
     // ds95: binary (0b101) re-parses as int in YAML 1.1 parsers
     // (PyYAML verified); quote it like hex/octal.
-    let bin_like = (s.starts_with("0b") || s.starts_with("0B"))
-        && s.len() > 2
-        && s[2..].bytes().all(|b| matches!(b, b'0' | b'1' | b'_'));
+    let bin_like = (unsigned.starts_with("0b") || unsigned.starts_with("0B"))
+        && unsigned.len() > 2
+        && unsigned[2..]
+            .bytes()
+            .all(|b| matches!(b, b'0' | b'1' | b'_'));
     let numeric_like = hex_like
         || oct_like
         || bin_like
-        || (s.bytes().next().is_some_and(|b| b.is_ascii_digit())
-            && s.bytes().all(|b| {
+        || (unsigned.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && unsigned.bytes().all(|b| {
                 b.is_ascii_digit() || matches!(b, b'-' | b'.' | b'_' | b'+' | b'e' | b'E')
             }))
         || s.parse::<i64>().is_ok()
@@ -103,6 +118,7 @@ pub fn yaml_plain_or_quote(s: &str) -> String {
                 | "off"
                 | ".inf"
                 | "-.inf"
+                | "+.inf"
                 | ".nan"
         );
     let plain = !s.is_empty()
@@ -1904,7 +1920,17 @@ fn run_mta(
     let mut child = {
         let mut attempt = 0;
         loop {
-            match crate::safe_open::hardened_command(&mta.program)
+            let mut cmd = crate::safe_open::hardened_command(&mta.program);
+            {
+                // b17: own process group so a timeout/collect
+                // expiry can killpg the whole tree; killing only
+                // the direct child left pipe-holding descendants
+                // (and our writer/reader threads) behind.
+                // setsid escapees still leak -- accepted residual.
+                use std::os::unix::process::CommandExt;
+                cmd.process_group(0);
+            }
+            match cmd
                 .args(args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -1938,19 +1964,43 @@ fn run_mta(
     let mut stderr = child.stderr.take().expect("stderr piped");
     let (reader_tx, reader_rx) = std::sync::mpsc::channel::<Vec<u8>>();
     std::thread::spawn(move || {
+        // b17: drain to EOF retaining only the first 4096
+        // bytes. take(4096) closed the read end mid-stream, so
+        // a verbose MTA got EPIPE/SIGPIPE on its next diagnostic
+        // write and a queued mail could be reported failed
+        // (retry = duplicate delivery).
         let mut buf = Vec::new();
-        let _ = stderr.by_ref().take(4096).read_to_end(&mut buf);
+        let mut chunk = [0u8; 8192];
+        loop {
+            match stderr.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if buf.len() < 4096 {
+                        let keep = (4096 - buf.len()).min(n);
+                        buf.extend_from_slice(&chunk[..keep]);
+                    }
+                }
+            }
+        }
         let _ = reader_tx.send(buf);
     });
+    let child_pid = child.id() as libc::pid_t;
     let deadline = std::time::Instant::now() + timeout;
     let status = loop {
         match child.try_wait()? {
             Some(s) => break s,
             None if std::time::Instant::now() >= deadline => {
+                // Kill the whole group, not just the direct
+                // child: descendants holding the pipes would
+                // otherwise keep the writer/reader threads (and
+                // fds) alive indefinitely. The mail is already
+                // reported unconfirmed, so killing a queued
+                // delivery child does not worsen the semantics.
+                unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
-                // Do not collect writer/reader here: a grandchild
-                // of the killed MTA may hold the pipes open, and
+                // Do not collect writer/reader here: a setsid
+                // escapee may still hold the pipes open, and
                 // waiting would block past the timeout. The
                 // detached threads exit when the pipes close.
                 return Err(std::io::Error::new(
@@ -1983,6 +2033,10 @@ fn run_mta(
         reader_result,
         Err(std::sync::mpsc::RecvTimeoutError::Timeout)
     ) {
+        // Same group kill as the timeout path: the child is
+        // reaped, but pipe-holding descendants are still in its
+        // group (pgid cannot be reused while they live).
+        unsafe { libc::killpg(child_pid, libc::SIGKILL) };
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!(
@@ -2742,7 +2796,12 @@ pub fn render_cron_d_text(blocks: &[CronBlock], abox_dir: &str) -> String {
 /// the relocated dir `/opt/abox`), and already-canonical paths
 /// (`/usr/local/bin/abox-rs`, `/etc/ddr/...`) are copied through
 /// untouched even when abox_dir prefixes them (`/usr`, `/etc`),
-/// so a canonical line is never folded a second time.
+/// so a canonical line is never folded a second time. The
+/// system paths inside known legacy lines (`/bin/bash`,
+/// `/usr/bin/flock`, `/dev/null`) get the same terminal
+/// protection (b18): with abox_dir=/usr, /bin or /dev they were
+/// folded to /etc/ddr/... and bare-line recognition (hence
+/// merge dedup) broke, duplicating root cron jobs.
 pub fn cron_normalize_line(line: &str, abox_dir: &str) -> String {
     if abox_dir.is_empty()
         || abox_dir == "/etc/ddr"
@@ -2777,7 +2836,13 @@ pub fn cron_normalize_line(line: &str, abox_dir: &str) -> String {
         let left_boundary = prev.is_none_or(|c| !path_char(c));
         if left_boundary {
             // Canonical paths are terminal: never re-fold them.
-            for canon in ["/usr/local/bin/abox-rs", "/etc/ddr"] {
+            for canon in [
+                "/usr/local/bin/abox-rs",
+                "/etc/ddr",
+                "/usr/bin/flock",
+                "/bin/bash",
+                "/dev/null",
+            ] {
                 if let Some(tail) = rest.strip_prefix(canon) {
                     if tail.is_empty() || !tail.starts_with(|c: char| path_char(c) && c != '/') {
                         out.push_str(canon);
@@ -3969,6 +4034,17 @@ mod tests {
         // instead of keeping it and appending a duplicate.
         let merged = merge_crontab(&format!("{canon}\n"), &[CronBlock::UserGuard], "/usr").unwrap();
         assert_eq!(merged.matches("guard tick").count(), 1, "{merged}");
+        // b18: system paths in legacy lines are terminal too --
+        // abox_dir=/usr must not fold /usr/bin/flock, /bin must
+        // not fold /bin/bash, /dev must not fold /dev/null.
+        let flock = "* * * * * /usr/bin/flock -n /run/A-Box-probe-cron.lock /bin/bash /etc/ddr/socket_probe.sh >/dev/null 2>&1";
+        assert_eq!(cron_bare_line_owner(flock, "/usr"), Some(CronBlock::Probe));
+        assert_eq!(cron_bare_line_owner(flock, "/dev"), Some(CronBlock::Probe));
+        let bash = "* * * * * /bin/bash /etc/ddr/socket_probe.sh >/dev/null 2>&1";
+        assert_eq!(cron_bare_line_owner(bash, "/bin"), Some(CronBlock::Probe));
+        let merged = merge_crontab(&format!("{flock}\n"), &[CronBlock::Probe], "/usr").unwrap();
+        assert_eq!(merged.matches("guard probe").count(), 1, "{merged}");
+        assert!(!merged.contains("socket_probe.sh"), "{merged}");
     }
 
     #[test]
@@ -4023,6 +4099,83 @@ mod tests {
             t0.elapsed()
         );
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn b17_email_verbose_stderr_drained_not_sigpipe() {
+        // >64KiB of stderr diagnostics must not close the pipe
+        // under the MTA: it exits 0 and the mail counts as sent.
+        let d = mta_tmp("b17-stderr");
+        let prog = fake_mta(
+            &d,
+            "sendmail",
+            "#!/bin/sh\ncat >/dev/null\ni=0\nwhile [ $i -lt 5000 ]; do printf 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx\\n' >&2; i=$((i+1)); done\nexit 0\n",
+        );
+        let got = send_email_with(
+            &[Mta {
+                kind: MtaKind::Sendmail,
+                program: prog,
+            }],
+            "ops@example.com",
+            "s",
+            "b",
+            std::time::Duration::from_secs(10),
+        )
+        .unwrap();
+        assert_eq!(got, MtaKind::Sendmail);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn b17_email_timeout_and_collect_kill_whole_group() {
+        // Both expiry paths killpg: a pipe-holding grandchild
+        // must not survive the timeout (direct child hung) or
+        // the collect grace (direct child already exited).
+        for (tag, script) in [
+            (
+                "b17-kill-timeout",
+                "#!/bin/sh\nsleep 30 &\necho $! > PIDFILE\nwait\n",
+            ),
+            (
+                "b17-kill-collect",
+                "#!/bin/sh\nsleep 30 &\necho $! > PIDFILE\ncat >/dev/null\nexit 0\n",
+            ),
+        ] {
+            let d = mta_tmp(tag);
+            let pidfile = d.join("pid");
+            let prog = fake_mta(
+                &d,
+                "sendmail",
+                &script.replace("PIDFILE", &pidfile.to_string_lossy()),
+            );
+            let e = send_email_with(
+                &[Mta {
+                    kind: MtaKind::Sendmail,
+                    program: prog,
+                }],
+                "ops@example.com",
+                "s",
+                "b",
+                std::time::Duration::from_millis(400),
+            )
+            .unwrap_err();
+            assert_eq!(e.kind(), std::io::ErrorKind::TimedOut, "{tag}: {e}");
+            let pid: i32 = std::fs::read_to_string(&pidfile)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            let mut dead = false;
+            for _ in 0..200 {
+                if unsafe { libc::kill(pid, 0) } != 0 {
+                    dead = true;
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            assert!(dead, "{tag}: grandchild {pid} survived group kill");
+            let _ = std::fs::remove_dir_all(&d);
+        }
     }
 
     #[test]
@@ -4215,6 +4368,27 @@ mod v199_batch1_tests {
         }
         assert_eq!(yaml_plain_or_quote("0b102"), "0b102");
         assert_eq!(yaml_plain_or_quote("0b"), "0b");
+    }
+
+    #[test]
+    fn b16_yaml_signed_numeric_names_quoted_and_nonchars_escaped() {
+        // Signed numeric forms re-parse as ints; quote them so
+        // proxy-group membership still matches the definition.
+        for s in ["-0x1", "-0X1A", "-0b101", "-0o17", "-1_000", "-42", "+.inf"] {
+            assert_eq!(yaml_plain_or_quote(s), format!("\"{s}\""), "{s}");
+        }
+        // Sign-led non-numbers and digit-led names stay plain.
+        assert_eq!(yaml_plain_or_quote("-abc"), "-abc");
+        assert_eq!(
+            yaml_plain_or_quote("2022-blake3-aes-128-gcm"),
+            "2022-blake3-aes-128-gcm"
+        );
+        // U+FFFE/U+FFFF are not YAML-printable raw; escaped form
+        // round-trips in YAML and JSON.
+        let q = yaml_quote("a\u{fffe}b\u{ffff}c");
+        assert_eq!(q, "\"a\\ufffeb\\uffffc\"");
+        assert!(!q.contains('\u{fffe}') && !q.contains('\u{ffff}'));
+        assert_eq!(json_escape("\u{fffe}"), "\\ufffe");
     }
 
     #[test]

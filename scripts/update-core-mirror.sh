@@ -711,10 +711,11 @@ fi
 verify_dir="$(mktemp -d)"
 trap 'rm -rf -- "$verify_dir"' EXIT
 gh release download core-binaries --pattern CORE-VERSIONS --pattern SHA256SUMS --dir "$verify_dir"
-cmp -s "$verify_dir/CORE-VERSIONS" "$out/CORE-VERSIONS" && cmp -s "$verify_dir/SHA256SUMS" "$out/SHA256SUMS" || {
+if ! cmp -s "$verify_dir/CORE-VERSIONS" "$out/CORE-VERSIONS" \
+  || ! cmp -s "$verify_dir/SHA256SUMS" "$out/SHA256SUMS"; then
   echo "::error::post-publish verification failed: published metadata differs from this run's files"
   exit 1
-}
+fi
 ( cd "$verify_dir" && sha256sum -c --status --ignore-missing <(grep "CORE-VERSIONS" SHA256SUMS) ) || {
   echo "::error::post-publish verification failed: published CORE-VERSIONS does not match published SHA256SUMS"
   exit 1

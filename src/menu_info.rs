@@ -306,10 +306,21 @@ fn cmd_run(
     // Bounded drain: child exited but a grandchild may hold the
     // pipe; the old unbounded join hung the menu render forever.
     let out = if capture {
-        let buf = rrx
-            .recv_timeout(std::time::Duration::from_millis(500))
-            .unwrap_or_default();
-        reap_reader(&cancel, &mut reader);
+        // b14-1: on drain timeout the reader has not sent yet
+        // (grandchild holds the pipe, or EOF is just late).
+        // Reap first -- cancel makes the reader send its buffered
+        // output before exiting -- then recover that final buffer
+        // instead of discarding the whole reply as empty.
+        let buf = match rrx.recv_timeout(std::time::Duration::from_millis(500)) {
+            Ok(buf) => {
+                reap_reader(&cancel, &mut reader);
+                buf
+            }
+            Err(_) => {
+                reap_reader(&cancel, &mut reader);
+                rrx.try_recv().unwrap_or_default()
+            }
+        };
         if buf.len() > CMD_OUT_CAP {
             return None;
         }
@@ -1311,6 +1322,25 @@ fn singbox_node_name(ib: &Value) -> String {
     }
 }
 
+/// ShadowTLS companion SS inbound tag (b15-2): the generator
+/// names the inner SS `shadowtls-ss` for `shadowtls-in`, and
+/// `<tag>-ss` for later inbounds (shadowtls-in-2-ss). One shared
+/// predicate so collection and segment labelling cannot drift.
+fn is_shadowtls_companion(tag: &str) -> bool {
+    tag == "shadowtls-ss" || (tag.starts_with("shadowtls-in") && tag.ends_with("-ss"))
+}
+
+/// Outer ShadowTLS tag paired with a companion tag.
+fn shadowtls_outer_tag(tag: &str) -> Option<String> {
+    if tag == "shadowtls-ss" {
+        Some("shadowtls-in".into())
+    } else if is_shadowtls_companion(tag) {
+        tag.strip_suffix("-ss").map(str::to_string)
+    } else {
+        None
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_nodes(
     root: &Path,
@@ -1355,8 +1385,7 @@ fn collect_nodes(
     if srun {
         for ib in inbounds(sb_cfg) {
             let tag = ib.get("tag").and_then(|t| t.as_str()).unwrap_or("");
-            let shadow_ss =
-                tag == "shadowtls-ss" || (tag.starts_with("shadowtls-in") && tag.ends_with("-ss"));
+            let shadow_ss = is_shadowtls_companion(tag);
             if shadow_ss || tag == "vmess-ws-in" || tag == "vless-ws-in" {
                 continue;
             }
@@ -1431,11 +1460,28 @@ fn segment_label(
         "sing-box" => {
             for ib in inbounds(sb_cfg) {
                 if ib.get("tag").and_then(|t| t.as_str()) == Some(tag) {
-                    if tag == "shadowtls-ss" {
+                    if is_shadowtls_companion(tag) {
+                        // Pair with THIS companion's outer inbound
+                        // by tag (b15-2); only fall back to the
+                        // first ShadowTLS inbound when the paired
+                        // outer tag is absent from the config.
+                        let outer = shadowtls_outer_tag(tag);
                         let stp = inbounds(sb_cfg)
                             .iter()
-                            .find(|i| i.get("type").and_then(|t| t.as_str()) == Some("shadowtls"))
+                            .find(|i| {
+                                outer.as_deref().is_some_and(|o| {
+                                    i.get("tag").and_then(|t| t.as_str()) == Some(o)
+                                })
+                            })
                             .and_then(|i| port_of(i))
+                            .or_else(|| {
+                                inbounds(sb_cfg)
+                                    .iter()
+                                    .find(|i| {
+                                        i.get("type").and_then(|t| t.as_str()) == Some("shadowtls")
+                                    })
+                                    .and_then(|i| port_of(i))
+                            })
                             .or_else(|| port_of(ib));
                         if let Some(p) = stp {
                             return Some(format!("ShadowTLS:{p}"));
@@ -1605,6 +1651,18 @@ pub fn orphan_line(root: &Path, lang: &str) -> Option<String> {
     }
     // Grade rebuild-offerable; any failure downgrades to suspect.
     let mut suspect = cfg.is_symlink();
+    // b15-1 (sandbox root): a family path that exists but sits
+    // behind/on a symlink was dropped from `surviving`, so it
+    // never reached the grading loop below and the banner could
+    // grade detected instead of suspect. Existence (incl.
+    // dangling link) with an untrusted chain is itself suspect.
+    // Production root: chain_no_symlink is always true, no change.
+    for rel in &family_paths {
+        let p = rp(root, rel);
+        if std::fs::symlink_metadata(&p).is_ok() && !chain_no_symlink(root, &p) {
+            suspect = true;
+        }
+    }
     for rel in &surviving {
         let p = rp(root, rel);
         if p.is_symlink()
@@ -2031,6 +2089,76 @@ mod n28_tests {
         assert_eq!(collect(&r, "zh").cells[12], Stop);
         write(&r, "etc/ddr/.env", "TRAFFIC_LIMIT_GB='0'\n");
         assert_eq!(collect(&r, "zh").cells[12], Off);
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b14_cmd_run_recovers_output_when_grandchild_holds_pipe() {
+        // Child prints, backgrounds a sleeper inheriting stdout,
+        // exits: reader never sees EOF, drain times out, and the
+        // buffered output must still be returned (b14-1).
+        let (ok, out) = cmd_run(
+            "sh",
+            &["-c", "echo hello-panel; sleep 3 & exit 0"],
+            std::time::Duration::from_secs(5),
+            true,
+        )
+        .unwrap();
+        assert!(ok);
+        assert_eq!(out.trim(), "hello-panel");
+    }
+
+    #[test]
+    fn b15_shadowtls_companion_pairing_and_orphan_suspect() {
+        assert!(is_shadowtls_companion("shadowtls-ss"));
+        assert!(is_shadowtls_companion("shadowtls-in-2-ss"));
+        assert!(!is_shadowtls_companion("shadowtls-in"));
+        assert_eq!(
+            shadowtls_outer_tag("shadowtls-ss").as_deref(),
+            Some("shadowtls-in")
+        );
+        assert_eq!(
+            shadowtls_outer_tag("shadowtls-in-2-ss").as_deref(),
+            Some("shadowtls-in-2")
+        );
+        // Second ShadowTLS inbound: companion label shows the
+        // paired outer port, not its own SS port or the first
+        // outer's port.
+        let sb: Value = serde_json::json!({"inbounds": [
+            {"type": "shadowtls", "tag": "shadowtls-in", "listen_port": 8443},
+            {"type": "shadowsocks", "tag": "shadowtls-ss", "listen_port": 18080},
+            {"type": "shadowtls", "tag": "shadowtls-in-2", "listen_port": 9443},
+            {"type": "shadowsocks", "tag": "shadowtls-in-2-ss", "listen_port": 28080}
+        ]});
+        let env = crate::envfile::parse_env("");
+        let label = segment_label(
+            "sing-box",
+            "shadowtls-in-2-ss",
+            &None,
+            &Some(sb),
+            &env,
+            Path::new("/nonexistent"),
+        );
+        assert_eq!(label.as_deref(), Some("ShadowTLS:9443"));
+
+        // b15-1: sandbox orphan whose only family path is a
+        // symlink grades suspect, never detected.
+        let r = root("orphan-suspect");
+        write(&r, "etc/ddr/.env", "CORE='singbox'\n");
+        write(&r, "etc/ddr/.desired_state", "RUNNING\n");
+        write(
+            &r,
+            "etc/ddr/.managed-core-files.tsv",
+            "F\tsing-box\t/usr/local/bin/sing-box\n",
+        );
+        std::fs::create_dir_all(r.join("usr/local/bin")).unwrap();
+        std::os::unix::fs::symlink("/bin/true", r.join("usr/local/bin/sing-box")).unwrap();
+        let line = orphan_line(&r, "en").expect("orphan banner");
+        assert_eq!(
+            line,
+            crate::i18n::tr("en", "v202_orphan_suspect"),
+            "symlinked family path must grade suspect"
+        );
         let _ = std::fs::remove_dir_all(&r);
     }
 

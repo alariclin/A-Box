@@ -811,24 +811,56 @@ pub fn parse_sni_metrics(line: &str, target_ip: IpAddr) -> Option<SniMetrics> {
 /// Resolve `domain` once and screen every answer (Bash
 /// `sni_resolve_public_ip`): any non-public answer refuses the
 /// domain. `is_public` is health::valid_public_ip at the caller.
+/// Parse `getent ahosts` output: one `IP STREAM|DGRAM|RAW name`
+/// line per answer (duplicates across socket types are deduped
+/// later by `sni_choose_public_ip`).
+fn parse_getent_ahosts(out: &[u8]) -> Vec<IpAddr> {
+    String::from_utf8_lossy(out)
+        .lines()
+        .filter_map(|l| l.split_whitespace().next())
+        .filter_map(|ip| ip.parse::<IpAddr>().ok())
+        .collect()
+}
+
 pub fn sni_resolve_public_ip(domain: &str, is_public: &dyn Fn(IpAddr) -> bool) -> Option<IpAddr> {
-    use std::net::ToSocketAddrs;
     if !sni_probe_domain_shape(domain) {
         return None;
     }
-    // Bash wraps getent in `timeout 5`: a hanging resolver must
-    // not stall the whole probe batch. The resolver thread is
-    // detached on timeout (std has no cancellable DNS).
-    let (tx, rx) = std::sync::mpsc::channel::<Vec<IpAddr>>();
-    let host = format!("{domain}:443");
-    std::thread::spawn(move || {
-        let answers: Vec<IpAddr> = host
-            .to_socket_addrs()
-            .map(|it| it.map(|a| a.ip()).collect())
-            .unwrap_or_default();
-        let _ = tx.send(answers);
-    });
-    let answers = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
+    // b10-1: Bash wraps getent in `timeout 5`. Resolve in a
+    // killable subprocess (run_probe_process kills on deadline)
+    // instead of a detached thread: std DNS has no cancellation,
+    // so a hanging resolver used to leak a blocked thread + fd
+    // per timed-out candidate for the life of the process.
+    let args: Vec<String> = vec!["getent".into(), "ahosts".into(), domain.into()];
+    let answers = match run_probe_process(&args, b"", Duration::from_secs(5), &|_| false) {
+        Ok((out, _)) => parse_getent_ahosts(&out),
+        // getent missing (e.g. minimal musl images): fall back to
+        // the thread resolver, but bounded -- at most 4 detached
+        // resolver threads may be outstanding, past that refuse
+        // rather than pile up blocked threads. A getent timeout
+        // does NOT fall back (that would re-hang in-process).
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            use std::net::ToSocketAddrs;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            static DETACHED: AtomicUsize = AtomicUsize::new(0);
+            if DETACHED.fetch_add(1, Ordering::SeqCst) >= 4 {
+                DETACHED.fetch_sub(1, Ordering::SeqCst);
+                return None;
+            }
+            let (tx, rx) = std::sync::mpsc::channel::<Vec<IpAddr>>();
+            let host = format!("{domain}:443");
+            std::thread::spawn(move || {
+                let answers: Vec<IpAddr> = host
+                    .to_socket_addrs()
+                    .map(|it| it.map(|a| a.ip()).collect())
+                    .unwrap_or_default();
+                DETACHED.fetch_sub(1, Ordering::SeqCst);
+                let _ = tx.send(answers);
+            });
+            rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default()
+        }
+        Err(_) => Vec::new(),
+    };
     sni_choose_public_ip(&answers, is_public)
 }
 
@@ -1225,12 +1257,27 @@ pub fn sni_candidate_library<'a>(seed: impl Iterator<Item = &'a str>, cap: usize
 
 // ---------- Traffic: TLS smoke ----------
 
-/// The exact 50-byte TLS 1.2 ClientHello Bash sends.
-pub const TLS_CLIENT_HELLO: [u8; 50] = [
-    0x16, 0x03, 0x01, 0x00, 0x2d, 0x01, 0x00, 0x00, 0x29, 0x03, 0x03, 0x00, 0x01, 0x02, 0x03, 0x04,
+/// Modern ClientHello (b10-3): TLS 1.3 + ECDHE suites (ECDSA and
+/// RSA), supported_versions/signature_algorithms/supported_groups
+/// and an x25519 key_share, so a healthy non-Reality TLS inbound
+/// (ECDSA cert, RSA-kex/CBC disabled) answers with a handshake
+/// record instead of a fatal alert the strict verdict rejects.
+/// The old Bash hello advertised only 0x002f with no extensions.
+/// Record/handshake lengths are embedded; keep them in sync when
+/// editing (unit test re-derives them).
+pub const TLS_CLIENT_HELLO: [u8; 185] = [
+    0x16, 0x03, 0x01, 0x00, 0xb4, 0x01, 0x00, 0x00, 0xb0, 0x03, 0x03, 0x00, 0x01, 0x02, 0x03, 0x04,
     0x05, 0x06, 0x07, 0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, 0x10, 0x11, 0x12, 0x13, 0x14,
-    0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x00, 0x02, 0x00, 0x2f,
-    0x01, 0x00,
+    0x15, 0x16, 0x17, 0x18, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e, 0x1f, 0x00, 0x00, 0x1e, 0x13, 0x01,
+    0x13, 0x02, 0x13, 0x03, 0xc0, 0x2b, 0xc0, 0x2f, 0xc0, 0x2c, 0xc0, 0x30, 0xcc, 0xa9, 0xcc, 0xa8,
+    0xc0, 0x13, 0xc0, 0x14, 0x00, 0x9c, 0x00, 0x9d, 0x00, 0x2f, 0x00, 0x35, 0x01, 0x00, 0x00, 0x69,
+    0x00, 0x0a, 0x00, 0x0a, 0x00, 0x08, 0x00, 0x1d, 0x00, 0x17, 0x00, 0x18, 0x00, 0x19, 0x00, 0x0b,
+    0x00, 0x02, 0x01, 0x00, 0x00, 0x0d, 0x00, 0x16, 0x00, 0x14, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01,
+    0x05, 0x03, 0x08, 0x05, 0x05, 0x01, 0x08, 0x06, 0x06, 0x01, 0x02, 0x01, 0x02, 0x03, 0x00, 0x2b,
+    0x00, 0x05, 0x04, 0x03, 0x04, 0x03, 0x03, 0x00, 0x33, 0x00, 0x26, 0x00, 0x24, 0x00, 0x1d, 0x00,
+    0x20, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x29, 0x2a, 0x2b, 0x2c, 0x2d, 0x2e,
+    0x2f, 0x30, 0x31, 0x32, 0x33, 0x34, 0x35, 0x36, 0x37, 0x38, 0x39, 0x3a, 0x3b, 0x3c, 0x3d, 0x3e,
+    0x3f, 0x00, 0x17, 0x00, 0x00, 0x00, 0x23, 0x00, 0x00,
 ];
 
 /// Record verdict, Bash verbatim: full header+payload present,
@@ -1271,6 +1318,10 @@ fn read_exact_deadline(
                 ))
             }
             Ok(n) => filled += n,
+            // b10-5: EINTR (SIGCHLD/SIGWINCH without SA_RESTART)
+            // is not a probe failure; the deadline check at the
+            // loop top still bounds the total wait.
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(e) => return Err(e),
         }
     }
@@ -1555,6 +1606,16 @@ pub fn reality_probe_classify(log: &str, http_code: &str) -> RealityClass {
 
 /// Temporary probe client config (Bash reality_e2e_probe jq shapes):
 /// loopback SOCKS/mixed inbound -> Reality outbound to 127.0.0.1:port.
+///
+/// b10-2/b10-4: this legacy entry keeps the unauthenticated
+/// inbound and the generated `/xhttp` path default because its
+/// sole caller (bootstrap_guard reality_e2e_probe_live, outside
+/// this batch's file scope) still curls without proxy credentials
+/// and does not pass the inbound xhttp path. New callers must use
+/// `reality_probe_client_config_auth`, which requires per-round
+/// SOCKS credentials and an explicit xhttp path; migrating the
+/// caller closes b10-2 and the path half of b10-4. The transport
+/// fail-closed half of b10-4 applies to both entries.
 #[allow(clippy::too_many_arguments)]
 pub fn reality_probe_client_config(
     core: &str,
@@ -1566,8 +1627,100 @@ pub fn reality_probe_client_config(
     short_id: &str,
     uuid: &str,
 ) -> io::Result<String> {
+    reality_probe_client_config_inner(
+        core,
+        transport,
+        Some("/xhttp"),
+        None,
+        inbound_port,
+        socks_port,
+        sni,
+        public_key,
+        short_id,
+        uuid,
+    )
+}
+
+/// Authenticated probe client (b10-2): the returned credentials
+/// must be presented by the probing curl (`--proxy-user u:p`
+/// alongside `--socks5-hostname 127.0.0.1:port`), so a local
+/// low-privilege user who spots the loopback listener in
+/// /proc/net/tcp cannot ride it as an open proxy through the
+/// node's Reality outbound during the probe window. Credentials
+/// are hex-only (no URL escaping needed) and fresh per call.
+/// `xhttp_path` is required for xhttp transport (b10-4: read it
+/// from the inbound's streamSettings.xhttpSettings.path; a
+/// missing path is an error, never a guessed default).
+// Pending bootstrap_guard caller migration (b10-2, see above);
+// exercised by unit tests until the caller switches.
+#[allow(dead_code)]
+pub struct RealityProbeClient {
+    pub config: String,
+    pub socks_user: String,
+    pub socks_pass: String,
+}
+
+#[allow(clippy::too_many_arguments, dead_code)]
+pub fn reality_probe_client_config_auth(
+    core: &str,
+    transport: &str,
+    xhttp_path: Option<&str>,
+    inbound_port: u16,
+    socks_port: u16,
+    sni: &str,
+    public_key: &str,
+    short_id: &str,
+    uuid: &str,
+) -> io::Result<RealityProbeClient> {
+    let mut rand = [0u8; 20];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut rand)?;
+    let hex = |b: &[u8]| b.iter().map(|x| format!("{x:02x}")).collect::<String>();
+    let socks_user = format!("probe-{}", hex(&rand[..4]));
+    let socks_pass = hex(&rand[4..]);
+    let config = reality_probe_client_config_inner(
+        core,
+        transport,
+        xhttp_path,
+        Some((&socks_user, &socks_pass)),
+        inbound_port,
+        socks_port,
+        sni,
+        public_key,
+        short_id,
+        uuid,
+    )?;
+    Ok(RealityProbeClient {
+        config,
+        socks_user,
+        socks_pass,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn reality_probe_client_config_inner(
+    core: &str,
+    transport: &str,
+    xhttp_path: Option<&str>,
+    auth: Option<(&str, &str)>,
+    inbound_port: u16,
+    socks_port: u16,
+    sni: &str,
+    public_key: &str,
+    short_id: &str,
+    uuid: &str,
+) -> io::Result<String> {
     let cfg = match core {
         "xray" => {
+            // b10-4 fail-closed, mirroring the sing-box branch:
+            // ws/grpc/http/... need transport settings this probe
+            // does not shape; generating a bare `network` client
+            // would silently mis-probe and misjudge the inbound.
+            if !matches!(transport, "tcp" | "raw" | "xhttp") {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("reality probe: xray transport {transport} not probeable"),
+                ));
+            }
             let mut user = serde_json::json!({"id": uuid, "encryption": "none"});
             if transport == "tcp" {
                 user["flow"] = serde_json::json!("xtls-rprx-vision");
@@ -1578,12 +1731,26 @@ pub fn reality_probe_client_config(
                     "publicKey": public_key, "shortId": short_id, "spiderX": "/"}
             });
             if transport == "xhttp" {
-                ss["xhttpSettings"] = serde_json::json!({"mode": "auto", "path": "/xhttp"});
+                let path = xhttp_path.filter(|p| p.starts_with('/')).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "reality probe: xhttp path missing/invalid",
+                    )
+                })?;
+                ss["xhttpSettings"] = serde_json::json!({"mode": "auto", "path": path});
             }
+            let settings = match auth {
+                Some((u, p)) => serde_json::json!({
+                    "auth": "password",
+                    "accounts": [{"user": u, "pass": p}],
+                    "udp": false
+                }),
+                None => serde_json::json!({"udp": false}),
+            };
             serde_json::json!({
                 "log": {"loglevel": "warning"},
                 "inbounds": [{"tag": "probe-in", "listen": "127.0.0.1", "port": socks_port,
-                    "protocol": "socks", "settings": {"udp": false}}],
+                    "protocol": "socks", "settings": settings}],
                 "outbounds": [{"tag": "probe-out", "protocol": "vless",
                     "settings": {"vnext": [{"address": "127.0.0.1", "port": inbound_port,
                         "users": [user]}]},
@@ -1602,17 +1769,25 @@ pub fn reality_probe_client_config(
                 format!("reality probe: sing-box transport {transport} not probeable"),
             ))
         }
-        "sing-box" => serde_json::json!({
-            "log": {"level": "warn", "timestamp": true},
-            "inbounds": [{"tag": "probe-in", "type": "mixed", "listen": "127.0.0.1",
-                "listen_port": socks_port}],
-            "outbounds": [{"tag": "probe-out", "type": "vless", "server": "127.0.0.1",
-                "server_port": inbound_port, "uuid": uuid, "flow": "xtls-rprx-vision",
-                "tls": {"enabled": true, "server_name": sni,
-                    "utls": {"enabled": true, "fingerprint": "chrome"},
-                    "reality": {"enabled": true, "public_key": public_key,
-                        "short_id": short_id}}}]
-        }),
+        "sing-box" => {
+            let mut inbound = serde_json::json!({
+                "tag": "probe-in", "type": "mixed", "listen": "127.0.0.1",
+                "listen_port": socks_port
+            });
+            if let Some((u, p)) = auth {
+                inbound["users"] = serde_json::json!([{"username": u, "password": p}]);
+            }
+            serde_json::json!({
+                "log": {"level": "warn", "timestamp": true},
+                "inbounds": [inbound],
+                "outbounds": [{"tag": "probe-out", "type": "vless", "server": "127.0.0.1",
+                    "server_port": inbound_port, "uuid": uuid, "flow": "xtls-rprx-vision",
+                    "tls": {"enabled": true, "server_name": sni,
+                        "utls": {"enabled": true, "fingerprint": "chrome"},
+                        "reality": {"enabled": true, "public_key": public_key,
+                            "short_id": short_id}}}]
+            })
+        }
         other => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1814,7 +1989,17 @@ mod tests {
         }
     }
 
-    fn tls_dns_fixture(mode: &str) -> Option<(u16, String, std::path::PathBuf, FixtureChild)> {
+    /// b11-3: the fixture dir (holds key.pem) is removed on every
+    /// exit path, not leaked into shared /tmp. Declared before
+    /// the child guard so the child is killed/reaped first.
+    struct FixtureDir(std::path::PathBuf);
+    impl Drop for FixtureDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn tls_dns_fixture(mode: &str) -> Option<(u16, String, FixtureDir, FixtureChild)> {
         use std::process::Stdio;
         use std::sync::atomic::{AtomicU32, Ordering};
         static SEQ: AtomicU32 = AtomicU32::new(0);
@@ -1827,8 +2012,13 @@ mod tests {
                 .map(|d| d.as_nanos())
                 .unwrap_or(0)
         ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).ok()?;
+        // Exclusive 0700 create: never remove/reuse a pre-planted
+        // path, and key.pem is not world-readable via the dir.
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            std::fs::DirBuilder::new().mode(0o700).create(&dir).ok()?;
+        }
+        let dir_guard = FixtureDir(dir.clone());
         let cert = dir.join("cert.pem");
         let key = dir.join("key.pem");
         let ok = crate::safe_open::hardened_command("openssl")
@@ -1940,7 +2130,7 @@ while True:
         // the caller binding keeps it alive for the test body.
         let child = FixtureChild(child);
         let port = port?;
-        Some((port, cert.to_string_lossy().into_owned(), dir, child))
+        Some((port, cert.to_string_lossy().into_owned(), dir_guard, child))
     }
 
     /// Positive loopback probes get bounded retries: a transient
@@ -2187,7 +2377,7 @@ while True:
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut hello = [0u8; 50];
+            let mut hello = [0u8; TLS_CLIENT_HELLO.len()];
             s.read_exact(&mut hello).unwrap();
             assert_eq!(hello, TLS_CLIENT_HELLO);
             s.write_all(&[0x16, 0x03, 0x03, 0, 2, 0x02, 0x00]).unwrap();
@@ -2198,7 +2388,7 @@ while True:
         let addr = listener.local_addr().unwrap();
         thread::spawn(move || {
             let (mut s, _) = listener.accept().unwrap();
-            let mut hello = [0u8; 50];
+            let mut hello = [0u8; TLS_CLIENT_HELLO.len()];
             let _ = s.read_exact(&mut hello);
             s.write_all(b"HTTP/1.1 400 Bad Request\r\n\r\n").unwrap();
         });
@@ -2408,6 +2598,95 @@ mod ds99_tests {
             "disconnected child overran deadline: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn b10_getent_parse_and_hello_lengths() {
+        let out = b"93.184.216.34 STREAM example.com\n93.184.216.34 DGRAM\n2606:2800:21f:cb07:6820:80da:af6b:8b2a STREAM\njunk line\n";
+        assert_eq!(parse_getent_ahosts(out).len(), 3);
+        // Embedded record/handshake lengths match the array.
+        let rec_len = u16::from_be_bytes([TLS_CLIENT_HELLO[3], TLS_CLIENT_HELLO[4]]) as usize;
+        assert_eq!(rec_len + 5, TLS_CLIENT_HELLO.len());
+        let hs_len = ((TLS_CLIENT_HELLO[6] as usize) << 16)
+            | ((TLS_CLIENT_HELLO[7] as usize) << 8)
+            | TLS_CLIENT_HELLO[8] as usize;
+        assert_eq!(hs_len + 9, TLS_CLIENT_HELLO.len());
+        // Modern suites present (TLS1.3 + ECDHE-ECDSA), not only 0x002f.
+        assert!(TLS_CLIENT_HELLO.windows(2).any(|w| w == [0x13, 0x01]));
+        assert!(TLS_CLIENT_HELLO.windows(2).any(|w| w == [0xc0, 0x2b]));
+    }
+
+    #[test]
+    fn b10_reality_probe_auth_and_transport_fail_closed() {
+        let uuid = "11111111-1111-4111-8111-111111111111";
+        // xray ws/grpc: refused, not silently mis-shaped (b10-4).
+        for tr in ["ws", "grpc", "httpupgrade"] {
+            assert!(reality_probe_client_config(
+                "xray",
+                tr,
+                443,
+                1080,
+                "www.example.com",
+                "PK",
+                "abcd",
+                uuid
+            )
+            .is_err());
+        }
+        // Auth entry: credentials in config match the returned pair,
+        // both cores; xhttp without an explicit path is refused.
+        let c = reality_probe_client_config_auth(
+            "xray",
+            "tcp",
+            None,
+            443,
+            1080,
+            "www.example.com",
+            "PK",
+            "abcd",
+            uuid,
+        )
+        .unwrap();
+        assert!(c.config.contains("\"auth\":\"password\""));
+        assert!(c.config.contains(&c.socks_user) && c.config.contains(&c.socks_pass));
+        let c = reality_probe_client_config_auth(
+            "sing-box",
+            "tcp",
+            None,
+            443,
+            1080,
+            "www.example.com",
+            "PK",
+            "abcd",
+            uuid,
+        )
+        .unwrap();
+        assert!(c.config.contains("\"users\"") && c.config.contains(&c.socks_pass));
+        assert!(reality_probe_client_config_auth(
+            "xray",
+            "xhttp",
+            None,
+            443,
+            1080,
+            "www.example.com",
+            "PK",
+            "abcd",
+            uuid
+        )
+        .is_err());
+        let c = reality_probe_client_config_auth(
+            "xray",
+            "xhttp",
+            Some("/custom"),
+            443,
+            1080,
+            "www.example.com",
+            "PK",
+            "abcd",
+            uuid,
+        )
+        .unwrap();
+        assert!(c.config.contains("/custom"));
     }
 
     #[test]

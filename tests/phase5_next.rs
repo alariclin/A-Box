@@ -1196,6 +1196,27 @@ fn sni_run_and_probe_sni_honest_failures() {
 /// production always passes valid_public_ip.
 #[test]
 fn sni_stage1_stage2_local_tls_e2e() {
+    // G8/v207: run in a child copy of this test binary so the
+    // CURL_CA_BUNDLE set_var below cannot leak into parallel
+    // tests' subprocesses in this process.
+    if std::env::var_os("ABOX_SNI_E2E_INNER").is_none() {
+        let exe = std::env::current_exe().unwrap();
+        let out = Command::new(exe)
+            .args([
+                "sni_stage1_stage2_local_tls_e2e",
+                "--exact",
+                "--test-threads=1",
+            ])
+            .env("ABOX_SNI_E2E_INNER", "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "inner sni e2e failed:\n{}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        return;
+    }
     // Serialize env mutation; restore env on Drop
     // (incl. panic) so parallel tests are not polluted.
     static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());

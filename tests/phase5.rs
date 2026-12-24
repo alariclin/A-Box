@@ -135,6 +135,7 @@ fn elf(tag: u8) -> Vec<u8> {
     b[56..58].copy_from_slice(&1u16.to_le_bytes());
     b[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD (v207)
     b[68..72].copy_from_slice(&5u32.to_le_bytes());
+    b[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
     b[96..104].copy_from_slice(&128u64.to_le_bytes());
     b[104..112].copy_from_slice(&128u64.to_le_bytes());
     b

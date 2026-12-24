@@ -264,6 +264,16 @@ impl ClashNode {
                 // the fingerprint pin is the only certificate
                 // anchor; without it the node is MITM-open.
                 // An empty SNI is not a domain node either.
+                // F3/v207: fingerprint format gate (garbage pin =
+                // silently unverified node).
+                if let Some(fp) = fingerprint {
+                    if !fp.trim().is_empty() && crate::cert::normalize_pin(fp.trim()).is_none() {
+                        return Err(format!(
+                            "node {}: fingerprint is not a SHA256 colon-hex pin",
+                            self.name()
+                        ));
+                    }
+                }
                 match sni {
                     Some(s) if s.trim().is_empty() => {
                         return Err(format!("node {}: empty sni", self.name()));
@@ -296,6 +306,12 @@ impl ClashNode {
                 if fingerprint.trim().is_empty() {
                     return Err(format!(
                         "node {}: self-signed TUIC node without fingerprint pin",
+                        self.name()
+                    ));
+                }
+                if crate::cert::normalize_pin(fingerprint.trim()).is_none() {
+                    return Err(format!(
+                        "node {}: fingerprint is not a SHA256 colon-hex pin",
                         self.name()
                     ));
                 }
@@ -3108,12 +3124,12 @@ mod tests {
             password: "secret".into(),
             sni: "example.com".into(),
             congestion_control: "bbr".into(),
-            fingerprint: "AA:BB:CC".into(),
+            fingerprint: "AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA".into(),
         };
         let yaml = render_clash_yaml(&[node], None).unwrap();
         assert!(yaml.contains("type: tuic"), "{yaml}");
         assert!(yaml.contains("skip-cert-verify: true"), "{yaml}");
-        assert!(yaml.contains("fingerprint: \"AA:BB:CC\""), "{yaml}");
+        assert!(yaml.contains("fingerprint: \"AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA\""), "{yaml}");
         // No fingerprint = refuse, never MITM-open export.
         let bare = ClashNode::Tuic {
             name: "TUIC".into(),
@@ -3180,7 +3196,7 @@ mod tests {
                 ports: Some("20000-30000".into()),
                 password: "secret".into(),
                 sni: None,
-                fingerprint: Some("AB12".into()),
+                fingerprint: Some("AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA".into()),
                 obfs_password: Some("obfs".into()),
             },
         ];
@@ -3192,7 +3208,7 @@ mod tests {
         assert!(y.contains("cipher: 2022-blake3-aes-128-gcm"));
         assert!(y.contains("password: \"p\\\"a\\\\ss\"")); // escaped
         assert!(y.contains("ports: 20000-30000\n    hop-interval: 30"));
-        assert!(y.contains("skip-cert-verify: true\n    fingerprint: \"AB12\""));
+        assert!(y.contains("skip-cert-verify: true\n    fingerprint: \"AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA\""));
         assert!(y.contains("obfs: salamander"));
         // group lists exactly emitted nodes + DIRECT, rules last
         assert!(y.contains("      - Vision\n      - SS\n      - Hy2\n      - DIRECT\n"));
@@ -4172,7 +4188,7 @@ mod v199_batch1_tests {
         assert!(render_clash_yaml(&[ds95_hy2(None, Some(String::new()))], None).is_err());
         assert!(render_clash_yaml(&[ds95_hy2(None, Some("  ".into()))], None).is_err());
         assert!(render_clash_yaml(&[ds95_hy2(Some(String::new()), None)], None).is_err());
-        assert!(render_clash_yaml(&[ds95_hy2(None, Some("AB12".into()))], None).is_ok());
+        assert!(render_clash_yaml(&[ds95_hy2(None, Some("AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA".into()))], None).is_ok());
         assert!(render_clash_yaml(&[ds95_hy2(Some("hy2.example.com".into()), None)], None).is_ok());
     }
 

@@ -9190,7 +9190,13 @@ fn wired_cmd(
                             .unwrap_or_default()
                             .trim_start_matches('/')
                             .to_string();
-                        let fingerprint = if cert_rel.is_empty() {
+                        // F4/v207: `..` in a live-config cert path
+                        // must not escape root (fingerprint oracle).
+                        let fingerprint = if cert_rel.is_empty()
+                            || cert_rel
+                                .split('/')
+                                .any(|c| c.is_empty() || c == "." || c == "..")
+                        {
                             None
                         } else {
                             cert::hy2_cert_pin_colon(&root.join(&cert_rel))
@@ -9838,21 +9844,52 @@ fn wired_cmd(
                 // and is not gated). Unparseable versions do not
                 // gate (wallos_version_is_older -> None).
                 if !has("--allow-downgrade") {
-                    if let (Some(new_v), Ok(cur_text)) = (
-                        spec.version.as_deref(),
-                        crate::safe_open::read_capped_string(
-                            root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
-                            crate::safe_open::CAP_CONFIG_BYTES,
-                        ),
+                    if let Ok(cur_text) = crate::safe_open::read_capped_string(
+                        root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
+                        crate::safe_open::CAP_CONFIG_BYTES,
                     ) {
                         let cur_v = wallos_acme::wallos_parse_state(&cur_text)
                             .get("VERSION")
                             .cloned()
                             .unwrap_or_default();
-                        if wallos_acme::wallos_version_is_older(new_v, &cur_v) == Some(true) {
-                            return Err(werr(format!(
-                                "wallos install: {new_v} is older than installed {cur_v}; pass --allow-downgrade or use wallos rollback"
-                            )));
+                        if !cur_v.is_empty() {
+                            // F7/v207: effective version comes from
+                            // the image tag when it carries one (a
+                            // claimed --version cannot fake it), and
+                            // an unknown-version image over an
+                            // existing install needs the explicit
+                            // downgrade flag.
+                            let tag_v = spec
+                                .image
+                                .strip_prefix("bellamy/wallos:")
+                                .filter(|t| wallos_acme::wallos_version_is_older(t, t).is_some())
+                                .map(|t| t.to_string());
+                            let effective = tag_v.as_deref().or(spec.version.as_deref());
+                            match effective {
+                                Some(new_v)
+                                    if wallos_acme::wallos_version_is_older(new_v, &cur_v)
+                                        == Some(true) =>
+                                {
+                                    return Err(werr(format!(
+                                        "wallos install: {new_v} is older than installed {cur_v}; pass --allow-downgrade or use wallos rollback"
+                                    )));
+                                }
+                                Some(new_v)
+                                    if wallos_acme::wallos_version_is_older(new_v, &cur_v)
+                                        .is_none() =>
+                                {
+                                    return Err(werr(format!(
+                                        "wallos install: cannot compare version {new_v} with installed {cur_v}; pass --allow-downgrade to overwrite"
+                                    )));
+                                }
+                                None => {
+                                    return Err(werr(format!(
+                                        "wallos install: image {} has no known version and {cur_v} is installed; pass --allow-downgrade to overwrite",
+                                        spec.image
+                                    )));
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -18563,6 +18600,10 @@ mod n22_29_tests {
         b[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
         b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
         b[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        b[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        b[68..72].copy_from_slice(&5u32.to_le_bytes());
+        b[96..104].copy_from_slice(&120u64.to_le_bytes()); // p_filesz
+        b[104..112].copy_from_slice(&120u64.to_le_bytes());
         b.extend_from_slice(tag.as_bytes());
         b
     }

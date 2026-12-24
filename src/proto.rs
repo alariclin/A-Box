@@ -370,10 +370,25 @@ fn port_span(ib: &Value) -> Option<(u64, u64)> {
         return Some((n, n));
     }
     let text = ib.get("port").and_then(|v| v.as_str())?;
-    let (a, b) = text.split_once('-')?;
-    let lo: u64 = a.trim().parse().ok()?;
-    let hi: u64 = b.trim().parse().ok()?;
-    (lo >= 1 && lo <= hi && hi <= 65535).then_some((lo, hi))
+    // v207: Xray accepts a hyphen-free string port ("443") too;
+    // a malformed port string fails closed as the full range so
+    // collision checks never silently skip it.
+    let parse = |t: &str| {
+        t.trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|n| (1..=65535).contains(n))
+    };
+    match text.split_once('-') {
+        None => match parse(text) {
+            Some(n) => Some((n, n)),
+            None => Some((1, 65535)),
+        },
+        Some((a, b)) => match (parse(a), parse(b)) {
+            (Some(lo), Some(hi)) if lo <= hi => Some((lo, hi)),
+            _ => Some((1, 65535)),
+        },
+    }
 }
 
 fn spans_overlap(a: (u64, u64), b: (u64, u64)) -> bool {
@@ -691,19 +706,49 @@ fn load_or_skeleton(root: &Path, core: CoreKind) -> io::Result<Value> {
 /// Shared apply path: merge inbound + .env pairs + subscription
 /// link in one Tx. `link_prefix` strips stale links of this proto.
 #[allow(clippy::too_many_arguments)]
-fn apply_addon(
+fn apply_addon_preserving(
     root: &Path,
     core: CoreKind,
-    inbound: Value,
+    mut inbound: Value,
     env_pairs: &[(String, String)],
     link: Option<String>,
     link_fragment: &str,
     label: &str,
     also_remove: &[&str],
+    preserve_tag: Option<&str>,
 ) -> io::Result<Vec<String>> {
     let rel = core.config_rel().to_string();
     check_cross_core_collision(root, core, &inbound)?;
     let mut cfg = load_or_skeleton(root, core)?;
+    // v207: extra clients are preserved from THIS snapshot (the
+    // one being merged), not a stale earlier read in the caller.
+    if let Some(tag) = preserve_tag {
+        let slot_ptr = if inbound.pointer("/settings/clients").is_some() {
+            "/settings/clients"
+        } else if inbound.pointer("/settings/accounts").is_some() {
+            "/settings/accounts"
+        } else {
+            "/users"
+        };
+        let extra: Vec<Value> = cfg
+            .get("inbounds")
+            .and_then(|v| v.as_array())
+            .and_then(|a| {
+                a.iter()
+                    .find(|i| i.get("tag").and_then(|v| v.as_str()) == Some(tag))
+            })
+            .and_then(|old| old.pointer(slot_ptr).and_then(|v| v.as_array()))
+            .filter(|u| u.len() > 1)
+            .map(|u| u[1..].to_vec())
+            .unwrap_or_default();
+        if !extra.is_empty() {
+            if let Some(Value::Array(new_users)) = inbound.pointer_mut(slot_ptr) {
+                if !new_users.is_empty() {
+                    new_users.extend(extra);
+                }
+            }
+        }
+    }
     // Legacy tags of the same add-on (e.g. pre-alignment
     // trojan-in) must not survive alongside the aligned
     // inbound, and are removed BEFORE the merge so a legacy
@@ -772,7 +817,7 @@ fn apply_addon(
 }
 
 pub fn apply_trojan(root: &Path, spec: &TrojanSpec) -> io::Result<Vec<String>> {
-    let mut inbound = spec.inbound()?;
+    let inbound = spec.inbound()?;
     let link = spec.link()?;
     // Bash uniqueness gate + multi-user preservation: an existing
     // trojan-landing must be a single genuine Trojan inbound (a
@@ -801,24 +846,8 @@ pub fn apply_trojan(root: &Path, spec: &TrojanSpec) -> io::Result<Vec<String>> {
             "tag '{TROJAN_TAG}' is already used by an independent inbound (not a Trojan inbound) or appears more than once; refusing to replace it"
         )));
     }
-    if let Some(old) = same.first() {
-        let (old_users, slot) = match spec.core {
-            CoreKind::Xray => (
-                old.pointer("/settings/clients").and_then(|v| v.as_array()),
-                inbound.pointer_mut("/settings/clients"),
-            ),
-            _ => (
-                old.get("users").and_then(|v| v.as_array()),
-                inbound.get_mut("users"),
-            ),
-        };
-        if let (Some(old_users), Some(Value::Array(new_users))) = (old_users, slot) {
-            if old_users.len() > 1 && !new_users.is_empty() {
-                new_users.extend(old_users[1..].iter().cloned());
-            }
-        }
-    }
-    apply_addon(
+    let _ = &same;
+    apply_addon_preserving(
         root,
         spec.core,
         inbound,
@@ -827,11 +856,12 @@ pub fn apply_trojan(root: &Path, spec: &TrojanSpec) -> io::Result<Vec<String>> {
         "Trojan-Reality",
         &format!("trojan-reality {}:{}", spec.core.name(), spec.port),
         &[TROJAN_LEGACY_TAG],
+        Some(TROJAN_TAG),
     )
 }
 
 pub fn apply_socks(root: &Path, spec: &SocksSpec) -> io::Result<Vec<String>> {
-    let mut inbound = spec.inbound()?;
+    let inbound = spec.inbound()?;
     let link = spec.link()?;
     // Same gate as apply_trojan (ds101): an existing socks-in
     // must be a single genuine socks/mixed inbound (a foreign
@@ -877,18 +907,11 @@ pub fn apply_socks(root: &Path, spec: &SocksSpec) -> io::Result<Vec<String>> {
                     spec.core.name()
                 )));
             }
-            let slot = match spec.core {
-                CoreKind::Xray => inbound.pointer_mut("/settings/accounts"),
-                _ => inbound.get_mut("users"),
-            };
-            if let Some(Value::Array(new_users)) = slot {
-                if !new_users.is_empty() {
-                    new_users.extend(old_users[1..].iter().cloned());
-                }
-            }
+            // Preservation itself happens in apply_addon_preserving
+            // from the merge snapshot (v207).
         }
     }
-    apply_addon(
+    apply_addon_preserving(
         root,
         spec.core,
         inbound,
@@ -902,13 +925,14 @@ pub fn apply_socks(root: &Path, spec: &SocksSpec) -> io::Result<Vec<String>> {
         "A-Box-SOCKS5",
         &format!("socks5 {}:{}", spec.core.name(), spec.port),
         &[],
+        Some("socks-in"),
     )
 }
 
 /// Remove trojan-landing (+ legacy trojan-in) / socks-in, clear
 /// its .env port and drop its link.
 pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<String>> {
-    let (tags, env_pairs, prefix): (&[&str], Vec<(String, String)>, &str) = match kind {
+    let (tags, mut env_pairs, prefix): (&[&str], Vec<(String, String)>, &str) = match kind {
         "trojan" => (
             &[TROJAN_TAG, TROJAN_LEGACY_TAG],
             vec![("TROJAN_PORT".into(), String::new())],
@@ -935,7 +959,19 @@ pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<S
     // subscription files created on a never-deployed core, and
     // .env/link are only cleared once the tag is gone from
     // BOTH cores (the other core may still serve it).
-    let config_exists = root.join(&rel).is_file();
+    // v207: only NotFound proves absence. A directory/FIFO/
+    // symlink/unreadable config must fail closed, not bypass the
+    // load gate and clear .env/subscription state.
+    let config_exists = match std::fs::symlink_metadata(root.join(&rel)) {
+        Ok(m) if m.file_type().is_file() => true,
+        Ok(_) => {
+            return Err(invalid(format!(
+                "{rel} exists but is not a regular file; refusing to treat it as absent"
+            )))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
     let mut cfg = if config_exists {
         load_or_skeleton(root, core)?
     } else {
@@ -990,6 +1026,16 @@ pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<S
     } else {
         read_env_cur(root)?
     };
+    // v207: legacy MODE=SOCKS must die with the socks deployment.
+    if kind != "trojan"
+        && env_cur.lines().any(|l| {
+            l.trim()
+                .strip_prefix("MODE=")
+                .is_some_and(|v| v.trim().trim_matches('"').trim_matches('\'') == "SOCKS")
+        })
+    {
+        env_pairs.push(("MODE".into(), String::new()));
+    }
     let scheme = if prefix == "Trojan-Reality" {
         "trojan"
     } else {
@@ -1751,6 +1797,16 @@ mod fixc_tests {
 
 #[cfg(test)]
 mod ds101_tests {
+    #[test]
+    fn v207_port_span_string_forms() {
+        assert_eq!(port_span(&json!({"port": "443"})), Some((443, 443)));
+        assert_eq!(
+            port_span(&json!({"port": "20000-30000"})),
+            Some((20000, 30000))
+        );
+        assert_eq!(port_span(&json!({"port": "bogus"})), Some((1, 65535)));
+        assert_eq!(port_span(&json!({"port": "0"})), Some((1, 65535)));
+    }
     use super::*;
     use std::path::PathBuf;
 

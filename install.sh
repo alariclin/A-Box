@@ -28,9 +28,9 @@
 set -u
 
 # shellcheck disable=SC2034  # compat surface: read by old client OTA + CI gates
-ABOX_BUILD='2026-12-23-rust-v207'
+ABOX_BUILD='2026-12-24-rust-v208'
 # shellcheck disable=SC2034  # compat surface: version-direction check
-ABOX_BUILD_EPOCH=20261223207
+ABOX_BUILD_EPOCH=20261224208
 # Verified fallback floor for cloudflared (read by
 # scripts/update-core-mirror.sh via sed; keep this exact format).
 # shellcheck disable=SC2034  # compat surface: sed-read by update-core-mirror.sh

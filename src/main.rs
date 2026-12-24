@@ -21747,12 +21747,7 @@ mod ds78_tests {
         let valid = wallos_acme::assess_cert(Some(0), Some(i64::MAX / 2), 1_700_000_000);
         assert_eq!(valid.status, wallos_acme::CertStatus::Valid);
         let mk = |covers: bool, issued: bool| {
-            Some((
-                "etc/hysteria/acme/x.crt".to_string(),
-                valid.clone(),
-                covers,
-                issued,
-            ))
+            Some(("etc/hysteria/acme/x.crt".to_string(), valid, covers, issued))
         };
         assert_eq!(
             acme_effective_status(&mk(true, true)),
@@ -23145,82 +23140,6 @@ mod b26_b28_tests {
             log.matches("systemctl restart xray").count(),
             2,
             "xray not restarted back: {log}"
-mod ds_b32_b35_tests {
-    use super::*;
-
-    fn root(tag: &str) -> PathBuf {
-        let r = std::env::temp_dir().join(format!("ds-b32b35-{tag}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&r);
-        std::fs::create_dir_all(&r).unwrap();
-        r
-    }
-
-    // b32-1: export variants must not bypass .env redaction.
-    #[test]
-    fn b32_env_secret_key_export_variants() {
-        for line in [
-            "UUID=abc",
-            "export UUID=abc",
-            "export  UUID=abc",
-            "export\tUUID=abc",
-            "EXPORT UUID=abc",
-            "Export\tSHORT_ID=abc",
-            "  export   HY2_PASS=abc",
-            "UUID_OLD=abc",
-        ] {
-            assert!(env_line_secret_key(line).1, "must redact: {line:?}");
-        }
-        for line in ["CORE=xray", "export MODE=ALL", "EXPORTED=1"] {
-            assert!(!env_line_secret_key(line).1, "must show: {line:?}");
-        }
-        assert_eq!(env_line_secret_key("export\tUUID=abc").0, "UUID");
-    }
-
-    // b33-1: zram pair is all-or-nothing; a non-regular second
-    // target aborts before the first file is touched.
-    #[test]
-    fn b33_write_zram_configs_pair_atomic() {
-        let r = root("zram");
-        std::fs::create_dir_all(r.join("etc/systemd")).unwrap();
-        std::fs::create_dir_all(r.join("etc/ddr/zram.conf")).unwrap();
-        assert!(write_zram_configs(&r, 512).is_err());
-        assert!(
-            !r.join("etc/systemd/zram-generator.conf").exists(),
-            "first file must stay absent"
-        );
-        // Existing first file keeps its old content on abort.
-        std::fs::write(r.join("etc/systemd/zram-generator.conf"), "old\n").unwrap();
-        assert!(write_zram_configs(&r, 512).is_err());
-        assert_eq!(
-            std::fs::read_to_string(r.join("etc/systemd/zram-generator.conf")).unwrap(),
-            "old\n"
-        );
-        // Clean pair writes both.
-        std::fs::remove_dir_all(r.join("etc/ddr/zram.conf")).unwrap();
-        write_zram_configs(&r, 512).unwrap();
-        assert!(r.join("etc/systemd/zram-generator.conf").is_file());
-        assert!(r.join("etc/ddr/zram.conf").is_file());
-        let _ = std::fs::remove_dir_all(&r);
-    }
-
-    // b35-1: only NotFound means "no trust key".
-    #[test]
-    fn b35_seed_trust_key_only_notfound_is_absent() {
-        let r = root("seed");
-        let staging = r.join("staging");
-        std::fs::create_dir_all(&staging).unwrap();
-        assert!(seed_trust_key(&r, &staging), "absent key: fresh chain");
-        // etc as a regular file: metadata fails ENOTDIR, not
-        // NotFound -- must abort, never mint a fresh chain.
-        std::fs::write(r.join("etc"), "x").unwrap();
-        assert!(!seed_trust_key(&r, &staging));
-        std::fs::remove_file(r.join("etc")).unwrap();
-        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
-        std::fs::write(r.join(apply::BACKUP_KEY_REL), "key-bytes").unwrap();
-        assert!(seed_trust_key(&r, &staging));
-        assert_eq!(
-            std::fs::read_to_string(staging.join(apply::BACKUP_KEY_REL)).unwrap(),
-            "key-bytes"
         );
         let _ = std::fs::remove_dir_all(&r);
     }
@@ -23427,6 +23346,91 @@ mod ds_b32_b35_tests {
                 );
             }
         }
+        let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod ds_b32_b35_tests {
+    use super::*;
+
+    fn root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!("ds-b32b35-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(&r).unwrap();
+        r
+    }
+
+    // b32-1: export variants must not bypass .env redaction.
+    #[test]
+    fn b32_env_secret_key_export_variants() {
+        for line in [
+            "UUID=abc",
+            "export UUID=abc",
+            "export  UUID=abc",
+            "export\tUUID=abc",
+            "EXPORT UUID=abc",
+            "Export\tSHORT_ID=abc",
+            "  export   HY2_PASS=abc",
+            "UUID_OLD=abc",
+        ] {
+            assert!(env_line_secret_key(line).1, "must redact: {line:?}");
+        }
+        for line in ["CORE=xray", "export MODE=ALL", "EXPORTED=1"] {
+            assert!(!env_line_secret_key(line).1, "must show: {line:?}");
+        }
+        assert_eq!(env_line_secret_key("export\tUUID=abc").0, "UUID");
+    }
+
+    // b33-1: zram pair is all-or-nothing; a non-regular second
+    // target aborts before the first file is touched.
+    #[test]
+    fn b33_write_zram_configs_pair_atomic() {
+        let r = root("zram");
+        std::fs::create_dir_all(r.join("etc/systemd")).unwrap();
+        std::fs::create_dir_all(r.join("etc/ddr/zram.conf")).unwrap();
+        assert!(write_zram_configs(&r, 512).is_err());
+        assert!(
+            !r.join("etc/systemd/zram-generator.conf").exists(),
+            "first file must stay absent"
+        );
+        // Existing first file keeps its old content on abort.
+        std::fs::write(r.join("etc/systemd/zram-generator.conf"), "old\n").unwrap();
+        assert!(write_zram_configs(&r, 512).is_err());
+        assert_eq!(
+            std::fs::read_to_string(r.join("etc/systemd/zram-generator.conf")).unwrap(),
+            "old\n"
+        );
+        // Clean pair writes both.
+        std::fs::remove_dir_all(r.join("etc/ddr/zram.conf")).unwrap();
+        write_zram_configs(&r, 512).unwrap();
+        assert!(r.join("etc/systemd/zram-generator.conf").is_file());
+        assert!(r.join("etc/ddr/zram.conf").is_file());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    // b35-1: only NotFound means "no trust key".
+    #[test]
+    fn b35_seed_trust_key_only_notfound_is_absent() {
+        let r = root("seed");
+        let staging = r.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        assert!(seed_trust_key(&r, &staging), "absent key: fresh chain");
+        // etc as a regular file: metadata fails ENOTDIR, not
+        // NotFound -- must abort, never mint a fresh chain.
+        std::fs::write(r.join("etc"), "x").unwrap();
+        assert!(!seed_trust_key(&r, &staging));
+        std::fs::remove_file(r.join("etc")).unwrap();
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        std::fs::write(r.join(apply::BACKUP_KEY_REL), "key-bytes").unwrap();
+        assert!(seed_trust_key(&r, &staging));
+        assert_eq!(
+            std::fs::read_to_string(staging.join(apply::BACKUP_KEY_REL)).unwrap(),
+            "key-bytes"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
     // b35-3: managed_units distinguishes absent from unreadable.
     #[test]
     fn b35_managed_units_absent_vs_error() {

@@ -204,18 +204,25 @@ fn iptables_generate_ssh_first_v4_v6_and_remove() {
     assert!(v6.contains("-s 2001:db8::1/128 --dport 443 -j ACCEPT"));
     assert!(!v6.contains("203.0.113"));
     let steps = argv_join(&plan.steps);
-    // N-02: jump position re-asserted (delete + insert at 1),
-    // skipped only when -S proves it is already first.
+    // N-02 + b20: jump position re-asserted insert-first
+    // (insert at 1, then prune stale jumps by number via the
+    // -S probe step), insert skipped only when -S proves the
+    // jump is already first. Never delete-then-insert: INPUT
+    // must not pass through zero ABOX jumps.
     assert_eq!(
         steps,
         vec![
             "iptables-nft-restore --noflush /etc/ddr/iptables.v4",
             "ip6tables-nft-restore --noflush /etc/ddr/iptables.v6",
-            "iptables-nft -D INPUT -j ABOX",
             "iptables-nft -I INPUT 1 -j ABOX",
-            "ip6tables-nft -D INPUT -j ABOX",
+            "iptables-nft -S INPUT",
             "ip6tables-nft -I INPUT 1 -j ABOX",
+            "ip6tables-nft -S INPUT",
         ]
+    );
+    assert_eq!(
+        plan.steps[3].prune_stale_jumps.as_deref(),
+        Some("iptables-nft")
     );
     assert_eq!(
         plan.steps[2].check_first_jump.as_deref(),
@@ -252,23 +259,28 @@ fn ufw_generate_order_and_remove_keeps_ssh() {
     let plan = generate(FwBackend::Ufw, &spec());
     assert_eq!(plan.files[0].0, "etc/ddr/fw/ufw.rules");
     let steps = argv_join(&plan.steps);
-    // Execution order (shard-72): SSH allow prepended FIRST, then
-    // allows/denies prepended in reverse, then SSH deleted and
-    // re-prepended so the final ufw order is SSH, allows, denies
-    // (`insert 1` fails on an empty set / v6, S1 dry-run N21;
-    // prepend works).
+    // Execution order (shard-72 + b20): SSH allow prepended
+    // FIRST, then allows/denies prepended in reverse, then an
+    // abox-ssh-final copy prepended and the old copies retired
+    // by number (status numbered probes) so the final ufw
+    // order is SSH, allows, denies and an SSH allow exists at
+    // every instant (`insert 1` fails on an empty set / v6,
+    // S1 dry-run N21; prepend works).
     assert_eq!(
         steps.first().unwrap(),
         "ufw prepend allow 22/tcp comment abox-ssh"
     );
-    assert_eq!(
-        steps.last().unwrap(),
-        "ufw prepend allow 22/tcp comment abox-ssh"
+    assert_eq!(steps.last().unwrap(), "ufw status numbered");
+    assert!(
+        steps
+            .iter()
+            .any(|s| s == "ufw prepend allow 22/tcp comment abox-ssh-final"),
+        "{steps:?}"
     );
     assert!(
         steps
             .iter()
-            .all(|s| s.starts_with("ufw prepend ") || s.starts_with("ufw --force delete allow ")),
+            .all(|s| s.starts_with("ufw prepend ") || s.as_str() == "ufw status numbered"),
         "{steps:?}"
     );
     let first_deny_exec = steps.iter().position(|s| s.contains(" deny ")).unwrap();

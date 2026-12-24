@@ -302,6 +302,8 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
     }
     if let Some(ports) = deploy.get("ports") {
         match ports.as_object() {
+            // v207: explicit null = unset, like other optionals.
+            None if ports.is_null() => {}
             None => problems.push("deploy.ports must be an object".into()),
             Some(map) => {
                 for (k, v) in map {
@@ -518,7 +520,10 @@ pub fn plan(cmd: &str, m: &Value, cur: &PlanCurrent) -> (i32, String) {
                 "cn_block: {} -> {}; whitelist_enabled={}; warp_preset={}; rules_to_ensure={}",
                 cur.cn_block, want, wl, preset, rules
             );
-            if preset == "cn-direct" && want == "true" {
+            // v207: "keep" resolves to the current value; cn-direct
+            // conflicts with an already-on cn_block too.
+            let effective_cn = want == "true" || (want == "keep" && cur.cn_block);
+            if preset == "cn-direct" && effective_cn {
                 return (3, format!("{detail}; conflict: cn-direct vs cn_block"));
             }
             (0, detail)
@@ -578,5 +583,45 @@ pub fn plan(cmd: &str, m: &Value, cur: &PlanCurrent) -> (i32, String) {
             (0, detail)
         }
         _ => (2, "manifest invalid".into()),
+    }
+}
+
+#[cfg(test)]
+mod v207_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn v207_cn_direct_conflicts_with_kept_cn_block() {
+        let cur = PlanCurrent {
+            cn_block: true,
+            core: String::new(),
+            mode: String::new(),
+            core_versions: Vec::new(),
+        };
+        let m = json!({"policy": {"preset": {"warp": "cn-direct"}}});
+        assert_eq!(plan("policy", &m, &cur).0, 3);
+        let cur_off = PlanCurrent {
+            cn_block: false,
+            ..PlanCurrent {
+                cn_block: false,
+                core: String::new(),
+                mode: String::new(),
+                core_versions: Vec::new(),
+            }
+        };
+        assert_eq!(plan("policy", &m, &cur_off).0, 0);
+    }
+    #[test]
+    fn v207_ports_null_is_unset() {
+        let (problems, _) = validate(&json!({"deploy": {"ports": null}}));
+        assert!(
+            !problems.iter().any(|p| p.contains("deploy.ports")),
+            "{problems:?}"
+        );
+        let (problems, _) = validate(&json!({"deploy": {"ports": 443}}));
+        assert!(
+            problems.iter().any(|p| p.contains("deploy.ports")),
+            "{problems:?}"
+        );
     }
 }

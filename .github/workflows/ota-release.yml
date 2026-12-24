@@ -57,7 +57,7 @@ jobs:
       ABOX_OTA_REQUIRE_SIGN: "1"
       EXPIRES_DAYS: ${{ inputs.expires_days }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:
           persist-credentials: false
       - name: Install Rust stable + both musl targets
@@ -115,7 +115,7 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: abox-ota
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2

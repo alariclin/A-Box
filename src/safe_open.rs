@@ -422,12 +422,14 @@ pub fn read_capped(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
 /// and read hit the same inode, no swap race).
 pub fn read_capped_nofollow(path: impl AsRef<Path>, max: u64) -> io::Result<Vec<u8>> {
     use std::os::unix::fs::OpenOptionsExt;
-    let path = path.as_ref();
+    // v207: trailing `/` or `/.` makes Linux follow the final
+    // symlink despite O_NOFOLLOW; normalize first (as chown does).
+    let path = normalize_final(path.as_ref())?;
     let f = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
-        .open(path)?;
-    read_handle_capped(f, path, max)
+        .open(&path)?;
+    read_handle_capped(f, &path, max)
 }
 
 /// `fs::read_to_string` with a hard cap (same UTF-8 error kind).
@@ -741,14 +743,46 @@ fn trusted_executable(path: &Path) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     // Root-owned and not group/world-writable: a binary a non-root
     // user can replace in a "trusted" dir is not trusted.
-    std::fs::metadata(path)
+    let file_ok = std::fs::metadata(path)
         .map(|m| {
             m.is_file()
                 && m.uid() == 0
                 && m.permissions().mode() & 0o111 != 0
                 && m.permissions().mode() & 0o022 == 0
         })
-        .unwrap_or(false)
+        .unwrap_or(false);
+    if !file_ok {
+        return false;
+    }
+    // v207: every ancestor must be root-owned and not writable by
+    // group(other than root)/other, else the binary can be swapped
+    // between resolution and spawn. A symlink ancestor (usrmerge
+    // /bin -> usr/bin) is allowed only when the link itself and
+    // its target dir are both root-owned/non-writable.
+    let mut dir = path.parent();
+    while let Some(d) = dir {
+        let ok = match std::fs::symlink_metadata(d) {
+            Ok(m) if m.file_type().is_symlink() => {
+                m.uid() == 0
+                    && std::fs::metadata(d)
+                        .map(|t| {
+                            t.is_dir()
+                                && t.uid() == 0
+                                && !untrusted_writable(t.permissions().mode(), t.gid())
+                        })
+                        .unwrap_or(false)
+            }
+            Ok(m) => {
+                m.is_dir() && m.uid() == 0 && !untrusted_writable(m.permissions().mode(), m.gid())
+            }
+            Err(_) => false,
+        };
+        if !ok {
+            return false;
+        }
+        dir = d.parent();
+    }
+    true
 }
 
 pub fn resolve_trusted_program(name: &str) -> Option<std::path::PathBuf> {
@@ -974,33 +1008,83 @@ pub fn run_bounded_env(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = cmd.spawn()?;
+    // v207: pipe threads poll nonblocking fds and observe
+    // `cancel`, so a setsid grandchild holding a pipe past the
+    // timeout cannot leak threads/fds forever; every exit path
+    // cancels and joins them (bounded by the 1ms poll).
+    let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
+    fn set_nonblock(fd: i32) {
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFL);
+            if flags >= 0 {
+                libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+            }
+        }
+    }
     let (wtx, wrx) = std::sync::mpsc::channel::<io::Result<()>>();
     if let Some(data) = stdin_data {
         let mut pipe = child
             .stdin
             .take()
             .ok_or_else(|| io::Error::other("child stdin was not piped"))?;
+        {
+            use std::os::unix::io::AsRawFd;
+            set_nonblock(pipe.as_raw_fd());
+        }
         let owned = data.to_vec();
-        std::thread::spawn(move || {
-            let r = pipe.write_all(&owned).and_then(|()| pipe.flush());
+        let cancel_w = std::sync::Arc::clone(&cancel);
+        handles.push(std::thread::spawn(move || {
+            use std::sync::atomic::Ordering;
+            let mut off = 0usize;
+            let r = loop {
+                if cancel_w.load(Ordering::Relaxed) {
+                    break Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
+                if off >= owned.len() {
+                    break pipe.flush();
+                }
+                match pipe.write(&owned[off..]) {
+                    Ok(0) => {
+                        break Err(io::Error::new(io::ErrorKind::WriteZero, "stdin write zero"))
+                    }
+                    Ok(n) => off += n,
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => break Err(e),
+                }
+            };
             let _ = wtx.send(r);
-        });
+        }));
     } else {
         let _ = wtx.send(Ok(()));
     }
     fn drain(
         pipe: impl Read + Send + 'static,
+        fd: i32,
         cap: usize,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handles: &mut Vec<std::thread::JoinHandle<()>>,
     ) -> std::sync::mpsc::Receiver<io::Result<(Vec<u8>, bool)>> {
+        set_nonblock(fd);
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        handles.push(std::thread::spawn(move || {
             let mut pipe = pipe;
             let mut buf: Vec<u8> = Vec::new();
             let mut exceeded = false;
             let mut chunk = [0u8; 64 * 1024];
             let r = loop {
+                if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                    break Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
+                }
                 match pipe.read(&mut chunk) {
                     Ok(0) => break Ok((buf, exceeded)),
+                    Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(1));
+                        continue;
+                    }
                     Ok(n) => {
                         if buf.len() <= cap {
                             let keep = (cap + 1 - buf.len()).min(n);
@@ -1017,23 +1101,45 @@ pub fn run_bounded_env(
                 }
             };
             let _ = tx.send(r);
-        });
+        }));
         rx
     }
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("child stdout was not piped"))?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| io::Error::other("child stderr was not piped"))?;
+    let (ofd, efd) = {
+        use std::os::unix::io::AsRawFd;
+        (stdout_pipe.as_raw_fd(), stderr_pipe.as_raw_fd())
+    };
     let orx = drain(
-        child
-            .stdout
-            .take()
-            .ok_or_else(|| io::Error::other("child stdout was not piped"))?,
+        stdout_pipe,
+        ofd,
         stdout_cap,
+        std::sync::Arc::clone(&cancel),
+        &mut handles,
     );
     let erx = drain(
-        child
-            .stderr
-            .take()
-            .ok_or_else(|| io::Error::other("child stderr was not piped"))?,
+        stderr_pipe,
+        efd,
         stderr_cap,
+        std::sync::Arc::clone(&cancel),
+        &mut handles,
     );
+    // Cancel + join helper for every early-return path below.
+    let mut handles = Some(handles);
+    let mut reap_threads = |cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>| {
+        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(hs) = handles.take() {
+            for h in hs {
+                let _ = h.join();
+            }
+        }
+    };
     let deadline = std::time::Instant::now()
         .checked_add(timeout)
         .unwrap_or_else(std::time::Instant::now);
@@ -1046,6 +1152,7 @@ pub fn run_bounded_env(
                 unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
+                reap_threads(&cancel);
                 return Err(io::Error::new(
                     io::ErrorKind::TimedOut,
                     format!("{prog} timed out after {timeout:?}"),
@@ -1056,6 +1163,7 @@ pub fn run_bounded_env(
                 unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
                 let _ = child.kill();
                 let _ = child.wait();
+                reap_threads(&cancel);
                 return Err(e);
             }
         }
@@ -1071,55 +1179,46 @@ pub fn run_bounded_env(
     let kill_group = || unsafe {
         libc::killpg(child.id() as libc::pid_t, libc::SIGKILL);
     };
+    // On any grace failure: kill group, cancel+join pipe threads.
+    macro_rules! grace_fail {
+        ($e:expr) => {{
+            kill_group();
+            reap_threads(&cancel);
+            return Err($e);
+        }};
+    }
     match wrx.recv_timeout(wait(grace_end)) {
         Ok(Ok(())) => {}
         // Broken pipe: child exited without reading all stdin;
         // its exit code below is the verdict.
         Ok(Err(e)) if e.kind() == io::ErrorKind::BrokenPipe => {}
-        Ok(Err(e)) => {
-            kill_group();
-            return Err(e);
-        }
-        Err(_) => {
-            kill_group();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{prog} stdin pipe held open after exit"),
-            ));
-        }
+        Ok(Err(e)) => grace_fail!(e),
+        Err(_) => grace_fail!(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{prog} stdin pipe held open after exit"),
+        )),
     }
     let (out, out_over) = match orx.recv_timeout(wait(grace_end)) {
         Ok(r) => match r {
             Ok(v) => v,
-            Err(e) => {
-                kill_group();
-                return Err(e);
-            }
+            Err(e) => grace_fail!(e),
         },
-        Err(_) => {
-            kill_group();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{prog} stdout pipe held open after exit"),
-            ));
-        }
+        Err(_) => grace_fail!(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{prog} stdout pipe held open after exit"),
+        )),
     };
     let (err, err_over) = match erx.recv_timeout(wait(grace_end)) {
         Ok(r) => match r {
             Ok(v) => v,
-            Err(e) => {
-                kill_group();
-                return Err(e);
-            }
+            Err(e) => grace_fail!(e),
         },
-        Err(_) => {
-            kill_group();
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                format!("{prog} stderr pipe held open after exit"),
-            ));
-        }
+        Err(_) => grace_fail!(io::Error::new(
+            io::ErrorKind::TimedOut,
+            format!("{prog} stderr pipe held open after exit"),
+        )),
     };
+    reap_threads(&cancel);
     if out_over || err_over {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1150,14 +1249,51 @@ fn valid_home(home: &str) -> bool {
         return false;
     }
     let euid = unsafe { libc::geteuid() };
-    std::fs::symlink_metadata(home)
-        .map(|m| {
-            m.file_type().is_dir() && m.uid() == euid && !untrusted_writable(m.mode(), m.gid())
-        })
-        .unwrap_or(false)
+    // v207: validate EVERY component, not just the final dir:
+    // HOME=/tmp/link/ssl with attacker-owned /tmp/link -> /etc
+    // passed before and could be retargeted after validation.
+    // Dropping HOME is the safe failure.
+    let path = Path::new(home);
+    let mut cur = std::path::PathBuf::from("/");
+    let mut comps: Vec<&std::ffi::OsStr> = Vec::new();
+    for c in path.components() {
+        match c {
+            std::path::Component::RootDir => {}
+            std::path::Component::Normal(os) => comps.push(os),
+            _ => return false,
+        }
+    }
+    if comps.is_empty() {
+        return false;
+    }
+    for (i, os) in comps.iter().enumerate() {
+        cur.push(os);
+        let last = i + 1 == comps.len();
+        let ok = std::fs::symlink_metadata(&cur)
+            .map(|m| {
+                m.file_type().is_dir()
+                    && !m.file_type().is_symlink()
+                    && (if last {
+                        m.uid() == euid
+                    } else {
+                        m.uid() == 0 || m.uid() == euid
+                    })
+                    // Final dir: no sticky exemption (others could
+                    // pre-create .curlrc in a sticky world-writable
+                    // HOME). Ancestors: sticky is enough (only the
+                    // owner can unlink the next component).
+                    && (!untrusted_writable(m.mode(), m.gid())
+                        || (!last && m.mode() & 0o1000 != 0))
+            })
+            .unwrap_or(false);
+        if !ok {
+            return false;
+        }
+    }
+    true
 }
 
-fn valid_ca_bundle(v: &str) -> bool {
+pub(crate) fn valid_ca_bundle(v: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     if !v.starts_with('/') || v.chars().any(|c| c.is_control()) {
         return false;
@@ -1182,9 +1318,14 @@ fn valid_ca_bundle(v: &str) -> bool {
     // a non-sticky writable ancestor would allow exactly that).
     let mut dir = path.parent();
     while let Some(d) = dir {
-        let ok = std::fs::metadata(d)
+        // v207: symlink_metadata + reject symlink components --
+        // metadata() followed an attacker-owned /tmp/link -> /etc/ssl
+        // and read it as root-owned; retargeting after validation
+        // would swap the trusted bundle.
+        let ok = std::fs::symlink_metadata(d)
             .map(|m| {
-                m.is_dir()
+                m.file_type().is_dir()
+                    && !m.file_type().is_symlink()
                     && trusted_owner(m.uid())
                     && (!untrusted_writable(m.mode(), m.gid()) || m.mode() & 0o1000 != 0)
             })

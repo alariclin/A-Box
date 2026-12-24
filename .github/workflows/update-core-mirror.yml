@@ -37,7 +37,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:
           persist-credentials: false
       - name: Verify latest stable assets without publishing
@@ -62,7 +62,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:
           persist-credentials: false
       - name: Download and verify latest official stable assets
@@ -82,38 +82,35 @@ jobs:
   # using fixture files. Catches publish-path bugs before they reach schedule/manual runs.
   publish-dry-run:
     if: ${{ github.event_name == 'pull_request' }}
-    name: Publish verification simulation (fixture, no upload)
+    name: Publish gate fixture check (real script, no upload)
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
       contents: read
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:
           persist-credentials: false
-      - name: Simulate publish verification with fixtures
+      - name: Run real publish gate on negative fixtures
         shell: bash
         run: |
           set -euo pipefail
+          # G3: exercise the REAL scripts/verify-publish-gate.sh
+          # (not an inline copy of its logic). Positive path needs
+          # live API/history, so PR fixtures assert rejection of
+          # malformed metadata by the actual gate code.
           work="$(mktemp -d)"; trap 'rm -rf "$work"' EXIT
           mkdir -p "$work/verified"
-          # Create fixture files mimicking a valid artifact.
-          printf 'fixture-binary-content' > "$work/verified/Xray-test.zip"
-          printf 'fixture-versions' > "$work/verified/CORE-VERSIONS"
-          printf 'fixture-manifest' > "$work/verified/SHA256SUMS"
-          (cd "$work/verified" && sha256sum Xray-test.zip CORE-VERSIONS > SHA256SUMS.incoming)
-          # Replicate publish job checks: sha256sum -c + exact set equality.
-          (cd "$work/verified" && sha256sum -c SHA256SUMS.incoming) || { echo "FAIL: fixture checksum verification"; exit 1; }
-          # Set equality: actual files must equal manifest-listed + control files.
-          expected="$(printf 'CORE-VERSIONS\nSHA256SUMS\nSHA256SUMS.incoming\nXray-test.zip\n' | sort)"
-          actual="$(cd "$work/verified" && find . -maxdepth 1 -mindepth 1 -printf '%f\n' | sort)"
-          [[ "$actual" == "$expected" ]] || { echo "FAIL: set mismatch"; echo "actual: $actual"; echo "expected: $expected"; exit 1; }
-          # Negative test: extra file must be rejected.
-          printf 'evil' > "$work/verified/evil-injected.bin"
-          actual2="$(cd "$work/verified" && find . -maxdepth 1 -mindepth 1 -printf '%f\n' | sort)"
-          if [[ "$actual2" == "$expected" ]]; then echo "FAIL: extra file not detected"; exit 1; fi
-          echo "OK: publish verification simulation passed (positive + negative)"
+          printf 'schema=1\nXray=not-a-tag\n' > "$work/verified/CORE-VERSIONS"
+          printf '' > "$work/verified/SHA256SUMS"
+          if GITHUB_REPOSITORY="$GITHUB_REPOSITORY" bash scripts/verify-publish-gate.sh "$work/verified"; then
+            echo "FAIL: gate accepted malformed CORE-VERSIONS"; exit 1
+          fi
+          if GITHUB_REPOSITORY="$GITHUB_REPOSITORY" bash scripts/verify-publish-gate.sh "$work/missing"; then
+            echo "FAIL: gate accepted missing verified dir"; exit 1
+          fi
+          echo "OK: real publish gate rejects malformed fixtures"
 
   publish:
     if: ${{ github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && !inputs.dry_run) }}
@@ -128,7 +125,7 @@ jobs:
       GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:
           persist-credentials: false
       - name: Download verified artifacts
@@ -173,19 +170,20 @@ jobs:
           fi
           umask 077
           # Reconstruct PKCS#8 PEM from raw 32-byte seed (no new deps).
-          python3 -c 'import base64,sys;raw=base64.b64decode(sys.argv[1],validate=True);assert len(raw)==32;der=bytes.fromhex("302e020100300506032b657004220420")+raw;sys.stdout.write("-----BEGIN PRIVATE KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PRIVATE KEY-----\n")' "$ABOX_SIGNING_PRIVKEY_B64" > /tmp/abox-sign-priv.pem
+          SIGN_KEY_FILE="$(mktemp /tmp/abox-sign-priv.XXXXXX)"; chmod 600 "$SIGN_KEY_FILE"
+          python3 -c 'import base64,os,sys;raw=base64.b64decode(os.environ["ABOX_SIGNING_PRIVKEY_B64"],validate=True);assert len(raw)==32;der=bytes.fromhex("302e020100300506032b657004220420")+raw;sys.stdout.write("-----BEGIN PRIVATE KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PRIVATE KEY-----\n")' "$ABOX_SIGNING_PRIVKEY_B64" > "$SIGN_KEY_FILE"
           for meta in verified/CORE-VERSIONS verified/SHA256SUMS; do
             [[ -f "$meta" ]] || continue
-            openssl pkeyutl -sign -inkey /tmp/abox-sign-priv.pem -rawin \
+            openssl pkeyutl -sign -inkey "$SIGN_KEY_FILE" -rawin \
               -in "$meta" | base64 > "$meta.sig"
             # Self-check before upload: verify with the matching public key.
             openssl pkeyutl -verify -pubin \
-              -inkey <(openssl pkey -in /tmp/abox-sign-priv.pem -pubout) \
+              -inkey <(openssl pkey -in "$SIGN_KEY_FILE" -pubout) \
               -rawin -in "$meta" \
               -sigfile <(base64 -d "$meta.sig") \
               || { echo "::error::F-05 self-check failed for $meta"; exit 1; }
             # H6: verify derived public key matches install.sh trust anchor
-            derived_pub=$(openssl pkey -in /tmp/abox-sign-priv.pem -pubout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | tail -c 32 | base64)
+            derived_pub=$(openssl pkey -in "$SIGN_KEY_FILE" -pubout 2>/dev/null | openssl pkey -pubin -outform DER 2>/dev/null | tail -c 32 | base64)
             expected_pub="7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ="
             if [[ "$derived_pub" != "$expected_pub" ]]; then
               echo "::error::Derived public key does not match install.sh trust anchor"
@@ -193,7 +191,7 @@ jobs:
             fi
             echo "Signed: $meta.sig (pubkey verified)"
           done
-          shred -u /tmp/abox-sign-priv.pem 2>/dev/null || rm -f /tmp/abox-sign-priv.pem
+          shred -u "$SIGN_KEY_FILE" 2>/dev/null || rm -f "$SIGN_KEY_FILE"
       - name: Upload to core-binaries Release (no execution)
         shell: bash
         # This job NEVER executes the downloaded binaries; it only uploads

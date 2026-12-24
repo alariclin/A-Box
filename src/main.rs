@@ -272,9 +272,11 @@ const VALUE_FLAGS: &[&str] = &[
     "--body",
     "--bytes",
     "--candidates",
+    "--cap-drop",
     "--cert",
     "--cfhost",
     "--concurrency",
+    "--connect-timeout",
     "--config-ok",
     "--congestion",
     "--convert-legacy-backup",
@@ -315,6 +317,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--listen",
     "--manifest",
     "--match",
+    "--max-filesize",
     "--meta",
     "--minutes",
     "--mode",
@@ -346,6 +349,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--samples",
     "--seconds",
     "--secret",
+    "--security-opt",
     "--server",
     "--service",
     "--sha256",
@@ -528,10 +532,8 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
         "--allow-legacy-v3",
         "--allow-unverified-archive",
         "--apply",
-        "--cap-drop",
         "--cn-block",
         "--cn-block-refresh",
-        "--connect-timeout",
         "--doh",
         "--dot",
         "--dry-run",
@@ -540,7 +542,6 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
         "--help",
         "--import-recovery-key",
         "--keep-state",
-        "--max-filesize",
         "--mini",
         "--no-asn",
         "--no-cn-block",
@@ -549,7 +550,6 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
         "--qr-light",
         "--remove",
         "--restart",
-        "--security-opt",
         "--self-test",
         "--skip-tls",
         "--sni-test",
@@ -780,9 +780,12 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
     }
     // secrets_file: regular non-symlink 0600 JSON object (validate only;
     // the shadow never reads the secret values into output).
-    if let Some(sf) = m.get("secrets_file").and_then(|v| v.as_str()) {
-        if !sf.is_empty() && !secrets_file_ok(sf) {
-            return emit(json_out, 2, &mode, "manifest invalid");
+    // Present-but-empty/non-string is invalid, not "absent"
+    // (b23-2): silently ignoring it generated fresh credentials.
+    if let Some(sf) = m.get("secrets_file") {
+        match sf.as_str() {
+            Some(sf) if !sf.is_empty() && secrets_file_ok(sf) => {}
+            _ => return emit(json_out, 2, &mode, "manifest invalid"),
         }
     }
 
@@ -1193,31 +1196,55 @@ fn deploy_converge(
         changed.push("note:deploy.server unset, subscription links use placeholder".into());
     }
     let mut secrets = core::load_secrets(root);
-    if let Some(sf) = m.get("secrets_file").and_then(|v| v.as_str()) {
-        if let Ok(t) = crate::safe_open::read_capped_string(sf, crate::safe_open::CAP_CONFIG_BYTES)
-        {
-            if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                let from_file = core::Secrets::from_json(&v);
-                if secrets.uuid.is_empty() {
-                    secrets.uuid = from_file.uuid;
-                }
-                if secrets.password.is_empty() {
-                    secrets.password = from_file.password;
-                }
-                if secrets.hy2_password.is_empty() {
-                    secrets.hy2_password = from_file.hy2_password;
-                }
-                if secrets.hy2_obfs.is_empty() {
-                    secrets.hy2_obfs = from_file.hy2_obfs;
-                }
-                if secrets.reality_private_key.is_empty() {
-                    secrets.reality_private_key = from_file.reality_private_key;
-                    secrets.reality_public_key = from_file.reality_public_key;
-                }
-                if secrets.reality_short_id.is_empty() {
-                    secrets.reality_short_id = from_file.reality_short_id;
-                }
-            }
+    if let Some(sf_value) = m.get("secrets_file") {
+        // Explicit secrets_file is fail-closed (b23-2): a read/
+        // parse failure here (TOCTOU after the fusion check, or
+        // a direct deploy caller) must abort, never silently
+        // fall through to freshly generated credentials.
+        let sf = sf_value.as_str().filter(|v| !v.is_empty()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "secrets_file must be a non-empty path string",
+            )
+        })?;
+        let t = crate::safe_open::read_capped_string(sf, crate::safe_open::CAP_CONFIG_BYTES)
+            .map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("secrets_file unreadable, deploy aborted before any write: {e}"),
+                )
+            })?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("secrets_file is not valid JSON, deploy aborted before any write: {e}"),
+            )
+        })?;
+        if !v.is_object() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "secrets_file must contain a JSON object, deploy aborted before any write",
+            ));
+        }
+        let from_file = core::Secrets::from_json(&v);
+        if secrets.uuid.is_empty() {
+            secrets.uuid = from_file.uuid;
+        }
+        if secrets.password.is_empty() {
+            secrets.password = from_file.password;
+        }
+        if secrets.hy2_password.is_empty() {
+            secrets.hy2_password = from_file.hy2_password;
+        }
+        if secrets.hy2_obfs.is_empty() {
+            secrets.hy2_obfs = from_file.hy2_obfs;
+        }
+        if secrets.reality_private_key.is_empty() {
+            secrets.reality_private_key = from_file.reality_private_key;
+            secrets.reality_public_key = from_file.reality_public_key;
+        }
+        if secrets.reality_short_id.is_empty() {
+            secrets.reality_short_id = from_file.reality_short_id;
         }
     }
     if let Some(pw) = password_override.filter(|p| !p.trim().is_empty()) {
@@ -1378,7 +1405,14 @@ fn deploy_converge(
             spec.hy2_domain
         ));
     }
+    // b23-1: any secret in hand (file-supplied, loaded, or
+    // generated -- incl. a fresh Reality pair, which `filled`
+    // does not name) must land in .env. Gating on `filled`
+    // alone left a fresh root whose secrets_file supplied
+    // everything with no UUID/SS_PASS/HY2_PASS on disk, so the
+    // next deploy without the file silently rotated them.
     if !filled.is_empty()
+        || !core::secrets_env_pairs(&secrets).is_empty()
         || password_override.is_some_and(|p| !p.trim().is_empty())
         || root.join("etc/ddr/.env").exists()
     {
@@ -1609,11 +1643,11 @@ fn deploy_converge(
     match cnblock::sync_configs(root) {
         Ok(notes) => changed.extend(notes),
         Err(e) if cn_on => {
-            return Err(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "PARTIAL(rc5): deploy committed but cn-block sync failed: {e};                      mainland block may not be enforced on every core"
-                ),
+            // b23-4: aggregate and keep going (units/prune/
+            // firewall/restart still run); the PARTIAL(rc5)
+            // verdict is returned once at the end.
+            partials.push(format!(
+                "cn-block sync failed: {e}; mainland block may not be enforced on every core"
             ));
         }
         Err(e) => changed.push(format!("cn-block sync after commit: {e}")),
@@ -1644,31 +1678,26 @@ fn deploy_converge(
     // Bash fusion deploy converges through deploy_xray/deploy_singbox:
     // unit write + service_manager start on the merged config, not
     // config files alone. apply_units also records ownership.
-    changed.extend(service::apply_units(root, &cores, init)?);
+    match service::apply_units(root, &cores, init) {
+        Ok(notes) => changed.extend(notes),
+        Err(e) => partials.push(format!("apply_units failed: {e}")),
+    }
     // Belt-and-braces chown pass now that identities certainly
     // exist; a failure here means the service user cannot read
     // its config, so surface it instead of restarting into FATAL.
     for (rel, _, _) in &files {
-        tx::chown_service_config(root, rel).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("deploy configs committed but chown {rel} to service user failed: {e}"),
-            )
-        })?;
+        if let Err(e) = tx::chown_service_config(root, rel) {
+            partials.push(format!("chown {rel} to service user failed: {e}"));
+        }
     }
     // Same belt for the hy2 cert pair: re-running ensure reuses
     // the pair and re-normalizes dir/key ownership now that the
     // account certainly exists (fresh-deploy ordering above is
     // the primary fix; this closes any other late-identity path).
     if hy2_pin.is_some() {
-        core::ensure_hy2_self_signed_cert(root, &spec).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!(
-                    "deploy configs committed but hy2 cert ownership normalization failed: {e}"
-                ),
-            )
-        })?;
+        if let Err(e) = core::ensure_hy2_self_signed_cert(root, &spec) {
+            partials.push(format!("hy2 cert ownership normalization failed: {e}"));
+        }
     }
     if root.join("etc/ddr/cn-block").is_dir() {
         match schema::record_family(root, "cn-block", init) {
@@ -1703,15 +1732,10 @@ fn deploy_converge(
     // not keep serving the previous stack alongside the new one.
     {
         let mut exec = make_executor(g);
-        changed.extend(
-            uninstall::prune_families_except(root, &cores, hy2_cert_paths, init, &mut *exec)
-                .map_err(|e| {
-                    std::io::Error::new(
-                        e.kind(),
-                        format!("deploy configs committed but prune failed: {e}"),
-                    )
-                })?,
-        );
+        match uninstall::prune_families_except(root, &cores, hy2_cert_paths, init, &mut *exec) {
+            Ok(notes) => changed.extend(notes),
+            Err(e) => partials.push(format!("prune failed: {e}")),
+        }
     }
     // Open the deploy ports on the host firewall (Bash allowPort).
     // Live-gated; offline the exact openings are named.
@@ -1722,28 +1746,20 @@ fn deploy_converge(
             let detect = apply::live::detect_backend(&mut *exec);
             match detect.backend {
                 Some(backend) => {
-                    changed.extend(
-                        apply::live::allow_ports_live(root, backend, &allows, &mut *exec).map_err(
-                            |e| {
-                                std::io::Error::new(
-                                    e.kind(),
-                                    format!(
-                                        "deploy configs committed but firewall allow failed: {e}"
-                                    ),
-                                )
-                            },
-                        )?,
-                    );
+                    match apply::live::allow_ports_live(root, backend, &allows, &mut *exec) {
+                        Ok(notes) => changed.extend(notes),
+                        Err(e) => partials.push(format!("firewall allow failed: {e}")),
+                    }
                 }
                 None => {
-                    return Err(std::io::Error::other(format!(
-                        "deploy configs committed but no firewall backend detected to open {}; open them manually",
+                    partials.push(format!(
+                        "no firewall backend detected to open {}; open them manually",
                         allows
                             .iter()
                             .map(|(s, p)| format!("{s}/{p}"))
                             .collect::<Vec<_>>()
                             .join(",")
-                    )));
+                    ));
                 }
             }
         } else if !allows.is_empty() {
@@ -1758,7 +1774,9 @@ fn deploy_converge(
             ));
         }
     }
-    restart_deployed_services(g, &cores, init, &mut changed)?;
+    if let Err(e) = restart_deployed_services(g, &cores, init, &mut changed) {
+        partials.push(format!("service restart failed: {e}"));
+    }
     // Reality end-to-end verification (Bash FAIL-1): real handshake
     // through the deployed inbound. The inbound tag is vless-in /
     // xhttp (core.rs), never the menu word "vision". A failed or
@@ -1799,26 +1817,27 @@ fn deploy_converge(
             {
                 changed.push("note:desired-config publish pending (guard will retry)".into());
             }
-            let notes = verify.map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!("deploy configs committed but reality verification failed: {e}"),
-                )
-            })?;
-            let failed = notes
-                .iter()
-                .any(|n| n.contains("reality NOT ready") || n.contains("reality UNVERIFIED"));
-            changed.extend(notes);
-            if failed {
-                return Err(std::io::Error::other(format!(
-                    "deploy configs committed but reality verification did not pass: {}",
-                    changed
-                        .iter()
-                        .filter(|n| n.contains("reality"))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                )));
+            match verify {
+                Ok(notes) => {
+                    let failed = notes.iter().any(|n| {
+                        n.contains("reality NOT ready") || n.contains("reality UNVERIFIED")
+                    });
+                    changed.extend(notes);
+                    if failed {
+                        partials.push(format!(
+                            "reality verification did not pass: {}",
+                            changed
+                                .iter()
+                                .filter(|n| n.contains("reality"))
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ));
+                    }
+                }
+                Err(e) => {
+                    partials.push(format!("reality verification failed: {e}"));
+                }
             }
         } else {
             changed.push(i18n::trf(
@@ -1910,28 +1929,86 @@ fn do_apply(cmd: &str, m: &Value, g: &Global, json_out: bool) -> i32 {
     }
 }
 
+/// Backup source rels, mirroring apply::BACKUP_FILES (private
+/// there) plus etc/ddr/users.d/*.json. Used only for the
+/// empty-source pre-check below: if apply gains a source this
+/// list lacks, the pre-check can refuse a backup whose only
+/// source is the new file (fail-closed, dest untouched) --
+/// keep the two lists in sync.
+const BACKUP_SOURCE_RELS: &[&str] = &[
+    "etc/ddr/.env",
+    "etc/ddr/.lang",
+    "etc/ddr/.desired_state",
+    "etc/ddr/.cn-block-policy.json",
+    "etc/ddr/.routing-state",
+    "etc/ddr/.routing-state.applied-xray",
+    "etc/ddr/.routing-state.applied-singbox",
+    "etc/ddr/.managed-core-files.tsv",
+    "etc/ddr/.firewall-native.rules",
+    "etc/ddr/.dns-state",
+    "etc/ddr/.notify.json",
+    "etc/ddr/.argo-state",
+    "etc/ddr/.argo-token",
+    "etc/ddr/.abox-cf-protocol",
+    "etc/ddr/.vless-enc-pair",
+    "etc/ddr/.extra-uuids",
+    "etc/ddr/.shortcut",
+    "etc/ddr/subscribe/uri-list.txt",
+    "etc/ddr/subscribe/subscription.base64",
+    "etc/ddr/xhttp-cdn/state.env",
+    "etc/ddr/xhttp-cdn/cert.pem",
+    "etc/ddr/xhttp-cdn/key.pem",
+    "etc/ddr/A-Box-clash.yaml",
+    "usr/local/etc/xray/config.json",
+    "etc/sing-box/config.json",
+    "etc/hysteria/config.yaml",
+    "etc/hysteria/server.crt",
+    "etc/hysteria/server.key",
+    "etc/shadowsocks/config.json",
+    "etc/ddr/warp/wgcf-account.toml",
+    "etc/ddr/warp/wgcf-profile.conf",
+    "etc/ddr/.abox-wgcf-version",
+    "etc/ddr/.abox-wgcf-owned",
+];
+
+fn backup_has_source(root: &std::path::Path) -> bool {
+    if BACKUP_SOURCE_RELS
+        .iter()
+        .any(|rel| std::fs::symlink_metadata(root.join(rel)).is_ok())
+    {
+        return true;
+    }
+    std::fs::read_dir(root.join("etc/ddr/users.d"))
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(".json"))
+        })
+        .unwrap_or(false)
+}
+
 /// Backup creation with the empty-bundle refusal on the main
 /// side: apply::backup_create happily writes a manifest-only
 /// bundle when no source file exists, which then "restores"
-/// nothing while looking like a real backup. An empty entries
-/// list is an error here, and the manifest-only bundle just
-/// written is removed (a pre-existing dest with other files is
-/// left untouched).
+/// nothing while looking like a real backup. The empty check
+/// runs BEFORE backup_create (b23-3): it swaps the new bundle
+/// into dest and deletes the old one, so checking afterwards
+/// destroyed a pre-existing good backup on an empty-source
+/// attempt. Dest is never touched on refusal.
 fn backup_create_nonempty(
     root: &std::path::Path,
     dest: &std::path::Path,
 ) -> std::io::Result<Vec<String>> {
+    if !backup_has_source(root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "backup refused: no backup source files found (empty bundle not created)",
+        ));
+    }
     let files = apply::backup_create(root, dest)?;
     if files.is_empty() {
-        let only_manifest = std::fs::read_dir(dest)
-            .map(|rd| {
-                rd.flatten()
-                    .all(|e| e.file_name().to_string_lossy().starts_with("manifest.json"))
-            })
-            .unwrap_or(false);
-        if only_manifest {
-            let _ = std::fs::remove_dir_all(dest);
-        }
+        // Source existed at pre-check but staged empty (raced
+        // deletion / list drift): report, never delete dest --
+        // it may hold the previous good bundle.
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "backup refused: no backup source files found (empty bundle not created)",
@@ -2623,6 +2700,19 @@ fn werr(msg: impl Into<String>) -> std::io::Error {
 fn wop(msg: impl Into<String>) -> std::io::Error {
     std::io::Error::other(msg.into())
 }
+/// Roll back a failed Tx, surfacing a rollback failure as
+/// PARTIAL(rc5) (b24-1): the tree may be half-changed and the
+/// journal under etc/ddr/.tx is kept for `recover`, so the
+/// caller must not see only the original (possibly rc2) error.
+fn rollback_or_partial(tx: tx::Tx, e: std::io::Error) -> std::io::Error {
+    match tx.rollback() {
+        Ok(()) => e,
+        Err(re) => std::io::Error::other(format!(
+            "PARTIAL(rc5): {e}; rollback ALSO failed ({re}); tree may be half-changed, \
+             journal kept under etc/ddr/.tx -- run recover before retrying"
+        )),
+    }
+}
 fn wwrite(
     root: &std::path::Path,
     files: &[(String, Vec<u8>, u32)],
@@ -2636,10 +2726,7 @@ fn wwrite(
     })();
     match r {
         Ok(()) => tx.commit()?,
-        Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
-        }
+        Err(e) => return Err(rollback_or_partial(tx, e)),
     }
     Ok(files.iter().map(|(rel, _, _)| rel.clone()).collect())
 }
@@ -2653,11 +2740,110 @@ fn wdelete(root: &std::path::Path, rels: &[&str]) -> std::io::Result<()> {
     })();
     match r {
         Ok(()) => tx.commit(),
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
+        Err(e) => Err(rollback_or_partial(tx, e)),
+    }
+}
+
+/// Pre-write snapshot of a file set (b26-2/b27-1): `None` = the
+/// file did not exist, so restoring deletes it again. Only
+/// regular files snapshot; anything else (symlink/dir) is an
+/// error before any write, never silently replaced.
+type FileSnapshot = Vec<(String, Option<(Vec<u8>, u32)>)>;
+
+fn snapshot_files(root: &std::path::Path, rels: &[&str]) -> std::io::Result<FileSnapshot> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out: FileSnapshot = Vec::new();
+    for rel in rels {
+        if out.iter().any(|(r, _)| r == rel) {
+            continue;
+        }
+        match std::fs::symlink_metadata(root.join(rel)) {
+            Ok(m) if m.file_type().is_file() => {
+                let bytes = crate::safe_open::read_capped_nofollow(
+                    root.join(rel),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                )?;
+                out.push((rel.to_string(), Some((bytes, m.mode() & 0o7777))));
+            }
+            Ok(_) => {
+                return Err(werr(format!(
+                    "{rel} is not a regular file; refusing to snapshot/replace it"
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                out.push((rel.to_string(), None));
+            }
+            Err(e) => return Err(e),
         }
     }
+    Ok(out)
+}
+
+/// Restore a snapshot in one Tx (write back prior bytes/modes,
+/// delete files that did not exist before).
+fn restore_files(root: &std::path::Path, snap: &FileSnapshot) -> std::io::Result<()> {
+    let mut tx = tx::Tx::begin(root)?;
+    let r = (|| -> std::io::Result<()> {
+        for (rel, prior) in snap {
+            match prior {
+                Some((bytes, mode)) => {
+                    tx.write_owned(rel, bytes, *mode, tx::owned_for_rel(root, rel))?
+                }
+                None => tx.delete(rel)?,
+            }
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => tx.commit(),
+        Err(e) => Err(rollback_or_partial(tx, e)),
+    }
+}
+
+/// Restart `units` in order; on any failure restore `snap`
+/// (the pre-write file set) and restart every unit that was
+/// already restarted plus the failed one, so persistent state
+/// and running cores return to the pre-write configuration
+/// together (b26-2). A restore/restart-back failure is
+/// PARTIAL(rc5): the tree may be half-changed.
+fn restart_or_restore(
+    root: &std::path::Path,
+    live: bool,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    units: &[&str],
+    snap: &FileSnapshot,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut restarted: Vec<&str> = Vec::new();
+    for unit in units {
+        if let Err(e) = wsvc_live(live, exec, init, "restart", unit, notes) {
+            let mut undo: Vec<&str> = restarted.clone();
+            undo.push(unit);
+            let mut problems: Vec<String> = Vec::new();
+            if let Err(re) = restore_files(root, snap) {
+                problems.push(format!("restoring previous files failed: {re}"));
+            }
+            for u in &undo {
+                if let Err(re) = wsvc_live(live, exec, init, "restart", u, notes) {
+                    problems.push(format!("restarting {u} on restored config failed: {re}"));
+                }
+            }
+            return Err(if problems.is_empty() {
+                wop(format!(
+                    "restarting {unit} failed ({e}); previous config/state restored and {} restarted on it -- nothing claimed updated",
+                    undo.join(", ")
+                ))
+            } else {
+                std::io::Error::other(format!(
+                    "PARTIAL(rc5): restarting {unit} failed ({e}); rollback incomplete: {}",
+                    problems.join("; ")
+                ))
+            });
+        }
+        restarted.push(unit);
+    }
+    Ok(())
 }
 
 /// Reality/TLS SNI values named in a core config (serverNames /
@@ -2740,6 +2926,19 @@ fn wcfg(root: &std::path::Path, rel: &str, singbox: bool) -> std::io::Result<Val
 /// listen port, JSON must be non-empty and parse as an object
 /// (wcfg defaults would fake-pass empty/missing files), and a
 /// native shadowsocks config needs a valid server_port.
+/// shadowsocks server_port as number or numeric string (both
+/// shapes occur in the wild). One parser for the content check
+/// and the health-gate port list (b24-6): they drifted, and a
+/// string-port config passed content yet yielded no ports, so
+/// the health gate never went green for a healthy core.
+fn parse_server_port(v: &Value) -> Option<u16> {
+    let p = match v {
+        Value::Number(n) => n.as_u64()?,
+        Value::String(s) => s.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    (1..=65535).contains(&p).then_some(p as u16)
+}
 fn core_config_content_ok(root: &std::path::Path, rel: &str) -> bool {
     let Ok(text) =
         crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
@@ -2756,18 +2955,9 @@ fn core_config_content_ok(root: &std::path::Path, rel: &str) -> bool {
         return false;
     };
     if rel.ends_with("shadowsocks/config.json") {
-        return match cfg.get("server_port") {
-            Some(Value::Number(n)) => n
-                .as_u64()
-                .map(|p| (1..=65535).contains(&p))
-                .unwrap_or(false),
-            Some(Value::String(v)) => v
-                .trim()
-                .parse::<u64>()
-                .map(|p| (1..=65535).contains(&p))
-                .unwrap_or(false),
-            _ => false,
-        };
+        return cfg
+            .get("server_port")
+            .is_some_and(|v| parse_server_port(v).is_some());
     }
     true
 }
@@ -2806,6 +2996,81 @@ fn wcfg_strict_opt(root: &std::path::Path, rel: &str) -> std::io::Result<Option<
 /// match a path.
 fn first_field_is(line: &str, path: &str) -> bool {
     line.split_whitespace().next() == Some(path)
+}
+
+/// b29-1: validate the A-Box swap fstab block structure exactly
+/// before swap remove touches anything. Returns the stripped
+/// fstab, or None when there is no block and no /swapfile entry
+/// (nothing persistent points at the file). Any malformed marker
+/// structure (END before BEGIN, duplicates, unclosed, substring-
+/// only markers, foreign lines inside the block, a /swapfile
+/// entry outside the block) refuses: the old substring gate plus
+/// trim-match strip loop could discard every line after BEGIN
+/// through EOF or keep a stale entry.
+fn strip_abox_swap_block(fstab: &str) -> std::io::Result<Option<String>> {
+    let refuse = |why: &str| {
+        Err(werr(format!(
+            "swap remove refused: fstab A-Box swap block {why}; fix /etc/fstab manually (nothing changed)"
+        )))
+    };
+    let lines: Vec<&str> = fstab.lines().collect();
+    let mut begins: Vec<usize> = Vec::new();
+    let mut ends: Vec<usize> = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        let t = line.trim();
+        if t == "# A-Box swap BEGIN" {
+            begins.push(i);
+        } else if line.contains("# A-Box swap BEGIN") {
+            return refuse("has a non-exact BEGIN marker line");
+        }
+        if t == "# A-Box swap END" {
+            ends.push(i);
+        } else if line.contains("# A-Box swap END") {
+            return refuse("has a non-exact END marker line");
+        }
+    }
+    let entry_outside = |skip: Option<(usize, usize)>| {
+        lines.iter().enumerate().any(|(i, l)| {
+            let inside = skip.is_some_and(|(b, e)| i > b && i < e);
+            !inside && !l.trim().starts_with('#') && first_field_is(l, ops::SWAPFILE_PATH)
+        })
+    };
+    match (begins.as_slice(), ends.as_slice()) {
+        ([], []) => {
+            if entry_outside(None) {
+                return refuse("is absent but a /swapfile entry exists outside it");
+            }
+            Ok(None)
+        }
+        ([b], [e]) if b < e => {
+            let interior: Vec<&str> = lines[b + 1..*e]
+                .iter()
+                .copied()
+                .filter(|l| !l.trim().is_empty())
+                .collect();
+            if interior.len() != 1
+                || interior[0].trim().starts_with('#')
+                || !first_field_is(interior[0], ops::SWAPFILE_PATH)
+            {
+                return refuse("does not contain exactly the expected /swapfile entry");
+            }
+            if entry_outside(Some((*b, *e))) {
+                return refuse("is present but another /swapfile entry exists outside it");
+            }
+            let kept: Vec<&str> = lines
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| i < b || i > e)
+                .map(|(_, l)| *l)
+                .collect();
+            let mut out = kept.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            Ok(Some(out))
+        }
+        _ => refuse("markers are duplicated, unclosed, or out of order"),
+    }
 }
 
 /// DS81-1: read etc/fstab distinguishing missing from unreadable,
@@ -3204,7 +3469,7 @@ fn restart_cores_present_live(
         match core_unit_config_rel(unit) {
             Some(rel) if root.join(rel).is_file() => {
                 wsvc_live(live, exec, init, "restart", unit, notes).map_err(|e| {
-                    werr(format!(
+                    wop(format!(
                         "config written but restarting {unit} failed (running core still uses the old config): {e}"
                     ))
                 })?;
@@ -3236,6 +3501,20 @@ fn core_config_snapshot(root: &std::path::Path, units: &[&str]) -> Vec<(String, 
 
 /// Restart exactly the cores whose config bytes differ from
 /// `before` (and that are deployed now).
+fn changed_cores(root: &std::path::Path, before: &[(String, Option<Vec<u8>>)]) -> Vec<String> {
+    let after = core_config_snapshot(
+        root,
+        &before.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(),
+    );
+    let mut changed: Vec<String> = Vec::new();
+    for ((unit, old), (_, new)) in before.iter().zip(after.iter()) {
+        if old != new && new.is_some() {
+            changed.push(unit.clone());
+        }
+    }
+    changed
+}
+
 fn restart_changed_cores(
     g: &Global,
     exec: &mut dyn apply::Executor,
@@ -3243,21 +3522,75 @@ fn restart_changed_cores(
     before: &[(String, Option<Vec<u8>>)],
     notes: &mut Vec<String>,
 ) -> std::io::Result<()> {
-    let after = core_config_snapshot(
-        &g.root,
-        &before.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(),
-    );
-    let mut changed: Vec<&str> = Vec::new();
-    for ((unit, old), (_, new)) in before.iter().zip(after.iter()) {
-        if old != new && new.is_some() {
-            changed.push(unit.as_str());
-        }
-    }
+    let changed = changed_cores(&g.root, before);
     if changed.is_empty() {
         notes.push("core configs unchanged; restart not needed".into());
         return Ok(());
     }
-    restart_cores_present(g, exec, init, &changed, notes)
+    let refs: Vec<&str> = changed.iter().map(|u| u.as_str()).collect();
+    restart_cores_present(g, exec, init, &refs, notes)
+}
+
+/// b30-4: derived cn-block artifacts are referenced by path from
+/// the sing-box/shadowsocks configs, so a derive that changes
+/// only the artifacts must still restart the consuming cores --
+/// the config-byte snapshot alone sees no change and the running
+/// processes keep stale block data.
+fn cn_artifact_snapshot(root: &std::path::Path) -> Vec<(String, String, Option<Vec<u8>>)> {
+    [
+        ("sing-box", "etc/ddr/cn-block/abox-cn.json"),
+        ("sing-box", "etc/ddr/cn-block/abox-hktwmo.json"),
+        ("shadowsocks", "etc/ddr/cn-block/ss-cn.acl"),
+        ("shadowsocks", "etc/ddr/cn-block/ss-cn-hktwmo.acl"),
+    ]
+    .iter()
+    .map(|(unit, rel)| {
+        (
+            unit.to_string(),
+            rel.to_string(),
+            crate::safe_open::read_capped(root.join(rel), crate::safe_open::CAP_LARGE_BYTES).ok(),
+        )
+    })
+    .collect()
+}
+
+/// (unit, rel) pairs whose artifact bytes changed to a present
+/// file; disappearance does not restart (the core would fail to
+/// load the referenced artifact).
+fn cn_artifact_changed_units(
+    before: &[(String, String, Option<Vec<u8>>)],
+    after: &[(String, String, Option<Vec<u8>>)],
+) -> Vec<(String, String)> {
+    before
+        .iter()
+        .zip(after.iter())
+        .filter(|((_, _, old), (_, _, new))| old != new && new.is_some())
+        .map(|((unit, rel, _), _)| (unit.clone(), rel.clone()))
+        .collect()
+}
+
+fn restart_cn_changed_cores(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    before_config: &[(String, Option<Vec<u8>>)],
+    before_artifacts: &[(String, String, Option<Vec<u8>>)],
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut changed = changed_cores(&g.root, before_config);
+    let after = cn_artifact_snapshot(&g.root);
+    for (unit, rel) in cn_artifact_changed_units(before_artifacts, &after) {
+        notes.push(format!("cn-block artifact changed: {rel}"));
+        if !changed.contains(&unit) {
+            changed.push(unit);
+        }
+    }
+    if changed.is_empty() {
+        notes.push("core configs and cn-block artifacts unchanged; restart not needed".into());
+        return Ok(());
+    }
+    let refs: Vec<&str> = changed.iter().map(|u| u.as_str()).collect();
+    restart_cores_present(g, exec, init, &refs, notes)
 }
 
 // ---- DeepSeek shard-83 helpers ----
@@ -3391,6 +3724,56 @@ fn users_add_sync_error(
     }
 }
 
+/// Roll back a failed live argo-temp boot/capture (b27-1):
+/// stop/disable the quick-tunnel units (unless a prior argo
+/// state existed, in which case they are re-enabled on the
+/// restored units), restore the pre-boot sing-box config /
+/// subscription / unit files, and restart sing-box on the
+/// restored config when one existed before. Every step is
+/// attempted; failures aggregate.
+#[allow(clippy::too_many_arguments)]
+fn argo_temp_rollback(
+    root: &std::path::Path,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    live: bool,
+    snap: &FileSnapshot,
+    prior_state: bool,
+    prior_sb: bool,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut problems: Vec<String> = Vec::new();
+    if !prior_state {
+        for u in ["argo-vmess", "argo-vless"] {
+            if let Err(e) = wsvc_live(live, exec, init, "disable-now", u, notes) {
+                problems.push(format!("disabling {u} failed: {e}"));
+            }
+        }
+    }
+    if let Err(e) = restore_files(root, snap) {
+        problems.push(format!("restoring pre-boot files failed: {e}"));
+    }
+    if prior_sb {
+        if let Err(e) = wsvc_live(live, exec, init, "restart", "sing-box", notes) {
+            problems.push(format!(
+                "restarting sing-box on restored config failed: {e}"
+            ));
+        }
+    }
+    if prior_state {
+        for u in ["argo-vmess", "argo-vless"] {
+            if let Err(e) = wsvc_live(live, exec, init, "enable-now", u, notes) {
+                problems.push(format!("re-enabling {u} on restored unit failed: {e}"));
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(wop(problems.join("; ")))
+    }
+}
+
 /// Argo tunnel removal (N-12), executor-injected (ds125) so
 /// the genuine-disable-failure abort is unit-provable with a
 /// RecordExecutor -- the integration leg used to open the host
@@ -3409,6 +3792,17 @@ fn argo_remove(
     // the fixed-tunnel token is unrecoverable, so
     // it must survive every earlier failure and a
     // re-run can finish the removal.
+    // b24-4: on the production root, offline removal would
+    // delete the unrecoverable token while the tunnel and the
+    // old sing-box config keep running. Refuse before any
+    // change; a sandbox root keeps the file-layer behaviour.
+    if !live && root == std::path::Path::new("/") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "argo remove on the production root requires live (--live + ABOX_RS_ALLOW_LIVE=1); \
+             refusing to delete state/token while the tunnel may still be running",
+        ));
+    }
     // Preflight: state/token must be deletable
     // (regular files) before anything changes, so
     // a malformed token path cannot strand a
@@ -3426,31 +3820,76 @@ fn argo_remove(
         }
     }
     let mut notes = Vec::new();
+    // b24-3 preflight: ownership of every unit is proven
+    // before any disable runs, so a foreign unit aborts with
+    // nothing touched (same discipline as argo_prepare).
+    let mut installed_units: Vec<bool> = Vec::new();
     for u in ["argo-vmess", "argo-vless", "argo"] {
+        let rel = match init {
+            schema::Init::Systemd => format!("etc/systemd/system/{u}.service"),
+            schema::Init::OpenRc => format!("etc/init.d/{u}"),
+        };
+        installed_units.push(service::check_argo_unit_ours(root, &rel)?);
+    }
+    for (u, installed) in ["argo-vmess", "argo-vless", "argo"]
+        .into_iter()
+        .zip(installed_units)
+    {
         // Temp mode never creates argo.service (fixed
         // mode never creates the temp pair): disabling
         // a unit that was never installed fails live
         // ("Unit file argo.service does not exist")
         // and used to abort remove with state/inbounds
-        // stranded and every re-run stuck. Missing
-        // unit file = Skipped, same semantics as
-        // uninstall / live::systemctl; a genuine
-        // disable failure on an installed unit still
-        // aborts before anything is deleted.
-        let rel = match init {
-            schema::Init::Systemd => format!("etc/systemd/system/{u}.service"),
-            schema::Init::OpenRc => format!("etc/init.d/{u}"),
-        };
-        match std::fs::symlink_metadata(root.join(&rel)) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        // stranded and every re-run stuck. A missing
+        // unit file skips the disable only once the
+        // service is proven inactive (b24-2 below); a
+        // genuine disable failure still aborts before
+        // anything is deleted.
+        if !installed {
+            // b24-2: a missing unit file does not prove the
+            // service is stopped (systemd keeps deleted units
+            // loaded/running; the unit may live outside
+            // etc/systemd/system; an OpenRC process outlives
+            // its init script). Live, probe state first: only
+            // inactive+disabled may skip the disable.
+            if !live {
                 notes.push(format!("{u} unit not installed; disable skipped"));
                 continue;
             }
-            Err(e) => return Err(e),
+            let probes: Vec<Vec<&str>> = match init {
+                schema::Init::Systemd => vec![
+                    vec!["systemctl", "is-active", u],
+                    vec!["systemctl", "is-enabled", u],
+                ],
+                schema::Init::OpenRc => vec![vec!["rc-service", u, "status"]],
+            };
+            let mut running_or_enabled = false;
+            for probe in &probes {
+                match exec.run_status(probe, b"") {
+                    Ok((true, _)) => running_or_enabled = true,
+                    Ok((false, _)) => {}
+                    Err(e) => {
+                        return Err(wop(format!(
+                            "argo remove: cannot probe {u} state ({}: {e}); \
+                             refusing to delete state/token while the tunnel may still be running",
+                            probe.join(" ")
+                        )));
+                    }
+                }
+            }
+            if !running_or_enabled {
+                notes.push(format!(
+                    "{u} unit not installed and not active/enabled; disable skipped"
+                ));
+                continue;
+            }
+            notes.push(format!(
+                "{u} unit file missing but service active/enabled; disabling live"
+            ));
         }
+        // b24-5: disable failure is operational (rc4), not argv.
         wsvc_live(live, exec, init, "disable-now", u, &mut notes).map_err(|e| {
-            werr(format!(
+            wop(format!(
                 "argo remove: disabling {u} failed ({e}); tunnel may still be running, nothing deleted yet -- fix and re-run remove"
             ))
         })?;
@@ -3467,7 +3906,11 @@ fn argo_remove(
     )?);
     restart_cores_present_live(root, live, exec, init, &["sing-box"], &mut notes)?;
     wdelete(root, &["etc/ddr/.argo-state", "etc/ddr/.argo-token"])?;
-    notes.push("argo removed (units kept on disk, disabled live)".into());
+    notes.push(if live {
+        "argo removed (units kept on disk, disabled live)".into()
+    } else {
+        "argo removed offline (files removed, tunnel not stopped)".into()
+    });
     Ok(notes)
 }
 
@@ -3537,7 +3980,8 @@ fn core_config_ports(
         }
         core::CoreKind::Shadowsocks => {
             if let Ok(cfg) = jsonc::parse_jsonc(&text) {
-                if let Some(p) = cfg.get("server_port").and_then(|v| v.as_u64()) {
+                if let Some(p) = cfg.get("server_port").and_then(parse_server_port) {
+                    let p = p as u64;
                     // shadowsocks-rust mode: tcp_only/udp_only/
                     // tcp_and_udp (default both).
                     let proto = match cfg.get("mode").and_then(|v| v.as_str()) {
@@ -3937,7 +4381,7 @@ fn specip_commit(
     // named in the note (its rules, if any were ever installed
     // from a then-valid list, may need manual removal).
     let mut dirty_prev: Vec<String> = Vec::new();
-    let prev_valid: Vec<String> = if enabled {
+    let mut prev_valid: Vec<String> = if enabled {
         if allow.is_empty() {
             return Err(werr(i18n::tr(lang, "v202_specip_empty")));
         }
@@ -3976,6 +4420,32 @@ fn specip_commit(
                 )))
             }
         };
+    if !enabled {
+        // b25-1: prev_allow is a pre-confirmation snapshot. A
+        // concurrent session may have enabled a list after it
+        // was taken; disabling from the stale (possibly empty)
+        // snapshot skipped the firewall --remove and left the
+        // rules behind a success note. Recompute from the .env
+        // read under the lock, unioned with the caller's list.
+        let cur_list = envfile::parse_env(&cur_env)
+            .get("SS_WHITELIST_IP")
+            .to_string();
+        let mut entries: Vec<String> = cur_list.split_whitespace().map(String::from).collect();
+        for entry in prev_allow {
+            if !entries.contains(entry) {
+                entries.push(entry.clone());
+            }
+        }
+        prev_valid.clear();
+        dirty_prev.clear();
+        for entry in entries {
+            if apply::live::FwSpec::new(&[port16], std::slice::from_ref(&entry)).is_ok() {
+                prev_valid.push(entry);
+            } else {
+                dirty_prev.push(entry);
+            }
+        }
+    }
     let whitelist = if enabled {
         allow.join(" ")
     } else {
@@ -4702,12 +5172,28 @@ fn wallos_remove_tree(path: &std::path::Path) -> std::io::Result<()> {
     }
 }
 
-/// Save the outgoing Wallos generation before install overwrites
-/// it. No-op (Ok(false)) when there is no current state or the
+/// b29-3: outgoing generation staged but not yet committed as
+/// the .prev rollback target. Install commits it only after the
+/// new container starts; a failed install discards the staging
+/// tree and the pre-existing .prev generation survives intact.
+struct WallosPrevStaging {
+    staging: std::path::PathBuf,
+    cur_state: String,
+    cur_compose: Option<Vec<u8>>,
+    old_state: Option<Vec<u8>>,
+    old_compose: Option<Vec<u8>>,
+    had_prev_data: bool,
+}
+
+/// Stage the outgoing Wallos generation before install overwrites
+/// it. No-op (Ok(None)) when there is no current state or the
 /// new state is identical (idempotent reinstall keeps the older
 /// rollback point). Data snapshot lands via a staging dir +
 /// rename so a failed copy never destroys the previous one.
-fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Result<bool> {
+fn wallos_stage_prev(
+    root: &std::path::Path,
+    new_state: &str,
+) -> std::io::Result<Option<WallosPrevStaging>> {
     let cur_state_path = root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE);
     // Only a genuinely absent state means "no current
     // generation"; unreadable/symlinked/oversize state fails
@@ -4718,7 +5204,7 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         crate::safe_open::CAP_CONFIG_BYTES,
     ) {
         Ok(t) => t,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
             return Err(werr(format!(
                 "current wallos state unreadable, refusing overwrite: {e}"
@@ -4726,7 +5212,7 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         }
     };
     if cur_state == new_state {
-        return Ok(false);
+        return Ok(None);
     }
     // Validate the outgoing generation before trusting it as a
     // rollback target later.
@@ -4761,7 +5247,15 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         },
     )?;
     let staging = root.join(format!("opt/wallos/.prev-data.tmp-{}", std::process::id()));
-    let _ = wallos_remove_tree(&staging);
+    // A stale staging tree that cannot be cleared must abort
+    // before any mutation (b25-2): copying over it could mix
+    // generations, and renaming it in would install the mix.
+    if let Err(e) = wallos_remove_tree(&staging) {
+        return Err(wop(format!(
+            "wallos snapshot: cannot clear stale staging {} ({e}); previous generation untouched",
+            staging.display()
+        )));
+    }
     let mut members = 0usize;
     let mut total = 0u64;
     let snap = (|| -> std::io::Result<()> {
@@ -4794,7 +5288,6 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
     // below restores the old rollback point instead of leaving
     // new data with old state/compose (ds78).
     let prev_data = root.join(WALLOS_PREV_DATA);
-    let old_data = root.join(format!("opt/wallos/.prev-data.old-{}", std::process::id()));
     let read_prev = |rel: &str| -> std::io::Result<Option<Vec<u8>>> {
         match crate::safe_open::read_capped_nofollow(
             root.join(rel),
@@ -4829,17 +5322,56 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
             return Err(e);
         }
     };
-    let _ = wallos_remove_tree(&old_data);
+    Ok(Some(WallosPrevStaging {
+        staging,
+        cur_state,
+        cur_compose,
+        old_state,
+        old_compose,
+        had_prev_data,
+    }))
+}
+
+/// Commit a staged outgoing generation as the .prev rollback
+/// target (install calls this only after docker run succeeds).
+fn wallos_commit_prev(root: &std::path::Path, staged: WallosPrevStaging) -> std::io::Result<()> {
+    let WallosPrevStaging {
+        staging,
+        cur_state,
+        cur_compose,
+        old_state,
+        old_compose,
+        had_prev_data,
+    } = staged;
+    let prev_data = root.join(WALLOS_PREV_DATA);
+    let old_data = root.join(format!("opt/wallos/.prev-data.old-{}", std::process::id()));
+    // b25-2: a residual old_data that cannot be cleared aborts
+    // before any mutation -- renaming prev_data onto a non-empty
+    // residual fails, and the old recovery then deleted the
+    // intact prev generation.
+    if let Err(e) = wallos_remove_tree(&old_data) {
+        let staging_note = match wallos_remove_tree(&staging) {
+            Ok(()) => String::new(),
+            Err(se) => format!("; staging cleanup also failed: {se}"),
+        };
+        return Err(wop(format!(
+            "wallos snapshot: cannot clear residual {} ({e}); previous generation untouched{staging_note}",
+            old_data.display()
+        )));
+    }
+    // Track exactly how far the install got: recovery may only
+    // delete prev_data when the staging tree was installed
+    // there, and only rename old_data back when prev_data was
+    // actually moved aside (b25-2).
+    let mut moved_old = false;
+    let mut installed_staging = false;
     let install = (|| -> std::io::Result<()> {
         if had_prev_data {
             std::fs::rename(&prev_data, &old_data)?;
+            moved_old = true;
         }
-        if let Err(e) = std::fs::rename(&staging, &prev_data) {
-            if had_prev_data {
-                let _ = std::fs::rename(&old_data, &prev_data);
-            }
-            return Err(e);
-        }
+        std::fs::rename(&staging, &prev_data)?;
+        installed_staging = true;
         tx::atomic_write(&root.join(WALLOS_PREV_STATE), cur_state.as_bytes(), 0o600)?;
         match &cur_compose {
             Some(bytes) => {
@@ -4854,29 +5386,96 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         Ok(())
     })();
     if let Err(e) = install {
-        // Restore the old generation whole.
-        let _ = wallos_remove_tree(&prev_data);
-        if had_prev_data {
-            let _ = std::fs::rename(&old_data, &prev_data);
+        // Restore the old generation whole, aggregating every
+        // recovery failure instead of swallowing it.
+        let mut recovery: Vec<String> = Vec::new();
+        if installed_staging {
+            if let Err(re) = wallos_remove_tree(&prev_data) {
+                recovery.push(format!("removing installed staging data: {re}"));
+            }
         }
-        for (rel, old) in [
-            (WALLOS_PREV_STATE, &old_state),
-            (WALLOS_PREV_COMPOSE, &old_compose),
-        ] {
-            match old {
-                Some(bytes) => {
-                    let _ = tx::atomic_write(&root.join(rel), bytes, 0o600);
+        if moved_old {
+            // prev_data is absent here (moved aside, and the
+            // staging tree either never landed or was just
+            // removed); rename the old generation back.
+            match std::fs::symlink_metadata(&prev_data) {
+                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => {
+                    if let Err(re) = std::fs::rename(&old_data, &prev_data) {
+                        recovery.push(format!(
+                            "restoring previous data from {}: {re}",
+                            old_data.display()
+                        ));
+                    }
                 }
-                None => {
-                    let _ = std::fs::remove_file(root.join(rel));
+                Ok(_) => recovery.push(format!(
+                    "previous data still parked at {} (prev path occupied); restore it manually",
+                    old_data.display()
+                )),
+                Err(e2) => recovery.push(format!(
+                    "checking prev data path before restore: {e2}; previous data parked at {}",
+                    old_data.display()
+                )),
+            }
+        }
+        if installed_staging {
+            for (rel, old) in [
+                (WALLOS_PREV_STATE, &old_state),
+                (WALLOS_PREV_COMPOSE, &old_compose),
+            ] {
+                let r = match old {
+                    Some(bytes) => tx::atomic_write(&root.join(rel), bytes, 0o600),
+                    None => match std::fs::remove_file(root.join(rel)) {
+                        Ok(()) => Ok(()),
+                        Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e2) => Err(e2),
+                    },
+                };
+                if let Err(re) = r {
+                    recovery.push(format!("restoring {rel}: {re}"));
                 }
             }
         }
-        let _ = wallos_remove_tree(&staging);
-        return Err(e);
+        if !installed_staging {
+            if let Err(re) = wallos_remove_tree(&staging) {
+                recovery.push(format!("staging cleanup: {re}"));
+            }
+        }
+        if recovery.is_empty() {
+            return Err(e);
+        }
+        return Err(wop(format!(
+            "{e}; restoring previous wallos generation ALSO failed: {}",
+            recovery.join("; ")
+        )));
     }
-    let _ = wallos_remove_tree(&old_data);
-    Ok(true)
+    if let Err(e) = wallos_remove_tree(&old_data) {
+        return Err(wop(format!(
+            "wallos snapshot installed but removing the superseded generation {} failed: {e}",
+            old_data.display()
+        )));
+    }
+    Ok(())
+}
+
+/// Stage + commit in one step (kept for existing tests).
+#[cfg(test)]
+fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Result<bool> {
+    match wallos_stage_prev(root, new_state)? {
+        None => Ok(false),
+        Some(staged) => {
+            wallos_commit_prev(root, staged)?;
+            Ok(true)
+        }
+    }
+}
+
+/// Discard a staged snapshot after a failed install; the
+/// pre-existing .prev generation was never touched.
+fn wallos_discard_staged(staged: Option<WallosPrevStaging>) -> std::io::Result<()> {
+    match staged {
+        None => Ok(()),
+        Some(staged) => wallos_remove_tree(&staged.staging),
+    }
 }
 
 /// Best-effort restart of the prior Wallos container after a
@@ -5018,6 +5617,39 @@ fn wallos_swap_data_leaf(root: &std::path::Path, leaf: &str) -> std::io::Result<
     // crash state handled above on the next call.
     std::fs::rename(&swap, &prev)?;
     Ok(())
+}
+
+/// b31-1: an explicit --server "N/A" (or blank) means unset,
+/// exactly like a LINK_IP of "N/A"; passing it through minted
+/// links/subscriptions for the literal host N/A.
+fn normalize_server_arg(v: Option<String>) -> String {
+    match v {
+        Some(s) if !s.trim().is_empty() && s.trim() != "N/A" => s.trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+/// b31-3: `dns auto [--apply] [plain|dot|doh]` -- mode is the
+/// first non-flag positional, defaulting to plain.
+fn dns_auto_mode(args: &[String]) -> &str {
+    args.iter()
+        .skip(1)
+        .map(|a| a.as_str())
+        .find(|a| !a.starts_with('-'))
+        .unwrap_or("plain")
+}
+
+/// b31-4: health diag verdict code. Missing/malformed diag_json
+/// or an exit_code outside {0,1,3} is inconclusive (3), never
+/// success: cron must not see rc 0 for an absent verdict.
+fn diag_exit_code(lines: &[String]) -> i32 {
+    lines
+        .iter()
+        .find_map(|l| l.strip_prefix("diag_json="))
+        .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
+        .and_then(|v| v.get("exit_code").and_then(|x| x.as_i64()))
+        .filter(|rc| matches!(rc, 0 | 1 | 3))
+        .unwrap_or(3) as i32
 }
 
 fn wport(v: Option<String>, default: u16) -> std::io::Result<u16> {
@@ -5467,6 +6099,135 @@ fn waudit_sshd(root: &std::path::Path) -> Option<std::collections::BTreeMap<Stri
         }
         out
     }
+    // OpenSSH Include uses glob(3) (b26-3): `*`, `?` and
+    // `[...]` classes in ANY path component, several per
+    // component. One component matches one name (`*` never
+    // crosses `/`); a leading dot needs an explicit dot.
+    fn glob_component_match(pat: &[char], name: &[char]) -> bool {
+        if name.first() == Some(&'.') && pat.first() != Some(&'.') {
+            return false;
+        }
+        fn inner(pat: &[char], name: &[char]) -> bool {
+            match pat.first() {
+                None => name.is_empty(),
+                Some('*') => inner(&pat[1..], name) || (!name.is_empty() && inner(pat, &name[1..])),
+                Some('?') => !name.is_empty() && inner(&pat[1..], &name[1..]),
+                Some('[') => {
+                    if name.is_empty() {
+                        return false;
+                    }
+                    let mut i = 1;
+                    let neg = matches!(pat.get(i), Some('!') | Some('^'));
+                    if neg {
+                        i += 1;
+                    }
+                    let mut matched = false;
+                    let mut first = true;
+                    // `[]...]` / `[!]...]`: a `]` first is literal.
+                    while i < pat.len() && (first || pat[i] != ']') {
+                        first = false;
+                        if pat[i] == '\\' && i + 1 < pat.len() {
+                            i += 1;
+                            matched |= name[0] == pat[i];
+                            i += 1;
+                        } else if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+                            matched |= pat[i] <= name[0] && name[0] <= pat[i + 2];
+                            i += 3;
+                        } else {
+                            matched |= name[0] == pat[i];
+                            i += 1;
+                        }
+                    }
+                    if i >= pat.len() {
+                        // Unterminated class: `[` is literal.
+                        return name[0] == '[' && inner(&pat[1..], &name[1..]);
+                    }
+                    matched != neg && inner(&pat[i + 1..], &name[1..])
+                }
+                Some('\\') if pat.len() > 1 => {
+                    !name.is_empty() && name[0] == pat[1] && inner(&pat[2..], &name[1..])
+                }
+                Some(c) => !name.is_empty() && name[0] == *c && inner(&pat[1..], &name[1..]),
+            }
+        }
+        inner(pat, name)
+    }
+    fn is_glob_component(comp: &str) -> bool {
+        comp.contains(['*', '?', '['])
+    }
+    /// Expand one Include pattern under the audit root, sorted,
+    /// regular files only. The root is an isolation boundary:
+    /// `..` components and symlinked dirs/files never escape it
+    /// (ds78/b26-3).
+    fn expand_include(root: &std::path::Path, pat: &str) -> Vec<std::path::PathBuf> {
+        if pat.split('/').any(|c| c == "..") {
+            return Vec::new();
+        }
+        let (base, rel) = if let Some(stripped) = pat.strip_prefix('/') {
+            (root.to_path_buf(), stripped)
+        } else {
+            (root.join("etc/ssh"), pat)
+        };
+        let comps: Vec<&str> = rel
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+        if comps.is_empty() {
+            return Vec::new();
+        }
+        // The base itself must not be a symlink escape.
+        if !pat.starts_with('/') {
+            for anc in [root.join("etc"), root.join("etc/ssh")] {
+                match std::fs::symlink_metadata(&anc) {
+                    Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+                    _ => return Vec::new(),
+                }
+            }
+        }
+        let mut cur: Vec<std::path::PathBuf> = vec![base];
+        for (idx, comp) in comps.iter().enumerate() {
+            let last = idx + 1 == comps.len();
+            let mut next: Vec<std::path::PathBuf> = Vec::new();
+            for dir in &cur {
+                if is_glob_component(comp) {
+                    let pat_chars: Vec<char> = comp.chars().collect();
+                    if let Ok(rd) = std::fs::read_dir(dir) {
+                        let mut entries: Vec<_> = rd.flatten().collect();
+                        entries.sort_by_key(|e| e.file_name());
+                        for e in entries {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            let name_chars: Vec<char> = name.chars().collect();
+                            if !glob_component_match(&pat_chars, &name_chars) {
+                                continue;
+                            }
+                            let p = e.path();
+                            match std::fs::symlink_metadata(&p) {
+                                Ok(m) if m.file_type().is_symlink() => {}
+                                Ok(m) if last && m.is_file() => next.push(p),
+                                Ok(m) if !last && m.is_dir() => next.push(p),
+                                _ => {}
+                            }
+                        }
+                    }
+                } else {
+                    let p = dir.join(comp);
+                    match std::fs::symlink_metadata(&p) {
+                        Ok(m) if m.file_type().is_symlink() => {}
+                        Ok(m) if last && m.is_file() => next.push(p),
+                        Ok(m) if !last && m.is_dir() => next.push(p),
+                        _ => {}
+                    }
+                }
+            }
+            next.sort();
+            next.dedup();
+            cur = next;
+            if cur.is_empty() {
+                break;
+            }
+        }
+        cur
+    }
     fn parse_into(
         root: &std::path::Path,
         path: &std::path::Path,
@@ -5500,45 +6261,10 @@ fn waudit_sshd(root: &std::path::Path) -> Option<std::collections::BTreeMap<Stri
             }
             if key == "include" {
                 for pat in tokenize(value) {
-                    // The audit root is an isolation boundary:
-                    // no .. component may escape it, in plain
-                    // or glob form (ds78).
-                    if pat.split('/').any(|c| c == "..") {
-                        continue;
-                    }
-                    let rel = pat.trim_start_matches('/');
-                    let full = if pat.starts_with('/') {
-                        root.join(rel)
-                    } else {
-                        root.join("etc/ssh").join(&pat)
-                    };
-                    if let Some((dir, file)) = full.to_str().and_then(|s| s.rsplit_once('/')) {
-                        if let Some((pre, suf)) = file.split_once('*') {
-                            if let Ok(rd) = std::fs::read_dir(dir) {
-                                let mut names: Vec<_> = rd
-                                    .flatten()
-                                    .map(|e| e.path())
-                                    .filter(|p| {
-                                        p.file_name()
-                                            .map(|n| {
-                                                let n = n.to_string_lossy();
-                                                n.starts_with(pre) && n.ends_with(suf)
-                                            })
-                                            .unwrap_or(false)
-                                    })
-                                    .collect();
-                                names.sort();
-                                for n in names {
-                                    if parse_into(root, &n, depth + 1, out) == Some(Parsed::Match) {
-                                        return Some(Parsed::Match);
-                                    }
-                                }
-                            }
-                            continue;
+                    for n in expand_include(root, &pat) {
+                        if parse_into(root, &n, depth + 1, out) == Some(Parsed::Match) {
+                            return Some(Parsed::Match);
                         }
-                    }
-                    if parse_into(root, &full, depth + 1, out) == Some(Parsed::Match) {
-                        return Some(Parsed::Match);
                     }
                 }
                 continue;
@@ -5787,6 +6513,110 @@ fn guard_cmd(
     }
 }
 
+/// Full chain verification for an ACME candidate (b26-1):
+/// `openssl verify` against the system trust store under
+/// `root` (purpose sslserver + hostname), with the file's
+/// extra PEM blocks as untrusted intermediates, and the
+/// sibling `.key` proven to match the leaf. Anything missing
+/// (trust store, openssl, key, PEM form) fails closed: a leaf
+/// signed by a private CA must never read as ACME-issued.
+/// Revocation (CRL/OCSP) is not checked -- no responder data
+/// is available offline; chain+hostname+key is the gate.
+fn acme_chain_verified(
+    root: &std::path::Path,
+    cert_path: &std::path::Path,
+    cert_bytes: &[u8],
+    domain: &str,
+) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if domain.is_empty() {
+        return false;
+    }
+    let trust = [
+        "etc/ssl/certs/ca-certificates.crt",
+        "etc/pki/tls/certs/ca-bundle.crt",
+        "etc/ssl/cert.pem",
+        "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    ]
+    .iter()
+    .map(|rel| root.join(rel))
+    .find(|p| {
+        std::fs::symlink_metadata(p)
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+    });
+    let Some(trust) = trust else { return false };
+    // Sibling private key must match the leaf (CertMagic layout
+    // domain.crt + domain.key).
+    let key_path = cert_path.with_extension("key");
+    match std::fs::symlink_metadata(&key_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {}
+        _ => return false,
+    }
+    if !cert::key_matches_cert(&key_path, cert_path) {
+        return false;
+    }
+    // Split PEM blocks: leaf first, rest intermediates.
+    let Ok(text) = std::str::from_utf8(cert_bytes) else {
+        return false;
+    };
+    let mut blocks: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(begin) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let after = &rest[begin..];
+        let Some(end) = after.find("-----END CERTIFICATE-----") else {
+            return false;
+        };
+        let block_end = end + "-----END CERTIFICATE-----".len();
+        blocks.push(after[..block_end].to_string());
+        rest = &after[block_end..];
+    }
+    if blocks.is_empty() {
+        return false;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "abox-acme-verify-{}-{}-{}",
+        std::process::id(),
+        now_epoch(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if std::fs::create_dir(&dir).is_err() {
+        return false;
+    }
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let leaf = dir.join("leaf.pem");
+    let inter = dir.join("inter.pem");
+    let write = |p: &std::path::Path, body: &str| {
+        std::fs::write(p, body).is_ok()
+            && std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).is_ok()
+    };
+    let ok =
+        write(&leaf, &blocks[0]) && (blocks.len() == 1 || write(&inter, &blocks[1..].join("\n")));
+    let verified = ok && {
+        let trust_s = trust.to_string_lossy().into_owned();
+        let leaf_s = leaf.to_string_lossy().into_owned();
+        let inter_s = inter.to_string_lossy().into_owned();
+        let mut argv: Vec<&str> = vec!["verify", "-CAfile", &trust_s];
+        if blocks.len() > 1 {
+            argv.extend(["-untrusted", &inter_s]);
+        }
+        argv.extend(["-purpose", "sslserver", "-verify_hostname", domain, &leaf_s]);
+        crate::safe_open::run_bounded(
+            "openssl",
+            &argv,
+            None,
+            std::time::Duration::from_secs(10),
+            64 << 10,
+            64 << 10,
+        )
+        .map(|(rc, out, _)| rc == 0 && String::from_utf8_lossy(&out).contains(": OK"))
+        .unwrap_or(false)
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    verified
+}
+
 /// Find the issued ACME cert for `domain` under the CertMagic
 /// storage dirs (hysteria / sing-box layouts), newest valid first.
 /// Returns (rel path, assessment, covers_domain).
@@ -5875,11 +6705,12 @@ fn acme_find_cert(
                 })
             })
             .unwrap_or(false);
-        // Issued-like: not self-signed (issuer != subject) and
-        // valid for TLS server auth. A self-signed cert dropped
-        // in the ACME dir is not an issued cert (ds78); full
-        // chain validation to a trust root is not done here.
-        let issued_like = cert::cert_cdn_facts(&bytes)
+        // Issued = preliminary shape (not self-signed, TLS
+        // server auth; ds78) AND full chain verification to
+        // the system trust store with a matching sibling key
+        // (b26-1). A leaf from a private CA fails the chain
+        // leg even though issuer != subject.
+        let preliminary = cert::cert_cdn_facts(&bytes)
             .map(|f| !f.issuer.is_empty() && f.issuer != f.subject && f.ssl_server_yes)
             .unwrap_or(false);
         let rel = p
@@ -5890,6 +6721,8 @@ fn acme_find_cert(
             assessment.status,
             wallos_acme::CertStatus::Valid | wallos_acme::CertStatus::RenewalDue
         );
+        let issued_like =
+            preliminary && covers && valid_now && acme_chain_verified(root, &p, &bytes, domain);
         let better = match &best {
             None => true,
             Some((_, ba, best_covers, best_issued, best_na)) => {
@@ -5906,6 +6739,20 @@ fn acme_find_cert(
         }
     }
     best.map(|(rel, a, covers, issued, _)| (rel, a, covers, issued))
+}
+
+/// b30-1: renewal decision status. A certificate that does not
+/// cover the configured domain, or is not issued-like (self-
+/// signed), is not a valid cert for this domain however fresh it
+/// is: treat it as Unknown so renew restarts and re-issues
+/// instead of reporting "nothing to do".
+fn acme_effective_status(
+    cert: &Option<(String, wallos_acme::CertAssessment, bool, bool)>,
+) -> wallos_acme::CertStatus {
+    match cert {
+        Some((_, a, true, true)) => a.status,
+        _ => wallos_acme::CertStatus::Unknown,
+    }
 }
 
 /// Verify issuance after a live restart: poll for a cert covering
@@ -6154,13 +7001,26 @@ fn routing_sync(
         write_set.push((rel, bytes, 0o600));
     }
     write_set.extend(geo_files);
+    // b26-2: snapshot every file about to change BEFORE the
+    // commit; a restart failure after the commit restores the
+    // previous configs/state and restarts the cores on them,
+    // instead of leaving persistent state claiming both cores
+    // run the new rules while one still runs the old.
+    let snap_rels: Vec<&str> = write_set.iter().map(|(rel, _, _)| rel.as_str()).collect();
+    let snap = snapshot_files(root, &snap_rels)?;
     notes.extend(wwrite(root, &write_set)?);
     if restart.is_empty() {
         notes.push("routing state saved; no core config present to splice into".into());
     }
-    for unit in restart {
-        wsvc(g, exec, init, "restart", unit, &mut notes)?;
-    }
+    restart_or_restore(
+        root,
+        live_allowed(g),
+        exec,
+        init,
+        &restart,
+        &snap,
+        &mut notes,
+    )?;
     Ok(notes)
 }
 
@@ -7072,76 +7932,120 @@ fn wired_cmd(
                             "argo temp: trycloudflare domains come from live cloudflared quick tunnels; needs --live + ABOX_RS_ALLOW_LIVE=1 (or pass --vmess-domain/--vless-domain, or --vmess-log/--vless-log from a running tunnel)",
                         ));
                     }
-                    // Live capture: install cloudflared if absent,
-                    // write WS inbounds + units, start the quick
-                    // tunnels, poll their logs for the domains.
-                    if !root.join("usr/local/bin/cloudflared").is_file() {
-                        pre_notes.extend(bootstrap_guard::install_cloudflared(
+                    // b27-1: snapshot everything the boot
+                    // writes (sing-box config, subscription,
+                    // units) BEFORE any side effect, so a
+                    // capture/validate/restart failure rolls
+                    // back instead of leaving live tunnels and
+                    // WS inbounds with no .argo-state.
+                    let unit_rels: Vec<String> = ["argo-vmess", "argo-vless"]
+                        .iter()
+                        .map(|u| match init {
+                            schema::Init::Systemd => {
+                                format!("etc/systemd/system/{u}.service")
+                            }
+                            schema::Init::OpenRc => format!("etc/init.d/{u}"),
+                        })
+                        .collect();
+                    let mut snap_rels: Vec<&str> =
+                        vec![sb, core::subscription::TXT_REL, core::subscription::B64_REL];
+                    snap_rels.extend(unit_rels.iter().map(|r| r.as_str()));
+                    let snap = snapshot_files(root, &snap_rels)?;
+                    let prior_state = root.join("etc/ddr/.argo-state").is_file();
+                    let prior_sb = root.join(sb).is_file();
+                    let boot = (|| -> std::io::Result<()> {
+                        // Live capture: install cloudflared if absent,
+                        // write WS inbounds + units, start the quick
+                        // tunnels, poll their logs for the domains.
+                        if !root.join("usr/local/bin/cloudflared").is_file() {
+                            pre_notes.extend(bootstrap_guard::install_cloudflared(
+                                root,
+                                exec,
+                                &bootstrap_opts(args, g),
+                                false,
+                                init == schema::Init::Systemd,
+                            )?);
+                        }
+                        let boot_inbounds: Vec<Value> = serde_json::from_str(
+                            &argo_cdn::render_argo_ws_inbounds_json(&cfg).map_err(werr)?,
+                        )
+                        .map_err(|e| werr(e.to_string()))?;
+                        let mut boot_extra: Vec<(String, Vec<u8>, u32)> = Vec::new();
+                        for u in ["argo-vmess", "argo-vless"] {
+                            let (rel, text, mode) = match init {
+                                schema::Init::Systemd => (
+                                    format!("etc/systemd/system/{u}.service"),
+                                    argo_cdn::render_argo_systemd_unit(u, &cfg).map_err(werr)?,
+                                    0o600,
+                                ),
+                                schema::Init::OpenRc => (
+                                    format!("etc/init.d/{u}"),
+                                    argo_cdn::render_argo_openrc_unit(u, &cfg).map_err(werr)?,
+                                    0o755,
+                                ),
+                            };
+                            boot_extra.push((rel, text.into_bytes(), mode));
+                        }
+                        pre_notes.extend(argo_prepare(root, init, &["argo-vmess", "argo-vless"])?);
+                        pre_notes.extend(winbounds(
+                            root,
+                            sb,
+                            true,
+                            boot_inbounds,
+                            &[],
+                            &[("vmess", "VMess-Argo"), ("vless", "VLESS-Argo")],
+                            &[],
+                            &boot_extra,
+                        )?);
+                        wsvc(g, exec, init, "restart", "sing-box", &mut pre_notes)?;
+                        let capture_since = now_epoch();
+                        for u in ["argo-vmess", "argo-vless"] {
+                            wsvc(g, exec, init, "enable-now", u, &mut pre_notes)?;
+                        }
+                        if cfg.vmess_domain.is_none() {
+                            cfg.vmess_domain =
+                                argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
+                                    &root.join("etc/ddr/argo-vmess.log"),
+                                    capture_since,
+                                    argo_cdn::ARGO_CAPTURE_TRIES,
+                                    argo_cdn::ARGO_CAPTURE_INTERVAL,
+                                )?;
+                        }
+                        if cfg.vless_domain.is_none() {
+                            cfg.vless_domain =
+                                argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
+                                    &root.join("etc/ddr/argo-vless.log"),
+                                    capture_since,
+                                    argo_cdn::ARGO_CAPTURE_TRIES,
+                                    argo_cdn::ARGO_CAPTURE_INTERVAL,
+                                )?;
+                        }
+                        if cfg.vmess_domain.is_none() || cfg.vless_domain.is_none() {
+                            return Err(werr(
+                                "argo temp: cloudflared started but no trycloudflare domain captured from etc/ddr/argo-*.log; tunnel not claimed ready",
+                            ));
+                        }
+                        cfg.validate().map_err(werr)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = boot {
+                        return Err(match argo_temp_rollback(
                             root,
                             exec,
-                            &bootstrap_opts(args, g),
-                            false,
-                            init == schema::Init::Systemd,
-                        )?);
-                    }
-                    let boot_inbounds: Vec<Value> = serde_json::from_str(
-                        &argo_cdn::render_argo_ws_inbounds_json(&cfg).map_err(werr)?,
-                    )
-                    .map_err(|e| werr(e.to_string()))?;
-                    let mut boot_extra: Vec<(String, Vec<u8>, u32)> = Vec::new();
-                    for u in ["argo-vmess", "argo-vless"] {
-                        let (rel, text, mode) = match init {
-                            schema::Init::Systemd => (
-                                format!("etc/systemd/system/{u}.service"),
-                                argo_cdn::render_argo_systemd_unit(u, &cfg).map_err(werr)?,
-                                0o600,
-                            ),
-                            schema::Init::OpenRc => (
-                                format!("etc/init.d/{u}"),
-                                argo_cdn::render_argo_openrc_unit(u, &cfg).map_err(werr)?,
-                                0o755,
-                            ),
-                        };
-                        boot_extra.push((rel, text.into_bytes(), mode));
-                    }
-                    pre_notes.extend(argo_prepare(root, init, &["argo-vmess", "argo-vless"])?);
-                    pre_notes.extend(winbounds(
-                        root,
-                        sb,
-                        true,
-                        boot_inbounds,
-                        &[],
-                        &[("vmess", "VMess-Argo"), ("vless", "VLESS-Argo")],
-                        &[],
-                        &boot_extra,
-                    )?);
-                    wsvc(g, exec, init, "restart", "sing-box", &mut pre_notes)?;
-                    let capture_since = now_epoch();
-                    for u in ["argo-vmess", "argo-vless"] {
-                        wsvc(g, exec, init, "enable-now", u, &mut pre_notes)?;
-                    }
-                    if cfg.vmess_domain.is_none() {
-                        cfg.vmess_domain =
-                            argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
-                                &root.join("etc/ddr/argo-vmess.log"),
-                                capture_since,
-                                argo_cdn::ARGO_CAPTURE_TRIES,
-                                argo_cdn::ARGO_CAPTURE_INTERVAL,
-                            )?;
-                    }
-                    if cfg.vless_domain.is_none() {
-                        cfg.vless_domain =
-                            argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
-                                &root.join("etc/ddr/argo-vless.log"),
-                                capture_since,
-                                argo_cdn::ARGO_CAPTURE_TRIES,
-                                argo_cdn::ARGO_CAPTURE_INTERVAL,
-                            )?;
-                    }
-                    if cfg.vmess_domain.is_none() || cfg.vless_domain.is_none() {
-                        return Err(werr(
-                            "argo temp: cloudflared started but no trycloudflare domain captured from etc/ddr/argo-*.log; tunnel not claimed ready",
-                        ));
+                            init,
+                            live_allowed(g),
+                            &snap,
+                            prior_state,
+                            prior_sb,
+                            &mut pre_notes,
+                        ) {
+                            Ok(()) => wop(format!(
+                                "{e}; boot rolled back (tunnels stopped, pre-boot config/units restored)"
+                            )),
+                            Err(re) => std::io::Error::other(format!(
+                                "PARTIAL(rc5): {e}; rollback incomplete: {re}"
+                            )),
+                        });
                     }
                 }
                 cfg.validate().map_err(werr)?;
@@ -7480,6 +8384,37 @@ fn wired_cmd(
                 Ok(notes)
             }
             "off" => {
+                // b27-3: read+parse state BEFORE touching the
+                // live config; only NotFound is ignorable. A
+                // corrupt/unreadable state aborts with the
+                // inbound still in place, never Ok with
+                // enabled=1 persisted. The disabled state
+                // rides the same Tx as the inbound removal.
+                let extra: Vec<(String, Vec<u8>, u32)> = match crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/xhttp-cdn/state.env"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    Ok(text) => {
+                        let mut cfg =
+                                argo_cdn::XhttpCdnConfig::parse_state(&text).map_err(|e| {
+                                    werr(format!(
+                                        "xhttp-cdn off: state.env is corrupt ({e}); inbound left in place, fix or remove state.env then retry"
+                                    ))
+                                })?;
+                        cfg.enabled = false;
+                        vec![(
+                            "etc/ddr/xhttp-cdn/state.env".into(),
+                            cfg.render_state().map_err(werr)?.into_bytes(),
+                            0o600,
+                        )]
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => {
+                        return Err(werr(format!(
+                            "xhttp-cdn off: cannot read state.env ({e}); inbound left in place"
+                        )))
+                    }
+                };
                 let mut notes = winbounds(
                     root,
                     xr,
@@ -7488,24 +8423,8 @@ fn wired_cmd(
                     &[argo_cdn::XHTTP_CDN_TAG],
                     &[("vless", "XHTTP-CDN")],
                     &[],
-                    &[],
+                    &extra,
                 )?;
-                if let Ok(text) = crate::safe_open::read_capped_string(
-                    root.join("etc/ddr/xhttp-cdn/state.env"),
-                    crate::safe_open::CAP_CONFIG_BYTES,
-                ) {
-                    if let Ok(mut cfg) = argo_cdn::XhttpCdnConfig::parse_state(&text) {
-                        cfg.enabled = false;
-                        notes.extend(wwrite(
-                            root,
-                            &[(
-                                "etc/ddr/xhttp-cdn/state.env".into(),
-                                cfg.render_state().map_err(werr)?.into_bytes(),
-                                0o600,
-                            )],
-                        )?);
-                    }
-                }
                 wsvc(g, exec, init, "restart", "xray", &mut notes)?;
                 Ok(notes)
             }
@@ -7895,6 +8814,11 @@ fn wired_cmd(
                 write_set.push((rel, bytes, 0o600));
             }
             write_set.extend(geo_files);
+            // b26-2 (same splice shape as routing_sync):
+            // snapshot before commit, restore + restart-back
+            // on any restart failure.
+            let snap_rels: Vec<&str> = write_set.iter().map(|(rel, _, _)| rel.as_str()).collect();
+            let snap = snapshot_files(root, &snap_rels)?;
             notes.extend(wwrite(root, &write_set)?);
             notes.push(format!("warp rules owner={owner} count={} (managed rules rebuilt; foreign routing rules preserved)", rules.len()));
             let mut restart_units: Vec<&str> = Vec::new();
@@ -7904,7 +8828,15 @@ fn wired_cmd(
             if s_present {
                 restart_units.push("sing-box");
             }
-            restart_cores_present(g, exec, init, &restart_units, &mut notes)?;
+            restart_or_restore(
+                root,
+                live_allowed(g),
+                exec,
+                init,
+                &restart_units,
+                &snap,
+                &mut notes,
+            )?;
             Ok(notes)
         }
         "guard" => guard_cmd(args, g, exec, init),
@@ -8451,7 +9383,7 @@ fn wired_cmd(
                     .ok_or_else(|| {
                         werr("health probe-dns --server IP [--port 53] [--name example.com]")
                     })?;
-                let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(53);
+                let port: u16 = wport(arg("--port"), 53)?;
                 let name = arg("--name").unwrap_or_else(|| "example.com".into());
                 let mut samples = Vec::new();
                 for _ in 0..3 {
@@ -9001,7 +9933,25 @@ fn wired_cmd(
                         )
                         .unwrap_or_default(),
                     );
-                    let port_of = |k: &str, d: u16| env.get(k).parse().unwrap_or(d);
+                    // b28-3: a present-but-invalid env port is
+                    // a config error, never silently the
+                    // default (wrong-endpoint export). Absent
+                    // (empty) keeps the default; 0 is invalid.
+                    let port_of = |k: &str, d: u16| -> std::io::Result<u16> {
+                        let v = env.get(k);
+                        if v.is_empty() {
+                            return Ok(d);
+                        }
+                        v.parse::<u16>()
+                            .ok()
+                            .filter(|p| *p > 0)
+                            .ok_or_else(|| {
+                                werr(format!(
+                                    "ops clash: {k}={v:?} is not a valid port (1-65535); refusing to export a node for the wrong port"
+                                ))
+                            })
+                    };
+                    let mut clash_notes: Vec<String> = Vec::new();
                     let sni_of = |keys: &[&str]| {
                         for k in keys {
                             let v = env.get(k);
@@ -9060,7 +10010,7 @@ fn wired_cmd(
                         nodes.push(ops::ClashNode::Vision {
                             name: "VLESS-Vision-Reality".into(),
                             server: server.clone(),
-                            port: port_of("VLESS_PORT", 443),
+                            port: port_of("VLESS_PORT", 443)?,
                             uuid: secrets.uuid.clone(),
                             sni: sni_of(&["VISION_SNI", "VLESS_SNI"]),
                             public_key: secrets.reality_public_key.clone(),
@@ -9102,7 +10052,7 @@ fn wired_cmd(
                         nodes.push(ops::ClashNode::Xhttp {
                             name: "VLESS-XHTTP-Reality".into(),
                             server: server.clone(),
-                            port: port_of("XHTTP_PORT", 2053),
+                            port: port_of("XHTTP_PORT", 2053)?,
                             uuid: secrets.uuid.clone(),
                             sni: sni_of(&["XHTTP_SNI", "VLESS_SNI"]),
                             public_key: secrets.reality_public_key.clone(),
@@ -9122,7 +10072,7 @@ fn wired_cmd(
                         nodes.push(ops::ClashNode::Ss {
                             name: "SS-2022".into(),
                             server: server.clone(),
-                            port: port_of("SS_PORT", 8443),
+                            port: port_of("SS_PORT", 8443)?,
                             cipher: cipher.into(),
                             password: secrets.password.clone(),
                         });
@@ -9142,20 +10092,32 @@ fn wired_cmd(
                                 cert::hy2_cert_pin_colon(&root.join(core::HY2_CERT_REL)),
                             )
                         };
-                        nodes.push(ops::ClashNode::Hy2 {
-                            name: "Hysteria2".into(),
-                            server: server.clone(),
-                            port: port_of("HY2_BASE_PORT", 443),
-                            password: secrets.hy2_password.clone(),
-                            sni,
-                            fingerprint,
-                            ports: None,
-                            obfs_password: if secrets.hy2_obfs.is_empty() {
-                                None
-                            } else {
-                                Some(secrets.hy2_obfs.clone())
-                            },
-                        });
+                        // b28-1: no domain + no readable pin =
+                        // omit the node (like TUIC below), never
+                        // an unauthenticated skip-cert-verify
+                        // export; render_clash_yaml would refuse
+                        // the whole file, losing the other nodes.
+                        if sni.is_none() && fingerprint.is_none() {
+                            clash_notes.push(
+                                "hy2 node omitted: HY2_DOMAIN empty and no readable certificate fingerprint pin"
+                                    .into(),
+                            );
+                        } else {
+                            nodes.push(ops::ClashNode::Hy2 {
+                                name: "Hysteria2".into(),
+                                server: server.clone(),
+                                port: port_of("HY2_BASE_PORT", 443)?,
+                                password: secrets.hy2_password.clone(),
+                                sni,
+                                fingerprint,
+                                ports: None,
+                                obfs_password: if secrets.hy2_obfs.is_empty() {
+                                    None
+                                } else {
+                                    Some(secrets.hy2_obfs.clone())
+                                },
+                            });
+                        }
                     }
                     // TUIC node (v206): from the live sing-box
                     // tuic inbound + its self-signed cert pin.
@@ -9190,21 +10152,40 @@ fn wired_cmd(
                             .unwrap_or_default()
                             .trim_start_matches('/')
                             .to_string();
-                        let fingerprint = if cert_rel.is_empty() {
+                        // F4/v207: `..` in a live-config cert path
+                        // must not escape root (fingerprint oracle).
+                        let fingerprint = if cert_rel.is_empty()
+                            || cert_rel
+                                .split('/')
+                                .any(|c| c.is_empty() || c == "." || c == "..")
+                        {
                             None
                         } else {
                             cert::hy2_cert_pin_colon(&root.join(&cert_rel))
                         };
-                        if let Some(fingerprint) = fingerprint {
+                        // b28-4: absent listen_port defaults
+                        // 443; a present invalid/out-of-range/0
+                        // value omits the node, never exports
+                        // the wrong endpoint.
+                        let tuic_port: Option<u16> = match ib.get("listen_port") {
+                            None => Some(443),
+                            Some(v) => v
+                                .as_u64()
+                                .filter(|p| (1..=65535).contains(p))
+                                .map(|p| p as u16),
+                        };
+                        if tuic_port.is_none() {
+                            clash_notes.push(
+                                "tuic node omitted: listen_port present but not a valid port (1-65535)"
+                                    .into(),
+                            );
+                        }
+                        if let (Some(fingerprint), Some(tuic_port)) = (fingerprint, tuic_port) {
                             if !uuid.is_empty() && !password.is_empty() {
                                 nodes.push(ops::ClashNode::Tuic {
                                     name: "TUIC".into(),
                                     server: server.clone(),
-                                    port: ib
-                                        .get("listen_port")
-                                        .and_then(|v| v.as_u64())
-                                        .and_then(|p| u16::try_from(p).ok())
-                                        .unwrap_or(443),
+                                    port: tuic_port,
                                     uuid,
                                     password,
                                     sni: ib
@@ -9233,6 +10214,7 @@ fn wired_cmd(
                         root,
                         &[("etc/ddr/A-Box-clash.yaml".into(), yaml.into_bytes(), 0o600)],
                     )?;
+                    notes.extend(clash_notes);
                     notes.push(format!(
                         "clash nodes={} (from saved secrets/.env only)",
                         nodes.len()
@@ -9426,11 +10408,10 @@ fn wired_cmd(
                             }
                             _ => {}
                         }
-                        if facts.fstab_has_abox_block && !fstab.contains("# A-Box swap END") {
-                            return Err(werr(
-                                "swap remove refused: fstab A-Box swap block has no END marker; fix /etc/fstab manually",
-                            ));
-                        }
+                        // b29-1: exact marker structure validated
+                        // before swapoff/unlink; malformed fstab
+                        // refuses with nothing changed.
+                        let stripped_fstab = strip_abox_swap_block(&fstab)?;
                         if !live_allowed(g) {
                             notes.push(
                                 "swap remove offline: would swapoff /swapfile (if active), delete it, strip the fstab A-Box swap block and the managed marker; nothing changed (needs --live + ABOX_RS_ALLOW_LIVE=1)"
@@ -9462,36 +10443,24 @@ fn wired_cmd(
                             } else {
                                 notes.push("swapoff skipped: /swapfile not active".into());
                             }
-                            let sf = root.join(ops::SWAPFILE_PATH.trim_start_matches('/'));
-                            if sf.exists() {
-                                std::fs::remove_file(&sf)?;
-                                notes.push("removed /swapfile".into());
-                            }
-                            if facts.fstab_has_abox_block {
-                                let mut kept: Vec<&str> = Vec::new();
-                                let mut in_block = false;
-                                for line in fstab.lines() {
-                                    if line.trim() == "# A-Box swap BEGIN" {
-                                        in_block = true;
-                                        continue;
-                                    }
-                                    if line.trim() == "# A-Box swap END" {
-                                        in_block = false;
-                                        continue;
-                                    }
-                                    if !in_block {
-                                        kept.push(line);
-                                    }
-                                }
-                                let mut new_fstab = kept.join("\n");
-                                if !new_fstab.is_empty() {
-                                    new_fstab.push('\n');
-                                }
+                            // b29-2: strip fstab BEFORE unlinking
+                            // the swapfile. If the fstab write
+                            // fails, the entry still points at an
+                            // existing file (retry re-runs swapoff
+                            // check); if the unlink then fails, the
+                            // marker remains and a retry sees no
+                            // block/entry and finishes the removal.
+                            if let Some(new_fstab) = stripped_fstab {
                                 notes.extend(wwrite(
                                     root,
                                     &[("etc/fstab".into(), new_fstab.into_bytes(), 0o644)],
                                 )?);
                                 notes.push("stripped fstab A-Box swap block".into());
+                            }
+                            let sf = root.join(ops::SWAPFILE_PATH.trim_start_matches('/'));
+                            if sf.exists() {
+                                std::fs::remove_file(&sf)?;
+                                notes.push("removed /swapfile".into());
                             }
                             std::fs::remove_file(&marker)?;
                             notes.push("removed etc/ddr/.swapfile.managed marker".into());
@@ -9838,21 +10807,52 @@ fn wired_cmd(
                 // and is not gated). Unparseable versions do not
                 // gate (wallos_version_is_older -> None).
                 if !has("--allow-downgrade") {
-                    if let (Some(new_v), Ok(cur_text)) = (
-                        spec.version.as_deref(),
-                        crate::safe_open::read_capped_string(
-                            root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
-                            crate::safe_open::CAP_CONFIG_BYTES,
-                        ),
+                    if let Ok(cur_text) = crate::safe_open::read_capped_string(
+                        root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
+                        crate::safe_open::CAP_CONFIG_BYTES,
                     ) {
                         let cur_v = wallos_acme::wallos_parse_state(&cur_text)
                             .get("VERSION")
                             .cloned()
                             .unwrap_or_default();
-                        if wallos_acme::wallos_version_is_older(new_v, &cur_v) == Some(true) {
-                            return Err(werr(format!(
-                                "wallos install: {new_v} is older than installed {cur_v}; pass --allow-downgrade or use wallos rollback"
-                            )));
+                        if !cur_v.is_empty() {
+                            // F7/v207: effective version comes from
+                            // the image tag when it carries one (a
+                            // claimed --version cannot fake it), and
+                            // an unknown-version image over an
+                            // existing install needs the explicit
+                            // downgrade flag.
+                            let tag_v = spec
+                                .image
+                                .strip_prefix("bellamy/wallos:")
+                                .filter(|t| wallos_acme::wallos_version_is_older(t, t).is_some())
+                                .map(|t| t.to_string());
+                            let effective = tag_v.as_deref().or(spec.version.as_deref());
+                            match effective {
+                                Some(new_v)
+                                    if wallos_acme::wallos_version_is_older(new_v, &cur_v)
+                                        == Some(true) =>
+                                {
+                                    return Err(werr(format!(
+                                        "wallos install: {new_v} is older than installed {cur_v}; pass --allow-downgrade or use wallos rollback"
+                                    )));
+                                }
+                                Some(new_v)
+                                    if wallos_acme::wallos_version_is_older(new_v, &cur_v)
+                                        .is_none() =>
+                                {
+                                    return Err(werr(format!(
+                                        "wallos install: cannot compare version {new_v} with installed {cur_v}; pass --allow-downgrade to overwrite"
+                                    )));
+                                }
+                                None => {
+                                    return Err(werr(format!(
+                                        "wallos install: image {} has no known version and {cur_v} is installed; pass --allow-downgrade to overwrite",
+                                        spec.image
+                                    )));
+                                }
+                                _ => {}
+                            }
                         }
                     }
                 }
@@ -9873,17 +10873,33 @@ fn wired_cmd(
                 let state_text =
                     wallos_acme::wallos_state_text(&spec).map_err(|e| werr(e.to_string()))?;
                 // Prior state/compose bytes, restored if the
-                // container start fails after the write.
-                let prior_state = crate::safe_open::read_capped(
+                // container start fails after the write. b29-4:
+                // only NotFound means absent; any other read
+                // error aborts before docker rm, because the
+                // failure path would otherwise delete an existing
+                // unreadable/symlinked/oversized file as "None".
+                let read_prior = |rel: std::path::PathBuf,
+                                  cap: u64,
+                                  what: &str|
+                 -> std::io::Result<Option<Vec<u8>>> {
+                    match crate::safe_open::read_capped_nofollow(&rel, cap) {
+                        Ok(b) => Ok(Some(b)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(werr(format!(
+                            "wallos install: prior {what} unreadable ({e}); refusing to overwrite it"
+                        ))),
+                    }
+                };
+                let prior_state = read_prior(
                     root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
                     crate::safe_open::CAP_CONFIG_BYTES,
-                )
-                .ok();
-                let prior_compose = crate::safe_open::read_capped(
+                    "state",
+                )?;
+                let prior_compose = read_prior(
                     root.join("opt/wallos/docker-compose.yml"),
                     crate::safe_open::CAP_LARGE_BYTES,
-                )
-                .ok();
+                    "compose",
+                )?;
                 // Save the outgoing generation (state/compose +
                 // db/logos snapshot) before overwriting, so
                 // `wallos rollback` has a real target. ds82:
@@ -9892,7 +10908,10 @@ fn wired_cmd(
                 // snapshot failure (disk/permission/symlink in
                 // data) aborted with the service already down
                 // and nothing restarted it.
-                let saved_prev = wallos_snapshot_prev(root, &state_text)?;
+                // b29-3: stage only; commit as .prev after the
+                // new container starts, so a failed install does
+                // not destroy the pre-existing rollback target.
+                let staged_prev = wallos_stage_prev(root, &state_text)?;
                 // N-14: remove the same-name container BEFORE
                 // docker run (reinstall used to conflict), and
                 // before any state write so a docker failure
@@ -9935,38 +10954,69 @@ fn wired_cmd(
                     Err(e) => {
                         // Container already removed, state write
                         // failed: put the prior container back.
+                        // Staged snapshot discarded; .prev intact.
+                        let discard = match wallos_discard_staged(staged_prev) {
+                            Ok(()) => String::new(),
+                            Err(de) => format!("; staged snapshot cleanup also failed ({de})"),
+                        };
                         let outcome = wallos_restart_prior(g, exec, root, prior_state.as_deref());
                         return Err(werr(format!(
-                            "wallos install: state/compose write failed ({e}); {outcome}"
+                            "wallos install: state/compose write failed ({e}); {outcome}{discard}"
                         )));
                     }
                 }
-                if saved_prev {
-                    notes.push(
-                        "previous wallos generation saved (.abox-state.prev + .prev-data); `wallos rollback` restores it"
-                            .into(),
-                    );
-                }
+
                 let argv = wallos_run_argv(&spec);
                 let argv_ref: Vec<&str> = argv.iter().map(|s| s.as_str()).collect();
                 if let Err(e) = wlive(g, exec, &argv_ref, "docker run wallos", &mut notes) {
                     // State must not claim a version whose
                     // container never started: restore the
                     // prior generation's state/compose.
-                    let restore = |rel: &str, bytes: &Option<Vec<u8>>| match bytes {
-                        Some(b) => {
-                            let _ = tx::atomic_write(&root.join(rel), b, 0o600);
+                    let mut problems: Vec<String> = Vec::new();
+                    for (rel, bytes) in [
+                        ("opt/wallos/.abox-state", &prior_state),
+                        ("opt/wallos/docker-compose.yml", &prior_compose),
+                    ] {
+                        let r = match bytes {
+                            Some(b) => tx::atomic_write(&root.join(rel), b, 0o600),
+                            None => match std::fs::remove_file(root.join(rel)) {
+                                Ok(()) => Ok(()),
+                                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                                Err(e2) => Err(e2),
+                            },
+                        };
+                        if let Err(re) = r {
+                            problems.push(format!("restore {rel} failed ({re})"));
                         }
-                        None => {
-                            let _ = std::fs::remove_file(root.join(rel));
-                        }
-                    };
-                    restore("opt/wallos/.abox-state", &prior_state);
-                    restore("opt/wallos/docker-compose.yml", &prior_compose);
+                    }
+                    if let Err(de) = wallos_discard_staged(staged_prev) {
+                        problems.push(format!("staged snapshot cleanup failed ({de})"));
+                    }
                     let outcome = wallos_restart_prior(g, exec, root, prior_state.as_deref());
                     return Err(werr(format!(
-                        "wallos install: docker run failed ({e}); prior state/compose restored; {outcome} -- fix docker and re-run install"
+                        "wallos install: docker run failed ({e}); prior state/compose {}; {outcome} -- fix docker and re-run install",
+                        if problems.is_empty() {
+                            "restored".to_string()
+                        } else {
+                            format!("PARTIALLY restored: {}", problems.join("; "))
+                        }
                     )));
+                }
+                // New container started: now commit the staged
+                // outgoing generation as the rollback target. A
+                // commit failure does not fail the install (the
+                // container is running); the older .prev remains
+                // the rollback target and the note says so.
+                if let Some(staged) = staged_prev {
+                    match wallos_commit_prev(root, staged) {
+                        Ok(()) => notes.push(
+                            "previous wallos generation saved (.abox-state.prev + .prev-data); `wallos rollback` restores it"
+                                .into(),
+                        ),
+                        Err(e) => notes.push(format!(
+                            "wallos install: previous-generation snapshot commit failed ({e}); rollback target remains the older .prev generation"
+                        )),
+                    }
                 }
                 Ok(notes)
             }
@@ -9975,42 +11025,90 @@ fn wired_cmd(
                 // compose, db/logos data), then recreate the
                 // container from the restored spec. Reversible:
                 // rolling back again returns to this generation.
-                let prev_state = crate::safe_open::read_capped_string(root.join(WALLOS_PREV_STATE), crate::safe_open::CAP_CONFIG_BYTES)
-                    .map_err(|_| {
-                        werr("wallos rollback: no previous generation saved (.abox-state.prev absent; install a different version first)")
-                    })?;
+                let prev_state = match crate::safe_open::read_capped_string_nofollow(
+                    root.join(WALLOS_PREV_STATE),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    Ok(t) => t,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        return Err(werr("wallos rollback: no previous generation saved (.abox-state.prev absent; install a different version first)"))
+                    }
+                    Err(e) => {
+                        return Err(werr(format!(
+                            "wallos rollback: previous state unreadable ({e}); nothing changed"
+                        )))
+                    }
+                };
                 let mut prev_spec = wallos_acme::wallos_spec_from_state(
                     &wallos_acme::wallos_parse_state(&prev_state),
                 )
                 .map_err(|e| werr(format!("wallos rollback: previous state invalid: {e}")))?;
                 prev_spec.dir = wallos_dir_for_root(root);
-                let cur_state = crate::safe_open::read_capped_string(
+                // b29-5: only NotFound means "no current
+                // generation". Any other read error aborts before
+                // the data swap; treating it as absent deleted
+                // .prev state/compose and, on compensation, the
+                // current state itself.
+                let read_opt = |rel: std::path::PathBuf,
+                                cap: u64,
+                                what: &str|
+                 -> std::io::Result<Option<Vec<u8>>> {
+                    match crate::safe_open::read_capped_nofollow(&rel, cap) {
+                        Ok(b) => Ok(Some(b)),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                        Err(e) => Err(werr(format!(
+                            "wallos rollback: {what} unreadable ({e}); nothing changed"
+                        ))),
+                    }
+                };
+                let cur_state = match crate::safe_open::read_capped_string_nofollow(
                     root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
                     crate::safe_open::CAP_CONFIG_BYTES,
-                )
-                .ok();
+                ) {
+                    Ok(t) => Some(t),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        return Err(werr(format!(
+                            "wallos rollback: current state unreadable ({e}); nothing changed"
+                        )))
+                    }
+                };
+                let cur_compose = read_opt(
+                    root.join("opt/wallos/docker-compose.yml"),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                    "current compose",
+                )?;
+                let raw_prev_compose = read_opt(
+                    root.join(WALLOS_PREV_COMPOSE),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                    "previous compose",
+                )?;
                 // Regenerate from the root-corrected spec: a
                 // stored compose from a sandbox install may carry
                 // the host /opt/wallos volume (leg4 leak).
-                let prev_compose = wallos_acme::wallos_compose_yaml(&prev_spec)
-                    .map(|t| t.into_bytes())
-                    .unwrap_or_else(|_| {
-                        crate::safe_open::read_capped(
-                            root.join(WALLOS_PREV_COMPOSE),
-                            crate::safe_open::CAP_LARGE_BYTES,
-                        )
-                        .unwrap_or_default()
-                    });
-                let cur_compose = crate::safe_open::read_capped(
-                    root.join("opt/wallos/docker-compose.yml"),
-                    crate::safe_open::CAP_LARGE_BYTES,
-                )
-                .ok();
-                let raw_prev_compose = crate::safe_open::read_capped(
-                    root.join(WALLOS_PREV_COMPOSE),
-                    crate::safe_open::CAP_LARGE_BYTES,
-                )
-                .ok();
+                // b29-6: if regeneration fails, fall back only to
+                // a successfully read, non-empty stored compose;
+                // both failing aborts instead of writing an empty
+                // docker-compose.yml and reporting success.
+                let prev_compose = match wallos_acme::wallos_compose_yaml(&prev_spec) {
+                    Ok(t) if !t.trim().is_empty() => t.into_bytes(),
+                    Ok(_) => match &raw_prev_compose {
+                        Some(b) if !b.is_empty() => b.clone(),
+                        _ => {
+                            return Err(werr(
+                                "wallos rollback: regenerated compose is empty and no stored previous compose exists; nothing changed",
+                            ))
+                        }
+                    },
+                    Err(e) => match &raw_prev_compose {
+                        Some(b) if !b.is_empty() => b.clone(),
+                        _ => {
+                            return Err(werr(format!(
+                                "wallos rollback: cannot render previous compose ({e}) and no stored previous compose exists; nothing changed"
+                            )))
+                        }
+                    },
+                };
                 let has_prev_data = root.join(WALLOS_PREV_DATA).is_dir();
                 // ds82: the swap sequence is compensated. The
                 // old code chained db swap, logos swap, state
@@ -10057,6 +11155,12 @@ fn wired_cmd(
                         // Nothing was current: the previous slot
                         // is consumed by this restore.
                         let _ = std::fs::remove_file(root.join(WALLOS_PREV_STATE));
+                        let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
+                    } else if cur_compose.is_none() {
+                        // Current generation has no compose: the
+                        // .prev slot must not keep the older
+                        // generation's compose beside its state.
+                        // Compensation restores raw_prev_compose.
                         let _ = std::fs::remove_file(root.join(WALLOS_PREV_COMPOSE));
                     }
                     notes.push(format!(
@@ -10394,17 +11498,26 @@ fn wired_cmd(
                 spec.dir = wallos_dir_for_root(root);
                 let mut repaired: Vec<String> = Vec::new();
                 for leaf in ["db", "logos"] {
+                    // b29-7: ensure unconditionally (as install
+                    // does). is_dir() follows symlinks, so a
+                    // symlinked leaf to a directory bypassed the
+                    // symlink refusal and the container started
+                    // on the redirected host directory.
                     let dir = root.join("opt/wallos").join(leaf);
-                    if !dir.is_dir() {
-                        crate::safe_open::ensure_dir_mode(
-                            root,
-                            &format!("opt/wallos/{leaf}"),
-                            &crate::safe_open::EnsureDir {
-                                mode: 0o755,
-                                chmod_existing: false,
-                                chown_root: false,
-                            },
-                        )?;
+                    let was_missing = matches!(
+                        std::fs::symlink_metadata(&dir),
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+                    );
+                    crate::safe_open::ensure_dir_mode(
+                        root,
+                        &format!("opt/wallos/{leaf}"),
+                        &crate::safe_open::EnsureDir {
+                            mode: 0o755,
+                            chmod_existing: false,
+                            chown_root: false,
+                        },
+                    )?;
+                    if was_missing {
                         repaired.push(format!("recreated opt/wallos/{leaf}"));
                     }
                 }
@@ -10527,7 +11640,51 @@ fn wired_cmd(
                         let mut disk_errs: Vec<String> = Vec::new();
                         for m in &members {
                             let rel = m.path.trim_end_matches('/');
-                            let p = bundle.join(rel);
+                            // b30-5: inspect every component
+                            // without following symlinks. A
+                            // symlinked intermediate (db/sub ->
+                            // outside) previously let the final
+                            // symlink_metadata certify a member
+                            // outside the bundle; absolute/dot
+                            // components escaped via join.
+                            let comps: Vec<&str> = rel.split('/').collect();
+                            if rel.is_empty()
+                                || rel.starts_with('/')
+                                || comps
+                                    .iter()
+                                    .any(|c| c.is_empty() || *c == "." || *c == "..")
+                            {
+                                disk_errs.push(format!("member path escapes bundle: {rel}"));
+                                continue;
+                            }
+                            let mut p = bundle.to_path_buf();
+                            let mut walk_err: Option<String> = None;
+                            for (i, comp) in comps.iter().enumerate() {
+                                p.push(comp);
+                                match std::fs::symlink_metadata(&p) {
+                                    Err(_) => {
+                                        walk_err = Some(format!("member missing on disk: {rel}"));
+                                        break;
+                                    }
+                                    Ok(meta) if meta.file_type().is_symlink() => {
+                                        walk_err = Some(format!(
+                                            "member path has a symlink component: {rel}"
+                                        ));
+                                        break;
+                                    }
+                                    Ok(meta) if i + 1 < comps.len() && !meta.is_dir() => {
+                                        walk_err = Some(format!(
+                                            "member path component is not a directory: {rel}"
+                                        ));
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                }
+                            }
+                            if let Some(e) = walk_err {
+                                disk_errs.push(e);
+                                continue;
+                            }
                             match std::fs::symlink_metadata(&p) {
                                 Err(_) => disk_errs.push(format!("member missing on disk: {rel}")),
                                 Ok(meta) if meta.file_type().is_symlink() => {
@@ -10641,11 +11798,14 @@ fn wired_cmd(
                     ),
                     format!(
                         "renew_action={:?} port80_still_needed={} renew_timer={}",
-                        wallos_acme::renew_action(!facts.domain.is_empty(), status),
+                        wallos_acme::renew_action(
+                            !facts.domain.is_empty(),
+                            acme_effective_status(&cert),
+                        ),
                         wallos_acme::http01_port_still_needed(
                             http01 && !domain.is_empty(),
                             Some(facts.alt_port_80),
-                            status
+                            acme_effective_status(&cert),
                         ),
                         root.join("etc/systemd/system/abox-acme-renew.timer")
                             .is_file()
@@ -10656,10 +11816,7 @@ fn wired_cmd(
             if sub == "renew" {
                 let domain = facts.domain.clone();
                 let cert = acme_find_cert(root, &domain);
-                let status = cert
-                    .as_ref()
-                    .map(|(_, a, _, _)| a.status)
-                    .unwrap_or(wallos_acme::CertStatus::Unknown);
+                let status = acme_effective_status(&cert);
                 return match wallos_acme::renew_action(!domain.is_empty(), status) {
                     wallos_acme::RenewAction::NotConfigured => {
                         Err(werr("acme renew: no acme block in hysteria config"))
@@ -11107,32 +12264,55 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 // registry (live OpenRC verification 2026-12-16:
                 // both the abox-* user and the INPUT ACCEPT rules
                 // survived a full uninstall).
+                // b30-3: only NotFound means no recorded users.
+                // Any other read error aborts before uninstall
+                // deletes etc/ddr and orphans the accounts.
+                let created_users_text = if family == "full" && !opts.keep_state {
+                    match crate::safe_open::read_capped_string(
+                        g.root.join("etc/ddr/.created-service-users"),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    ) {
+                        Ok(t) => t,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                        Err(e) => {
+                            return Err(wop(format!(
+                                "uninstall aborted: etc/ddr/.created-service-users unreadable ({e}); fix or remove it, then retry (nothing removed)"
+                            )))
+                        }
+                    }
+                } else {
+                    String::new()
+                };
                 let created_users: Vec<(String, Option<u32>)> =
                     if family == "full" && !opts.keep_state {
-                        crate::safe_open::read_capped_string(
-                            g.root.join("etc/ddr/.created-service-users"),
-                            crate::safe_open::CAP_CONFIG_BYTES,
-                        )
-                        .unwrap_or_default()
-                        .lines()
-                        .filter_map(|l| {
-                            let (name, uid) = match l.trim().split_once(':') {
-                                Some((n, u)) => (n, u.parse::<u32>().ok()),
-                                None => (l.trim(), None),
-                            };
-                            service::SERVICE_USERS
-                                .contains(&name)
-                                .then(|| (name.to_string(), uid))
-                        })
-                        .collect()
+                        created_users_text
+                            .lines()
+                            .filter_map(|l| {
+                                let (name, uid) = match l.trim().split_once(':') {
+                                    Some((n, u)) => (n, u.parse::<u32>().ok()),
+                                    None => (l.trim(), None),
+                                };
+                                service::SERVICE_USERS
+                                    .contains(&name)
+                                    .then(|| (name.to_string(), uid))
+                            })
+                            .collect()
                     } else {
                         Vec::new()
                     };
                 let mut fw_notes: Vec<String> = Vec::new();
                 if family == "full" && live_allowed(g) {
+                    // b30-2: failed live firewall cleanup aborts
+                    // before uninstall_full deletes the registry
+                    // needed to retry; rules must not outlive
+                    // their record while uninstall reports success.
                     match apply::live::remove_all_firewall_live(&g.root, &mut *exec) {
                         Ok(notes) => fw_notes.extend(notes),
-                        Err(e) => fw_notes.push(format!("firewall cleanup failed: {e}")),
+                        Err(e) => {
+                            return Err(wop(format!(
+                                "uninstall aborted: live firewall cleanup failed ({e}); firewall registry preserved under etc/ddr -- fix the firewall backend and retry uninstall"
+                            )))
+                        }
                     }
                 }
                 let mut report = match family.as_str() {
@@ -11392,6 +12572,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // xray/hy2 reference geosite/ACL by name and
                         // keep the offline "derive skipped" path.
                         let mut notes = vec![format!("cn-block {sub}")];
+                        let before_artifacts = cn_artifact_snapshot(&g.root);
                         if sub == "on" {
                             let needs_artifacts =
                                 (g.root.join("etc/sing-box/config.json").is_file()
@@ -11448,8 +12629,16 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             Ok(n) => {
                                 notes.extend(n);
                                 // N-15: the switch must reach
-                                // the running cores now.
-                                restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                                // the running cores now (config or
+                                // derived-artifact change, b30-4).
+                                restart_cn_changed_cores(
+                                    g,
+                                    &mut *exec,
+                                    init,
+                                    &before,
+                                    &before_artifacts,
+                                    &mut notes,
+                                )?;
                                 Ok(notes)
                             }
                             Err(e) => Err(cn_block_sync_error(
@@ -11468,13 +12657,21 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             &g.root,
                             &["xray", "sing-box", "hysteria", "shadowsocks"],
                         );
+                        let before_artifacts = cn_artifact_snapshot(&g.root);
                         let mut notes = cnblock::derive_artifacts(
                             &g.root,
                             arg("--geo-dir")
                                 .as_deref()
                                 .unwrap_or("usr/local/share/xray"),
                         )?;
-                        restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                        restart_cn_changed_cores(
+                            g,
+                            &mut *exec,
+                            init,
+                            &before,
+                            &before_artifacts,
+                            &mut notes,
+                        )?;
                         Ok(notes)
                     }
                     "sync" => {
@@ -11503,7 +12700,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 // refresh is an error (stale links must not keep
                 // serving revoked users silently).
                 let refresh = |notes: &mut Vec<String>| -> std::io::Result<()> {
-                    let server = arg("--server").unwrap_or_default();
+                    let server = normalize_server_arg(arg("--server"));
                     match toolbox::rebuild_subscription(&g.root, &server) {
                         Ok(n) => {
                             notes.extend(n);
@@ -11767,8 +12964,8 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // run: say so in notes instead of failing
                         // a sync that otherwise succeeded, and
                         // never claim the subscription is fresh.
-                        let server_resolvable =
-                            arg("--server").is_some_and(|s| !s.trim().is_empty()) || {
+                        let server_resolvable = !normalize_server_arg(arg("--server")).is_empty()
+                            || {
                                 let link = crate::envfile::parse_env(
                                     &crate::safe_open::read_capped_string(
                                         g.root.join("etc/ddr/.env"),
@@ -11805,15 +13002,17 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                     }
                     "links" => {
                         let secrets = core::load_secrets(&g.root);
-                        let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(443);
+                        // b31-2: explicit invalid/out-of-range
+                        // --port is an error, never silently 443.
+                        let port: u16 = wport(arg("--port"), 443)?;
                         // Bash derives the link host from .env
                         // LINK_IP when not passed (same fallback as
                         // subscription rebuild); --server overrides.
                         // N-28: an explicitly empty --server
                         // means "not given" (menu used to pass
                         // it), fall back to LINK_IP too.
-                        let server = arg("--server")
-                            .filter(|s| !s.trim().is_empty())
+                        let server = Some(normalize_server_arg(arg("--server")))
+                            .filter(|s| !s.is_empty())
                             .unwrap_or_else(|| {
                                 crate::envfile::parse_env(
                                     &crate::safe_open::read_capped_string(
@@ -11825,7 +13024,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                 .get("LINK_IP")
                                 .to_string()
                             });
-                        let server = if server == "N/A" {
+                        let server = if server.trim() == "N/A" {
                             String::new()
                         } else {
                             server
@@ -11907,7 +13106,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 Ok(notes)
             }
             "subscription" => {
-                toolbox::rebuild_subscription(&g.root, &arg("--server").unwrap_or_default())
+                toolbox::rebuild_subscription(&g.root, &normalize_server_arg(arg("--server")))
             }
             "shortcut" => toolbox::install_shortcut(
                 &g.root,
@@ -11961,10 +13160,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // Bash dns_*_prefer: measure for real;
                         // apply only with --apply (the menu asks
                         // first, exactly like Bash).
-                        let mode = dns::BenchMode::parse(
-                            args.get(1).map(|s| s.as_str()).unwrap_or("plain"),
-                        )
-                        .ok_or_else(|| {
+                        let mode = dns::BenchMode::parse(dns_auto_mode(args)).ok_or_else(|| {
                             std::io::Error::new(
                                 std::io::ErrorKind::InvalidInput,
                                 "dns auto [plain|dot|doh] [--apply]",
@@ -12262,12 +13458,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
     // is suppressed (N-32: cron-quiet must not swallow the rc).
     let diag_rc = |lines: &[String]| -> i32 {
         if cmd == "health" && matches!(args.first().map(|s| s.as_str()), Some("diag") | None) {
-            lines
-                .iter()
-                .find_map(|l| l.strip_prefix("diag_json="))
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|v| v.get("exit_code").and_then(|x| x.as_i64()))
-                .unwrap_or(0) as i32
+            diag_exit_code(lines)
         } else {
             0
         }
@@ -12840,18 +14031,50 @@ impl MenuCtx<'_> {
                 libc::raise(sig);
             }
         }
+        // Block SIGINT/SIGTERM while SAVED/handlers/termios are
+        // being installed or torn down (b31-6): the handler reads
+        // SAVED concurrently with the main thread's writes, a
+        // data race that can restore a torn termios. A signal
+        // arriving while blocked is delivered after unblock,
+        // by then with the default disposition restored.
+        unsafe fn block_signals() -> libc::sigset_t {
+            let mut set: libc::sigset_t = std::mem::zeroed();
+            let mut old: libc::sigset_t = std::mem::zeroed();
+            libc::sigemptyset(&mut set);
+            libc::sigaddset(&mut set, libc::SIGINT);
+            libc::sigaddset(&mut set, libc::SIGTERM);
+            libc::sigprocmask(libc::SIG_BLOCK, &set, &mut old);
+            old
+        }
+        unsafe fn unblock_signals(old: &libc::sigset_t) {
+            libc::sigprocmask(libc::SIG_SETMASK, old, std::ptr::null_mut());
+        }
         let mut saved: Option<libc::termios> = None;
         unsafe {
             if libc::isatty(libc::STDIN_FILENO) == 1 {
+                // b31-5: on a TTY, echo must provably be off
+                // before reading. tcgetattr/tcsetattr failure
+                // aborts the prompt instead of reading the
+                // secret with echo enabled.
+                let old_mask = block_signals();
                 let mut t: libc::termios = std::mem::zeroed();
-                if libc::tcgetattr(libc::STDIN_FILENO, &mut t) == 0 {
-                    saved = Some(t);
-                    *SAVED.0.get() = Some(t);
-                    libc::signal(libc::SIGINT, restore_and_reraise as *const () as usize);
-                    libc::signal(libc::SIGTERM, restore_and_reraise as *const () as usize);
-                    t.c_lflag &= !libc::ECHO;
-                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
+                if libc::tcgetattr(libc::STDIN_FILENO, &mut t) != 0 {
+                    unblock_signals(&old_mask);
+                    eprintln!("cannot read terminal settings; secret prompt aborted (echo state unproven)");
+                    return None;
                 }
+                let orig = t;
+                t.c_lflag &= !libc::ECHO;
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) != 0 {
+                    unblock_signals(&old_mask);
+                    eprintln!("cannot disable terminal echo; secret prompt aborted");
+                    return None;
+                }
+                saved = Some(orig);
+                *SAVED.0.get() = Some(orig);
+                libc::signal(libc::SIGINT, restore_and_reraise as *const () as usize);
+                libc::signal(libc::SIGTERM, restore_and_reraise as *const () as usize);
+                unblock_signals(&old_mask);
             }
         }
         // Raw path: a secret containing control characters must
@@ -12861,10 +14084,14 @@ impl MenuCtx<'_> {
         let r = self.ask_plain(&p).map(|l| l.trim().to_string());
         if let Some(t) = saved {
             unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t);
-                *SAVED.0.get() = None;
+                let old_mask = block_signals();
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &t) != 0 {
+                    eprintln!("warning: failed to restore terminal echo");
+                }
                 libc::signal(libc::SIGINT, libc::SIG_DFL);
                 libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                *SAVED.0.get() = None;
+                unblock_signals(&old_mask);
             }
             println!();
         }
@@ -12872,9 +14099,11 @@ impl MenuCtx<'_> {
     }
 
     fn invalid(&self, input: &str) {
+        // b31-7: never echo raw control sequences to the root
+        // terminal, whichever caller forgot to sanitize.
         println!(
             "{}",
-            menu_pages::invalid_line(&self.lang, self.theme, input)
+            menu_pages::invalid_line(&self.lang, self.theme, &sanitize_menu_input(input))
         );
         std::thread::sleep(std::time::Duration::from_secs(1));
     }
@@ -12898,7 +14127,7 @@ impl MenuCtx<'_> {
             let Some(raw) = self.ask_plain(&prompt) else {
                 return Flow::Eof;
             };
-            let line = menu::normalize_digits(raw.trim());
+            let line = menu::normalize_digits(sanitize_menu_input(raw.trim()).trim());
             if line.is_empty() || line == "0" {
                 return Flow::Back;
             }
@@ -13091,21 +14320,7 @@ impl MenuCtx<'_> {
                                 // content): UUID, *_PASS, SHORT_ID,
                                 // OBFS, tokens and friends must not
                                 // leak onto the terminal / logs.
-                                let key = line
-                                    .split('=')
-                                    .next()
-                                    .unwrap_or("")
-                                    .trim()
-                                    .trim_start_matches("export ")
-                                    .to_ascii_uppercase();
-                                let secret = envfile::is_secret_key(&key)
-                                    || key.contains("PASS")
-                                    || key.contains("SECRET")
-                                    || key.contains("PRIVATE")
-                                    || key.contains("TOKEN")
-                                    || key.contains("OBFS")
-                                    || key == "UUID"
-                                    || key == "SHORT_ID";
+                                let (key, secret) = env_line_secret_key(line);
                                 if secret {
                                     println!("{key}=<redacted>");
                                 } else {
@@ -13385,6 +14600,9 @@ impl MenuCtx<'_> {
                             Err(e) => failures.push(format!("{rel}: {e}")),
                         }
                     }
+                    // b32: mutation is done; do not hold the
+                    // write lock across printing/pause.
+                    drop(_lock);
                     println!(
                         "{}",
                         self.theme.green(&format!(
@@ -13655,19 +14873,62 @@ impl MenuCtx<'_> {
                 ("TRAFFIC_LIMIT_MODE".to_string(), mode.to_string()),
             ],
         )?;
-        tx::atomic_write(&self.root().join("etc/ddr/.env"), out.as_bytes(), 0o600)?;
-        // N-28: legacy json removal failure is an error, not a
-        // silent "cleared" (NotFound = already gone).
-        match std::fs::remove_file(&legacy) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(std::io::Error::new(
-                e.kind(),
+        // b32: move the legacy file aside BEFORE committing
+        // .env. The metadata preflight cannot prove removability
+        // (immutable file, read-only dir): renaming first turns
+        // that failure into a clean abort with .env untouched,
+        // and any later failure can restore both files.
+        let legacy_aside = self.root().join(format!(
+            "etc/ddr/.traffic-limit.json.aside-{}",
+            std::process::id()
+        ));
+        if std::fs::symlink_metadata(&legacy_aside).is_ok() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
                 format!(
-                    "traffic limit saved to .env but legacy traffic-limit.json removal failed: {e}"
+                    "stale {} from an interrupted save; inspect it before retrying",
+                    legacy_aside.display()
                 ),
-            )),
+            ));
         }
+        let moved_aside = match std::fs::rename(&legacy, &legacy_aside) {
+            Ok(()) => true,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => return Err(e),
+        };
+        let env_path = self.root().join("etc/ddr/.env");
+        if let Err(e) = tx::atomic_write(&env_path, out.as_bytes(), 0o600) {
+            if moved_aside {
+                if let Err(re) = std::fs::rename(&legacy_aside, &legacy) {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("{e}; restoring legacy traffic-limit.json also failed: {re}"),
+                    ));
+                }
+            }
+            return Err(e);
+        }
+        if moved_aside {
+            // N-28: legacy removal failure is an error, not a
+            // silent "cleared"; roll .env back so the reported
+            // failure matches the on-disk state.
+            if let Err(e) = std::fs::remove_file(&legacy_aside) {
+                let mut msg = format!(
+                    "legacy traffic-limit.json removal failed: {e}; traffic limit not saved"
+                );
+                if let Err(re) = tx::atomic_write(&env_path, cur.as_bytes(), 0o600) {
+                    msg.push_str(&format!("; .env rollback also failed: {re}"));
+                }
+                if let Err(re) = std::fs::rename(&legacy_aside, &legacy) {
+                    msg.push_str(&format!(
+                        "; legacy file left at {} ({re})",
+                        legacy_aside.display()
+                    ));
+                }
+                return Err(std::io::Error::new(e.kind(), msg));
+            }
+        }
+        Ok(())
     }
 
     fn page_traffic(&mut self) -> bool {
@@ -14389,6 +15650,7 @@ impl MenuCtx<'_> {
     fn page_split_rules(&mut self, editor: bool) -> bool {
         loop {
             let rules = self.routing_rules();
+            let rendered = &rules;
             let mut notes: Vec<menu_pages::Text> = rules
                 .iter()
                 .enumerate()
@@ -14435,6 +15697,19 @@ impl MenuCtx<'_> {
                         continue;
                     };
                     let mut rules = self.routing_rules();
+                    // b32: the index refers to the RENDERED list;
+                    // if a concurrent edit changed it while the
+                    // prompt was open, deleting by index could
+                    // remove a different rule. Abort unchanged.
+                    if rules != *rendered {
+                        println!(
+                            "{}",
+                            self.theme
+                                .red(menu_pages::trx(&self.lang, "split_rule_fail"))
+                        );
+                        self.pause();
+                        continue;
+                    }
                     let i: usize = idx.parse().unwrap_or(0);
                     if i >= 1 && i <= rules.len() {
                         rules.remove(i - 1);
@@ -14485,6 +15760,15 @@ impl MenuCtx<'_> {
                         continue;
                     };
                     let mut rules = self.routing_rules();
+                    if rules != *rendered {
+                        println!(
+                            "{}",
+                            self.theme
+                                .red(i18n::tr(&self.lang, "v202_index_out_of_range"))
+                        );
+                        self.pause();
+                        continue;
+                    }
                     let i: usize = idx.parse().unwrap_or(0);
                     let j = if n == 3 {
                         i.wrapping_sub(1)
@@ -14517,6 +15801,97 @@ impl MenuCtx<'_> {
 /// Ok(true) = at least one removed, Ok(false) = both absent,
 /// Err = a real removal failure (both still attempted; absent
 /// is never reported as an error and an error never as absent).
+/// Canonical key + secret verdict for one .env display line
+/// (b32): an optional `export` keyword may be any case and be
+/// followed by arbitrary whitespace (`export\tUUID=...`,
+/// `export  UUID=...` are valid dotenv and must not bypass
+/// redaction), and UUID/SHORT_ID match as substrings so
+/// suffixed variants stay hidden too.
+fn env_line_secret_key(line: &str) -> (String, bool) {
+    let mut k = line.split('=').next().unwrap_or("").trim();
+    if k.len() > 6
+        && k[..6].eq_ignore_ascii_case("export")
+        && k[6..].starts_with(char::is_whitespace)
+    {
+        k = k[6..].trim_start();
+    }
+    let key = k.trim().to_ascii_uppercase();
+    let secret = envfile::is_secret_key(&key)
+        || key.contains("PASS")
+        || key.contains("SECRET")
+        || key.contains("PRIVATE")
+        || key.contains("TOKEN")
+        || key.contains("OBFS")
+        || key.contains("UUID")
+        || key.contains("SHORT_ID");
+    (key, secret)
+}
+
+/// Snapshot a small managed file for two-file rollback (b33/b34):
+/// Ok(None) only when genuinely absent; a directory, symlink or
+/// unreadable file aborts BEFORE any write instead of being
+/// discovered halfway through the pair.
+fn snapshot_small_file(path: &std::path::Path) -> std::io::Result<Option<Vec<u8>>> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.is_file() => {
+            crate::safe_open::read_capped_nofollow(path, crate::safe_open::CAP_CONFIG_BYTES)
+                .map(Some)
+        }
+        Ok(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("{} is not a regular file", path.display()),
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+fn restore_small_file(
+    path: &std::path::Path,
+    snap: &Option<Vec<u8>>,
+    mode: u32,
+) -> std::io::Result<()> {
+    match snap {
+        Some(bytes) => tx::atomic_write(path, bytes, mode),
+        None => match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e),
+        },
+    }
+}
+
+/// Write BOTH zram configs or neither (b33): snapshot both
+/// first (a non-regular/unreadable target aborts before any
+/// write), and if the second write fails restore the first
+/// file's previous content (or absence) so the generator conf
+/// and the recorded etc/ddr/zram.conf never disagree.
+fn write_zram_configs(root: &std::path::Path, size_mb: u64) -> std::io::Result<()> {
+    let gen = root.join("etc/systemd/zram-generator.conf");
+    let rec = root.join("etc/ddr/zram.conf");
+    let gen_snap = snapshot_small_file(&gen)?;
+    let _rec_snap = snapshot_small_file(&rec)?;
+    tx::atomic_write(
+        &gen,
+        ops::render_zram_generator_conf(size_mb, "zstd").as_bytes(),
+        0o644,
+    )?;
+    if let Err(e) = tx::atomic_write(
+        &rec,
+        ops::render_zram_conf(size_mb, "zstd").as_bytes(),
+        0o600,
+    ) {
+        return match restore_small_file(&gen, &gen_snap, 0o644) {
+            Ok(()) => Err(e),
+            Err(re) => Err(std::io::Error::new(
+                e.kind(),
+                format!("{e}; restoring zram-generator.conf also failed: {re}"),
+            )),
+        };
+    }
+    Ok(())
+}
+
 fn delete_zram_configs(root: &std::path::Path) -> std::io::Result<bool> {
     let mut removed = false;
     let mut first_err: Option<std::io::Error> = None;
@@ -14578,20 +15953,7 @@ impl MenuCtx<'_> {
                     };
                     let (mem_kb, _) = wmeminfo(self.root());
                     let size = ops::zram_size_mb(mem_kb);
-                    let conf = ops::render_zram_generator_conf(size, "zstd");
-                    let r = tx::atomic_write(
-                        &self.root().join("etc/systemd/zram-generator.conf"),
-                        conf.as_bytes(),
-                        0o644,
-                    )
-                    .and_then(|()| {
-                        // Recorded config the swap apply path parses.
-                        tx::atomic_write(
-                            &self.root().join("etc/ddr/zram.conf"),
-                            ops::render_zram_conf(size, "zstd").as_bytes(),
-                            0o600,
-                        )
-                    });
+                    let r = write_zram_configs(self.root(), size);
                     self.report(r.map(|_| {
                         vec![i18n::trf(
                             &self.lang,
@@ -15455,6 +16817,18 @@ impl MenuCtx<'_> {
                         continue;
                     }
                     let Some(_lock) = self.menu_write_lock() else {
+                        // b33: staging already holds the seeded
+                        // trust key; never leave it behind.
+                        if let Err(e) = remove_staging_checked(&staging) {
+                            println!(
+                                "{}",
+                                self.theme.red(&format!(
+                                    "staging cleanup failed, key material remains at {}: {e}",
+                                    staging.display()
+                                ))
+                            );
+                            self.pause();
+                        }
                         continue;
                     };
                     // Explicit legacy conversion = v3 opt-in (ds120).
@@ -15488,10 +16862,39 @@ impl MenuCtx<'_> {
                             }
                         }
                     }
-                    let _ = std::fs::remove_dir_all(&staging);
+                    // b35: if the recovery key could not be
+                    // copied out, staging holds its only copy --
+                    // preserve it and say where. Otherwise remove
+                    // it and surface any cleanup failure (b33):
+                    // restored secrets must not silently remain.
+                    let mut cleanup_note = String::new();
+                    if r.is_ok() && !key_saved {
+                        cleanup_note = format!(
+                            " staging preserved with the recovery key at {}",
+                            staging.display()
+                        );
+                    } else if let Err(e) = remove_staging_checked(&staging) {
+                        cleanup_note = format!(
+                            " staging cleanup failed, secrets remain at {}: {e}",
+                            staging.display()
+                        );
+                    }
+                    key_note.push_str(&cleanup_note);
                     match r {
                         // N-28: no key = red partial failure.
                         Ok(files) if !key_saved => println!(
+                            "{}",
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_convert_partial",
+                                &[
+                                    &(out_path.display()).to_string(),
+                                    &(files.len()).to_string(),
+                                    &(key_note).to_string()
+                                ]
+                            ))
+                        ),
+                        Ok(files) if !cleanup_note.is_empty() => println!(
                             "{}",
                             self.theme.red(&i18n::trf(
                                 &self.lang,
@@ -15521,7 +16924,7 @@ impl MenuCtx<'_> {
                                 self.theme.red(&i18n::trf(
                                     &self.lang,
                                     "v202_convert_failed",
-                                    &[&(e).to_string()]
+                                    &[&format!("{e}{cleanup_note}")]
                                 ))
                             )
                         }
@@ -15865,6 +17268,12 @@ impl MenuCtx<'_> {
                         let mut reg = users::load_registry(&root, core, tag)?.ok_or_else(|| {
                             std::io::Error::new(std::io::ErrorKind::NotFound, "registry")
                         })?;
+                        // b34: pre-change snapshot for rollback if
+                        // sync/restart fails after the registry
+                        // commit (running core would otherwise
+                        // keep enforcing the old, more permissive
+                        // limits with no way back).
+                        let prev_reg = reg.clone();
                         let mut found = false;
                         let mut hy2_login = String::new();
                         if let Some(us) = reg["users"].as_array_mut() {
@@ -15938,8 +17347,65 @@ impl MenuCtx<'_> {
                                 format!("user {name}"),
                             ));
                         }
+                        users::write_registry(&root, &reg)?;
+                        // b34: from here on, any failure rolls
+                        // the registry (and live config, via a
+                        // re-sync) back to prev_reg, so the
+                        // reported failure matches reality and a
+                        // lowered quota / shortened expiry never
+                        // silently leaves old limits enforced
+                        // under a "saved" registry. On restart
+                        // failure the running core still enforces
+                        // the old limits, which the rolled-back
+                        // config again matches.
+                        let rollback = |root: &std::path::Path| -> String {
+                            let mut extra = String::new();
+                            if let Err(re) = users::write_registry(root, &prev_reg) {
+                                extra.push_str(&format!("; registry rollback also failed: {re}"));
+                            } else if let Err(re) = users::sync_users(root, core, tag) {
+                                extra.push_str(&format!(
+                                    "; live-config rollback sync also failed: {re}"
+                                ));
+                            }
+                            extra
+                        };
+                        let mut notes = match users::sync_users(&root, core, tag) {
+                            Ok(notes) => notes,
+                            Err(e) => {
+                                let extra = rollback(&root);
+                                return Err(werr(format!(
+                                    "sync to live config failed, change rolled back: {e}{extra}"
+                                )));
+                            }
+                        };
+                        // Restart the core so quota/expiry/
+                        // window/reset take effect now, not at
+                        // the next unrelated restart. Offline
+                        // wsvc reports the exact would-run
+                        // argv instead of claiming a restart.
+                        let mut exec = make_executor(g);
+                        if let Err(e) = wsvc(
+                            g,
+                            &mut *exec,
+                            schema::Init::detect(&root),
+                            "restart",
+                            unit,
+                            &mut notes,
+                        ) {
+                            let extra = rollback(&root);
+                            return Err(werr(format!(
+                                "restarting {unit} failed, change rolled back (running core still enforces old limits): {e}{extra}"
+                            )));
+                        }
                         // N-57: menu reset also clears the hy2
-                        // cumulative ledger for this user.
+                        // cumulative ledger for this user. b34:
+                        // LAST, after registry+sync+restart all
+                        // succeeded -- clearing it first lost the
+                        // accounting when a later step failed and
+                        // the reset never persisted. If this final
+                        // clear fails, baseline_stale (set above)
+                        // re-baselines on next sighting instead
+                        // of re-billing the old counters.
                         if n == 6 && core == "hy2" {
                             bootstrap_guard::hy2_traffic_reset_user(
                                 &root,
@@ -15953,31 +17419,6 @@ impl MenuCtx<'_> {
                                 ))
                             })?;
                         }
-                        users::write_registry(&root, &reg)?;
-                        let mut notes = users::sync_users(&root, core, tag).map_err(|e| {
-                            werr(format!(
-                                "registry updated but sync to live config failed: {e}"
-                            ))
-                        })?;
-                        // Restart the core so quota/expiry/
-                        // window/reset take effect now, not at
-                        // the next unrelated restart. Offline
-                        // wsvc reports the exact would-run
-                        // argv instead of claiming a restart.
-                        let mut exec = make_executor(g);
-                        wsvc(
-                            g,
-                            &mut *exec,
-                            schema::Init::detect(&root),
-                            "restart",
-                            unit,
-                            &mut notes,
-                        )
-                        .map_err(|e| {
-                            werr(format!(
-                                "user change saved and synced, but restarting {unit} failed (running core still enforces old limits): {e}"
-                            ))
-                        })?;
                         Ok(notes)
                     })();
                     self.report(r);
@@ -16407,17 +17848,48 @@ impl MenuCtx<'_> {
                             break;
                         }
                     }
-                    for name in ["ab", "abox"] {
-                        if r.is_err() {
-                            break;
+                    // b34: snapshot both targets first; if the
+                    // second write fails, restore the first so
+                    // the reset is never half-applied.
+                    let mut snaps: Vec<Option<Vec<u8>>> = Vec::new();
+                    if r.is_ok() {
+                        for name in ["ab", "abox"] {
+                            match snapshot_small_file(
+                                &self.root().join(format!("usr/local/bin/{name}")),
+                            ) {
+                                Ok(snap) => snaps.push(snap),
+                                Err(e) => {
+                                    r = Err(e);
+                                    break;
+                                }
+                            }
                         }
-                        r = tx::atomic_write(
-                            &self.root().join(format!("usr/local/bin/{name}")),
-                            script.as_bytes(),
-                            0o755,
-                        );
-                        if r.is_err() {
-                            break;
+                    }
+                    if r.is_ok() {
+                        for (idx, name) in ["ab", "abox"].iter().enumerate() {
+                            r = tx::atomic_write(
+                                &self.root().join(format!("usr/local/bin/{name}")),
+                                script.as_bytes(),
+                                0o755,
+                            );
+                            if r.is_err() {
+                                if idx > 0 {
+                                    if let Err(re) = restore_small_file(
+                                        &self.root().join("usr/local/bin/ab"),
+                                        &snaps[0],
+                                        0o755,
+                                    ) {
+                                        let e = r.unwrap_err();
+                                        r = Err(std::io::Error::new(
+                                            e.kind(),
+                                            format!(
+                                                "{e}; restoring usr/local/bin/ab also failed: {re}"
+                                            ),
+                                        ));
+                                    }
+                                }
+                                break;
+                            }
                         }
                     }
                     self.report(
@@ -16814,6 +18286,17 @@ impl MenuCtx<'_> {
                             else {
                                 return true;
                             };
+                            // b34: 0 is the cancel sentinel at
+                            // every other deploy_qa prompt.
+                            if token == "0" {
+                                println!(
+                                    "{}",
+                                    self.theme
+                                        .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
+                                );
+                                self.pause();
+                                return false;
+                            }
                             if token.is_empty()
                                 || token.len() > 512
                                 || token.chars().any(|c| c.is_control())
@@ -17085,7 +18568,7 @@ impl MenuCtx<'_> {
             let Some(raw) = self.ask_plain(&prompt) else {
                 return true;
             };
-            let line = menu::normalize_digits(raw.trim());
+            let line = menu::normalize_digits(sanitize_menu_input(raw.trim()).trim());
             if line.is_empty() {
                 return false;
             }
@@ -17190,7 +18673,7 @@ fn menu(g: &Global) -> i32 {
         let Some(raw) = ctx.ask_plain(&prompt) else {
             return 0;
         };
-        let line = menu::normalize_digits(raw.trim());
+        let line = menu::normalize_digits(sanitize_menu_input(raw.trim()).trim());
         // r/R one-click Reality == deploy xray VISION Q&A (the
         // menu row was removed 2026-12-11; the key still works).
         let choice = if line == "r" || line == "R" {
@@ -17367,7 +18850,17 @@ fn legacy_alias(cmd: &str, args: &[String], g: &Global) -> i32 {
         "--self-test" => self_test(g),
         "--stop" | "--start" => {
             let action = if cmd == "--stop" { "stop" } else { "start" };
-            let units = managed_units(&g.root);
+            let units = match managed_units(&g.root) {
+                Ok(u) => u,
+                Err(e) => {
+                    return emit(
+                        g.json,
+                        4,
+                        cmd,
+                        &format!("cannot enumerate managed units: {e}"),
+                    )
+                }
+            };
             if units.is_empty() {
                 return emit(g.json, 0, cmd, "no A-Box managed units installed");
             }
@@ -17574,11 +19067,21 @@ fn load_notify_cfg(path: &std::path::Path) -> std::io::Result<Value> {
 /// OpenRC service kept running. Both trees are scanned; a
 /// unit present in both is acted on once, via the root's
 /// detected init.
-fn managed_units(root: &std::path::Path) -> Vec<(String, schema::Init)> {
-    let scan = |dir: &str, suffix: Option<&str>| -> Vec<String> {
+/// b35: fallible -- only a missing directory means "no units
+/// there". A read_dir/entry error must fail --stop/--start
+/// instead of reporting rc0 "no managed units" while services
+/// keep running (or stay stopped).
+fn managed_units(root: &std::path::Path) -> std::io::Result<Vec<(String, schema::Init)>> {
+    let scan = |dir: &str, suffix: Option<&str>| -> std::io::Result<Vec<String>> {
         let mut names = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(root.join(dir)) {
-            for e in rd.flatten() {
+        let rd = match std::fs::read_dir(root.join(dir)) {
+            Ok(rd) => rd,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(names),
+            Err(e) => return Err(e),
+        };
+        {
+            for e in rd {
+                let e = e?;
                 let name = e.file_name().to_string_lossy().into_owned();
                 let unit = match suffix {
                     Some(sfx) => match name.strip_suffix(sfx) {
@@ -17601,10 +19104,10 @@ fn managed_units(root: &std::path::Path) -> Vec<(String, schema::Init)> {
                 }
             }
         }
-        names
+        Ok(names)
     };
-    let systemd = scan("etc/systemd/system", Some(".service"));
-    let openrc = scan("etc/init.d", None);
+    let systemd = scan("etc/systemd/system", Some(".service"))?;
+    let openrc = scan("etc/init.d", None)?;
     let detected = schema::Init::detect(root);
     let mut units: Vec<(String, schema::Init)> = Vec::new();
     for unit in &systemd {
@@ -17621,7 +19124,7 @@ fn managed_units(root: &std::path::Path) -> Vec<(String, schema::Init)> {
         }
     }
     units.sort_by(|a, b| a.0.cmp(&b.0));
-    units
+    Ok(units)
 }
 
 /// Bash --convert-legacy-backup: restore the legacy bundle into a
@@ -17714,10 +19217,26 @@ fn convert_target_refused(legacy: &std::path::Path, out: &std::path::Path) -> bo
 /// a fresh key in staging would produce a bundle under a
 /// different trust chain while reporting success (ds88).
 /// Returns false only on that abort condition.
+/// Remove conversion staging, surfacing failure (b33): the
+/// tree holds restored credentials/key material, so a failed
+/// removal must never read as success. NotFound = already gone.
+fn remove_staging_checked(staging: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::remove_dir_all(staging) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
 fn seed_trust_key(root: &std::path::Path, staging: &std::path::Path) -> bool {
     let trust_src = root.join(apply::BACKUP_KEY_REL);
-    if std::fs::symlink_metadata(&trust_src).is_err() {
-        return true; // no existing key: fresh chain is intended
+    match std::fs::symlink_metadata(&trust_src) {
+        Ok(_) => {}
+        // b35: only NotFound means "no existing key". Any other
+        // error (EACCES/EIO/ENOTDIR...) on a present key must
+        // abort, never mint a fresh trust chain as success.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
     }
     copy_key_atomic(&trust_src, &staging.join(apply::BACKUP_KEY_REL))
 }
@@ -17813,11 +19332,36 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
             }
         }
     }
-    let _ = std::fs::remove_dir_all(&staging);
+    // b35/b33: preserve staging when it holds the only copy
+    // of the recovery key; otherwise checked removal, with
+    // cleanup failure downgrading success to rc5 partial.
+    let mut cleanup_failed = false;
+    if r.is_ok() && !key_saved {
+        key_note.push_str(&format!(
+            "; staging preserved with the recovery key at {}",
+            staging.display()
+        ));
+    } else if let Err(e) = remove_staging_checked(&staging) {
+        cleanup_failed = true;
+        key_note.push_str(&format!(
+            "; staging cleanup failed, secrets remain at {}: {e}",
+            staging.display()
+        ));
+    }
     match r {
         // N-28: bundle without its separated key is a partial
         // failure (rc5), never a green rc0.
         Ok(files) if !key_saved => emit(
+            g.json,
+            5,
+            "--convert-legacy-backup",
+            &format!(
+                "legacy backup converted to manifest v4 + HMAC: {} ({} files){key_note}",
+                out_path.display(),
+                files.len()
+            ),
+        ),
+        Ok(files) if cleanup_failed => emit(
             g.json,
             5,
             "--convert-legacy-backup",
@@ -17841,7 +19385,7 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
             g.json,
             4,
             "--convert-legacy-backup",
-            &format!("conversion failed: {e}"),
+            &format!("conversion failed: {e}{key_note}"),
         ),
     }
 }
@@ -18563,6 +20107,10 @@ mod n22_29_tests {
         b[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
         b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
         b[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
+        b[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
+        b[68..72].copy_from_slice(&5u32.to_le_bytes());
+        b[96..104].copy_from_slice(&120u64.to_le_bytes()); // p_filesz
+        b[104..112].copy_from_slice(&120u64.to_le_bytes());
         b.extend_from_slice(tag.as_bytes());
         b
     }
@@ -20159,6 +21707,166 @@ mod ds78_tests {
     }
 
     #[test]
+    fn b31_server_na_and_dns_auto_and_diag_rc() {
+        assert_eq!(normalize_server_arg(None), "");
+        assert_eq!(normalize_server_arg(Some("N/A".into())), "");
+        assert_eq!(normalize_server_arg(Some("  N/A ".into())), "");
+        assert_eq!(
+            normalize_server_arg(Some(" 203.0.113.7 ".into())),
+            "203.0.113.7"
+        );
+        let a: Vec<String> = ["auto", "--apply"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(dns_auto_mode(&a), "plain");
+        let a: Vec<String> = ["auto", "--apply", "dot"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(dns_auto_mode(&a), "dot");
+        let a: Vec<String> = ["auto", "doh", "--apply"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(dns_auto_mode(&a), "doh");
+        // diag verdict: absent/malformed/out-of-range is 3, never 0.
+        assert_eq!(diag_exit_code(&[]), 3);
+        assert_eq!(diag_exit_code(&["diag_json=not-json".into()]), 3);
+        assert_eq!(diag_exit_code(&[r#"diag_json={"exit_code":7}"#.into()]), 3);
+        assert_eq!(diag_exit_code(&[r#"diag_json={"exit_code":0}"#.into()]), 0);
+        assert_eq!(diag_exit_code(&[r#"diag_json={"exit_code":1}"#.into()]), 1);
+        assert_eq!(diag_exit_code(&[r#"diag_json={"exit_code":3}"#.into()]), 3);
+        // explicit bad --port errors instead of defaulting to 443
+        assert!(wport(Some("0".into()), 443).is_err());
+        assert!(wport(Some("70000".into()), 443).is_err());
+        assert!(wport(Some("abc".into()), 443).is_err());
+        assert_eq!(wport(None, 443).unwrap(), 443);
+        assert_eq!(wport(Some("8443".into()), 443).unwrap(), 8443);
+    }
+
+    #[test]
+    fn b30_acme_effective_status_requires_cover_and_issued() {
+        let valid = wallos_acme::assess_cert(Some(0), Some(i64::MAX / 2), 1_700_000_000);
+        assert_eq!(valid.status, wallos_acme::CertStatus::Valid);
+        let mk = |covers: bool, issued: bool| {
+            Some(("etc/hysteria/acme/x.crt".to_string(), valid, covers, issued))
+        };
+        assert_eq!(
+            acme_effective_status(&mk(true, true)),
+            wallos_acme::CertStatus::Valid
+        );
+        // Valid cert for another domain / self-signed: renew must
+        // not report nothing-to-do.
+        assert_eq!(
+            acme_effective_status(&mk(false, true)),
+            wallos_acme::CertStatus::Unknown
+        );
+        assert_eq!(
+            acme_effective_status(&mk(true, false)),
+            wallos_acme::CertStatus::Unknown
+        );
+        assert_eq!(
+            acme_effective_status(&None),
+            wallos_acme::CertStatus::Unknown
+        );
+        assert_eq!(
+            wallos_acme::renew_action(true, acme_effective_status(&mk(false, true))),
+            wallos_acme::RenewAction::RestartAndVerify
+        );
+    }
+
+    #[test]
+    fn b30_cn_artifact_change_selects_consuming_core() {
+        let root = scratch("b30-cn");
+        std::fs::create_dir_all(root.join("etc/ddr/cn-block")).unwrap();
+        std::fs::write(root.join("etc/ddr/cn-block/abox-cn.json"), "v1").unwrap();
+        std::fs::write(root.join("etc/ddr/cn-block/ss-cn.acl"), "acl1").unwrap();
+        let before = cn_artifact_snapshot(&root);
+        assert!(cn_artifact_changed_units(&before, &cn_artifact_snapshot(&root)).is_empty());
+        std::fs::write(root.join("etc/ddr/cn-block/abox-cn.json"), "v2").unwrap();
+        let changed = cn_artifact_changed_units(&before, &cn_artifact_snapshot(&root));
+        assert_eq!(
+            changed,
+            vec![(
+                "sing-box".to_string(),
+                "etc/ddr/cn-block/abox-cn.json".to_string()
+            )]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b29_swap_fstab_block_structure_exact() {
+        let good = "/dev/sda1 / ext4 defaults 0 1\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\nUUID=x /data ext4 defaults 0 2\n";
+        assert_eq!(
+            strip_abox_swap_block(good).unwrap().unwrap(),
+            "/dev/sda1 / ext4 defaults 0 1\nUUID=x /data ext4 defaults 0 2\n"
+        );
+        // No block, no entry: nothing to strip.
+        assert_eq!(
+            strip_abox_swap_block("/dev/sda1 / ext4 defaults 0 1\n").unwrap(),
+            None
+        );
+        for bad in [
+            // END before BEGIN (old loop discarded to EOF)
+            "# A-Box swap END\n/dev/sda1 / ext4 defaults 0 1\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n",
+            // duplicate blocks
+            "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n",
+            // unclosed
+            "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n/dev/sda1 / ext4 defaults 0 1\n",
+            // substring-only END
+            "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END extra\n/dev/sda1 / ext4 defaults 0 1\n",
+            // substring-only BEGIN
+            "# A-Box swap BEGIN extra\n/swapfile none swap sw 0 0\n# A-Box swap END\n",
+            // foreign line inside block
+            "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n/dev/sdb1 /data ext4 defaults 0 2\n# A-Box swap END\n",
+            // entry outside block
+            "/swapfile none swap sw 0 0\n",
+            // extra entry outside a valid block
+            "# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n/swapfile none swap sw 0 0\n",
+        ] {
+            assert!(strip_abox_swap_block(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn b29_staged_snapshot_discard_keeps_prev_commit_replaces() {
+        let root = scratch("b29-stage");
+        let w = root.join("opt/wallos");
+        std::fs::create_dir_all(w.join("db")).unwrap();
+        std::fs::create_dir_all(w.join("logos")).unwrap();
+        std::fs::write(w.join(".abox-state"), STATE1).unwrap();
+        std::fs::write(w.join("docker-compose.yml"), "compose1").unwrap();
+        std::fs::write(w.join("db/wallos.db"), "cur-data").unwrap();
+        std::fs::create_dir_all(root.join(WALLOS_PREV_DATA).join("db")).unwrap();
+        std::fs::write(root.join(WALLOS_PREV_DATA).join("db/wallos.db"), "old-prev").unwrap();
+        std::fs::write(root.join(WALLOS_PREV_STATE), "old-prev-state").unwrap();
+        // Failed install path: discard keeps old .prev whole.
+        let staged = wallos_stage_prev(&root, STATE2).unwrap();
+        assert!(staged.is_some());
+        wallos_discard_staged(staged).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_DATA).join("db/wallos.db")).unwrap(),
+            "old-prev"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_STATE)).unwrap(),
+            "old-prev-state"
+        );
+        // Successful install path: commit replaces .prev with the
+        // outgoing generation.
+        let staged = wallos_stage_prev(&root, STATE2).unwrap().unwrap();
+        wallos_commit_prev(&root, staged).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_DATA).join("db/wallos.db")).unwrap(),
+            "cur-data"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join(WALLOS_PREV_STATE)).unwrap(),
+            STATE1
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn ds78_snapshot_read_errors_fail_closed() {
         // State path is a directory: unreadable state must not be
         // treated as "no current generation".
@@ -20828,5 +22536,938 @@ mod ds87_tests {
                 assert_ne!(i18n::tr(lang, key), key, "{key} missing for {lang}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod b22_b25_tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "abox-b22b25-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc/ddr")).unwrap();
+        dir
+    }
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+    fn write(r: &std::path::Path, rel: &str, data: &[u8]) {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+
+    #[test]
+    fn b22_value_flags_do_not_swallow_sensitive_globals() {
+        // b22-1: the value token must not count as a positional
+        // that disables --live/--root extraction.
+        let (g, rest) = extract_globals(&argv(&[
+            "ota",
+            "update",
+            "--connect-timeout",
+            "15",
+            "--live",
+        ]));
+        assert!(g.live, "rest={rest:?}");
+        assert!(rest.contains(&"--connect-timeout".to_string()));
+        assert!(rest.contains(&"15".to_string()));
+        let dir = tmp("b22root");
+        let (g, _rest) = extract_globals(&argv(&[
+            "svc",
+            "start",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--max-filesize",
+            "1024",
+            "--root",
+            dir.to_str().unwrap(),
+        ]));
+        assert_eq!(g.root, normalize_root_path(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ss_deploy_manifest(secrets_file: &std::path::Path) -> Value {
+        json!({
+            "version": 1,
+            "secrets_file": secrets_file.to_str().unwrap(),
+            "deploy": {"core": "xray", "mode": "SS", "server": "203.0.113.7",
+                       "ports": {"ss": 8443}}
+        })
+    }
+
+    #[test]
+    fn b23_secrets_file_supplied_secret_lands_in_env() {
+        // b23-1: fresh root, secrets_file supplies the only
+        // secret, nothing is generated (filled empty) -- the
+        // secret must still persist to .env.
+        let r = tmp("b23secrets");
+        let sf = r.join("secrets.json");
+        let psk = core::base64_encode(&[7u8; 32]);
+        std::fs::write(&sf, json!({"password": psk}).to_string()).unwrap();
+        let (g, _rest) = extract_globals(&argv(&["--root", r.to_str().unwrap()]));
+        deploy_atomic(&g, &ss_deploy_manifest(&sf)).unwrap();
+        let env = std::fs::read_to_string(r.join("etc/ddr/.env")).unwrap();
+        assert!(env.contains(&psk), "SS_PASS not persisted: {env}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b23_secrets_file_unreadable_aborts_deploy() {
+        // b23-2: explicit secrets_file that cannot be read is
+        // an error, never silent credential regeneration.
+        let r = tmp("b23sfbad");
+        let (g, _rest) = extract_globals(&argv(&["--root", r.to_str().unwrap()]));
+        let err = deploy_atomic(&g, &ss_deploy_manifest(&r.join("absent.json")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("secrets_file"), "{err}");
+        assert!(!r.join("etc/ddr/.env").exists(), ".env written on abort");
+        // Empty / non-string secrets_file is invalid too.
+        for bad in [json!(""), json!(42)] {
+            let mut m = ss_deploy_manifest(&r.join("absent.json"));
+            m["secrets_file"] = bad;
+            assert!(deploy_atomic(&g, &m).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b23_empty_backup_preserves_existing_dest() {
+        // b23-3: no source files + pre-existing good bundle at
+        // dest -> refusal, dest byte-identical.
+        let r = tmp("b23backup");
+        let dest = r.join("bundle");
+        write(&dest, "manifest.json", b"{\"version\":4,\"files\":[]}\n");
+        write(&dest, "etc/ddr/.env", b"CORE='xray'\n");
+        let err = backup_create_nonempty(&r, &dest).unwrap_err().to_string();
+        assert!(err.contains("no backup source"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("etc/ddr/.env")).unwrap(),
+            "CORE='xray'\n",
+            "previous bundle destroyed by empty backup attempt"
+        );
+        assert!(dest.join("manifest.json").exists());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b23_apply_units_failure_is_partial_not_rollback() {
+        // b23-4: post-commit apply_units failure aggregates to
+        // PARTIAL(rc5); committed config/.env stay.
+        let r = tmp("b23partial");
+        // Unit path is a directory: apply_units cannot write it.
+        std::fs::create_dir_all(r.join("etc/systemd/system/xray.service")).unwrap();
+        let sf = r.join("secrets.json");
+        let psk = core::base64_encode(&[9u8; 32]);
+        std::fs::write(&sf, json!({"password": psk}).to_string()).unwrap();
+        let (g, _rest) = extract_globals(&argv(&["--root", r.to_str().unwrap()]));
+        let err = deploy_atomic(&g, &ss_deploy_manifest(&sf))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("PARTIAL(rc5)"), "{err}");
+        assert!(err.contains("apply_units"), "{err}");
+        let env = std::fs::read_to_string(r.join("etc/ddr/.env")).unwrap();
+        assert!(env.contains(&psk), "committed .env lost: {env}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    fn argo_fixture(tag: &str) -> PathBuf {
+        let r = tmp(tag);
+        write(
+            &r,
+            "etc/sing-box/config.json",
+            br#"{"inbounds":[{"type":"vmess","tag":"vmess-ws-in","listen_port":10001}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}"#,
+        );
+        write(&r, "etc/ddr/.argo-state", b"mode=fixed\n");
+        write(&r, "etc/ddr/.argo-token", b"TOKEN=x\n");
+        r
+    }
+
+    #[test]
+    fn b24_argo_remove_foreign_unit_refused() {
+        let r = argo_fixture("b24foreign");
+        write(
+            &r,
+            "etc/systemd/system/argo.service",
+            b"[Service]\nExecStart=/usr/bin/cloudflared\n",
+        );
+        let mut exec = apply::RecordExecutor::new();
+        let err = argo_remove(&r, &mut exec, schema::Init::Systemd, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("foreign"), "{err}");
+        assert!(r.join("etc/ddr/.argo-token").exists(), "token deleted");
+        assert!(
+            !apply::Executor::log(&exec)
+                .iter()
+                .any(|l| l.contains("disable")),
+            "foreign unit disabled"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b24_argo_remove_missing_unit_live_probe() {
+        // Missing unit file but service active (RecordExecutor
+        // default probe success): disable must still run.
+        let r = argo_fixture("b24missing-active");
+        let mut exec = apply::RecordExecutor::new();
+        argo_remove(&r, &mut exec, schema::Init::Systemd, true).unwrap();
+        let log = apply::Executor::log(&exec);
+        assert!(
+            log.iter().any(|l| l == "systemctl is-active argo"),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l == "systemctl disable --now argo"),
+            "{log:?}"
+        );
+        assert!(!r.join("etc/ddr/.argo-token").exists());
+        let _ = std::fs::remove_dir_all(&r);
+        // Missing and inactive+disabled: skip disable, succeed.
+        let r = argo_fixture("b24missing-inactive");
+        let mut exec = apply::RecordExecutor::new()
+            .fail_on("systemctl is-active", "inactive")
+            .fail_on("systemctl is-enabled", "disabled");
+        argo_remove(&r, &mut exec, schema::Init::Systemd, true).unwrap();
+        let log = apply::Executor::log(&exec);
+        assert!(
+            !log.iter().any(|l| l.contains("disable")),
+            "inactive missing unit disabled: {log:?}"
+        );
+        assert!(!r.join("etc/ddr/.argo-token").exists());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b24_argo_remove_prod_offline_refused_and_disable_rc() {
+        // b24-4: prod root + offline refuses before touching
+        // anything (returns immediately; safe to call).
+        let mut exec = apply::RecordExecutor::new();
+        let err = argo_remove(
+            std::path::Path::new("/"),
+            &mut exec,
+            schema::Init::Systemd,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        // b24-5: disable failure is operational, not InvalidInput.
+        let r = argo_fixture("b24disablerrc");
+        write(
+            &r,
+            "etc/systemd/system/argo.service",
+            b"# Managed by A-Box\n[Service]\nUser=abox-argo\n",
+        );
+        let mut exec = apply::RecordExecutor::new().fail_on("systemctl disable --now argo", "boom");
+        let err = argo_remove(&r, &mut exec, schema::Init::Systemd, true).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        assert!(r.join("etc/ddr/.argo-token").exists());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b24_ss_string_server_port_health_ports() {
+        let r = tmp("b24ssport");
+        write(
+            &r,
+            "etc/shadowsocks/config.json",
+            br#"{"server_port":"8388","mode":"tcp_only"}"#,
+        );
+        assert!(core_config_content_ok(&r, "etc/shadowsocks/config.json"));
+        let ports = core_config_ports(&r, core::CoreKind::Shadowsocks);
+        assert_eq!(ports, vec![(8388, PortProto::Tcp, None)], "{ports:?}");
+        assert_eq!(parse_server_port(&json!(0)), None);
+        assert_eq!(parse_server_port(&json!(" 65536 ")), None);
+        assert_eq!(parse_server_port(&json!("443")), Some(443));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b25_specip_disable_uses_current_env_not_stale_prev() {
+        // b25-1: caller snapshot empty, .env now lists an IP
+        // (concurrent enable) -> disable must still remove.
+        let r = tmp("b25specip");
+        write(&r, "etc/ddr/.env", b"SS_WHITELIST_IP=10.0.0.9\nOTHER=1\n");
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        let notes = specip_commit(
+            "en",
+            &r,
+            8443,
+            &[],
+            &[],
+            false,
+            true,
+            &mut |argv: &[String]| {
+                seen.push(argv.to_vec());
+                0
+            },
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 1, "firewall remove skipped: {notes:?}");
+        assert!(seen[0].contains(&"--remove".to_string()), "{seen:?}");
+        assert!(seen[0].iter().any(|a| a.contains("10.0.0.9")), "{seen:?}");
+        let env = std::fs::read_to_string(r.join("etc/ddr/.env")).unwrap();
+        assert!(!env.contains("10.0.0.9"), "{env}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b25_wallos_snapshot_residual_old_data_cleared() {
+        // b25-2 happy path with residual .prev-data.old-<pid>:
+        // cleared before mutation, new prev generation lands.
+        let r = tmp("b25wallos");
+        let w = r.join("opt/wallos");
+        write(
+            &r,
+            "opt/wallos/.abox-state",
+            b"IMAGE=bellamy/wallos:1.0.0\nPORT=8282\nMODE=local\nVERSION=1.0.0\n",
+        );
+        write(&r, "opt/wallos/db/wallos.db", b"cur-data");
+        write(&r, "opt/wallos/logos/.keep", b"");
+        write(
+            &r,
+            &format!("{WALLOS_PREV_DATA}/db/wallos.db"),
+            b"old-prev-data",
+        );
+        let old_data = w.join(format!(".prev-data.old-{}", std::process::id()));
+        std::fs::create_dir_all(old_data.join("db")).unwrap();
+        std::fs::write(old_data.join("db/wallos.db"), "residual").unwrap();
+        let saved = wallos_snapshot_prev(
+            &r,
+            "IMAGE=bellamy/wallos:2.0.0\nPORT=8283\nMODE=local\nVERSION=2.0.0\n",
+        )
+        .unwrap();
+        assert!(saved);
+        assert_eq!(
+            std::fs::read_to_string(r.join(WALLOS_PREV_DATA).join("db/wallos.db")).unwrap(),
+            "cur-data"
+        );
+        assert!(!old_data.exists(), "residual old_data left");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod b26_b28_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "abox-b26b28-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc/ddr")).unwrap();
+        dir
+    }
+    fn write(r: &Path, rel: &str, data: &str) {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+    fn global(r: &Path) -> Global {
+        Global {
+            root: r.to_path_buf(),
+            root_explicit: true,
+            state_dir: r.join("etc/ddr"),
+            state_explicit: true,
+            json: false,
+            lang: "en".into(),
+            lang_explicit: false,
+            force_fallback: false,
+            allow_nonroot: true,
+            live: false,
+            suppress_output: true,
+        }
+    }
+    fn run(r: &Path, cmd: &str, args: &[&str]) -> std::io::Result<Vec<String>> {
+        let g = global(r);
+        let mut exec = apply::RecordExecutor::new();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        wired_cmd(cmd, &args, &g, &mut exec, schema::Init::Systemd)
+    }
+
+    #[test]
+    fn b26_sshd_include_full_glob() {
+        let r = tmp("sshdglob");
+        let outside = tmp("sshdglob-out");
+        write(&outside, "evil.conf", "PermitRootLogin yes\nBanner /evil\n");
+        write(&r, "etc/ssh/conf.d/10-a.conf", "MaxAuthTries 3\n");
+        write(&r, "etc/ssh/conf.d/99-z.conf", "LoginGraceTime 30\n");
+        write(&r, "etc/ssh/conf.d/notnum.conf", "MaxSessions 99\n");
+        write(&r, "etc/ssh/extra1.conf", "ClientAliveInterval 60\n");
+        write(&r, "etc/ssh/sub/deep.conf", "TCPKeepAlive no\n");
+        write(&r, "etc/ssh/aXbYc.conf", "X11Forwarding no\n");
+        write(&r, "etc/ssh/.hidden.conf", "Banner /hidden\n");
+        std::os::unix::fs::symlink(
+            outside.join("evil.conf"),
+            r.join("etc/ssh/conf.d/50-link.conf"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, r.join("etc/ssh/linkdir")).unwrap();
+        write(
+            &r,
+            "etc/ssh/sshd_config",
+            "Include conf.d/[0-9][0-9]-*.conf\nInclude extra?.conf\nInclude */deep.conf\nInclude a*b*c.conf\nInclude *.conf\nInclude linkdir/evil.conf\nPermitRootLogin prohibit-password\n",
+        );
+        let m = waudit_sshd(&r).unwrap();
+        assert_eq!(
+            m.get("maxauthtries").map(|s| s.as_str()),
+            Some("3"),
+            "{m:?}"
+        );
+        assert_eq!(
+            m.get("logingracetime").map(|s| s.as_str()),
+            Some("30"),
+            "{m:?}"
+        );
+        assert!(
+            !m.contains_key("maxsessions"),
+            "class matched non-digit: {m:?}"
+        );
+        assert_eq!(
+            m.get("clientaliveinterval").map(|s| s.as_str()),
+            Some("60"),
+            "{m:?}"
+        );
+        assert_eq!(
+            m.get("tcpkeepalive").map(|s| s.as_str()),
+            Some("no"),
+            "{m:?}"
+        );
+        assert_eq!(
+            m.get("x11forwarding").map(|s| s.as_str()),
+            Some("no"),
+            "{m:?}"
+        );
+        assert!(!m.contains_key("banner"), "dotfile/symlink leaked: {m:?}");
+        assert_eq!(
+            m.get("permitrootlogin").map(|s| s.as_str()),
+            Some("prohibit-password"),
+            "{m:?}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn b26_acme_chain_and_key_required() {
+        if std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let r = tmp("acmechain");
+        let run_ssl = |args: &[&str]| {
+            std::process::Command::new("openssl")
+                .args(args)
+                .current_dir(&r)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        write(
+            &r,
+            "ca.cnf",
+            "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n",
+        );
+        write(
+            &r,
+            "leaf.cnf",
+            "subjectAltName=DNS:hy2.example.com\nextendedKeyUsage=serverAuth\n",
+        );
+        assert!(run_ssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "root.key",
+            "-out",
+            "root.crt",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=Test Root CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE"
+        ]));
+        assert!(run_ssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "inter.key",
+            "-out",
+            "inter.csr",
+            "-subj",
+            "/CN=Test Inter CA"
+        ]));
+        assert!(run_ssl(&[
+            "x509",
+            "-req",
+            "-in",
+            "inter.csr",
+            "-CA",
+            "root.crt",
+            "-CAkey",
+            "root.key",
+            "-CAcreateserial",
+            "-out",
+            "inter.crt",
+            "-days",
+            "2",
+            "-extfile",
+            "ca.cnf"
+        ]));
+        let dir = "etc/hysteria/acme/certificates/ca/hy2.example.com";
+        std::fs::create_dir_all(r.join(dir)).unwrap();
+        assert!(run_ssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &format!("{dir}/hy2.example.com.key"),
+            "-out",
+            "leaf.csr",
+            "-subj",
+            "/CN=hy2.example.com"
+        ]));
+        assert!(run_ssl(&[
+            "x509",
+            "-req",
+            "-in",
+            "leaf.csr",
+            "-CA",
+            "inter.crt",
+            "-CAkey",
+            "inter.key",
+            "-CAcreateserial",
+            "-out",
+            "leaf.crt",
+            "-days",
+            "2",
+            "-extfile",
+            "leaf.cnf"
+        ]));
+        let full = format!(
+            "{}{}",
+            std::fs::read_to_string(r.join("leaf.crt")).unwrap(),
+            std::fs::read_to_string(r.join("inter.crt")).unwrap()
+        );
+        write(&r, &format!("{dir}/hy2.example.com.crt"), &full);
+        // Private CA not in trust store: not verified.
+        let notes = acme_verify(&r, "hy2.example.com", false, 0).unwrap();
+        assert!(
+            !notes.join(" ").contains("acme verified"),
+            "private-CA leaf verified: {notes:?}"
+        );
+        // Root installed in the system trust store: verified.
+        let root_crt = std::fs::read_to_string(r.join("root.crt")).unwrap();
+        write(&r, "etc/ssl/certs/ca-certificates.crt", &root_crt);
+        let notes = acme_verify(&r, "hy2.example.com", false, 0).unwrap();
+        assert!(
+            notes.join(" ").contains("acme verified"),
+            "trusted chain not verified: {notes:?}"
+        );
+        // Mismatched sibling key: not verified.
+        let inter_key = std::fs::read_to_string(r.join("inter.key")).unwrap();
+        write(&r, &format!("{dir}/hy2.example.com.key"), &inter_key);
+        let notes = acme_verify(&r, "hy2.example.com", false, 0).unwrap();
+        assert!(
+            !notes.join(" ").contains("acme verified"),
+            "mismatched key verified: {notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b26_restart_failure_restores_files() {
+        let r = tmp("restart-restore");
+        write(&r, "etc/ddr/a.txt", "old-a\n");
+        let snap = snapshot_files(&r, &["etc/ddr/a.txt", "etc/ddr/b.txt"]).unwrap();
+        wwrite(
+            &r,
+            &[
+                ("etc/ddr/a.txt".into(), b"new-a\n".to_vec(), 0o600),
+                ("etc/ddr/b.txt".into(), b"new-b\n".to_vec(), 0o600),
+            ],
+        )
+        .unwrap();
+        let mut exec = apply::RecordExecutor::new().fail_on("systemctl restart sing-box", "boom");
+        let mut notes = Vec::new();
+        let err = restart_or_restore(
+            &r,
+            true,
+            &mut exec,
+            schema::Init::Systemd,
+            &["xray", "sing-box"],
+            &snap,
+            &mut notes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("PARTIAL(rc5)"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(r.join("etc/ddr/a.txt")).unwrap(),
+            "old-a\n"
+        );
+        assert!(!r.join("etc/ddr/b.txt").exists(), "new file not removed");
+        let log = apply::Executor::log(&exec).join(";");
+        assert_eq!(
+            log.matches("systemctl restart xray").count(),
+            2,
+            "xray not restarted back: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b27_argo_temp_rollback_restores_and_disables() {
+        let r = tmp("argo-rollback");
+        write(&r, "etc/sing-box/config.json", "{\"old\":true}\n");
+        write(&r, "etc/ddr/subscribe/uri-list.txt", "old-link\n");
+        let snap = snapshot_files(
+            &r,
+            &[
+                "etc/sing-box/config.json",
+                core::subscription::TXT_REL,
+                core::subscription::B64_REL,
+                "etc/systemd/system/argo-vmess.service",
+                "etc/systemd/system/argo-vless.service",
+            ],
+        )
+        .unwrap();
+        // Simulate the boot writes.
+        wwrite(
+            &r,
+            &[
+                (
+                    "etc/sing-box/config.json".into(),
+                    b"{\"boot\":true}\n".to_vec(),
+                    0o600,
+                ),
+                (
+                    "etc/systemd/system/argo-vmess.service".into(),
+                    b"# Managed by A-Box\n".to_vec(),
+                    0o600,
+                ),
+                (
+                    "etc/systemd/system/argo-vless.service".into(),
+                    b"# Managed by A-Box\n".to_vec(),
+                    0o600,
+                ),
+            ],
+        )
+        .unwrap();
+        let mut exec = apply::RecordExecutor::new();
+        let mut notes = Vec::new();
+        argo_temp_rollback(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            true,
+            &snap,
+            false,
+            true,
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap(),
+            "{\"old\":true}\n"
+        );
+        assert!(!r.join("etc/systemd/system/argo-vmess.service").exists());
+        assert!(!r.join("etc/systemd/system/argo-vless.service").exists());
+        let log = apply::Executor::log(&exec).join(";");
+        assert!(log.contains("systemctl disable --now argo-vmess"), "{log}");
+        assert!(log.contains("systemctl disable --now argo-vless"), "{log}");
+        assert!(log.contains("systemctl restart sing-box"), "{log}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b27_xhttp_off_corrupt_state_aborts_before_removal() {
+        let r = tmp("xhttp-off");
+        write(
+            &r,
+            "usr/local/etc/xray/config.json",
+            "{\"inbounds\":[{\"tag\":\"xhttp-cdn\",\"protocol\":\"vless\",\"port\":2053}],\"outbounds\":[{\"tag\":\"direct\",\"protocol\":\"freedom\"}]}\n",
+        );
+        write(&r, "etc/ddr/xhttp-cdn/state.env", "garbage\n");
+        let err = run(&r, "xhttp-cdn", &["off"]).unwrap_err().to_string();
+        assert!(err.contains("corrupt"), "{err}");
+        let cfg = std::fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(cfg.contains("xhttp-cdn"), "inbound removed on abort: {cfg}");
+        // Valid state: off removes inbound and persists ENABLED=0.
+        let cfg_state = argo_cdn::XhttpCdnConfig::new(
+            "cdn.example.com",
+            "123e4567-e89b-42d3-a456-426614174000",
+        );
+        write(
+            &r,
+            "etc/ddr/xhttp-cdn/state.env",
+            &cfg_state.render_state().unwrap(),
+        );
+        run(&r, "xhttp-cdn", &["off"]).unwrap();
+        let cfg = std::fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(!cfg.contains("xhttp-cdn"), "inbound kept: {cfg}");
+        let state = std::fs::read_to_string(r.join("etc/ddr/xhttp-cdn/state.env")).unwrap();
+        assert!(state.contains("ENABLED=0"), "{state}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b27_warp_single_core_applies_to_present_core() {
+        // Falsification guard: absent xray config reads as the
+        // wcfg default object, so a sing-box-only deployment
+        // applies warp rules instead of aborting.
+        let r = tmp("warp-single");
+        write(
+            &r,
+            "etc/sing-box/config.json",
+            "{\"inbounds\":[],\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}],\"route\":{\"final\":\"direct\",\"rules\":[]}}\n",
+        );
+        let notes = run(
+            &r,
+            "warp",
+            &["rule", "--match", "example.com", "--outbound", "direct"],
+        )
+        .unwrap();
+        assert!(notes.join(" ").contains("sing-box only"), "{notes:?}");
+        assert!(
+            !r.join("usr/local/etc/xray/config.json").exists(),
+            "ghost xray config created"
+        );
+        let sb = std::fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
+        assert!(sb.contains("example.com"), "{sb}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b28_probe_dns_explicit_bad_port_errors() {
+        let r = tmp("probe-dns-port");
+        for bad in ["70000", "0", "abc"] {
+            let err = run(
+                &r,
+                "health",
+                &["probe-dns", "--server", "127.0.0.1", "--port", bad],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("bad port"), "{bad}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b28_clash_invalid_env_port_and_unpinned_hy2() {
+        let r = tmp("clash-ports");
+        let psk = core::base64_encode(&[9u8; 32]);
+        write(
+            &r,
+            "etc/ddr/.env",
+            &format!("MODE=ALL\nSS_PASS={psk}\nSS_PORT=70000\nHY2_PASS=hy2pass\n"),
+        );
+        let err = run(&r, "ops", &["clash", "--server", "203.0.113.7"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SS_PORT"), "{err}");
+        // Valid SS port; Hy2 has no domain and no cert pin:
+        // node omitted with a note, SS node still exported.
+        write(
+            &r,
+            "etc/ddr/.env",
+            &format!("MODE=ALL\nSS_PASS={psk}\nSS_PORT=8443\nHY2_PASS=hy2pass\n"),
+        );
+        let notes = run(&r, "ops", &["clash", "--server", "203.0.113.7"]).unwrap();
+        assert!(notes.join(" ").contains("hy2 node omitted"), "{notes:?}");
+        let yaml = std::fs::read_to_string(r.join("etc/ddr/A-Box-clash.yaml")).unwrap();
+        assert!(yaml.contains("type: ss"), "{yaml}");
+        assert!(!yaml.contains("type: hysteria2"), "{yaml}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b28_clash_tuic_invalid_listen_port_omitted() {
+        let r = tmp("clash-tuic-port");
+        let psk = core::base64_encode(&[9u8; 32]);
+        write(
+            &r,
+            "etc/ddr/.env",
+            &format!("MODE=SS\nSS_PASS={psk}\nSS_PORT=8443\n"),
+        );
+        // Readable TUIC pin so only the port decides.
+        let crt = r.join("etc/sing-box/tuic.crt");
+        let key = r.join("etc/sing-box/tuic.key");
+        std::fs::create_dir_all(crt.parent().unwrap()).unwrap();
+        cert::generate_self_signed_cert_atomically(&key, &crt, "www.microsoft.com", "").unwrap();
+        for (port, want_tuic) in [("70000", false), ("0", false), ("8443", true)] {
+            write(
+                &r,
+                "etc/sing-box/config.json",
+                &format!(
+                    "{{\"inbounds\":[{{\"type\":\"shadowsocks\",\"tag\":\"ss-in\"}},{{\"type\":\"tuic\",\"tag\":\"tuic-in\",\"listen_port\":{port},\"users\":[{{\"uuid\":\"123e4567-e89b-42d3-a456-426614174000\",\"password\":\"pw\"}}],\"tls\":{{\"certificate_path\":\"/etc/sing-box/tuic.crt\",\"server_name\":\"www.microsoft.com\"}}}}],\"outbounds\":[]}}\n"
+                ),
+            );
+            let notes = run(&r, "ops", &["clash", "--server", "203.0.113.7"]).unwrap();
+            let yaml = std::fs::read_to_string(r.join("etc/ddr/A-Box-clash.yaml")).unwrap();
+            assert_eq!(
+                yaml.contains("type: tuic"),
+                want_tuic,
+                "port={port}: {yaml}"
+            );
+            if !want_tuic {
+                assert!(
+                    notes.join(" ").contains("tuic node omitted"),
+                    "port={port}: {notes:?}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod ds_b32_b35_tests {
+    use super::*;
+
+    fn root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!("ds-b32b35-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(&r).unwrap();
+        r
+    }
+
+    // b32-1: export variants must not bypass .env redaction.
+    #[test]
+    fn b32_env_secret_key_export_variants() {
+        for line in [
+            "UUID=abc",
+            "export UUID=abc",
+            "export  UUID=abc",
+            "export\tUUID=abc",
+            "EXPORT UUID=abc",
+            "Export\tSHORT_ID=abc",
+            "  export   HY2_PASS=abc",
+            "UUID_OLD=abc",
+        ] {
+            assert!(env_line_secret_key(line).1, "must redact: {line:?}");
+        }
+        for line in ["CORE=xray", "export MODE=ALL", "EXPORTED=1"] {
+            assert!(!env_line_secret_key(line).1, "must show: {line:?}");
+        }
+        assert_eq!(env_line_secret_key("export\tUUID=abc").0, "UUID");
+    }
+
+    // b33-1: zram pair is all-or-nothing; a non-regular second
+    // target aborts before the first file is touched.
+    #[test]
+    fn b33_write_zram_configs_pair_atomic() {
+        let r = root("zram");
+        std::fs::create_dir_all(r.join("etc/systemd")).unwrap();
+        std::fs::create_dir_all(r.join("etc/ddr/zram.conf")).unwrap();
+        assert!(write_zram_configs(&r, 512).is_err());
+        assert!(
+            !r.join("etc/systemd/zram-generator.conf").exists(),
+            "first file must stay absent"
+        );
+        // Existing first file keeps its old content on abort.
+        std::fs::write(r.join("etc/systemd/zram-generator.conf"), "old\n").unwrap();
+        assert!(write_zram_configs(&r, 512).is_err());
+        assert_eq!(
+            std::fs::read_to_string(r.join("etc/systemd/zram-generator.conf")).unwrap(),
+            "old\n"
+        );
+        // Clean pair writes both.
+        std::fs::remove_dir_all(r.join("etc/ddr/zram.conf")).unwrap();
+        write_zram_configs(&r, 512).unwrap();
+        assert!(r.join("etc/systemd/zram-generator.conf").is_file());
+        assert!(r.join("etc/ddr/zram.conf").is_file());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    // b35-1: only NotFound means "no trust key".
+    #[test]
+    fn b35_seed_trust_key_only_notfound_is_absent() {
+        let r = root("seed");
+        let staging = r.join("staging");
+        std::fs::create_dir_all(&staging).unwrap();
+        assert!(seed_trust_key(&r, &staging), "absent key: fresh chain");
+        // etc as a regular file: metadata fails ENOTDIR, not
+        // NotFound -- must abort, never mint a fresh chain.
+        std::fs::write(r.join("etc"), "x").unwrap();
+        assert!(!seed_trust_key(&r, &staging));
+        std::fs::remove_file(r.join("etc")).unwrap();
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        std::fs::write(r.join(apply::BACKUP_KEY_REL), "key-bytes").unwrap();
+        assert!(seed_trust_key(&r, &staging));
+        assert_eq!(
+            std::fs::read_to_string(staging.join(apply::BACKUP_KEY_REL)).unwrap(),
+            "key-bytes"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    // b35-3: managed_units distinguishes absent from unreadable.
+    #[test]
+    fn b35_managed_units_absent_vs_error() {
+        let r = root("units");
+        assert!(managed_units(&r).unwrap().is_empty());
+        std::fs::create_dir_all(r.join("etc/systemd")).unwrap();
+        std::fs::write(r.join("etc/systemd/system"), "not a dir").unwrap();
+        assert!(managed_units(&r).is_err(), "ENOTDIR must propagate");
+        std::fs::remove_file(r.join("etc/systemd/system")).unwrap();
+        std::fs::create_dir_all(r.join("etc/systemd/system")).unwrap();
+        std::fs::write(
+            r.join("etc/systemd/system/xray.service"),
+            "# Managed by A-Box\n[Unit]\n",
+        )
+        .unwrap();
+        std::fs::write(r.join("etc/systemd/system/foreign.service"), "[Unit]\n").unwrap();
+        let units = managed_units(&r).unwrap();
+        assert_eq!(units.len(), 1);
+        assert_eq!(units[0].0, "xray");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    // b33-3: staging cleanup failure surfaces; absent is fine.
+    #[test]
+    fn b33_remove_staging_checked() {
+        let r = root("staging");
+        assert!(remove_staging_checked(&r.join("nope")).is_ok());
+        let f = r.join("afile");
+        std::fs::write(&f, "x").unwrap();
+        assert!(
+            remove_staging_checked(&f).is_err(),
+            "file is not a dir tree"
+        );
+        let d = r.join("tree");
+        std::fs::create_dir_all(d.join("sub")).unwrap();
+        assert!(remove_staging_checked(&d).is_ok());
+        assert!(!d.exists());
+        let _ = std::fs::remove_dir_all(&r);
     }
 }

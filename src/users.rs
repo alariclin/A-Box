@@ -22,6 +22,56 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
 
+/// v207: registry load-modify-write lock. Concurrent add/remove
+/// used to overwrite each other (lost users/tombstones, revoked
+/// user restored). flock serializes processes, a static Mutex
+/// serializes threads, thread-local depth makes remove->sync
+/// re-entrant instead of self-deadlocking on flock.
+struct RegistryLock {
+    _mutex: Option<std::sync::MutexGuard<'static, ()>>,
+    _file: Option<fs::File>,
+}
+thread_local! {
+    static REGISTRY_LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+impl Drop for RegistryLock {
+    fn drop(&mut self) {
+        REGISTRY_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+    }
+}
+fn registry_lock(root: &Path) -> io::Result<RegistryLock> {
+    if REGISTRY_LOCK_DEPTH.with(|d| d.get()) > 0 {
+        REGISTRY_LOCK_DEPTH.with(|d| d.set(d.get() + 1));
+        return Ok(RegistryLock {
+            _mutex: None,
+            _file: None,
+        });
+    }
+    static MUTEX: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    let guard = MUTEX
+        .get_or_init(|| std::sync::Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    crate::safe_open::ensure_state_dir(root)?;
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root.join("etc/ddr/.users-registry.lock"))?;
+    use std::os::unix::io::AsRawFd;
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    REGISTRY_LOCK_DEPTH.with(|d| d.set(1));
+    Ok(RegistryLock {
+        _mutex: Some(guard),
+        _file: Some(file),
+    })
+}
+
 pub fn encode_component(s: &str) -> String {
     s.replace('%', "%25").replace('/', "%2F")
 }
@@ -264,6 +314,7 @@ pub fn add_user(
              xray/sing-box shadowsocks inbound (rotate the SS password to revoke)",
         ));
     }
+    let _lock = registry_lock(root)?;
     let mut reg = ensure_registry(root, core_name, tag, protocol)?;
     let reg_protocol = reg
         .get("protocol")
@@ -393,6 +444,7 @@ pub fn remove_user(root: &Path, core_name: &str, tag: &str, name: &str) -> io::R
              revokes nothing -- rotate the SS password to revoke access",
         ));
     }
+    let _lock = registry_lock(root)?;
     let Some(mut reg) = load_registry(root, core_name, tag)? else {
         return Ok(false);
     };
@@ -403,6 +455,16 @@ pub fn remove_user(root: &Path, core_name: &str, tag: &str, name: &str) -> io::R
         .cloned()
         .collect();
     if removed.is_empty() {
+        // v207: a prior remove persisted the tombstone but its
+        // sync failed, leaving the live credential. A retry must
+        // finish revocation, not report "no user" forever.
+        let tombstoned = reg["revoked"].as_array().is_some_and(|a| {
+            a.iter()
+                .any(|u| u.get("name").and_then(|v| v.as_str()) == Some(name))
+        });
+        if tombstoned {
+            sync_after_change(root, core_name, tag)?;
+        }
         return Ok(false);
     }
     let kept: Vec<Value> = users
@@ -445,6 +507,7 @@ pub fn set_user_disabled(
              revokes nothing -- rotate the SS password to revoke access",
         ));
     }
+    let _lock = registry_lock(root)?;
     let Some(mut reg) = load_registry(root, core_name, tag)? else {
         return Ok(false);
     };
@@ -534,6 +597,7 @@ pub fn validate_sync_target(root: &Path, core_name: &str, tag: &str) -> io::Resu
 }
 
 pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<String>> {
+    let _lock = registry_lock(root)?;
     let reg = load_registry(root, core_name, tag)?
         .ok_or_else(|| invalid(format!("no registry {core_name}/{tag}")))?;
     let protocol = reg.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
@@ -733,6 +797,7 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                             && c.get("uuid").and_then(|v| v.as_str()) == Some(uuid))
                         || (!secret.is_empty()
                             && (c.get("password").and_then(|v| v.as_str()) == Some(secret)
+                                || c.get("auth_str").and_then(|v| v.as_str()) == Some(secret)
                                 || c.get("psk").and_then(|v| v.as_str()) == Some(secret)))
                 })
             };
@@ -768,6 +833,9 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                         "username": u.get("login").cloned().unwrap_or(name),
                         "password": secret}),
                     "snell" => json!({"name": name, "psk": secret}),
+                    // v207: sing-box Hysteria v1 uses auth_str, not
+                    // password (hysteria2 keeps password).
+                    "hysteria" => json!({"name": name, "auth_str": secret}),
                     _ => json!({"name": name, "password": secret}),
                 }
             }));
@@ -1338,15 +1406,24 @@ pub fn user_links_filtered(
             // pcs= when the live inbound's cert is readable
             // (Hy2 pinSHA256 parity); absent pin keeps the
             // allow_insecure-only link, never a fabricated pin.
+            // v207: fail closed like Hy2 -- allow_insecure=1
+            // without pcs is MITM-able; a cert path with `..`
+            // must not escape root (fingerprint oracle).
             let pcs = ib
                 .as_ref()
                 .and_then(|i| i.pointer("/tls/certificate_path"))
                 .and_then(|v| v.as_str())
                 .map(|p| p.trim_start_matches('/').to_string())
-                .filter(|p| !p.is_empty())
+                .filter(|p| {
+                    !p.is_empty() && !p.split('/').any(|c| c.is_empty() || c == "." || c == "..")
+                })
                 .and_then(|rel| crate::cert::hy2_cert_pin_colon(&root.join(rel)))
-                .map(|pin| format!("&pcs={}", core::pct_encode(&pin)))
-                .unwrap_or_default();
+                .map(|pin| format!("&pcs={}", core::pct_encode(&pin)));
+            let Some(pcs) = pcs else {
+                return Err(invalid(
+                    "tuic certificate pin unavailable; refusing to issue a pin-less allow_insecure link",
+                ));
+            };
             format!(
                 "tuic://{uuid}:{}@{host}:{port}?congestion_control={cc}&alpn=h3&sni={}&allow_insecure=1{pcs}#A-Box-{frag}",
                 core::pct_encode(secret),

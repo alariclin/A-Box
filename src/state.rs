@@ -163,7 +163,13 @@ pub fn load(root_path: &Path, opts: &LoadOpts) -> Result<State, String> {
             }
         }
         Ok(None) => {}
-        Err(e) => env_problems.push(e),
+        Err(e) => {
+            // v207: read_opt maps NotFound to Ok(None), so Err is
+            // an existing but inaccessible/oversized/non-regular
+            // .env -- present, not absent.
+            env_present = true;
+            env_problems.push(e);
+        }
     }
 
     // ---- cn-block policy ----
@@ -525,7 +531,9 @@ fn open_pinned_binary(fs_root: &Path, bin: &str) -> Option<File> {
         libc::openat(
             cur.as_raw_fd(),
             c.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            // v207: O_NONBLOCK so a planted FIFO cannot hang the
+            // open before the regular-file check rejects it.
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     if fd < 0 {
@@ -628,7 +636,7 @@ fn spawn_probe_reader(
 }
 
 pub(crate) fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Option<String> {
-    use std::os::unix::io::AsRawFd;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -636,6 +644,14 @@ pub(crate) fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Opt
     // through /proc/self/fd/<fd> (CLOEXEC cleared in the child
     // via pre_exec) so the validated inode is what runs.
     let pinned = open_pinned_binary(fs_root, bin)?;
+    // v207: dup to >=3 -- if a std descriptor was closed before
+    // the open, the pinned fd can be 0/1/2 and child stdio setup
+    // would overwrite it, exec'ing the wrong file.
+    let dup_fd = unsafe { libc::fcntl(pinned.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if dup_fd < 0 {
+        return None;
+    }
+    let pinned = unsafe { std::fs::File::from_raw_fd(dup_fd) };
     let pinned_fd = pinned.as_raw_fd();
     let prog = format!("/proc/self/fd/{pinned_fd}");
     let arg_sets: &[&[&str]] = if core == "shadowsocks" {
@@ -1035,6 +1051,8 @@ fn core_summaries(
                 entry.insert("inbounds".into(), json!([]));
             }
             Err(e) => {
+                // v207: aggregate problems too, like parse errors.
+                problems.push(format!("{rel}: {e}"));
                 entry.insert("present".into(), json!(true));
                 entry.insert("parse_error".into(), json!(e));
             }
@@ -1280,6 +1298,16 @@ mod n31_tests {
         std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::remove_dir_all(root.join("usr/local/bin")).unwrap();
         std::os::unix::fs::symlink(&real_bin, root.join("usr/local/bin")).unwrap();
+        assert_eq!(probe_binary_version(&root, "xray", "xray"), None);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn v207_probe_fifo_binary_does_not_hang() {
+        let root = fs_root("fifo");
+        let bin = root.join("usr/local/bin/xray");
+        let c = std::ffi::CString::new(bin.to_str().unwrap()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o755) }, 0);
+        // Would block forever pre-v207 (no O_NONBLOCK).
         assert_eq!(probe_binary_version(&root, "xray", "xray"), None);
         let _ = std::fs::remove_dir_all(&root);
     }

@@ -3630,8 +3630,55 @@ pub fn reality_patrol(
 
 // ---------- Reality end-to-end verification (deploy) ----------
 
+/// b10-2/b10-4: xhttp path from the live inbound itself
+/// (streamSettings.xhttpSettings.path of the xray inbound on
+/// `inbound_port`), never a guessed `/xhttp` default. Missing,
+/// unreadable, non-`/`-prefixed, or ambiguous (two inbounds on
+/// the port with different paths) reads as None, and the caller
+/// then fails closed as ProbeUnavailable via the auth entry.
+fn reality_inbound_xhttp_path(root: &Path, core: &str, inbound_port: u16) -> Option<String> {
+    if core != "xray" {
+        return None;
+    }
+    let text = crate::safe_open::read_capped_string(
+        root.join("usr/local/etc/xray/config.json"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .ok()?;
+    let cfg = crate::jsonc::parse_jsonc(&text).ok()?;
+    let mut found: Option<String> = None;
+    for ib in cfg.get("inbounds")?.as_array()? {
+        let port = match ib.get("port") {
+            Some(Value::Number(n)) => n.as_u64().and_then(|v| u16::try_from(v).ok()),
+            Some(Value::String(v)) => v.trim().parse::<u16>().ok(),
+            _ => None,
+        };
+        if port != Some(inbound_port)
+            || ib
+                .pointer("/streamSettings/network")
+                .and_then(|v| v.as_str())
+                != Some("xhttp")
+        {
+            continue;
+        }
+        let path = ib
+            .pointer("/streamSettings/xhttpSettings/path")
+            .and_then(|v| v.as_str())
+            .filter(|p| p.starts_with('/'))?;
+        match &found {
+            None => found = Some(path.to_string()),
+            Some(prev) if prev == path => {}
+            Some(_) => return None,
+        }
+    }
+    found
+}
+
 /// One live probe round: temporary same-core client on a loopback
-/// SOCKS port, curl deterministic targets through it, classify.
+/// SOCKS port (per-round random SOCKS credentials, b10-2; curl
+/// presents them via --proxy-user), curl deterministic targets
+/// through it, classify. xhttp path is read from the inbound
+/// (b10-4), never defaulted.
 /// Handshake-failed is confirmed on a second fresh client before
 /// it is believed (Bash reality_e2e_probe rc2).
 #[allow(clippy::too_many_arguments)]
@@ -3659,6 +3706,11 @@ pub fn reality_e2e_probe_live(
     if !bin.is_file() || public_key.is_empty() || uuid.is_empty() {
         return RealityClass::ProbeUnavailable;
     }
+    let xhttp_path = if transport == "xhttp" {
+        reality_inbound_xhttp_path(root, core, inbound_port)
+    } else {
+        None
+    };
     let round = |exec: &mut dyn Executor| -> RealityClass {
         // Exclusive random stage dir (leg2 residual 3): the old
         // fixed .reality-probe name + create_dir_all followed a
@@ -3710,9 +3762,10 @@ pub fn reality_e2e_probe_live(
         };
         let socks_port = listener.local_addr().map(|a| a.port()).unwrap_or(0);
         drop(listener);
-        let cfg = match crate::probe::reality_probe_client_config(
+        let client = match crate::probe::reality_probe_client_config_auth(
             core,
             transport,
+            xhttp_path.as_deref(),
             inbound_port,
             socks_port,
             sni,
@@ -3723,6 +3776,8 @@ pub fn reality_e2e_probe_live(
             Ok(c) => c,
             Err(_) => return RealityClass::ProbeUnavailable,
         };
+        let cfg = client.config;
+        let proxy_user = format!("{}:{}", client.socks_user, client.socks_pass);
         let cfg_path = dir.join("client.json");
         let log_path = dir.join("client.log");
         if write_state(&cfg_path, cfg.as_bytes(), 0o600).is_err() {
@@ -3801,6 +3856,8 @@ pub fn reality_e2e_probe_live(
                             "8",
                             "--socks5-hostname",
                             &socks,
+                            "--proxy-user",
+                            &proxy_user,
                             target,
                         ],
                         b"",
@@ -5912,6 +5969,9 @@ pub fn refresh_argo_temp_domains(root: &Path, exec: &mut dyn Executor, live: boo
 }
 
 pub(crate) fn now_epoch() -> i64 {
+    // F8/v207: time-override hook is test/fault-injection only,
+    // like tx fault hooks; production builds ignore the env.
+    #[cfg(any(test, feature = "fault-injection", fault_injection))]
     if let Ok(v) = std::env::var("ABOX_RS_NOW_EPOCH") {
         if let Ok(n) = v.parse::<i64>() {
             return n;
@@ -6881,6 +6941,37 @@ mod leg_g_tests {
         )
         .unwrap_err();
         assert!(err.to_string().contains("UNVERIFIED"), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b10_2_xhttp_path_from_inbound_fail_closed() {
+        let root = tempdir("xhttppath");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[
+              {"tag":"vless-in","port":443,"streamSettings":{"network":"tcp"}},
+              {"tag":"xhttp","port":2053,"streamSettings":{"network":"xhttp","xhttpSettings":{"mode":"auto","path":"/custom-7f3"}}}
+            ]}"#,
+        );
+        assert_eq!(
+            reality_inbound_xhttp_path(&root, "xray", 2053).as_deref(),
+            Some("/custom-7f3")
+        );
+        // Wrong port / non-xray: no guessed default.
+        assert_eq!(reality_inbound_xhttp_path(&root, "xray", 443), None);
+        assert_eq!(reality_inbound_xhttp_path(&root, "sing-box", 2053), None);
+        // Ambiguous duplicate paths on the port: fail closed.
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[
+              {"tag":"xhttp","port":2053,"streamSettings":{"network":"xhttp","xhttpSettings":{"path":"/a"}}},
+              {"tag":"xhttp2","port":"2053","streamSettings":{"network":"xhttp","xhttpSettings":{"path":"/b"}}}
+            ]}"#,
+        );
+        assert_eq!(reality_inbound_xhttp_path(&root, "xray", 2053), None);
         let _ = fs::remove_dir_all(&root);
     }
 

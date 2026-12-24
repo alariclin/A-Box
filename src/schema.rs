@@ -744,6 +744,14 @@ fn collect_paths_depth(root: &Path, logical: &str, out: &mut Vec<ManagedRow>, de
         marker(out, format!("{logical}/<too-deep>"));
         return;
     }
+    // v207: total-entry bound (walk_family parity): a planted
+    // huge tree must not exhaust memory during verify.
+    if out.len() >= 100_000 {
+        if out.len() == 100_000 {
+            marker(out, format!("{logical}/<too-many-entries>"));
+        }
+        return;
+    }
     if depth == 0 {
         match check_ancestors(root, logical) {
             Ok(true) => {}
@@ -782,6 +790,10 @@ fn collect_paths_depth(root: &Path, logical: &str, out: &mut Vec<ManagedRow>, de
                 // lossy path (H-09) or silent skip.
                 let mut names: Vec<String> = Vec::new();
                 for e in rd {
+                    if names.len() + out.len() >= 100_000 {
+                        marker(out, format!("{logical}/<too-many-entries>"));
+                        break;
+                    }
                     match e {
                         Ok(e) => match e.file_name().into_string() {
                             Ok(n) => names.push(n),
@@ -819,10 +831,41 @@ pub fn load_policy(root: &Path) -> Value {
         .unwrap_or_else(|| json!({}))
 }
 
+/// v207 fallible load for writers: only NotFound is "empty".
+/// A corrupt/unreadable/non-object existing policy is an Err --
+/// merge must never overwrite it as if absent (data loss).
+pub fn load_policy_checked(root: &Path) -> io::Result<Value> {
+    let text = match crate::safe_open::read_capped_string(
+        root.join(POLICY_REL),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) => t,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(json!({})),
+        Err(e) => return Err(e),
+    };
+    let v = crate::jsonc::parse_jsonc(&text).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("cn-block policy corrupt ({e}); refusing to overwrite it"),
+        )
+    })?;
+    if !v.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cn-block policy is not a JSON object; refusing to overwrite it",
+        ));
+    }
+    Ok(v)
+}
+
 /// Bash cn_policy_merge: preserve unknown fields, force version/source/
 /// whitelist/updated_at, apply `updates` object on top, atomic 0600.
 /// `rules` is routing-state, never policy (stripped).
 pub fn merged_policy(mut cur: Value, updates: &Value, now_epoch: i64) -> Value {
+    // v207: string IndexMut panics on non-object Values.
+    if !cur.is_object() {
+        cur = json!({});
+    }
     cur["version"] = json!(1);
     cur["source"] = json!("Loyalsoldier/v2ray-rules-dat");
     cur["whitelist"] = json!(preset_whitelist());
@@ -843,7 +886,7 @@ pub fn merged_policy(mut cur: Value, updates: &Value, now_epoch: i64) -> Value {
 }
 
 pub fn merge_policy(root: &Path, updates: &Value, now_epoch: i64) -> io::Result<Value> {
-    let cur = merged_policy(load_policy(root), updates, now_epoch);
+    let cur = merged_policy(load_policy_checked(root)?, updates, now_epoch);
     tx::atomic_write(
         &root.join(POLICY_REL),
         format!(

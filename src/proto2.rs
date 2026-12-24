@@ -233,6 +233,27 @@ impl TuicSpec {
                 )));
             }
         }
+        // F3/v207: pin format gate -- a garbage pin emitted raw
+        // lets clients silently ignore it and fall back to
+        // unverified allow_insecure while notes claim a pin.
+        if let Some(pin) = &self.cert_pin {
+            if !pin.trim().is_empty() && crate::cert::normalize_pin(pin.trim()).is_none() {
+                return Err(invalid(
+                    "tuic cert_pin is not a SHA256 colon-hex fingerprint",
+                ));
+            }
+        }
+        if let Some(pin) = &self.spki_pin {
+            let p = pin.trim();
+            let ok = p.len() == 44
+                && p.ends_with('=')
+                && p[..43]
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/');
+            if !p.is_empty() && !ok {
+                return Err(invalid("tuic spki_pin is not a base64 SHA256 (44 chars)"));
+            }
+        }
         check_listen(&self.listen)
     }
 
@@ -267,7 +288,10 @@ impl TuicSpec {
             return Ok(None);
         }
         let pcs = match &self.cert_pin {
-            Some(pin) if !pin.trim().is_empty() => format!("&pcs={}", pct_encode(pin.trim())),
+            Some(pin) if !pin.trim().is_empty() => format!(
+                "&pcs={}",
+                pct_encode(&crate::cert::normalize_pin(pin.trim()).unwrap_or_default())
+            ),
             _ => String::new(),
         };
         Ok(Some(format!(
@@ -1064,45 +1088,101 @@ pub fn merge_managed_config_rules(
             .map(|t| retired_outbounds.contains(&t))
             .unwrap_or(false)
     };
-    // Prune stale absorbed records: a hand-written rule the admin
-    // has since deleted from the live config (or whose outbound is
-    // being retired) must not stay recorded forever -- otherwise
-    // the same rule later issued purely as managed would be
-    // mistaken for foreign and survive its own removal.
-    let mut absorbed_all: Vec<Value> = absorbed
+    // v207: occurrence-count accounting. Boolean content
+    // membership lost a hand-written duplicate of an already
+    // managed rule (both copies removed, one reinserted, hand
+    // copy unabsorbed and gone after later managed removal).
+    let count_in = |list: &[Value], r: &Value| list.iter().filter(|x| *x == r).count();
+    let mut distinct: Vec<Value> = Vec::new();
+    for r in existing
         .iter()
-        .filter(|r| existing.contains(r) && !is_retired(r))
-        .cloned()
-        .collect();
-    // Newly absorbed: live, never applied by us, but equal to a new
-    // managed rule -- the admin wrote it by hand (Bash G5-9).
-    // Rules pointing at a retired outbound are removed even if
-    // foreign, so they are never absorbed either.
-    for r in existing {
-        if !is_retired(r)
-            && !prev_managed.contains(r)
-            && new_managed.contains(r)
-            && !absorbed_all.contains(r)
-        {
+        .chain(prev_managed)
+        .chain(new_managed)
+        .chain(absorbed)
+    {
+        if !distinct.contains(r) {
+            distinct.push(r.clone());
+        }
+    }
+    // Absorbed count per distinct rule: prune stale (admin deleted
+    // it / outbound retired), absorb surplus hand copies.
+    let mut absorbed_all: Vec<Value> = Vec::new();
+    let mut absorbed_count: Vec<usize> = Vec::new();
+    for r in &distinct {
+        let a = if is_retired(r) {
+            0
+        } else {
+            let e = count_in(existing, r);
+            let prev = count_in(prev_managed, r);
+            let new = count_in(new_managed, r);
+            let kept_absorbed = count_in(absorbed, r).min(e);
+            kept_absorbed.max(e.saturating_sub(prev).min(new))
+        };
+        absorbed_count.push(a);
+        for _ in 0..a {
             absorbed_all.push(r.clone());
         }
     }
-    let kept_rule = |r: &Value| -> bool {
-        !is_retired(r)
-            && ((!prev_managed.contains(r) && !new_managed.contains(r)) || absorbed_all.contains(r))
-    };
-    let splice = existing.iter().position(|r| !kept_rule(r));
-    let mut kept: Vec<Value> = existing.iter().filter(|r| kept_rule(r)).cloned().collect();
-    let at = splice.unwrap_or(kept.len()).min(kept.len());
-    // Fresh managed rules pointing at a retired outbound must not
-    // be spliced back in: kept_rule just removed their live copies
-    // for exactly that reason, and the outbound is going away.
-    let fresh: Vec<Value> = new_managed
+    let idx_of = |r: &Value| distinct.iter().position(|x| x == r).unwrap_or(usize::MAX);
+    // Kept quota per distinct rule.
+    let mut kept_quota: Vec<usize> = distinct
         .iter()
-        .filter(|r| !is_retired(r) && !kept.contains(r))
-        .cloned()
+        .enumerate()
+        .map(|(i, r)| {
+            if is_retired(r) {
+                0
+            } else {
+                let e = count_in(existing, r);
+                let prev = count_in(prev_managed, r);
+                e.saturating_sub(prev).max(absorbed_count[i].min(e))
+            }
+        })
         .collect();
-    for (i, r) in fresh.into_iter().enumerate() {
+    let mut kept: Vec<Value> = Vec::new();
+    let mut splice: Option<usize> = None;
+    for r in existing {
+        let i = idx_of(r);
+        if i != usize::MAX && kept_quota[i] > 0 {
+            kept_quota[i] -= 1;
+            kept.push(r.clone());
+        } else if splice.is_none() {
+            splice = Some(kept.len());
+        }
+    }
+    let at = splice.unwrap_or(kept.len()).min(kept.len());
+    // Fresh managed copies: desired live = absorbed + new, minus
+    // the overlap when a pre-existing hand copy first satisfies a
+    // newly managed rule (prev == 0); retired never reinserted.
+    let mut fresh: Vec<Value> = Vec::new();
+    for (i, r) in distinct.iter().enumerate() {
+        if is_retired(r) {
+            continue;
+        }
+        let new = count_in(new_managed, r);
+        if new == 0 {
+            continue;
+        }
+        let prev = count_in(prev_managed, r);
+        let e = count_in(existing, r);
+        let kept_n = e.saturating_sub(prev).max(absorbed_count[i].min(e));
+        let overlap = if prev == 0 {
+            absorbed_count[i].min(new)
+        } else {
+            0
+        };
+        let desired = absorbed_count[i] + new - overlap;
+        for _ in kept_n..desired {
+            fresh.push(r.clone());
+        }
+    }
+    // Preserve new_managed order for fresh inserts.
+    let mut fresh_ordered: Vec<Value> = Vec::new();
+    for r in new_managed {
+        if let Some(pos) = fresh.iter().position(|x| x == r) {
+            fresh_ordered.push(fresh.remove(pos));
+        }
+    }
+    for (i, r) in fresh_ordered.into_iter().enumerate() {
         kept.insert(at + i, r);
     }
     RoutingMerge {
@@ -1164,20 +1244,24 @@ mod tests {
         // sing-box outbound carries the SPKI pin (different
         // value, base64) -- never the cert fingerprint copied.
         let mut s = tuic();
-        s.cert_pin = Some("AA:BB:CC".into());
-        s.spki_pin = Some("dGVzdA==".into());
+        s.cert_pin = Some(vec!["AA"; 32].join(":"));
+        s.spki_pin = Some(format!("{}=", "A".repeat(43)));
         let link = s.link().unwrap().unwrap();
-        assert!(
-            link.contains("&allow_insecure=1&pcs=AA%3ABB%3ACC#TUIC"),
-            "{link}"
-        );
+        assert!(link.contains("&allow_insecure=1&pcs=AA%3AAA%3A"), "{link}");
         let out = s.singbox_outbound().unwrap();
         assert_eq!(out["type"], json!("tuic"));
         assert_eq!(out["tls"]["insecure"], json!(true));
         assert_eq!(
             out["tls"]["certificate_public_key_sha256"],
-            json!(["dGVzdA=="])
+            json!([format!("{}=", "A".repeat(43))])
         );
+        // Garbage pin: refused, never emitted raw (F3).
+        let mut bad = tuic();
+        bad.cert_pin = Some("AA:BB:CC".into());
+        assert!(bad.link().is_err());
+        bad.cert_pin = None;
+        bad.spki_pin = Some("dGVzdA==".into());
+        assert!(bad.singbox_outbound().is_err());
         // No pin known: link stays allow_insecure-only (compat),
         // outbound omits the SPKI field rather than faking it.
         let s2 = tuic();
@@ -1643,6 +1727,32 @@ mod tests {
             "outboundTag",
         );
         assert_eq!(m3.rules, live);
+    }
+
+    #[test]
+    fn v207_absorbed_hand_duplicate_of_managed_survives() {
+        // Live has managed copy + hand duplicate; prev=new=1.
+        let hand = json!({"type":"field","domain":["geosite:netflix"],"outboundTag":"warp-out"});
+        let m = merge_managed_config_rules(
+            &[hand.clone(), hand.clone()],
+            std::slice::from_ref(&hand),
+            std::slice::from_ref(&hand),
+            &[],
+            &[],
+            "outboundTag",
+        );
+        assert_eq!(m.rules.len(), 2, "{m:?}");
+        assert_eq!(m.absorbed, vec![hand.clone()]);
+        // Later managed removal: hand copy survives.
+        let m2 = merge_managed_config_rules(
+            &m.rules,
+            std::slice::from_ref(&hand),
+            &[],
+            &m.absorbed,
+            &[],
+            "outboundTag",
+        );
+        assert_eq!(m2.rules, vec![hand]);
     }
 
     #[test]

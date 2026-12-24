@@ -63,7 +63,7 @@ API_BASE="${ABOX_GITHUB_API_BASE_URL:-$DEFAULT_API_BASE}"
 PUBKEY_B64="${ABOX_VERIFY_PUBKEY_B64:-$ANCHOR_PUBKEY_B64}"
 
 WORK="$(mktemp -d /tmp/abox-verify-live.XXXXXX)" || { echo '[FAIL] setup: cannot create temp dir' >&2; exit 1; }
-RC=1
+# shellcheck disable=SC2317,SC2329  # invoked via trap
 cleanup() { rm -rf -- "$WORK"; }
 trap 'cleanup' EXIT
 
@@ -170,10 +170,10 @@ done
 # --- CORE-VERSIONS compliance (signed bytes are now trusted to parse) ----
 # No duplicate keys, no unknown keys, all 24 required keys present and
 # non-empty, schema == 1, updated_at_utc strictly parsed and >= floor.
-python3 -I - "$WORK/CORE-VERSIONS" "$MIN_TS" <<'PYEOF' || fail metadata 'CORE-VERSIONS compliance check failed (see above)'
+python3 -I - "$WORK/CORE-VERSIONS" "$MIN_TS" "$REQUIRED_KEYS" <<'PYEOF' || fail metadata 'CORE-VERSIONS compliance check failed (see above)'
 import sys
 path, floor = sys.argv[1], sys.argv[2]
-required = "schema updated_at_utc Xray Xray-amd64 Xray-arm64 sing-box sing-box-amd64-glibc sing-box-amd64-musl sing-box-arm64-glibc sing-box-arm64-musl Hysteria Hysteria-amd64 Hysteria-arm64 Shadowsocks Shadowsocks-x86_64-gnu Shadowsocks-x86_64-musl Shadowsocks-aarch64-gnu Shadowsocks-aarch64-musl cloudflared cloudflared-amd64 cloudflared-arm64 wgcf wgcf-amd64 wgcf-arm64".split()
+required = sys.argv[3].split()  # single source: REQUIRED_KEYS in shell
 data = open(path, "rb").read()
 if b"\x00" in data:
     print("[FAIL] metadata: CORE-VERSIONS contains NUL", file=sys.stderr); sys.exit(1)
@@ -251,7 +251,7 @@ pass pairing 'CORE-VERSIONS bytes match the signed SHA256SUMS record'
 if [[ "$FULL" == "1" ]]; then
   # --- full mode: download every listed file, verify bytes --------------
   mkdir -p "$WORK/full"
-  while read -r sum name extra || [[ -n "$sum" ]]; do
+  while read -r sum name _extra || [[ -n "$sum" ]]; do
     [[ -n "${sum:-}" ]] || continue
     if [[ "$name" == "CORE-VERSIONS" ]]; then continue; fi
     dl "$BASE_URL/$name" "$WORK/full/$name" 268435456
@@ -261,7 +261,6 @@ if [[ "$FULL" == "1" ]]; then
     || { cat "$WORK/full-check.log" >&2; fail hashes 'full-mode sha256sum -c failed'; }
   pass hashes "full mode: all $(awk 'END { print NR }' "$WORK/SHA256SUMS") listed files byte-verified"
   printf 'RESULT: PASS (full mode: signatures valid, all listed files byte-verified; unlisted Release assets, if any, were not checked)\n'
-  RC=0
   exit 0
 fi
 
@@ -355,5 +354,4 @@ for name in api:
 print(f"[PASS] hashes: all {len(records)} manifest records match Release asset digests (API cross-check)")
 PYEOF
 printf 'RESULT: PASS (default mode: signatures valid, CORE-VERSIONS bound to signed manifest, manifest matches Release asset digests; binaries were NOT downloaded and byte-verified — run --full for that)\n'
-RC=0
 exit 0

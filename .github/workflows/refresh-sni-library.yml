@@ -45,11 +45,10 @@ jobs:
       contents: write
       pull-requests: write
     env:
-      GH_TOKEN: ${{ github.token }}
       SNI_DRY_RUN: ${{ github.event_name == 'workflow_dispatch' && inputs.dry_run }}
     steps:
       - name: Check out repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:
           persist-credentials: false
 
@@ -86,6 +85,10 @@ jobs:
       - name: Open or update refresh PR
         if: ${{ env.SNI_DRY_RUN != 'true' }}
         shell: bash
+        env:
+          # F5: write token only in this step; the live sweep
+          # above runs repo scripts + network probes tokenless.
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -Eeuo pipefail
           if git diff --quiet -- data/sni-candidates.txt src/sni_library.rs; then

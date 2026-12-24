@@ -124,9 +124,9 @@ KiOC3Eh+FpCvXNq8JLicU9Bl/u8Br889TzyKWfG3WxkOKlc/iGMa/N3SMehydCCB
 
 #[test]
 fn ds99_pinned_ip_still_validates_domain_shape() {
-    let Ok(listener) = TcpListener::bind("127.0.0.1:443") else {
-        return; // unprivileged / occupied: cannot observe connects
-    };
+    // G8/v207: ephemeral port -- never silently skip on 443 bind.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
     let hits = Arc::new(AtomicUsize::new(0));
     let h = Arc::clone(&hits);
     std::thread::spawn(move || {
@@ -137,11 +137,17 @@ fn ds99_pinned_ip_still_validates_domain_shape() {
         }
     });
     let ip: IpAddr = "127.0.0.1".parse().unwrap();
-    let r = probe::sni_stage1_probe("bad_domain.example.com", 2, false, false, Some(ip), &|_| {
-        true
-    });
+    let r = probe::sni_stage1_probe_at(
+        "bad_domain.example.com",
+        port,
+        2,
+        false,
+        false,
+        Some(ip),
+        &|_| true,
+    );
     assert!(r.is_none());
-    let check = probe::sni_openssl_check("bad_domain.example.com", ip, 2);
+    let check = probe::sni_openssl_check_at("bad_domain.example.com", ip, port, 2);
     assert_eq!(check.san, Some(false));
     std::thread::sleep(Duration::from_millis(300));
     assert_eq!(hits.load(Ordering::SeqCst), 0, "bad domain reached network");

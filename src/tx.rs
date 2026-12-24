@@ -761,12 +761,31 @@ impl Tx {
 
     pub fn commit(mut self) -> io::Result<()> {
         fault("before-commit")?;
-        atomic_write(&self.journal.join("COMMIT"), b"ok\n", 0o600)?;
+        if let Err(e) = atomic_write(&self.journal.join("COMMIT"), b"ok\n", 0o600) {
+            // v207: atomic_write can fail AFTER the rename (dir
+            // fsync / after-rename fault). If a regular COMMIT is
+            // on disk the tx IS committed: never drop into
+            // rollback over it (recovery would then discard the
+            // journal over partially rolled-back state).
+            let committed = fs::symlink_metadata(self.journal.join("COMMIT"))
+                .map(|m| m.file_type().is_file() && !m.file_type().is_symlink())
+                .unwrap_or(false);
+            if committed {
+                self.done = true;
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "tx committed (COMMIT landed) but durability unconfirmed: {e}; journal kept for recover()"
+                    ),
+                ));
+            }
+            return Err(e); // pre-rename: Drop rolls back
+        }
         self.done = true;
         // Journal holds secret-bearing backups: a cleanup failure
         // is reported (state IS committed; recover() will retry
         // the removal), never silently left behind as success.
-        fs::remove_dir_all(&self.journal).map_err(|e| {
+        remove_journal_durable(&self.journal).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("tx committed but journal cleanup failed: {e}"),
@@ -827,6 +846,29 @@ pub(crate) fn unlink_rel(root: &Path, rel: &str) -> io::Result<()> {
         // commit drop the journal over a non-durable deletion.
     }
     dir.sync_all()
+}
+
+/// Remove a journal dir and fsync its parent (.tx): without the
+/// parent fsync a power loss can resurrect the removed journal,
+/// and recovery would replay stale backups over newer files
+/// (v207). Parent opened O_NOFOLLOW.
+fn remove_journal_durable(journal: &Path) -> io::Result<()> {
+    fs::remove_dir_all(journal)?;
+    if let Some(parent) = journal.parent() {
+        let c = cstr(parent.as_os_str().as_bytes())?;
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dir = unsafe { File::from_raw_fd(fd) };
+        dir.sync_all()?;
+    }
+    Ok(())
 }
 
 fn rollback_journal(root: &Path, journal: &Path) -> io::Result<()> {
@@ -913,7 +955,7 @@ fn rollback_journal(root: &Path, journal: &Path) -> io::Result<()> {
             ),
         ));
     }
-    fs::remove_dir_all(journal)
+    remove_journal_durable(journal)
 }
 
 /// Roll back every journal lacking COMMIT. Returns count recovered.
@@ -967,7 +1009,7 @@ pub fn recover(root: &Path) -> io::Result<usize> {
         // the rollback journal.
         match fs::symlink_metadata(j.join("COMMIT")) {
             Ok(m) if m.file_type().is_file() && !m.file_type().is_symlink() => {
-                fs::remove_dir_all(&j)?;
+                remove_journal_durable(&j)?;
             }
             Ok(_) => {
                 return Err(io::Error::new(
@@ -1433,5 +1475,42 @@ mod deepseek112_tx {
         assert!(backup_kept, "backup deleted although ops.tsv persisted");
         assert!(recovered.is_ok(), "recover failed: {recovered:?}");
         assert_eq!(content, b"old");
+    }
+    #[test]
+    fn v207_commit_post_rename_failure_never_rolls_back() {
+        if std::env::var_os("ABOX_V207_TX_INNER").is_none() {
+            let exe = std::env::current_exe().unwrap();
+            let out = std::process::Command::new(exe)
+                .args([
+                    "v207_commit_post_rename_failure_never_rolls_back",
+                    "--test-threads=1",
+                ])
+                .env("ABOX_V207_TX_INNER", "1")
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "inner v207 tx failed:\n{}",
+                String::from_utf8_lossy(&out.stdout)
+            );
+            return;
+        }
+        let root = tmp("commitpost");
+        fs::create_dir_all(root.join("etc/ddr")).unwrap();
+        fs::write(root.join("etc/ddr/state"), b"old").unwrap();
+        let mut tx = Tx::begin(&root).unwrap();
+        tx.write("etc/ddr/state", b"new", 0o600).unwrap();
+        std::env::set_var("ABOX_RS_ALLOW_FAULT", "1");
+        std::env::set_var("ABOX_RS_FAULT", "enospc@after-rename");
+        let r = tx.commit();
+        std::env::remove_var("ABOX_RS_ALLOW_FAULT");
+        std::env::remove_var("ABOX_RS_FAULT");
+        assert!(r.is_err(), "post-rename COMMIT failure must surface");
+        // COMMIT landed: content stays new (no Drop rollback), and
+        // recover() discards the committed journal.
+        assert_eq!(fs::read(root.join("etc/ddr/state")).unwrap(), b"new");
+        recover(&root).unwrap();
+        assert_eq!(fs::read(root.join("etc/ddr/state")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&root);
     }
 }

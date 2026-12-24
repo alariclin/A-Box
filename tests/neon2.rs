@@ -1085,7 +1085,12 @@ fn ufw_insert_positions() {
     for step in &plan.steps {
         assert_eq!(step.argv[0], "ufw", "{:?}", step.argv);
         // ds72: SSH delete+re-prepend steps carry --force delete;
-        // every rule-adding step is a prepend.
+        // every rule-adding step is a prepend. b20: SSH-copy
+        // retirement is a `ufw status numbered` probe step (the
+        // numbered deletes run from it), never a rule add.
+        if step.argv == ["ufw", "status", "numbered"] {
+            continue;
+        }
         if step.argv.get(2).map(String::as_str) == Some("delete") {
             assert_eq!(step.argv[1], "--force", "{:?}", step.argv);
         } else {
@@ -1097,7 +1102,19 @@ fn ufw_insert_positions() {
     let first_deny = joined.iter().position(|s| s.contains(" deny ")).unwrap();
     let last_allow = joined.iter().rposition(|s| s.contains(" allow ")).unwrap();
     assert!(first_deny < last_allow, "{joined:?}");
-    assert!(joined.last().unwrap().contains("22/tcp"), "{joined:?}");
+    // b20: the last rule-adding step re-prepends the SSH allow
+    // (abox-ssh-final); a status-numbered retirement probe ends
+    // the plan.
+    let last_add = joined
+        .iter()
+        .rev()
+        .find(|s| s.contains(" prepend "))
+        .unwrap();
+    assert!(
+        last_add.contains("22/tcp") && last_add.contains("abox-ssh-final"),
+        "{joined:?}"
+    );
+    assert_eq!(joined.last().unwrap(), "ufw status numbered", "{joined:?}");
 }
 
 // 25) hy2 user links percent-encode login/secret/sni/name.

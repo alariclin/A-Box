@@ -598,10 +598,21 @@ pub fn wallos_validate_backup_manifest(
     let mut compose_count = 0usize;
     let mut db_file: Option<&BackupMember> = None;
     let mut total: u64 = 0;
-    let mut seen_paths: BTreeSet<&str> = BTreeSet::new();
+    let mut seen_paths: BTreeSet<String> = BTreeSet::new();
     for m in members {
         let p = m.path.as_str();
-        if !seen_paths.insert(p.trim_end_matches('/')) {
+        // v207: collapse repeated slashes before duplicate checks
+        // ("db//x" vs "db/x" bypassed it; tar extraction of the
+        // pair is order-dependent).
+        let normalized = p
+            .split('/')
+            .filter(|c| !c.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        if p.contains("//") {
+            errs.push(format!("repeated slash in member path: {p:?}"));
+        }
+        if !seen_paths.insert(normalized) {
             errs.push(format!("duplicate member path: {p:?}"));
         }
         if p.starts_with('/') {
@@ -958,6 +969,16 @@ pub fn assess_cert(
         };
     };
     let secs = na.saturating_sub(now_epoch);
+    // v207: missing/unparseable not_before fails closed (Unknown),
+    // never "valid by expiry alone".
+    if not_before.is_none() && secs > 0 {
+        return CertAssessment {
+            status: CertStatus::Unknown,
+            days_remaining: Some(secs.div_euclid(86_400)),
+            secs_remaining: Some(secs),
+            alert: true,
+        };
+    }
     let status = if not_before.map(|nb| now_epoch < nb).unwrap_or(false) {
         CertStatus::NotYetValid
     } else if secs <= 0 {
@@ -1660,6 +1681,10 @@ mod tests {
         // Extremes saturate (hardening).
         let a = assess_cert(None, Some(i64::MIN), 1);
         assert_eq!(a.status, CertStatus::Expired);
+        assert!(a.alert);
+        // v207: missing not_before + future expiry = Unknown.
+        let a = assess_cert(None, Some(now + 90 * 86_400), now);
+        assert_eq!(a.status, CertStatus::Unknown);
         assert!(a.alert);
     }
 

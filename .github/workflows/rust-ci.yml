@@ -30,7 +30,7 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:
           persist-credentials: false
           fetch-depth: 0 # epoch monotonic gate needs the base commit
@@ -68,6 +68,16 @@ jobs:
           grep -qE '^ABOX_BUILD_EPOCH=[0-9]+$' install.sh
           grep -q "release-2026:7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ=" install.sh
           grep -qE "^CLOUDFLARED_VERSION='[0-9]+\.[0-9]+\.[0-9]+'$" install.sh
+      - name: Script gates (shellcheck + script tests)
+        shell: bash
+        run: |
+          set -Eeuo pipefail
+          for f in scripts/*.sh; do bash -n "$f"; done
+          shellcheck scripts/*.sh
+          bash scripts/test-prune-core-mirror.sh
+          python3 tools/matrix/test_live_cn_args.py
+          python3 scripts/test-refresh-sni-library.py
+          python3 -m py_compile scripts/ota-meta.py scripts/gen-i18n-data.py scripts/refresh-sni-library.py
       - name: Lint GitHub Actions workflows
         uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12, pinned to commit SHA
       - name: Epoch monotonic gate (vs base) + version agreement
@@ -155,7 +165,7 @@ jobs:
             # -C passes=mergefunc); gate = measured +~5%.
             max_size: 4300000
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v6.1.0, pinned Node 24 runtime
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:
           persist-credentials: false
       - name: Install Rust stable + musl target

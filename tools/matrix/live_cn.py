@@ -11,8 +11,8 @@ even when the product behaved correctly. Do not reintroduce a default.
 
 Environment (all paths/ports parameterised; no machine-specific literals):
   ABOX_MATRIX_BASE  uploaded matrix package dir (required)
-  ABOX_MATRIX_SS_PORT    sandbox sing-box SS port   (default 26464)
-  ABOX_MATRIX_SOCKS_PORT xray socks client port     (default 26131)
+  ABOX_MATRIX_SS_PORT    sandbox sing-box SS port   (default 46464)
+  ABOX_MATRIX_SOCKS_PORT xray socks client port     (default 46131)
   ABOX_MATRIX_XRAY       xray binary   (default /usr/local/bin/xray)
   ABOX_MATRIX_SING_BOX   sing-box binary (default $ABOX_MATRIX_BASE/sing-box)
 
@@ -132,8 +132,8 @@ def main(argv):
     if not base:
         print("ABOX_MATRIX_BASE is required", file=sys.stderr)
         return 2
-    ss_port = int(os.environ.get("ABOX_MATRIX_SS_PORT", "26464"))
-    socks_port = int(os.environ.get("ABOX_MATRIX_SOCKS_PORT", "26131"))
+    ss_port = int(os.environ.get("ABOX_MATRIX_SS_PORT", "46464"))
+    socks_port = int(os.environ.get("ABOX_MATRIX_SOCKS_PORT", "46131"))
     xray = os.environ.get("ABOX_MATRIX_XRAY", "/usr/local/bin/xray")
     sing_box = os.environ.get(
         "ABOX_MATRIX_SING_BOX", os.path.join(base, "sing-box"))

@@ -971,7 +971,7 @@ pub fn assess_cert(
     let secs = na.saturating_sub(now_epoch);
     // v207: missing/unparseable not_before fails closed (Unknown),
     // never "valid by expiry alone".
-    if not_before.is_none() {
+    if not_before.is_none() && secs > 0 {
         return CertAssessment {
             status: CertStatus::Unknown,
             days_remaining: Some(secs.div_euclid(86_400)),
@@ -1681,6 +1681,10 @@ mod tests {
         // Extremes saturate (hardening).
         let a = assess_cert(None, Some(i64::MIN), 1);
         assert_eq!(a.status, CertStatus::Expired);
+        assert!(a.alert);
+        // v207: missing not_before + future expiry = Unknown.
+        let a = assess_cert(None, Some(now + 90 * 86_400), now);
+        assert_eq!(a.status, CertStatus::Unknown);
         assert!(a.alert);
     }
 

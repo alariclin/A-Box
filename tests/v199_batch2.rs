@@ -214,7 +214,10 @@ fn n40_n65_uninstall_keeps_backups_periodic_marker_gate() {
         "#!/bin/sh\n# Managed by A-Box: daily ACME renewal check.\nexec /usr/local/bin/abox-rs acme renew --root / --live\n",
     );
     let o = run(&r, &["uninstall", "--family", "full"]);
-    assert!(o.status.success(), "uninstall: {}", out(&o));
+    // v207: unrecorded xray family = incomplete uninstall (Err),
+    // best-effort cleanup still ran (backups/periodic below).
+    assert!(!o.status.success(), "uninstall: {}", out(&o));
+    assert!(out(&o).contains("uninstall incomplete"), "{}", out(&o));
     let home = r.join("root/A-Box-backups");
     assert_eq!(
         entries(&home).len(),
@@ -241,7 +244,7 @@ fn n40_n65_uninstall_keeps_backups_periodic_marker_gate() {
         "#!/bin/sh\necho foreign\n",
     );
     let o = run(&r2, &["uninstall", "--family", "full"]);
-    assert!(o.status.success(), "uninstall2: {}", out(&o));
+    assert!(!o.status.success(), "uninstall2: {}", out(&o));
     assert!(
         r2.join("etc/periodic/daily/abox-acme-renew").is_file(),
         "foreign periodic kept"

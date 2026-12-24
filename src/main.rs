@@ -272,9 +272,11 @@ const VALUE_FLAGS: &[&str] = &[
     "--body",
     "--bytes",
     "--candidates",
+    "--cap-drop",
     "--cert",
     "--cfhost",
     "--concurrency",
+    "--connect-timeout",
     "--config-ok",
     "--congestion",
     "--convert-legacy-backup",
@@ -315,6 +317,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--listen",
     "--manifest",
     "--match",
+    "--max-filesize",
     "--meta",
     "--minutes",
     "--mode",
@@ -346,6 +349,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--samples",
     "--seconds",
     "--secret",
+    "--security-opt",
     "--server",
     "--service",
     "--sha256",
@@ -528,10 +532,8 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
         "--allow-legacy-v3",
         "--allow-unverified-archive",
         "--apply",
-        "--cap-drop",
         "--cn-block",
         "--cn-block-refresh",
-        "--connect-timeout",
         "--doh",
         "--dot",
         "--dry-run",
@@ -540,7 +542,6 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
         "--help",
         "--import-recovery-key",
         "--keep-state",
-        "--max-filesize",
         "--mini",
         "--no-asn",
         "--no-cn-block",
@@ -549,7 +550,6 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
         "--qr-light",
         "--remove",
         "--restart",
-        "--security-opt",
         "--self-test",
         "--skip-tls",
         "--sni-test",
@@ -780,9 +780,12 @@ fn fusion(cmd: &str, args: &[String], g: &mut Global) -> i32 {
     }
     // secrets_file: regular non-symlink 0600 JSON object (validate only;
     // the shadow never reads the secret values into output).
-    if let Some(sf) = m.get("secrets_file").and_then(|v| v.as_str()) {
-        if !sf.is_empty() && !secrets_file_ok(sf) {
-            return emit(json_out, 2, &mode, "manifest invalid");
+    // Present-but-empty/non-string is invalid, not "absent"
+    // (b23-2): silently ignoring it generated fresh credentials.
+    if let Some(sf) = m.get("secrets_file") {
+        match sf.as_str() {
+            Some(sf) if !sf.is_empty() && secrets_file_ok(sf) => {}
+            _ => return emit(json_out, 2, &mode, "manifest invalid"),
         }
     }
 
@@ -1193,31 +1196,55 @@ fn deploy_converge(
         changed.push("note:deploy.server unset, subscription links use placeholder".into());
     }
     let mut secrets = core::load_secrets(root);
-    if let Some(sf) = m.get("secrets_file").and_then(|v| v.as_str()) {
-        if let Ok(t) = crate::safe_open::read_capped_string(sf, crate::safe_open::CAP_CONFIG_BYTES)
-        {
-            if let Ok(v) = serde_json::from_str::<Value>(&t) {
-                let from_file = core::Secrets::from_json(&v);
-                if secrets.uuid.is_empty() {
-                    secrets.uuid = from_file.uuid;
-                }
-                if secrets.password.is_empty() {
-                    secrets.password = from_file.password;
-                }
-                if secrets.hy2_password.is_empty() {
-                    secrets.hy2_password = from_file.hy2_password;
-                }
-                if secrets.hy2_obfs.is_empty() {
-                    secrets.hy2_obfs = from_file.hy2_obfs;
-                }
-                if secrets.reality_private_key.is_empty() {
-                    secrets.reality_private_key = from_file.reality_private_key;
-                    secrets.reality_public_key = from_file.reality_public_key;
-                }
-                if secrets.reality_short_id.is_empty() {
-                    secrets.reality_short_id = from_file.reality_short_id;
-                }
-            }
+    if let Some(sf_value) = m.get("secrets_file") {
+        // Explicit secrets_file is fail-closed (b23-2): a read/
+        // parse failure here (TOCTOU after the fusion check, or
+        // a direct deploy caller) must abort, never silently
+        // fall through to freshly generated credentials.
+        let sf = sf_value.as_str().filter(|v| !v.is_empty()).ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "secrets_file must be a non-empty path string",
+            )
+        })?;
+        let t = crate::safe_open::read_capped_string(sf, crate::safe_open::CAP_CONFIG_BYTES)
+            .map_err(|e| {
+                std::io::Error::new(
+                    e.kind(),
+                    format!("secrets_file unreadable, deploy aborted before any write: {e}"),
+                )
+            })?;
+        let v: Value = serde_json::from_str(&t).map_err(|e| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("secrets_file is not valid JSON, deploy aborted before any write: {e}"),
+            )
+        })?;
+        if !v.is_object() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "secrets_file must contain a JSON object, deploy aborted before any write",
+            ));
+        }
+        let from_file = core::Secrets::from_json(&v);
+        if secrets.uuid.is_empty() {
+            secrets.uuid = from_file.uuid;
+        }
+        if secrets.password.is_empty() {
+            secrets.password = from_file.password;
+        }
+        if secrets.hy2_password.is_empty() {
+            secrets.hy2_password = from_file.hy2_password;
+        }
+        if secrets.hy2_obfs.is_empty() {
+            secrets.hy2_obfs = from_file.hy2_obfs;
+        }
+        if secrets.reality_private_key.is_empty() {
+            secrets.reality_private_key = from_file.reality_private_key;
+            secrets.reality_public_key = from_file.reality_public_key;
+        }
+        if secrets.reality_short_id.is_empty() {
+            secrets.reality_short_id = from_file.reality_short_id;
         }
     }
     if let Some(pw) = password_override.filter(|p| !p.trim().is_empty()) {
@@ -1378,7 +1405,14 @@ fn deploy_converge(
             spec.hy2_domain
         ));
     }
+    // b23-1: any secret in hand (file-supplied, loaded, or
+    // generated -- incl. a fresh Reality pair, which `filled`
+    // does not name) must land in .env. Gating on `filled`
+    // alone left a fresh root whose secrets_file supplied
+    // everything with no UUID/SS_PASS/HY2_PASS on disk, so the
+    // next deploy without the file silently rotated them.
     if !filled.is_empty()
+        || !core::secrets_env_pairs(&secrets).is_empty()
         || password_override.is_some_and(|p| !p.trim().is_empty())
         || root.join("etc/ddr/.env").exists()
     {
@@ -1609,11 +1643,11 @@ fn deploy_converge(
     match cnblock::sync_configs(root) {
         Ok(notes) => changed.extend(notes),
         Err(e) if cn_on => {
-            return Err(std::io::Error::new(
-                e.kind(),
-                format!(
-                    "PARTIAL(rc5): deploy committed but cn-block sync failed: {e};                      mainland block may not be enforced on every core"
-                ),
+            // b23-4: aggregate and keep going (units/prune/
+            // firewall/restart still run); the PARTIAL(rc5)
+            // verdict is returned once at the end.
+            partials.push(format!(
+                "cn-block sync failed: {e}; mainland block may not be enforced on every core"
             ));
         }
         Err(e) => changed.push(format!("cn-block sync after commit: {e}")),
@@ -1644,31 +1678,26 @@ fn deploy_converge(
     // Bash fusion deploy converges through deploy_xray/deploy_singbox:
     // unit write + service_manager start on the merged config, not
     // config files alone. apply_units also records ownership.
-    changed.extend(service::apply_units(root, &cores, init)?);
+    match service::apply_units(root, &cores, init) {
+        Ok(notes) => changed.extend(notes),
+        Err(e) => partials.push(format!("apply_units failed: {e}")),
+    }
     // Belt-and-braces chown pass now that identities certainly
     // exist; a failure here means the service user cannot read
     // its config, so surface it instead of restarting into FATAL.
     for (rel, _, _) in &files {
-        tx::chown_service_config(root, rel).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!("deploy configs committed but chown {rel} to service user failed: {e}"),
-            )
-        })?;
+        if let Err(e) = tx::chown_service_config(root, rel) {
+            partials.push(format!("chown {rel} to service user failed: {e}"));
+        }
     }
     // Same belt for the hy2 cert pair: re-running ensure reuses
     // the pair and re-normalizes dir/key ownership now that the
     // account certainly exists (fresh-deploy ordering above is
     // the primary fix; this closes any other late-identity path).
     if hy2_pin.is_some() {
-        core::ensure_hy2_self_signed_cert(root, &spec).map_err(|e| {
-            std::io::Error::new(
-                e.kind(),
-                format!(
-                    "deploy configs committed but hy2 cert ownership normalization failed: {e}"
-                ),
-            )
-        })?;
+        if let Err(e) = core::ensure_hy2_self_signed_cert(root, &spec) {
+            partials.push(format!("hy2 cert ownership normalization failed: {e}"));
+        }
     }
     if root.join("etc/ddr/cn-block").is_dir() {
         match schema::record_family(root, "cn-block", init) {
@@ -1703,15 +1732,10 @@ fn deploy_converge(
     // not keep serving the previous stack alongside the new one.
     {
         let mut exec = make_executor(g);
-        changed.extend(
-            uninstall::prune_families_except(root, &cores, hy2_cert_paths, init, &mut *exec)
-                .map_err(|e| {
-                    std::io::Error::new(
-                        e.kind(),
-                        format!("deploy configs committed but prune failed: {e}"),
-                    )
-                })?,
-        );
+        match uninstall::prune_families_except(root, &cores, hy2_cert_paths, init, &mut *exec) {
+            Ok(notes) => changed.extend(notes),
+            Err(e) => partials.push(format!("prune failed: {e}")),
+        }
     }
     // Open the deploy ports on the host firewall (Bash allowPort).
     // Live-gated; offline the exact openings are named.
@@ -1722,28 +1746,20 @@ fn deploy_converge(
             let detect = apply::live::detect_backend(&mut *exec);
             match detect.backend {
                 Some(backend) => {
-                    changed.extend(
-                        apply::live::allow_ports_live(root, backend, &allows, &mut *exec).map_err(
-                            |e| {
-                                std::io::Error::new(
-                                    e.kind(),
-                                    format!(
-                                        "deploy configs committed but firewall allow failed: {e}"
-                                    ),
-                                )
-                            },
-                        )?,
-                    );
+                    match apply::live::allow_ports_live(root, backend, &allows, &mut *exec) {
+                        Ok(notes) => changed.extend(notes),
+                        Err(e) => partials.push(format!("firewall allow failed: {e}")),
+                    }
                 }
                 None => {
-                    return Err(std::io::Error::other(format!(
-                        "deploy configs committed but no firewall backend detected to open {}; open them manually",
+                    partials.push(format!(
+                        "no firewall backend detected to open {}; open them manually",
                         allows
                             .iter()
                             .map(|(s, p)| format!("{s}/{p}"))
                             .collect::<Vec<_>>()
                             .join(",")
-                    )));
+                    ));
                 }
             }
         } else if !allows.is_empty() {
@@ -1758,7 +1774,9 @@ fn deploy_converge(
             ));
         }
     }
-    restart_deployed_services(g, &cores, init, &mut changed)?;
+    if let Err(e) = restart_deployed_services(g, &cores, init, &mut changed) {
+        partials.push(format!("service restart failed: {e}"));
+    }
     // Reality end-to-end verification (Bash FAIL-1): real handshake
     // through the deployed inbound. The inbound tag is vless-in /
     // xhttp (core.rs), never the menu word "vision". A failed or
@@ -1799,26 +1817,27 @@ fn deploy_converge(
             {
                 changed.push("note:desired-config publish pending (guard will retry)".into());
             }
-            let notes = verify.map_err(|e| {
-                std::io::Error::new(
-                    e.kind(),
-                    format!("deploy configs committed but reality verification failed: {e}"),
-                )
-            })?;
-            let failed = notes
-                .iter()
-                .any(|n| n.contains("reality NOT ready") || n.contains("reality UNVERIFIED"));
-            changed.extend(notes);
-            if failed {
-                return Err(std::io::Error::other(format!(
-                    "deploy configs committed but reality verification did not pass: {}",
-                    changed
-                        .iter()
-                        .filter(|n| n.contains("reality"))
-                        .cloned()
-                        .collect::<Vec<_>>()
-                        .join("; ")
-                )));
+            match verify {
+                Ok(notes) => {
+                    let failed = notes.iter().any(|n| {
+                        n.contains("reality NOT ready") || n.contains("reality UNVERIFIED")
+                    });
+                    changed.extend(notes);
+                    if failed {
+                        partials.push(format!(
+                            "reality verification did not pass: {}",
+                            changed
+                                .iter()
+                                .filter(|n| n.contains("reality"))
+                                .cloned()
+                                .collect::<Vec<_>>()
+                                .join("; ")
+                        ));
+                    }
+                }
+                Err(e) => {
+                    partials.push(format!("reality verification failed: {e}"));
+                }
             }
         } else {
             changed.push(i18n::trf(
@@ -1910,28 +1929,86 @@ fn do_apply(cmd: &str, m: &Value, g: &Global, json_out: bool) -> i32 {
     }
 }
 
+/// Backup source rels, mirroring apply::BACKUP_FILES (private
+/// there) plus etc/ddr/users.d/*.json. Used only for the
+/// empty-source pre-check below: if apply gains a source this
+/// list lacks, the pre-check can refuse a backup whose only
+/// source is the new file (fail-closed, dest untouched) --
+/// keep the two lists in sync.
+const BACKUP_SOURCE_RELS: &[&str] = &[
+    "etc/ddr/.env",
+    "etc/ddr/.lang",
+    "etc/ddr/.desired_state",
+    "etc/ddr/.cn-block-policy.json",
+    "etc/ddr/.routing-state",
+    "etc/ddr/.routing-state.applied-xray",
+    "etc/ddr/.routing-state.applied-singbox",
+    "etc/ddr/.managed-core-files.tsv",
+    "etc/ddr/.firewall-native.rules",
+    "etc/ddr/.dns-state",
+    "etc/ddr/.notify.json",
+    "etc/ddr/.argo-state",
+    "etc/ddr/.argo-token",
+    "etc/ddr/.abox-cf-protocol",
+    "etc/ddr/.vless-enc-pair",
+    "etc/ddr/.extra-uuids",
+    "etc/ddr/.shortcut",
+    "etc/ddr/subscribe/uri-list.txt",
+    "etc/ddr/subscribe/subscription.base64",
+    "etc/ddr/xhttp-cdn/state.env",
+    "etc/ddr/xhttp-cdn/cert.pem",
+    "etc/ddr/xhttp-cdn/key.pem",
+    "etc/ddr/A-Box-clash.yaml",
+    "usr/local/etc/xray/config.json",
+    "etc/sing-box/config.json",
+    "etc/hysteria/config.yaml",
+    "etc/hysteria/server.crt",
+    "etc/hysteria/server.key",
+    "etc/shadowsocks/config.json",
+    "etc/ddr/warp/wgcf-account.toml",
+    "etc/ddr/warp/wgcf-profile.conf",
+    "etc/ddr/.abox-wgcf-version",
+    "etc/ddr/.abox-wgcf-owned",
+];
+
+fn backup_has_source(root: &std::path::Path) -> bool {
+    if BACKUP_SOURCE_RELS
+        .iter()
+        .any(|rel| std::fs::symlink_metadata(root.join(rel)).is_ok())
+    {
+        return true;
+    }
+    std::fs::read_dir(root.join("etc/ddr/users.d"))
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.file_name().to_string_lossy().ends_with(".json"))
+        })
+        .unwrap_or(false)
+}
+
 /// Backup creation with the empty-bundle refusal on the main
 /// side: apply::backup_create happily writes a manifest-only
 /// bundle when no source file exists, which then "restores"
-/// nothing while looking like a real backup. An empty entries
-/// list is an error here, and the manifest-only bundle just
-/// written is removed (a pre-existing dest with other files is
-/// left untouched).
+/// nothing while looking like a real backup. The empty check
+/// runs BEFORE backup_create (b23-3): it swaps the new bundle
+/// into dest and deletes the old one, so checking afterwards
+/// destroyed a pre-existing good backup on an empty-source
+/// attempt. Dest is never touched on refusal.
 fn backup_create_nonempty(
     root: &std::path::Path,
     dest: &std::path::Path,
 ) -> std::io::Result<Vec<String>> {
+    if !backup_has_source(root) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "backup refused: no backup source files found (empty bundle not created)",
+        ));
+    }
     let files = apply::backup_create(root, dest)?;
     if files.is_empty() {
-        let only_manifest = std::fs::read_dir(dest)
-            .map(|rd| {
-                rd.flatten()
-                    .all(|e| e.file_name().to_string_lossy().starts_with("manifest.json"))
-            })
-            .unwrap_or(false);
-        if only_manifest {
-            let _ = std::fs::remove_dir_all(dest);
-        }
+        // Source existed at pre-check but staged empty (raced
+        // deletion / list drift): report, never delete dest --
+        // it may hold the previous good bundle.
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             "backup refused: no backup source files found (empty bundle not created)",
@@ -2623,6 +2700,19 @@ fn werr(msg: impl Into<String>) -> std::io::Error {
 fn wop(msg: impl Into<String>) -> std::io::Error {
     std::io::Error::other(msg.into())
 }
+/// Roll back a failed Tx, surfacing a rollback failure as
+/// PARTIAL(rc5) (b24-1): the tree may be half-changed and the
+/// journal under etc/ddr/.tx is kept for `recover`, so the
+/// caller must not see only the original (possibly rc2) error.
+fn rollback_or_partial(tx: tx::Tx, e: std::io::Error) -> std::io::Error {
+    match tx.rollback() {
+        Ok(()) => e,
+        Err(re) => std::io::Error::other(format!(
+            "PARTIAL(rc5): {e}; rollback ALSO failed ({re}); tree may be half-changed, \
+             journal kept under etc/ddr/.tx -- run recover before retrying"
+        )),
+    }
+}
 fn wwrite(
     root: &std::path::Path,
     files: &[(String, Vec<u8>, u32)],
@@ -2636,10 +2726,7 @@ fn wwrite(
     })();
     match r {
         Ok(()) => tx.commit()?,
-        Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
-        }
+        Err(e) => return Err(rollback_or_partial(tx, e)),
     }
     Ok(files.iter().map(|(rel, _, _)| rel.clone()).collect())
 }
@@ -2653,10 +2740,7 @@ fn wdelete(root: &std::path::Path, rels: &[&str]) -> std::io::Result<()> {
     })();
     match r {
         Ok(()) => tx.commit(),
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(rollback_or_partial(tx, e)),
     }
 }
 
@@ -2740,6 +2824,19 @@ fn wcfg(root: &std::path::Path, rel: &str, singbox: bool) -> std::io::Result<Val
 /// listen port, JSON must be non-empty and parse as an object
 /// (wcfg defaults would fake-pass empty/missing files), and a
 /// native shadowsocks config needs a valid server_port.
+/// shadowsocks server_port as number or numeric string (both
+/// shapes occur in the wild). One parser for the content check
+/// and the health-gate port list (b24-6): they drifted, and a
+/// string-port config passed content yet yielded no ports, so
+/// the health gate never went green for a healthy core.
+fn parse_server_port(v: &Value) -> Option<u16> {
+    let p = match v {
+        Value::Number(n) => n.as_u64()?,
+        Value::String(s) => s.trim().parse::<u64>().ok()?,
+        _ => return None,
+    };
+    (1..=65535).contains(&p).then_some(p as u16)
+}
 fn core_config_content_ok(root: &std::path::Path, rel: &str) -> bool {
     let Ok(text) =
         crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
@@ -2756,18 +2853,9 @@ fn core_config_content_ok(root: &std::path::Path, rel: &str) -> bool {
         return false;
     };
     if rel.ends_with("shadowsocks/config.json") {
-        return match cfg.get("server_port") {
-            Some(Value::Number(n)) => n
-                .as_u64()
-                .map(|p| (1..=65535).contains(&p))
-                .unwrap_or(false),
-            Some(Value::String(v)) => v
-                .trim()
-                .parse::<u64>()
-                .map(|p| (1..=65535).contains(&p))
-                .unwrap_or(false),
-            _ => false,
-        };
+        return cfg
+            .get("server_port")
+            .is_some_and(|v| parse_server_port(v).is_some());
     }
     true
 }
@@ -3204,7 +3292,7 @@ fn restart_cores_present_live(
         match core_unit_config_rel(unit) {
             Some(rel) if root.join(rel).is_file() => {
                 wsvc_live(live, exec, init, "restart", unit, notes).map_err(|e| {
-                    werr(format!(
+                    wop(format!(
                         "config written but restarting {unit} failed (running core still uses the old config): {e}"
                     ))
                 })?;
@@ -3409,6 +3497,17 @@ fn argo_remove(
     // the fixed-tunnel token is unrecoverable, so
     // it must survive every earlier failure and a
     // re-run can finish the removal.
+    // b24-4: on the production root, offline removal would
+    // delete the unrecoverable token while the tunnel and the
+    // old sing-box config keep running. Refuse before any
+    // change; a sandbox root keeps the file-layer behaviour.
+    if !live && root == std::path::Path::new("/") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "argo remove on the production root requires live (--live + ABOX_RS_ALLOW_LIVE=1); \
+             refusing to delete state/token while the tunnel may still be running",
+        ));
+    }
     // Preflight: state/token must be deletable
     // (regular files) before anything changes, so
     // a malformed token path cannot strand a
@@ -3426,31 +3525,76 @@ fn argo_remove(
         }
     }
     let mut notes = Vec::new();
+    // b24-3 preflight: ownership of every unit is proven
+    // before any disable runs, so a foreign unit aborts with
+    // nothing touched (same discipline as argo_prepare).
+    let mut installed_units: Vec<bool> = Vec::new();
     for u in ["argo-vmess", "argo-vless", "argo"] {
+        let rel = match init {
+            schema::Init::Systemd => format!("etc/systemd/system/{u}.service"),
+            schema::Init::OpenRc => format!("etc/init.d/{u}"),
+        };
+        installed_units.push(service::check_argo_unit_ours(root, &rel)?);
+    }
+    for (u, installed) in ["argo-vmess", "argo-vless", "argo"]
+        .into_iter()
+        .zip(installed_units)
+    {
         // Temp mode never creates argo.service (fixed
         // mode never creates the temp pair): disabling
         // a unit that was never installed fails live
         // ("Unit file argo.service does not exist")
         // and used to abort remove with state/inbounds
-        // stranded and every re-run stuck. Missing
-        // unit file = Skipped, same semantics as
-        // uninstall / live::systemctl; a genuine
-        // disable failure on an installed unit still
-        // aborts before anything is deleted.
-        let rel = match init {
-            schema::Init::Systemd => format!("etc/systemd/system/{u}.service"),
-            schema::Init::OpenRc => format!("etc/init.d/{u}"),
-        };
-        match std::fs::symlink_metadata(root.join(&rel)) {
-            Ok(_) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        // stranded and every re-run stuck. A missing
+        // unit file skips the disable only once the
+        // service is proven inactive (b24-2 below); a
+        // genuine disable failure still aborts before
+        // anything is deleted.
+        if !installed {
+            // b24-2: a missing unit file does not prove the
+            // service is stopped (systemd keeps deleted units
+            // loaded/running; the unit may live outside
+            // etc/systemd/system; an OpenRC process outlives
+            // its init script). Live, probe state first: only
+            // inactive+disabled may skip the disable.
+            if !live {
                 notes.push(format!("{u} unit not installed; disable skipped"));
                 continue;
             }
-            Err(e) => return Err(e),
+            let probes: Vec<Vec<&str>> = match init {
+                schema::Init::Systemd => vec![
+                    vec!["systemctl", "is-active", u],
+                    vec!["systemctl", "is-enabled", u],
+                ],
+                schema::Init::OpenRc => vec![vec!["rc-service", u, "status"]],
+            };
+            let mut running_or_enabled = false;
+            for probe in &probes {
+                match exec.run_status(probe, b"") {
+                    Ok((true, _)) => running_or_enabled = true,
+                    Ok((false, _)) => {}
+                    Err(e) => {
+                        return Err(wop(format!(
+                            "argo remove: cannot probe {u} state ({}: {e}); \
+                             refusing to delete state/token while the tunnel may still be running",
+                            probe.join(" ")
+                        )));
+                    }
+                }
+            }
+            if !running_or_enabled {
+                notes.push(format!(
+                    "{u} unit not installed and not active/enabled; disable skipped"
+                ));
+                continue;
+            }
+            notes.push(format!(
+                "{u} unit file missing but service active/enabled; disabling live"
+            ));
         }
+        // b24-5: disable failure is operational (rc4), not argv.
         wsvc_live(live, exec, init, "disable-now", u, &mut notes).map_err(|e| {
-            werr(format!(
+            wop(format!(
                 "argo remove: disabling {u} failed ({e}); tunnel may still be running, nothing deleted yet -- fix and re-run remove"
             ))
         })?;
@@ -3467,7 +3611,11 @@ fn argo_remove(
     )?);
     restart_cores_present_live(root, live, exec, init, &["sing-box"], &mut notes)?;
     wdelete(root, &["etc/ddr/.argo-state", "etc/ddr/.argo-token"])?;
-    notes.push("argo removed (units kept on disk, disabled live)".into());
+    notes.push(if live {
+        "argo removed (units kept on disk, disabled live)".into()
+    } else {
+        "argo removed offline (files removed, tunnel not stopped)".into()
+    });
     Ok(notes)
 }
 
@@ -3537,7 +3685,8 @@ fn core_config_ports(
         }
         core::CoreKind::Shadowsocks => {
             if let Ok(cfg) = jsonc::parse_jsonc(&text) {
-                if let Some(p) = cfg.get("server_port").and_then(|v| v.as_u64()) {
+                if let Some(p) = cfg.get("server_port").and_then(parse_server_port) {
+                    let p = p as u64;
                     // shadowsocks-rust mode: tcp_only/udp_only/
                     // tcp_and_udp (default both).
                     let proto = match cfg.get("mode").and_then(|v| v.as_str()) {
@@ -3937,7 +4086,7 @@ fn specip_commit(
     // named in the note (its rules, if any were ever installed
     // from a then-valid list, may need manual removal).
     let mut dirty_prev: Vec<String> = Vec::new();
-    let prev_valid: Vec<String> = if enabled {
+    let mut prev_valid: Vec<String> = if enabled {
         if allow.is_empty() {
             return Err(werr(i18n::tr(lang, "v202_specip_empty")));
         }
@@ -3976,6 +4125,32 @@ fn specip_commit(
                 )))
             }
         };
+    if !enabled {
+        // b25-1: prev_allow is a pre-confirmation snapshot. A
+        // concurrent session may have enabled a list after it
+        // was taken; disabling from the stale (possibly empty)
+        // snapshot skipped the firewall --remove and left the
+        // rules behind a success note. Recompute from the .env
+        // read under the lock, unioned with the caller's list.
+        let cur_list = envfile::parse_env(&cur_env)
+            .get("SS_WHITELIST_IP")
+            .to_string();
+        let mut entries: Vec<String> = cur_list.split_whitespace().map(String::from).collect();
+        for entry in prev_allow {
+            if !entries.contains(entry) {
+                entries.push(entry.clone());
+            }
+        }
+        prev_valid.clear();
+        dirty_prev.clear();
+        for entry in entries {
+            if apply::live::FwSpec::new(&[port16], std::slice::from_ref(&entry)).is_ok() {
+                prev_valid.push(entry);
+            } else {
+                dirty_prev.push(entry);
+            }
+        }
+    }
     let whitelist = if enabled {
         allow.join(" ")
     } else {
@@ -4761,7 +4936,15 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         },
     )?;
     let staging = root.join(format!("opt/wallos/.prev-data.tmp-{}", std::process::id()));
-    let _ = wallos_remove_tree(&staging);
+    // A stale staging tree that cannot be cleared must abort
+    // before any mutation (b25-2): copying over it could mix
+    // generations, and renaming it in would install the mix.
+    if let Err(e) = wallos_remove_tree(&staging) {
+        return Err(wop(format!(
+            "wallos snapshot: cannot clear stale staging {} ({e}); previous generation untouched",
+            staging.display()
+        )));
+    }
     let mut members = 0usize;
     let mut total = 0u64;
     let snap = (|| -> std::io::Result<()> {
@@ -4829,17 +5012,33 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
             return Err(e);
         }
     };
-    let _ = wallos_remove_tree(&old_data);
+    // b25-2: a residual old_data that cannot be cleared aborts
+    // before any mutation -- renaming prev_data onto a non-empty
+    // residual fails, and the old recovery then deleted the
+    // intact prev generation.
+    if let Err(e) = wallos_remove_tree(&old_data) {
+        let staging_note = match wallos_remove_tree(&staging) {
+            Ok(()) => String::new(),
+            Err(se) => format!("; staging cleanup also failed: {se}"),
+        };
+        return Err(wop(format!(
+            "wallos snapshot: cannot clear residual {} ({e}); previous generation untouched{staging_note}",
+            old_data.display()
+        )));
+    }
+    // Track exactly how far the install got: recovery may only
+    // delete prev_data when the staging tree was installed
+    // there, and only rename old_data back when prev_data was
+    // actually moved aside (b25-2).
+    let mut moved_old = false;
+    let mut installed_staging = false;
     let install = (|| -> std::io::Result<()> {
         if had_prev_data {
             std::fs::rename(&prev_data, &old_data)?;
+            moved_old = true;
         }
-        if let Err(e) = std::fs::rename(&staging, &prev_data) {
-            if had_prev_data {
-                let _ = std::fs::rename(&old_data, &prev_data);
-            }
-            return Err(e);
-        }
+        std::fs::rename(&staging, &prev_data)?;
+        installed_staging = true;
         tx::atomic_write(&root.join(WALLOS_PREV_STATE), cur_state.as_bytes(), 0o600)?;
         match &cur_compose {
             Some(bytes) => {
@@ -4854,28 +5053,74 @@ fn wallos_snapshot_prev(root: &std::path::Path, new_state: &str) -> std::io::Res
         Ok(())
     })();
     if let Err(e) = install {
-        // Restore the old generation whole.
-        let _ = wallos_remove_tree(&prev_data);
-        if had_prev_data {
-            let _ = std::fs::rename(&old_data, &prev_data);
+        // Restore the old generation whole, aggregating every
+        // recovery failure instead of swallowing it.
+        let mut recovery: Vec<String> = Vec::new();
+        if installed_staging {
+            if let Err(re) = wallos_remove_tree(&prev_data) {
+                recovery.push(format!("removing installed staging data: {re}"));
+            }
         }
-        for (rel, old) in [
-            (WALLOS_PREV_STATE, &old_state),
-            (WALLOS_PREV_COMPOSE, &old_compose),
-        ] {
-            match old {
-                Some(bytes) => {
-                    let _ = tx::atomic_write(&root.join(rel), bytes, 0o600);
+        if moved_old {
+            // prev_data is absent here (moved aside, and the
+            // staging tree either never landed or was just
+            // removed); rename the old generation back.
+            match std::fs::symlink_metadata(&prev_data) {
+                Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => {
+                    if let Err(re) = std::fs::rename(&old_data, &prev_data) {
+                        recovery.push(format!(
+                            "restoring previous data from {}: {re}",
+                            old_data.display()
+                        ));
+                    }
                 }
-                None => {
-                    let _ = std::fs::remove_file(root.join(rel));
+                Ok(_) => recovery.push(format!(
+                    "previous data still parked at {} (prev path occupied); restore it manually",
+                    old_data.display()
+                )),
+                Err(e2) => recovery.push(format!(
+                    "checking prev data path before restore: {e2}; previous data parked at {}",
+                    old_data.display()
+                )),
+            }
+        }
+        if installed_staging {
+            for (rel, old) in [
+                (WALLOS_PREV_STATE, &old_state),
+                (WALLOS_PREV_COMPOSE, &old_compose),
+            ] {
+                let r = match old {
+                    Some(bytes) => tx::atomic_write(&root.join(rel), bytes, 0o600),
+                    None => match std::fs::remove_file(root.join(rel)) {
+                        Ok(()) => Ok(()),
+                        Err(e2) if e2.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e2) => Err(e2),
+                    },
+                };
+                if let Err(re) = r {
+                    recovery.push(format!("restoring {rel}: {re}"));
                 }
             }
         }
-        let _ = wallos_remove_tree(&staging);
-        return Err(e);
+        if !installed_staging {
+            if let Err(re) = wallos_remove_tree(&staging) {
+                recovery.push(format!("staging cleanup: {re}"));
+            }
+        }
+        if recovery.is_empty() {
+            return Err(e);
+        }
+        return Err(wop(format!(
+            "{e}; restoring previous wallos generation ALSO failed: {}",
+            recovery.join("; ")
+        )));
     }
-    let _ = wallos_remove_tree(&old_data);
+    if let Err(e) = wallos_remove_tree(&old_data) {
+        return Err(wop(format!(
+            "wallos snapshot installed but removing the superseded generation {} failed: {e}",
+            old_data.display()
+        )));
+    }
     Ok(true)
 }
 
@@ -20869,5 +21114,324 @@ mod ds87_tests {
                 assert_ne!(i18n::tr(lang, key), key, "{key} missing for {lang}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod b22_b25_tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "abox-b22b25-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc/ddr")).unwrap();
+        dir
+    }
+    fn argv(parts: &[&str]) -> Vec<String> {
+        parts.iter().map(|s| s.to_string()).collect()
+    }
+    fn write(r: &std::path::Path, rel: &str, data: &[u8]) {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+
+    #[test]
+    fn b22_value_flags_do_not_swallow_sensitive_globals() {
+        // b22-1: the value token must not count as a positional
+        // that disables --live/--root extraction.
+        let (g, rest) = extract_globals(&argv(&[
+            "ota",
+            "update",
+            "--connect-timeout",
+            "15",
+            "--live",
+        ]));
+        assert!(g.live, "rest={rest:?}");
+        assert!(rest.contains(&"--connect-timeout".to_string()));
+        assert!(rest.contains(&"15".to_string()));
+        let dir = tmp("b22root");
+        let (g, _rest) = extract_globals(&argv(&[
+            "svc",
+            "start",
+            "--cap-drop",
+            "ALL",
+            "--security-opt",
+            "no-new-privileges",
+            "--max-filesize",
+            "1024",
+            "--root",
+            dir.to_str().unwrap(),
+        ]));
+        assert_eq!(g.root, normalize_root_path(&dir));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn ss_deploy_manifest(secrets_file: &std::path::Path) -> Value {
+        json!({
+            "version": 1,
+            "secrets_file": secrets_file.to_str().unwrap(),
+            "deploy": {"core": "xray", "mode": "SS", "server": "203.0.113.7",
+                       "ports": {"ss": 8443}}
+        })
+    }
+
+    #[test]
+    fn b23_secrets_file_supplied_secret_lands_in_env() {
+        // b23-1: fresh root, secrets_file supplies the only
+        // secret, nothing is generated (filled empty) -- the
+        // secret must still persist to .env.
+        let r = tmp("b23secrets");
+        let sf = r.join("secrets.json");
+        let psk = core::base64_encode(&[7u8; 32]);
+        std::fs::write(&sf, json!({"password": psk}).to_string()).unwrap();
+        let (g, _rest) = extract_globals(&argv(&["--root", r.to_str().unwrap()]));
+        deploy_atomic(&g, &ss_deploy_manifest(&sf)).unwrap();
+        let env = std::fs::read_to_string(r.join("etc/ddr/.env")).unwrap();
+        assert!(env.contains(&psk), "SS_PASS not persisted: {env}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b23_secrets_file_unreadable_aborts_deploy() {
+        // b23-2: explicit secrets_file that cannot be read is
+        // an error, never silent credential regeneration.
+        let r = tmp("b23sfbad");
+        let (g, _rest) = extract_globals(&argv(&["--root", r.to_str().unwrap()]));
+        let err = deploy_atomic(&g, &ss_deploy_manifest(&r.join("absent.json")))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("secrets_file"), "{err}");
+        assert!(!r.join("etc/ddr/.env").exists(), ".env written on abort");
+        // Empty / non-string secrets_file is invalid too.
+        for bad in [json!(""), json!(42)] {
+            let mut m = ss_deploy_manifest(&r.join("absent.json"));
+            m["secrets_file"] = bad;
+            assert!(deploy_atomic(&g, &m).is_err());
+        }
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b23_empty_backup_preserves_existing_dest() {
+        // b23-3: no source files + pre-existing good bundle at
+        // dest -> refusal, dest byte-identical.
+        let r = tmp("b23backup");
+        let dest = r.join("bundle");
+        write(&dest, "manifest.json", b"{\"version\":4,\"files\":[]}\n");
+        write(&dest, "etc/ddr/.env", b"CORE='xray'\n");
+        let err = backup_create_nonempty(&r, &dest).unwrap_err().to_string();
+        assert!(err.contains("no backup source"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dest.join("etc/ddr/.env")).unwrap(),
+            "CORE='xray'\n",
+            "previous bundle destroyed by empty backup attempt"
+        );
+        assert!(dest.join("manifest.json").exists());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b23_apply_units_failure_is_partial_not_rollback() {
+        // b23-4: post-commit apply_units failure aggregates to
+        // PARTIAL(rc5); committed config/.env stay.
+        let r = tmp("b23partial");
+        // Unit path is a directory: apply_units cannot write it.
+        std::fs::create_dir_all(r.join("etc/systemd/system/xray.service")).unwrap();
+        let sf = r.join("secrets.json");
+        let psk = core::base64_encode(&[9u8; 32]);
+        std::fs::write(&sf, json!({"password": psk}).to_string()).unwrap();
+        let (g, _rest) = extract_globals(&argv(&["--root", r.to_str().unwrap()]));
+        let err = deploy_atomic(&g, &ss_deploy_manifest(&sf))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("PARTIAL(rc5)"), "{err}");
+        assert!(err.contains("apply_units"), "{err}");
+        let env = std::fs::read_to_string(r.join("etc/ddr/.env")).unwrap();
+        assert!(env.contains(&psk), "committed .env lost: {env}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    fn argo_fixture(tag: &str) -> PathBuf {
+        let r = tmp(tag);
+        write(
+            &r,
+            "etc/sing-box/config.json",
+            br#"{"inbounds":[{"type":"vmess","tag":"vmess-ws-in","listen_port":10001}],"outbounds":[{"type":"direct","tag":"direct"}],"route":{"rules":[]}}"#,
+        );
+        write(&r, "etc/ddr/.argo-state", b"mode=fixed\n");
+        write(&r, "etc/ddr/.argo-token", b"TOKEN=x\n");
+        r
+    }
+
+    #[test]
+    fn b24_argo_remove_foreign_unit_refused() {
+        let r = argo_fixture("b24foreign");
+        write(
+            &r,
+            "etc/systemd/system/argo.service",
+            b"[Service]\nExecStart=/usr/bin/cloudflared\n",
+        );
+        let mut exec = apply::RecordExecutor::new();
+        let err = argo_remove(&r, &mut exec, schema::Init::Systemd, true)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("foreign"), "{err}");
+        assert!(r.join("etc/ddr/.argo-token").exists(), "token deleted");
+        assert!(
+            !apply::Executor::log(&exec)
+                .iter()
+                .any(|l| l.contains("disable")),
+            "foreign unit disabled"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b24_argo_remove_missing_unit_live_probe() {
+        // Missing unit file but service active (RecordExecutor
+        // default probe success): disable must still run.
+        let r = argo_fixture("b24missing-active");
+        let mut exec = apply::RecordExecutor::new();
+        argo_remove(&r, &mut exec, schema::Init::Systemd, true).unwrap();
+        let log = apply::Executor::log(&exec);
+        assert!(
+            log.iter().any(|l| l == "systemctl is-active argo"),
+            "{log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l == "systemctl disable --now argo"),
+            "{log:?}"
+        );
+        assert!(!r.join("etc/ddr/.argo-token").exists());
+        let _ = std::fs::remove_dir_all(&r);
+        // Missing and inactive+disabled: skip disable, succeed.
+        let r = argo_fixture("b24missing-inactive");
+        let mut exec = apply::RecordExecutor::new()
+            .fail_on("systemctl is-active", "inactive")
+            .fail_on("systemctl is-enabled", "disabled");
+        argo_remove(&r, &mut exec, schema::Init::Systemd, true).unwrap();
+        let log = apply::Executor::log(&exec);
+        assert!(
+            !log.iter().any(|l| l.contains("disable")),
+            "inactive missing unit disabled: {log:?}"
+        );
+        assert!(!r.join("etc/ddr/.argo-token").exists());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b24_argo_remove_prod_offline_refused_and_disable_rc() {
+        // b24-4: prod root + offline refuses before touching
+        // anything (returns immediately; safe to call).
+        let mut exec = apply::RecordExecutor::new();
+        let err = argo_remove(
+            std::path::Path::new("/"),
+            &mut exec,
+            schema::Init::Systemd,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        // b24-5: disable failure is operational, not InvalidInput.
+        let r = argo_fixture("b24disablerrc");
+        write(
+            &r,
+            "etc/systemd/system/argo.service",
+            b"# Managed by A-Box\n[Service]\nUser=abox-argo\n",
+        );
+        let mut exec = apply::RecordExecutor::new().fail_on("systemctl disable --now argo", "boom");
+        let err = argo_remove(&r, &mut exec, schema::Init::Systemd, true).unwrap_err();
+        assert_ne!(err.kind(), std::io::ErrorKind::InvalidInput, "{err}");
+        assert!(r.join("etc/ddr/.argo-token").exists());
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b24_ss_string_server_port_health_ports() {
+        let r = tmp("b24ssport");
+        write(
+            &r,
+            "etc/shadowsocks/config.json",
+            br#"{"server_port":"8388","mode":"tcp_only"}"#,
+        );
+        assert!(core_config_content_ok(&r, "etc/shadowsocks/config.json"));
+        let ports = core_config_ports(&r, core::CoreKind::Shadowsocks);
+        assert_eq!(ports, vec![(8388, PortProto::Tcp, None)], "{ports:?}");
+        assert_eq!(parse_server_port(&json!(0)), None);
+        assert_eq!(parse_server_port(&json!(" 65536 ")), None);
+        assert_eq!(parse_server_port(&json!("443")), Some(443));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b25_specip_disable_uses_current_env_not_stale_prev() {
+        // b25-1: caller snapshot empty, .env now lists an IP
+        // (concurrent enable) -> disable must still remove.
+        let r = tmp("b25specip");
+        write(&r, "etc/ddr/.env", b"SS_WHITELIST_IP=10.0.0.9\nOTHER=1\n");
+        let mut seen: Vec<Vec<String>> = Vec::new();
+        let notes = specip_commit(
+            "en",
+            &r,
+            8443,
+            &[],
+            &[],
+            false,
+            true,
+            &mut |argv: &[String]| {
+                seen.push(argv.to_vec());
+                0
+            },
+        )
+        .unwrap();
+        assert_eq!(seen.len(), 1, "firewall remove skipped: {notes:?}");
+        assert!(seen[0].contains(&"--remove".to_string()), "{seen:?}");
+        assert!(seen[0].iter().any(|a| a.contains("10.0.0.9")), "{seen:?}");
+        let env = std::fs::read_to_string(r.join("etc/ddr/.env")).unwrap();
+        assert!(!env.contains("10.0.0.9"), "{env}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b25_wallos_snapshot_residual_old_data_cleared() {
+        // b25-2 happy path with residual .prev-data.old-<pid>:
+        // cleared before mutation, new prev generation lands.
+        let r = tmp("b25wallos");
+        let w = r.join("opt/wallos");
+        write(
+            &r,
+            "opt/wallos/.abox-state",
+            b"IMAGE=bellamy/wallos:1.0.0\nPORT=8282\nMODE=local\nVERSION=1.0.0\n",
+        );
+        write(&r, "opt/wallos/db/wallos.db", b"cur-data");
+        write(&r, "opt/wallos/logos/.keep", b"");
+        write(
+            &r,
+            &format!("{WALLOS_PREV_DATA}/db/wallos.db"),
+            b"old-prev-data",
+        );
+        let old_data = w.join(format!(".prev-data.old-{}", std::process::id()));
+        std::fs::create_dir_all(old_data.join("db")).unwrap();
+        std::fs::write(old_data.join("db/wallos.db"), "residual").unwrap();
+        let saved = wallos_snapshot_prev(
+            &r,
+            "IMAGE=bellamy/wallos:2.0.0\nPORT=8283\nMODE=local\nVERSION=2.0.0\n",
+        )
+        .unwrap();
+        assert!(saved);
+        assert_eq!(
+            std::fs::read_to_string(r.join(WALLOS_PREV_DATA).join("db/wallos.db")).unwrap(),
+            "cur-data"
+        );
+        assert!(!old_data.exists(), "residual old_data left");
+        let _ = std::fs::remove_dir_all(&r);
     }
 }

@@ -45,13 +45,18 @@ fn ancestor_unsafe(root: &Path, rel: &str) -> bool {
 
 /// Path form (runtime-cleanup names may be non-UTF8).
 fn ancestor_unsafe_path(root: &Path, rel: &Path) -> bool {
-    let parts: Vec<std::ffi::OsString> = rel
-        .components()
-        .filter_map(|c| match c {
-            std::path::Component::Normal(os) => Some(os.to_os_string()),
-            _ => None,
-        })
-        .collect();
+    // v207: never silently drop `..`/`.` components -- checking
+    // `missing/../etc/cron.d` as `missing/etc/cron.d` approved an
+    // escaping path. Only a leading `/` (logical-path form) is
+    // tolerated; anything non-Normal is unsafe.
+    let mut parts: Vec<std::ffi::OsString> = Vec::new();
+    for (i, c) in rel.components().enumerate() {
+        match c {
+            std::path::Component::Normal(os) => parts.push(os.to_os_string()),
+            std::path::Component::RootDir if i == 0 => {}
+            _ => return true,
+        }
+    }
     let mut cur = root.to_path_buf();
     for comp in &parts[..parts.len().saturating_sub(1)] {
         cur.push(comp);
@@ -120,17 +125,36 @@ fn open_rel_dir(root: &Path, rel: &str) -> io::Result<fs::File> {
         .split('/')
         .filter(|c| !c.is_empty())
     {
+        // v207 critical: O_NOFOLLOW does not block `..`; opening
+        // it walks above the sandbox root and remove_tree_rel
+        // then recursively deletes outside it.
+        if comp == "." || comp == ".." {
+            return Err(invalid(format!(
+                "refusing dot component in uninstall path {rel:?}"
+            )));
+        }
         dir = open_dir_at(dir.as_raw_fd(), OsStr::new(comp))?;
     }
     Ok(dir)
 }
 
-fn split_rel(rel: &str) -> (&str, &str) {
+fn split_rel(rel: &str) -> io::Result<(&str, &str)> {
     let rel = rel.trim_start_matches('/');
-    match rel.rfind('/') {
+    // Leaf `..`/`.`/empty would aim unlink/rmtree at the parent
+    // (or above root); dot components anywhere are refused.
+    if rel.is_empty()
+        || rel
+            .split('/')
+            .any(|c| c.is_empty() || c == "." || c == "..")
+    {
+        return Err(invalid(format!(
+            "refusing dot/empty component in uninstall path {rel:?}"
+        )));
+    }
+    Ok(match rel.rfind('/') {
         Some(i) => (&rel[..i], &rel[i + 1..]),
         None => ("", rel),
-    }
+    })
 }
 
 fn unlink_at(parent_fd: i32, name: &OsStr, flags: i32) -> io::Result<()> {
@@ -143,7 +167,7 @@ fn unlink_at(parent_fd: i32, name: &OsStr, flags: i32) -> io::Result<()> {
 
 /// rmdir `rel` under root via parent fd (empty dirs only).
 fn rmdir_rel(root: &Path, rel: &str) -> io::Result<()> {
-    let (parent, leaf) = split_rel(rel);
+    let (parent, leaf) = split_rel(rel)?;
     let dir = open_rel_dir(root, parent)?;
     unlink_at(dir.as_raw_fd(), OsStr::new(leaf), libc::AT_REMOVEDIR)
 }
@@ -176,7 +200,7 @@ fn remove_tree_at(parent_fd: i32, name: &OsStr, depth: usize) -> io::Result<()> 
 /// Recursive delete of `rel` under root, fd-relative at every
 /// level (symlinks unlinked, never followed).
 fn remove_tree_rel(root: &Path, rel: &str) -> io::Result<()> {
-    let (parent, leaf) = split_rel(rel);
+    let (parent, leaf) = split_rel(rel)?;
     let dir = open_rel_dir(root, parent)?;
     remove_tree_at(dir.as_raw_fd(), OsStr::new(leaf), 0)
 }
@@ -196,7 +220,7 @@ enum HashUnlink {
 /// it back. The name the operator sees is never deleted
 /// unverified.
 fn unlink_rel_if_hash(root: &Path, rel: &str, hash: &str) -> io::Result<HashUnlink> {
-    let (parent, leaf) = split_rel(rel);
+    let (parent, leaf) = split_rel(rel)?;
     let dir = match open_rel_dir(root, parent) {
         Ok(d) => d,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(HashUnlink::Gone),
@@ -287,7 +311,17 @@ fn unlink_rel_if_hash(root: &Path, rel: &str, hash: &str) -> io::Result<HashUnli
     if tx::sha256_hex(&data) != hash {
         return Ok(HashUnlink::Drifted(restore(&dir)));
     }
-    unlink_at(dir.as_raw_fd(), OsStr::new(&quarantine), 0)?;
+    if let Err(e) = unlink_at(dir.as_raw_fd(), OsStr::new(&quarantine), 0) {
+        // v207: put the recorded file back under its manifest
+        // name; leaving it quarantined breaks rollback/ownership.
+        return Err(match restore(&dir) {
+            None => e,
+            Some(q) => io::Error::new(
+                e.kind(),
+                format!("{e}; restore also failed, file left quarantined as {q}"),
+            ),
+        });
+    }
     Ok(HashUnlink::Removed)
 }
 
@@ -649,18 +683,25 @@ pub fn prune_families_except(
         {
             for e in fs::read_dir(&udir)? {
                 let e = e?;
-                let name = e.file_name().to_string_lossy().into_owned();
-                // Registry files are <core>__<tag>.json (plus
-                // .sync-pending markers); anything else sharing
-                // the prefix inside users.d is not ours to delete.
+                // v207: match/unlink on the original OsStr bytes;
+                // a lossy String corrupts non-UTF8 names into a
+                // different file's name (or a missing one).
+                let name = e.file_name();
+                let bytes = name.as_bytes();
                 let registry_shaped =
-                    name.ends_with(".json") || name.ends_with(".json.sync-pending");
+                    bytes.ends_with(b".json") || bytes.ends_with(b".json.sync-pending");
                 if registry_shaped
-                    && prefixes.iter().any(|p| name.starts_with(&format!("{p}__")))
+                    && prefixes
+                        .iter()
+                        .any(|p| bytes.starts_with(format!("{p}__").as_bytes()))
                     && is_regular_nofollow(&e.path())
                 {
-                    tx::unlink_rel(root, &format!("etc/ddr/users.d/{name}"))?;
-                    notes.push(format!("prune {srv}: removed registry {name}"));
+                    let dir = open_rel_dir(root, "etc/ddr/users.d")?;
+                    unlink_at(dir.as_raw_fd(), &name, 0)?;
+                    notes.push(format!(
+                        "prune {srv}: removed registry {}",
+                        name.to_string_lossy()
+                    ));
                 }
             }
         }
@@ -673,8 +714,15 @@ pub fn prune_families_except(
         {
             for e in fs::read_dir(&ldir)? {
                 let e = e?;
-                let name = e.file_name().to_string_lossy().into_owned();
-                let stem = name.strip_suffix(".link").unwrap_or("");
+                let name_os = e.file_name();
+                let name = name_os.to_string_lossy().into_owned();
+                // Non-UTF8 names can never match the ASCII owned
+                // stems below, and unlink uses the original OsStr.
+                let stem = if name_os.to_str().is_some() {
+                    name.strip_suffix(".link").unwrap_or("")
+                } else {
+                    ""
+                };
                 let owned = match srv {
                     "hysteria" => matches!(stem, "hy2" | "hysteria"),
                     "sing-box" => {
@@ -686,7 +734,8 @@ pub fn prune_families_except(
                     _ => false,
                 };
                 if owned && is_regular_nofollow(&e.path()) {
-                    tx::unlink_rel(root, &format!("etc/ddr/standalone-links.d/{name}"))?;
+                    let dir = open_rel_dir(root, "etc/ddr/standalone-links.d")?;
+                    unlink_at(dir.as_raw_fd(), &name_os, 0)?;
                     notes.push(format!("prune {srv}: removed link {name}"));
                 }
             }
@@ -941,22 +990,38 @@ fn migrate_default_backups(root: &Path, total: &mut UninstallReport) -> bool {
             target_name.push(format!(".migrated-{n}"));
             n += 1;
         }
-        let renamed = (|| -> io::Result<()> {
-            let from = cstring(name)?;
-            let to = cstring(&target_name)?;
-            if unsafe {
-                libc::renameat(
-                    src_dir.as_raw_fd(),
-                    from.as_ptr(),
-                    dst_dir.as_raw_fd(),
-                    to.as_ptr(),
-                )
-            } != 0
-            {
-                return Err(io::Error::last_os_error());
+        // v207: RENAME_NOREPLACE via renameat2 -- the existence
+        // check above is only a hint; a target created between
+        // check and rename must not be silently overwritten.
+        // EEXIST retries with the next .migrated-N suffix.
+        let renamed = loop {
+            let attempt = (|| -> io::Result<()> {
+                let from = cstring(name)?;
+                let to = cstring(&target_name)?;
+                let rc = unsafe {
+                    libc::syscall(
+                        libc::SYS_renameat2,
+                        src_dir.as_raw_fd(),
+                        from.as_ptr(),
+                        dst_dir.as_raw_fd(),
+                        to.as_ptr(),
+                        1u32, // RENAME_NOREPLACE
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            })();
+            match attempt {
+                Err(e) if e.raw_os_error() == Some(libc::EEXIST) && n <= 1000 => {
+                    target_name = name.clone();
+                    target_name.push(format!(".migrated-{n}"));
+                    n += 1;
+                }
+                other => break other,
             }
-            Ok(())
-        })();
+        };
         match renamed {
             Ok(()) => migrated.push(target_name.to_string_lossy().into_owned()),
             Err(e) => {
@@ -1389,6 +1454,21 @@ pub fn uninstall_full(
             "kept run/A-Box.lock (runtime lock held by this process; harmless empty file)".into(),
         );
     }
+    // v207: best-effort cleanup still ran, but a family failure
+    // must not read as a complete uninstall. The report rides in
+    // the error so callers keep the detail.
+    if !family_errors.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "uninstall incomplete: {}; removed {} path(s), kept drifted [{}], notes: {}",
+                family_errors.join("; "),
+                total.removed.len(),
+                total.kept_drifted.join(","),
+                total.notes.join(" | ")
+            ),
+        ));
+    }
     Ok(total)
 }
 
@@ -1510,7 +1590,7 @@ pub fn uninstall_plan(
             }
         }
     }
-    if family == "full" {
+    if family == "full" || family == "all" {
         lines.push(if opts.keep_state {
             "full: would keep etc/ddr (--keep-state)".into()
         } else {
@@ -1573,6 +1653,40 @@ pub fn uninstall_plan(
 
 #[cfg(test)]
 mod legf_tests {
+    #[test]
+    fn v207_dotdot_never_escapes_root() {
+        let dir = std::env::temp_dir().join(format!("abox-v207-uninst-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("root/sub")).unwrap();
+        fs::write(dir.join("victim.txt"), "keep\n").unwrap();
+        let root = dir.join("root");
+        // ancestor predicate: `..` anywhere is unsafe, even behind
+        // a missing component (the NotFound early-return trap).
+        assert!(ancestor_unsafe(&root, "missing/../etc/cron.d/x"));
+        assert!(ancestor_unsafe(&root, "../victim.txt"));
+        assert!(!ancestor_unsafe(&root, "sub/file"));
+        // fd walk + tree delete refuse dot components outright.
+        assert!(open_rel_dir(&root, "..").is_err());
+        assert!(open_rel_dir(&root, "sub/../..").is_err());
+        assert!(remove_tree_rel(&root, "..").is_err());
+        assert!(remove_tree_rel(&root, "../victim.txt").is_err());
+        assert!(rmdir_rel(&root, "..").is_err());
+        assert!(dir.join("victim.txt").exists());
+        // plan "all" mirrors "full" state/backup lines.
+        let opts = UninstallOpts {
+            force: false,
+            force_family: false,
+            keep_state: false,
+            preserve: Vec::new(),
+        };
+        let plan = uninstall_plan(&root, "all", Init::Systemd, &opts).unwrap();
+        assert!(
+            plan.iter().any(|l| l.contains("would remove etc/ddr")),
+            "{plan:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     use super::*;
     use crate::apply::RecordExecutor;
 
@@ -1690,7 +1804,10 @@ mod legf_tests {
             preserve: Vec::new(),
         };
         let mut exec = RecordExecutor::new();
-        let rep = uninstall_full(&dir, Init::Systemd, &opts, &mut exec).unwrap();
+        // v207: family failures surface as Err (report in message),
+        // never as a complete-uninstall Ok.
+        let rep = uninstall_full(&dir, Init::Systemd, &opts, &mut exec).unwrap_err();
+        assert!(rep.to_string().contains("uninstall incomplete"), "{rep}");
         assert_eq!(
             crate::safe_open::read_capped_string(
                 outside.join(".env"),
@@ -1700,7 +1817,7 @@ mod legf_tests {
             "secret\n",
             "remove_dir_all followed symlinked etc/ddr: {rep:?}"
         );
-        assert!(!rep.removed.iter().any(|p| p == "/etc/ddr"), "{rep:?}");
+        assert!(!rep.to_string().contains("removed 1 path"), "{rep}");
         let _ = fs::remove_dir_all(&dir);
 
         // (d) Recorded file under a symlinked ancestor: kept as

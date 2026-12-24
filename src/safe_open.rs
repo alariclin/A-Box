@@ -1293,7 +1293,7 @@ fn valid_home(home: &str) -> bool {
     true
 }
 
-fn valid_ca_bundle(v: &str) -> bool {
+pub(crate) fn valid_ca_bundle(v: &str) -> bool {
     use std::os::unix::fs::MetadataExt;
     if !v.starts_with('/') || v.chars().any(|c| c.is_control()) {
         return false;

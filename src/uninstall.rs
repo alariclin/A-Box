@@ -1458,16 +1458,13 @@ pub fn uninstall_full(
     // must not read as a complete uninstall. The report rides in
     // the error so callers keep the detail.
     if !family_errors.is_empty() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "uninstall incomplete: {}; removed {} path(s), kept drifted [{}], notes: {}",
-                family_errors.join("; "),
-                total.removed.len(),
-                total.kept_drifted.join(","),
-                total.notes.join(" | ")
-            ),
-        ));
+        return Err(io::Error::other(format!(
+            "uninstall incomplete: {}; removed {} path(s), kept drifted [{}], notes: {}",
+            family_errors.join("; "),
+            total.removed.len(),
+            total.kept_drifted.join(","),
+            total.notes.join(" | ")
+        )));
     }
     Ok(total)
 }

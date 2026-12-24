@@ -3399,6 +3399,20 @@ fn core_config_snapshot(root: &std::path::Path, units: &[&str]) -> Vec<(String, 
 
 /// Restart exactly the cores whose config bytes differ from
 /// `before` (and that are deployed now).
+fn changed_cores(root: &std::path::Path, before: &[(String, Option<Vec<u8>>)]) -> Vec<String> {
+    let after = core_config_snapshot(
+        root,
+        &before.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(),
+    );
+    let mut changed: Vec<String> = Vec::new();
+    for ((unit, old), (_, new)) in before.iter().zip(after.iter()) {
+        if old != new && new.is_some() {
+            changed.push(unit.clone());
+        }
+    }
+    changed
+}
+
 fn restart_changed_cores(
     g: &Global,
     exec: &mut dyn apply::Executor,
@@ -3406,21 +3420,75 @@ fn restart_changed_cores(
     before: &[(String, Option<Vec<u8>>)],
     notes: &mut Vec<String>,
 ) -> std::io::Result<()> {
-    let after = core_config_snapshot(
-        &g.root,
-        &before.iter().map(|(u, _)| u.as_str()).collect::<Vec<_>>(),
-    );
-    let mut changed: Vec<&str> = Vec::new();
-    for ((unit, old), (_, new)) in before.iter().zip(after.iter()) {
-        if old != new && new.is_some() {
-            changed.push(unit.as_str());
-        }
-    }
+    let changed = changed_cores(&g.root, before);
     if changed.is_empty() {
         notes.push("core configs unchanged; restart not needed".into());
         return Ok(());
     }
-    restart_cores_present(g, exec, init, &changed, notes)
+    let refs: Vec<&str> = changed.iter().map(|u| u.as_str()).collect();
+    restart_cores_present(g, exec, init, &refs, notes)
+}
+
+/// b30-4: derived cn-block artifacts are referenced by path from
+/// the sing-box/shadowsocks configs, so a derive that changes
+/// only the artifacts must still restart the consuming cores --
+/// the config-byte snapshot alone sees no change and the running
+/// processes keep stale block data.
+fn cn_artifact_snapshot(root: &std::path::Path) -> Vec<(String, String, Option<Vec<u8>>)> {
+    [
+        ("sing-box", "etc/ddr/cn-block/abox-cn.json"),
+        ("sing-box", "etc/ddr/cn-block/abox-hktwmo.json"),
+        ("shadowsocks", "etc/ddr/cn-block/ss-cn.acl"),
+        ("shadowsocks", "etc/ddr/cn-block/ss-cn-hktwmo.acl"),
+    ]
+    .iter()
+    .map(|(unit, rel)| {
+        (
+            unit.to_string(),
+            rel.to_string(),
+            crate::safe_open::read_capped(root.join(rel), crate::safe_open::CAP_LARGE_BYTES).ok(),
+        )
+    })
+    .collect()
+}
+
+/// (unit, rel) pairs whose artifact bytes changed to a present
+/// file; disappearance does not restart (the core would fail to
+/// load the referenced artifact).
+fn cn_artifact_changed_units(
+    before: &[(String, String, Option<Vec<u8>>)],
+    after: &[(String, String, Option<Vec<u8>>)],
+) -> Vec<(String, String)> {
+    before
+        .iter()
+        .zip(after.iter())
+        .filter(|((_, _, old), (_, _, new))| old != new && new.is_some())
+        .map(|((unit, rel, _), _)| (unit.clone(), rel.clone()))
+        .collect()
+}
+
+fn restart_cn_changed_cores(
+    g: &Global,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    before_config: &[(String, Option<Vec<u8>>)],
+    before_artifacts: &[(String, String, Option<Vec<u8>>)],
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut changed = changed_cores(&g.root, before_config);
+    let after = cn_artifact_snapshot(&g.root);
+    for (unit, rel) in cn_artifact_changed_units(before_artifacts, &after) {
+        notes.push(format!("cn-block artifact changed: {rel}"));
+        if !changed.contains(&unit) {
+            changed.push(unit);
+        }
+    }
+    if changed.is_empty() {
+        notes.push("core configs and cn-block artifacts unchanged; restart not needed".into());
+        return Ok(());
+    }
+    let refs: Vec<&str> = changed.iter().map(|u| u.as_str()).collect();
+    restart_cores_present(g, exec, init, &refs, notes)
 }
 
 // ---- DeepSeek shard-83 helpers ----
@@ -6285,6 +6353,20 @@ fn acme_find_cert(
         }
     }
     best.map(|(rel, a, covers, issued, _)| (rel, a, covers, issued))
+}
+
+/// b30-1: renewal decision status. A certificate that does not
+/// cover the configured domain, or is not issued-like (self-
+/// signed), is not a valid cert for this domain however fresh it
+/// is: treat it as Unknown so renew restarts and re-issues
+/// instead of reporting "nothing to do".
+fn acme_effective_status(
+    cert: &Option<(String, wallos_acme::CertAssessment, bool, bool)>,
+) -> wallos_acme::CertStatus {
+    match cert {
+        Some((_, a, true, true)) => a.status,
+        _ => wallos_acme::CertStatus::Unknown,
+    }
 }
 
 /// Verify issuance after a live restart: poll for a cert covering
@@ -11037,7 +11119,51 @@ fn wired_cmd(
                         let mut disk_errs: Vec<String> = Vec::new();
                         for m in &members {
                             let rel = m.path.trim_end_matches('/');
-                            let p = bundle.join(rel);
+                            // b30-5: inspect every component
+                            // without following symlinks. A
+                            // symlinked intermediate (db/sub ->
+                            // outside) previously let the final
+                            // symlink_metadata certify a member
+                            // outside the bundle; absolute/dot
+                            // components escaped via join.
+                            let comps: Vec<&str> = rel.split('/').collect();
+                            if rel.is_empty()
+                                || rel.starts_with('/')
+                                || comps
+                                    .iter()
+                                    .any(|c| c.is_empty() || *c == "." || *c == "..")
+                            {
+                                disk_errs.push(format!("member path escapes bundle: {rel}"));
+                                continue;
+                            }
+                            let mut p = bundle.to_path_buf();
+                            let mut walk_err: Option<String> = None;
+                            for (i, comp) in comps.iter().enumerate() {
+                                p.push(comp);
+                                match std::fs::symlink_metadata(&p) {
+                                    Err(_) => {
+                                        walk_err = Some(format!("member missing on disk: {rel}"));
+                                        break;
+                                    }
+                                    Ok(meta) if meta.file_type().is_symlink() => {
+                                        walk_err = Some(format!(
+                                            "member path has a symlink component: {rel}"
+                                        ));
+                                        break;
+                                    }
+                                    Ok(meta) if i + 1 < comps.len() && !meta.is_dir() => {
+                                        walk_err = Some(format!(
+                                            "member path component is not a directory: {rel}"
+                                        ));
+                                        break;
+                                    }
+                                    Ok(_) => {}
+                                }
+                            }
+                            if let Some(e) = walk_err {
+                                disk_errs.push(e);
+                                continue;
+                            }
                             match std::fs::symlink_metadata(&p) {
                                 Err(_) => disk_errs.push(format!("member missing on disk: {rel}")),
                                 Ok(meta) if meta.file_type().is_symlink() => {
@@ -11151,11 +11277,14 @@ fn wired_cmd(
                     ),
                     format!(
                         "renew_action={:?} port80_still_needed={} renew_timer={}",
-                        wallos_acme::renew_action(!facts.domain.is_empty(), status),
+                        wallos_acme::renew_action(
+                            !facts.domain.is_empty(),
+                            acme_effective_status(&cert),
+                        ),
                         wallos_acme::http01_port_still_needed(
                             http01 && !domain.is_empty(),
                             Some(facts.alt_port_80),
-                            status
+                            acme_effective_status(&cert),
                         ),
                         root.join("etc/systemd/system/abox-acme-renew.timer")
                             .is_file()
@@ -11166,10 +11295,7 @@ fn wired_cmd(
             if sub == "renew" {
                 let domain = facts.domain.clone();
                 let cert = acme_find_cert(root, &domain);
-                let status = cert
-                    .as_ref()
-                    .map(|(_, a, _, _)| a.status)
-                    .unwrap_or(wallos_acme::CertStatus::Unknown);
+                let status = acme_effective_status(&cert);
                 return match wallos_acme::renew_action(!domain.is_empty(), status) {
                     wallos_acme::RenewAction::NotConfigured => {
                         Err(werr("acme renew: no acme block in hysteria config"))
@@ -11617,32 +11743,55 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 // registry (live OpenRC verification 2026-12-16:
                 // both the abox-* user and the INPUT ACCEPT rules
                 // survived a full uninstall).
+                // b30-3: only NotFound means no recorded users.
+                // Any other read error aborts before uninstall
+                // deletes etc/ddr and orphans the accounts.
+                let created_users_text = if family == "full" && !opts.keep_state {
+                    match crate::safe_open::read_capped_string(
+                        g.root.join("etc/ddr/.created-service-users"),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    ) {
+                        Ok(t) => t,
+                        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                        Err(e) => {
+                            return Err(wop(format!(
+                                "uninstall aborted: etc/ddr/.created-service-users unreadable ({e}); fix or remove it, then retry (nothing removed)"
+                            )))
+                        }
+                    }
+                } else {
+                    String::new()
+                };
                 let created_users: Vec<(String, Option<u32>)> =
                     if family == "full" && !opts.keep_state {
-                        crate::safe_open::read_capped_string(
-                            g.root.join("etc/ddr/.created-service-users"),
-                            crate::safe_open::CAP_CONFIG_BYTES,
-                        )
-                        .unwrap_or_default()
-                        .lines()
-                        .filter_map(|l| {
-                            let (name, uid) = match l.trim().split_once(':') {
-                                Some((n, u)) => (n, u.parse::<u32>().ok()),
-                                None => (l.trim(), None),
-                            };
-                            service::SERVICE_USERS
-                                .contains(&name)
-                                .then(|| (name.to_string(), uid))
-                        })
-                        .collect()
+                        created_users_text
+                            .lines()
+                            .filter_map(|l| {
+                                let (name, uid) = match l.trim().split_once(':') {
+                                    Some((n, u)) => (n, u.parse::<u32>().ok()),
+                                    None => (l.trim(), None),
+                                };
+                                service::SERVICE_USERS
+                                    .contains(&name)
+                                    .then(|| (name.to_string(), uid))
+                            })
+                            .collect()
                     } else {
                         Vec::new()
                     };
                 let mut fw_notes: Vec<String> = Vec::new();
                 if family == "full" && live_allowed(g) {
+                    // b30-2: failed live firewall cleanup aborts
+                    // before uninstall_full deletes the registry
+                    // needed to retry; rules must not outlive
+                    // their record while uninstall reports success.
                     match apply::live::remove_all_firewall_live(&g.root, &mut *exec) {
                         Ok(notes) => fw_notes.extend(notes),
-                        Err(e) => fw_notes.push(format!("firewall cleanup failed: {e}")),
+                        Err(e) => {
+                            return Err(wop(format!(
+                                "uninstall aborted: live firewall cleanup failed ({e}); firewall registry preserved under etc/ddr -- fix the firewall backend and retry uninstall"
+                            )))
+                        }
                     }
                 }
                 let mut report = match family.as_str() {
@@ -11902,6 +12051,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // xray/hy2 reference geosite/ACL by name and
                         // keep the offline "derive skipped" path.
                         let mut notes = vec![format!("cn-block {sub}")];
+                        let before_artifacts = cn_artifact_snapshot(&g.root);
                         if sub == "on" {
                             let needs_artifacts =
                                 (g.root.join("etc/sing-box/config.json").is_file()
@@ -11958,8 +12108,16 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             Ok(n) => {
                                 notes.extend(n);
                                 // N-15: the switch must reach
-                                // the running cores now.
-                                restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                                // the running cores now (config or
+                                // derived-artifact change, b30-4).
+                                restart_cn_changed_cores(
+                                    g,
+                                    &mut *exec,
+                                    init,
+                                    &before,
+                                    &before_artifacts,
+                                    &mut notes,
+                                )?;
                                 Ok(notes)
                             }
                             Err(e) => Err(cn_block_sync_error(
@@ -11978,13 +12136,21 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             &g.root,
                             &["xray", "sing-box", "hysteria", "shadowsocks"],
                         );
+                        let before_artifacts = cn_artifact_snapshot(&g.root);
                         let mut notes = cnblock::derive_artifacts(
                             &g.root,
                             arg("--geo-dir")
                                 .as_deref()
                                 .unwrap_or("usr/local/share/xray"),
                         )?;
-                        restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                        restart_cn_changed_cores(
+                            g,
+                            &mut *exec,
+                            init,
+                            &before,
+                            &before_artifacts,
+                            &mut notes,
+                        )?;
                         Ok(notes)
                     }
                     "sync" => {
@@ -20668,6 +20834,62 @@ mod ds78_tests {
         assert_eq!(
             std::fs::read_to_string(root.join("dst2/sub/f.txt")).unwrap(),
             "data"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn b30_acme_effective_status_requires_cover_and_issued() {
+        let valid = wallos_acme::assess_cert(Some(0), Some(i64::MAX / 2), 1_700_000_000);
+        assert_eq!(valid.status, wallos_acme::CertStatus::Valid);
+        let mk = |covers: bool, issued: bool| {
+            Some((
+                "etc/hysteria/acme/x.crt".to_string(),
+                valid.clone(),
+                covers,
+                issued,
+            ))
+        };
+        assert_eq!(
+            acme_effective_status(&mk(true, true)),
+            wallos_acme::CertStatus::Valid
+        );
+        // Valid cert for another domain / self-signed: renew must
+        // not report nothing-to-do.
+        assert_eq!(
+            acme_effective_status(&mk(false, true)),
+            wallos_acme::CertStatus::Unknown
+        );
+        assert_eq!(
+            acme_effective_status(&mk(true, false)),
+            wallos_acme::CertStatus::Unknown
+        );
+        assert_eq!(
+            acme_effective_status(&None),
+            wallos_acme::CertStatus::Unknown
+        );
+        assert_eq!(
+            wallos_acme::renew_action(true, acme_effective_status(&mk(false, true))),
+            wallos_acme::RenewAction::RestartAndVerify
+        );
+    }
+
+    #[test]
+    fn b30_cn_artifact_change_selects_consuming_core() {
+        let root = scratch("b30-cn");
+        std::fs::create_dir_all(root.join("etc/ddr/cn-block")).unwrap();
+        std::fs::write(root.join("etc/ddr/cn-block/abox-cn.json"), "v1").unwrap();
+        std::fs::write(root.join("etc/ddr/cn-block/ss-cn.acl"), "acl1").unwrap();
+        let before = cn_artifact_snapshot(&root);
+        assert!(cn_artifact_changed_units(&before, &cn_artifact_snapshot(&root)).is_empty());
+        std::fs::write(root.join("etc/ddr/cn-block/abox-cn.json"), "v2").unwrap();
+        let changed = cn_artifact_changed_units(&before, &cn_artifact_snapshot(&root));
+        assert_eq!(
+            changed,
+            vec![(
+                "sing-box".to_string(),
+                "etc/ddr/cn-block/abox-cn.json".to_string()
+            )]
         );
         let _ = std::fs::remove_dir_all(&root);
     }

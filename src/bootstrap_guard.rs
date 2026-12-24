@@ -5912,6 +5912,9 @@ pub fn refresh_argo_temp_domains(root: &Path, exec: &mut dyn Executor, live: boo
 }
 
 pub(crate) fn now_epoch() -> i64 {
+    // F8/v207: time-override hook is test/fault-injection only,
+    // like tx fault hooks; production builds ignore the env.
+    #[cfg(any(test, feature = "fault-injection", fault_injection))]
     if let Ok(v) = std::env::var("ABOX_RS_NOW_EPOCH") {
         if let Ok(n) = v.parse::<i64>() {
             return n;

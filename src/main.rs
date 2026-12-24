@@ -2744,6 +2744,108 @@ fn wdelete(root: &std::path::Path, rels: &[&str]) -> std::io::Result<()> {
     }
 }
 
+/// Pre-write snapshot of a file set (b26-2/b27-1): `None` = the
+/// file did not exist, so restoring deletes it again. Only
+/// regular files snapshot; anything else (symlink/dir) is an
+/// error before any write, never silently replaced.
+type FileSnapshot = Vec<(String, Option<(Vec<u8>, u32)>)>;
+
+fn snapshot_files(root: &std::path::Path, rels: &[&str]) -> std::io::Result<FileSnapshot> {
+    use std::os::unix::fs::MetadataExt;
+    let mut out: FileSnapshot = Vec::new();
+    for rel in rels {
+        if out.iter().any(|(r, _)| r == rel) {
+            continue;
+        }
+        match std::fs::symlink_metadata(root.join(rel)) {
+            Ok(m) if m.file_type().is_file() => {
+                let bytes = crate::safe_open::read_capped_nofollow(
+                    root.join(rel),
+                    crate::safe_open::CAP_LARGE_BYTES,
+                )?;
+                out.push((rel.to_string(), Some((bytes, m.mode() & 0o7777))));
+            }
+            Ok(_) => {
+                return Err(werr(format!(
+                    "{rel} is not a regular file; refusing to snapshot/replace it"
+                )))
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                out.push((rel.to_string(), None));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(out)
+}
+
+/// Restore a snapshot in one Tx (write back prior bytes/modes,
+/// delete files that did not exist before).
+fn restore_files(root: &std::path::Path, snap: &FileSnapshot) -> std::io::Result<()> {
+    let mut tx = tx::Tx::begin(root)?;
+    let r = (|| -> std::io::Result<()> {
+        for (rel, prior) in snap {
+            match prior {
+                Some((bytes, mode)) => {
+                    tx.write_owned(rel, bytes, *mode, tx::owned_for_rel(root, rel))?
+                }
+                None => tx.delete(rel)?,
+            }
+        }
+        Ok(())
+    })();
+    match r {
+        Ok(()) => tx.commit(),
+        Err(e) => Err(rollback_or_partial(tx, e)),
+    }
+}
+
+/// Restart `units` in order; on any failure restore `snap`
+/// (the pre-write file set) and restart every unit that was
+/// already restarted plus the failed one, so persistent state
+/// and running cores return to the pre-write configuration
+/// together (b26-2). A restore/restart-back failure is
+/// PARTIAL(rc5): the tree may be half-changed.
+fn restart_or_restore(
+    root: &std::path::Path,
+    live: bool,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    units: &[&str],
+    snap: &FileSnapshot,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut restarted: Vec<&str> = Vec::new();
+    for unit in units {
+        if let Err(e) = wsvc_live(live, exec, init, "restart", unit, notes) {
+            let mut undo: Vec<&str> = restarted.clone();
+            undo.push(unit);
+            let mut problems: Vec<String> = Vec::new();
+            if let Err(re) = restore_files(root, snap) {
+                problems.push(format!("restoring previous files failed: {re}"));
+            }
+            for u in &undo {
+                if let Err(re) = wsvc_live(live, exec, init, "restart", u, notes) {
+                    problems.push(format!("restarting {u} on restored config failed: {re}"));
+                }
+            }
+            return Err(if problems.is_empty() {
+                wop(format!(
+                    "restarting {unit} failed ({e}); previous config/state restored and {} restarted on it -- nothing claimed updated",
+                    undo.join(", ")
+                ))
+            } else {
+                std::io::Error::other(format!(
+                    "PARTIAL(rc5): restarting {unit} failed ({e}); rollback incomplete: {}",
+                    problems.join("; ")
+                ))
+            });
+        }
+        restarted.push(unit);
+    }
+    Ok(())
+}
+
 /// Reality/TLS SNI values named in a core config (serverNames /
 /// server_name / dest host), for diagnosis only. Values are
 /// validated by the caller; secrets are never collected.
@@ -3476,6 +3578,56 @@ fn users_add_sync_error(
                  (the new user record may remain; run `users remove` for it before retrying add)"
             ),
         ),
+    }
+}
+
+/// Roll back a failed live argo-temp boot/capture (b27-1):
+/// stop/disable the quick-tunnel units (unless a prior argo
+/// state existed, in which case they are re-enabled on the
+/// restored units), restore the pre-boot sing-box config /
+/// subscription / unit files, and restart sing-box on the
+/// restored config when one existed before. Every step is
+/// attempted; failures aggregate.
+#[allow(clippy::too_many_arguments)]
+fn argo_temp_rollback(
+    root: &std::path::Path,
+    exec: &mut dyn apply::Executor,
+    init: schema::Init,
+    live: bool,
+    snap: &FileSnapshot,
+    prior_state: bool,
+    prior_sb: bool,
+    notes: &mut Vec<String>,
+) -> std::io::Result<()> {
+    let mut problems: Vec<String> = Vec::new();
+    if !prior_state {
+        for u in ["argo-vmess", "argo-vless"] {
+            if let Err(e) = wsvc_live(live, exec, init, "disable-now", u, notes) {
+                problems.push(format!("disabling {u} failed: {e}"));
+            }
+        }
+    }
+    if let Err(e) = restore_files(root, snap) {
+        problems.push(format!("restoring pre-boot files failed: {e}"));
+    }
+    if prior_sb {
+        if let Err(e) = wsvc_live(live, exec, init, "restart", "sing-box", notes) {
+            problems.push(format!(
+                "restarting sing-box on restored config failed: {e}"
+            ));
+        }
+    }
+    if prior_state {
+        for u in ["argo-vmess", "argo-vless"] {
+            if let Err(e) = wsvc_live(live, exec, init, "enable-now", u, notes) {
+                problems.push(format!("re-enabling {u} on restored unit failed: {e}"));
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(())
+    } else {
+        Err(wop(problems.join("; ")))
     }
 }
 
@@ -5712,6 +5864,135 @@ fn waudit_sshd(root: &std::path::Path) -> Option<std::collections::BTreeMap<Stri
         }
         out
     }
+    // OpenSSH Include uses glob(3) (b26-3): `*`, `?` and
+    // `[...]` classes in ANY path component, several per
+    // component. One component matches one name (`*` never
+    // crosses `/`); a leading dot needs an explicit dot.
+    fn glob_component_match(pat: &[char], name: &[char]) -> bool {
+        if name.first() == Some(&'.') && pat.first() != Some(&'.') {
+            return false;
+        }
+        fn inner(pat: &[char], name: &[char]) -> bool {
+            match pat.first() {
+                None => name.is_empty(),
+                Some('*') => inner(&pat[1..], name) || (!name.is_empty() && inner(pat, &name[1..])),
+                Some('?') => !name.is_empty() && inner(&pat[1..], &name[1..]),
+                Some('[') => {
+                    if name.is_empty() {
+                        return false;
+                    }
+                    let mut i = 1;
+                    let neg = matches!(pat.get(i), Some('!') | Some('^'));
+                    if neg {
+                        i += 1;
+                    }
+                    let mut matched = false;
+                    let mut first = true;
+                    // `[]...]` / `[!]...]`: a `]` first is literal.
+                    while i < pat.len() && (first || pat[i] != ']') {
+                        first = false;
+                        if pat[i] == '\\' && i + 1 < pat.len() {
+                            i += 1;
+                            matched |= name[0] == pat[i];
+                            i += 1;
+                        } else if i + 2 < pat.len() && pat[i + 1] == '-' && pat[i + 2] != ']' {
+                            matched |= pat[i] <= name[0] && name[0] <= pat[i + 2];
+                            i += 3;
+                        } else {
+                            matched |= name[0] == pat[i];
+                            i += 1;
+                        }
+                    }
+                    if i >= pat.len() {
+                        // Unterminated class: `[` is literal.
+                        return name[0] == '[' && inner(&pat[1..], &name[1..]);
+                    }
+                    matched != neg && inner(&pat[i + 1..], &name[1..])
+                }
+                Some('\\') if pat.len() > 1 => {
+                    !name.is_empty() && name[0] == pat[1] && inner(&pat[2..], &name[1..])
+                }
+                Some(c) => !name.is_empty() && name[0] == *c && inner(&pat[1..], &name[1..]),
+            }
+        }
+        inner(pat, name)
+    }
+    fn is_glob_component(comp: &str) -> bool {
+        comp.contains(['*', '?', '['])
+    }
+    /// Expand one Include pattern under the audit root, sorted,
+    /// regular files only. The root is an isolation boundary:
+    /// `..` components and symlinked dirs/files never escape it
+    /// (ds78/b26-3).
+    fn expand_include(root: &std::path::Path, pat: &str) -> Vec<std::path::PathBuf> {
+        if pat.split('/').any(|c| c == "..") {
+            return Vec::new();
+        }
+        let (base, rel) = if let Some(stripped) = pat.strip_prefix('/') {
+            (root.to_path_buf(), stripped)
+        } else {
+            (root.join("etc/ssh"), pat)
+        };
+        let comps: Vec<&str> = rel
+            .split('/')
+            .filter(|c| !c.is_empty() && *c != ".")
+            .collect();
+        if comps.is_empty() {
+            return Vec::new();
+        }
+        // The base itself must not be a symlink escape.
+        if !pat.starts_with('/') {
+            for anc in [root.join("etc"), root.join("etc/ssh")] {
+                match std::fs::symlink_metadata(&anc) {
+                    Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+                    _ => return Vec::new(),
+                }
+            }
+        }
+        let mut cur: Vec<std::path::PathBuf> = vec![base];
+        for (idx, comp) in comps.iter().enumerate() {
+            let last = idx + 1 == comps.len();
+            let mut next: Vec<std::path::PathBuf> = Vec::new();
+            for dir in &cur {
+                if is_glob_component(comp) {
+                    let pat_chars: Vec<char> = comp.chars().collect();
+                    if let Ok(rd) = std::fs::read_dir(dir) {
+                        let mut entries: Vec<_> = rd.flatten().collect();
+                        entries.sort_by_key(|e| e.file_name());
+                        for e in entries {
+                            let name = e.file_name().to_string_lossy().into_owned();
+                            let name_chars: Vec<char> = name.chars().collect();
+                            if !glob_component_match(&pat_chars, &name_chars) {
+                                continue;
+                            }
+                            let p = e.path();
+                            match std::fs::symlink_metadata(&p) {
+                                Ok(m) if m.file_type().is_symlink() => {}
+                                Ok(m) if last && m.is_file() => next.push(p),
+                                Ok(m) if !last && m.is_dir() => next.push(p),
+                                _ => {}
+                            }
+                        }
+                    }
+                } else {
+                    let p = dir.join(comp);
+                    match std::fs::symlink_metadata(&p) {
+                        Ok(m) if m.file_type().is_symlink() => {}
+                        Ok(m) if last && m.is_file() => next.push(p),
+                        Ok(m) if !last && m.is_dir() => next.push(p),
+                        _ => {}
+                    }
+                }
+            }
+            next.sort();
+            next.dedup();
+            cur = next;
+            if cur.is_empty() {
+                break;
+            }
+        }
+        cur
+    }
     fn parse_into(
         root: &std::path::Path,
         path: &std::path::Path,
@@ -5745,45 +6026,10 @@ fn waudit_sshd(root: &std::path::Path) -> Option<std::collections::BTreeMap<Stri
             }
             if key == "include" {
                 for pat in tokenize(value) {
-                    // The audit root is an isolation boundary:
-                    // no .. component may escape it, in plain
-                    // or glob form (ds78).
-                    if pat.split('/').any(|c| c == "..") {
-                        continue;
-                    }
-                    let rel = pat.trim_start_matches('/');
-                    let full = if pat.starts_with('/') {
-                        root.join(rel)
-                    } else {
-                        root.join("etc/ssh").join(&pat)
-                    };
-                    if let Some((dir, file)) = full.to_str().and_then(|s| s.rsplit_once('/')) {
-                        if let Some((pre, suf)) = file.split_once('*') {
-                            if let Ok(rd) = std::fs::read_dir(dir) {
-                                let mut names: Vec<_> = rd
-                                    .flatten()
-                                    .map(|e| e.path())
-                                    .filter(|p| {
-                                        p.file_name()
-                                            .map(|n| {
-                                                let n = n.to_string_lossy();
-                                                n.starts_with(pre) && n.ends_with(suf)
-                                            })
-                                            .unwrap_or(false)
-                                    })
-                                    .collect();
-                                names.sort();
-                                for n in names {
-                                    if parse_into(root, &n, depth + 1, out) == Some(Parsed::Match) {
-                                        return Some(Parsed::Match);
-                                    }
-                                }
-                            }
-                            continue;
+                    for n in expand_include(root, &pat) {
+                        if parse_into(root, &n, depth + 1, out) == Some(Parsed::Match) {
+                            return Some(Parsed::Match);
                         }
-                    }
-                    if parse_into(root, &full, depth + 1, out) == Some(Parsed::Match) {
-                        return Some(Parsed::Match);
                     }
                 }
                 continue;
@@ -6032,6 +6278,110 @@ fn guard_cmd(
     }
 }
 
+/// Full chain verification for an ACME candidate (b26-1):
+/// `openssl verify` against the system trust store under
+/// `root` (purpose sslserver + hostname), with the file's
+/// extra PEM blocks as untrusted intermediates, and the
+/// sibling `.key` proven to match the leaf. Anything missing
+/// (trust store, openssl, key, PEM form) fails closed: a leaf
+/// signed by a private CA must never read as ACME-issued.
+/// Revocation (CRL/OCSP) is not checked -- no responder data
+/// is available offline; chain+hostname+key is the gate.
+fn acme_chain_verified(
+    root: &std::path::Path,
+    cert_path: &std::path::Path,
+    cert_bytes: &[u8],
+    domain: &str,
+) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    if domain.is_empty() {
+        return false;
+    }
+    let trust = [
+        "etc/ssl/certs/ca-certificates.crt",
+        "etc/pki/tls/certs/ca-bundle.crt",
+        "etc/ssl/cert.pem",
+        "etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
+    ]
+    .iter()
+    .map(|rel| root.join(rel))
+    .find(|p| {
+        std::fs::symlink_metadata(p)
+            .map(|m| m.is_file() && !m.file_type().is_symlink())
+            .unwrap_or(false)
+    });
+    let Some(trust) = trust else { return false };
+    // Sibling private key must match the leaf (CertMagic layout
+    // domain.crt + domain.key).
+    let key_path = cert_path.with_extension("key");
+    match std::fs::symlink_metadata(&key_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() => {}
+        _ => return false,
+    }
+    if !cert::key_matches_cert(&key_path, cert_path) {
+        return false;
+    }
+    // Split PEM blocks: leaf first, rest intermediates.
+    let Ok(text) = std::str::from_utf8(cert_bytes) else {
+        return false;
+    };
+    let mut blocks: Vec<String> = Vec::new();
+    let mut rest = text;
+    while let Some(begin) = rest.find("-----BEGIN CERTIFICATE-----") {
+        let after = &rest[begin..];
+        let Some(end) = after.find("-----END CERTIFICATE-----") else {
+            return false;
+        };
+        let block_end = end + "-----END CERTIFICATE-----".len();
+        blocks.push(after[..block_end].to_string());
+        rest = &after[block_end..];
+    }
+    if blocks.is_empty() {
+        return false;
+    }
+    static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "abox-acme-verify-{}-{}-{}",
+        std::process::id(),
+        now_epoch(),
+        SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    if std::fs::create_dir(&dir).is_err() {
+        return false;
+    }
+    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+    let leaf = dir.join("leaf.pem");
+    let inter = dir.join("inter.pem");
+    let write = |p: &std::path::Path, body: &str| {
+        std::fs::write(p, body).is_ok()
+            && std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o600)).is_ok()
+    };
+    let ok =
+        write(&leaf, &blocks[0]) && (blocks.len() == 1 || write(&inter, &blocks[1..].join("\n")));
+    let verified = ok && {
+        let trust_s = trust.to_string_lossy().into_owned();
+        let leaf_s = leaf.to_string_lossy().into_owned();
+        let inter_s = inter.to_string_lossy().into_owned();
+        let mut argv: Vec<&str> = vec!["verify", "-CAfile", &trust_s];
+        if blocks.len() > 1 {
+            argv.extend(["-untrusted", &inter_s]);
+        }
+        argv.extend(["-purpose", "sslserver", "-verify_hostname", domain, &leaf_s]);
+        crate::safe_open::run_bounded(
+            "openssl",
+            &argv,
+            None,
+            std::time::Duration::from_secs(10),
+            64 << 10,
+            64 << 10,
+        )
+        .map(|(rc, out, _)| rc == 0 && String::from_utf8_lossy(&out).contains(": OK"))
+        .unwrap_or(false)
+    };
+    let _ = std::fs::remove_dir_all(&dir);
+    verified
+}
+
 /// Find the issued ACME cert for `domain` under the CertMagic
 /// storage dirs (hysteria / sing-box layouts), newest valid first.
 /// Returns (rel path, assessment, covers_domain).
@@ -6120,11 +6470,12 @@ fn acme_find_cert(
                 })
             })
             .unwrap_or(false);
-        // Issued-like: not self-signed (issuer != subject) and
-        // valid for TLS server auth. A self-signed cert dropped
-        // in the ACME dir is not an issued cert (ds78); full
-        // chain validation to a trust root is not done here.
-        let issued_like = cert::cert_cdn_facts(&bytes)
+        // Issued = preliminary shape (not self-signed, TLS
+        // server auth; ds78) AND full chain verification to
+        // the system trust store with a matching sibling key
+        // (b26-1). A leaf from a private CA fails the chain
+        // leg even though issuer != subject.
+        let preliminary = cert::cert_cdn_facts(&bytes)
             .map(|f| !f.issuer.is_empty() && f.issuer != f.subject && f.ssl_server_yes)
             .unwrap_or(false);
         let rel = p
@@ -6135,6 +6486,8 @@ fn acme_find_cert(
             assessment.status,
             wallos_acme::CertStatus::Valid | wallos_acme::CertStatus::RenewalDue
         );
+        let issued_like =
+            preliminary && covers && valid_now && acme_chain_verified(root, &p, &bytes, domain);
         let better = match &best {
             None => true,
             Some((_, ba, best_covers, best_issued, best_na)) => {
@@ -6399,13 +6752,26 @@ fn routing_sync(
         write_set.push((rel, bytes, 0o600));
     }
     write_set.extend(geo_files);
+    // b26-2: snapshot every file about to change BEFORE the
+    // commit; a restart failure after the commit restores the
+    // previous configs/state and restarts the cores on them,
+    // instead of leaving persistent state claiming both cores
+    // run the new rules while one still runs the old.
+    let snap_rels: Vec<&str> = write_set.iter().map(|(rel, _, _)| rel.as_str()).collect();
+    let snap = snapshot_files(root, &snap_rels)?;
     notes.extend(wwrite(root, &write_set)?);
     if restart.is_empty() {
         notes.push("routing state saved; no core config present to splice into".into());
     }
-    for unit in restart {
-        wsvc(g, exec, init, "restart", unit, &mut notes)?;
-    }
+    restart_or_restore(
+        root,
+        live_allowed(g),
+        exec,
+        init,
+        &restart,
+        &snap,
+        &mut notes,
+    )?;
     Ok(notes)
 }
 
@@ -7317,76 +7683,120 @@ fn wired_cmd(
                             "argo temp: trycloudflare domains come from live cloudflared quick tunnels; needs --live + ABOX_RS_ALLOW_LIVE=1 (or pass --vmess-domain/--vless-domain, or --vmess-log/--vless-log from a running tunnel)",
                         ));
                     }
-                    // Live capture: install cloudflared if absent,
-                    // write WS inbounds + units, start the quick
-                    // tunnels, poll their logs for the domains.
-                    if !root.join("usr/local/bin/cloudflared").is_file() {
-                        pre_notes.extend(bootstrap_guard::install_cloudflared(
+                    // b27-1: snapshot everything the boot
+                    // writes (sing-box config, subscription,
+                    // units) BEFORE any side effect, so a
+                    // capture/validate/restart failure rolls
+                    // back instead of leaving live tunnels and
+                    // WS inbounds with no .argo-state.
+                    let unit_rels: Vec<String> = ["argo-vmess", "argo-vless"]
+                        .iter()
+                        .map(|u| match init {
+                            schema::Init::Systemd => {
+                                format!("etc/systemd/system/{u}.service")
+                            }
+                            schema::Init::OpenRc => format!("etc/init.d/{u}"),
+                        })
+                        .collect();
+                    let mut snap_rels: Vec<&str> =
+                        vec![sb, core::subscription::TXT_REL, core::subscription::B64_REL];
+                    snap_rels.extend(unit_rels.iter().map(|r| r.as_str()));
+                    let snap = snapshot_files(root, &snap_rels)?;
+                    let prior_state = root.join("etc/ddr/.argo-state").is_file();
+                    let prior_sb = root.join(sb).is_file();
+                    let boot = (|| -> std::io::Result<()> {
+                        // Live capture: install cloudflared if absent,
+                        // write WS inbounds + units, start the quick
+                        // tunnels, poll their logs for the domains.
+                        if !root.join("usr/local/bin/cloudflared").is_file() {
+                            pre_notes.extend(bootstrap_guard::install_cloudflared(
+                                root,
+                                exec,
+                                &bootstrap_opts(args, g),
+                                false,
+                                init == schema::Init::Systemd,
+                            )?);
+                        }
+                        let boot_inbounds: Vec<Value> = serde_json::from_str(
+                            &argo_cdn::render_argo_ws_inbounds_json(&cfg).map_err(werr)?,
+                        )
+                        .map_err(|e| werr(e.to_string()))?;
+                        let mut boot_extra: Vec<(String, Vec<u8>, u32)> = Vec::new();
+                        for u in ["argo-vmess", "argo-vless"] {
+                            let (rel, text, mode) = match init {
+                                schema::Init::Systemd => (
+                                    format!("etc/systemd/system/{u}.service"),
+                                    argo_cdn::render_argo_systemd_unit(u, &cfg).map_err(werr)?,
+                                    0o600,
+                                ),
+                                schema::Init::OpenRc => (
+                                    format!("etc/init.d/{u}"),
+                                    argo_cdn::render_argo_openrc_unit(u, &cfg).map_err(werr)?,
+                                    0o755,
+                                ),
+                            };
+                            boot_extra.push((rel, text.into_bytes(), mode));
+                        }
+                        pre_notes.extend(argo_prepare(root, init, &["argo-vmess", "argo-vless"])?);
+                        pre_notes.extend(winbounds(
+                            root,
+                            sb,
+                            true,
+                            boot_inbounds,
+                            &[],
+                            &[("vmess", "VMess-Argo"), ("vless", "VLESS-Argo")],
+                            &[],
+                            &boot_extra,
+                        )?);
+                        wsvc(g, exec, init, "restart", "sing-box", &mut pre_notes)?;
+                        let capture_since = now_epoch();
+                        for u in ["argo-vmess", "argo-vless"] {
+                            wsvc(g, exec, init, "enable-now", u, &mut pre_notes)?;
+                        }
+                        if cfg.vmess_domain.is_none() {
+                            cfg.vmess_domain =
+                                argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
+                                    &root.join("etc/ddr/argo-vmess.log"),
+                                    capture_since,
+                                    argo_cdn::ARGO_CAPTURE_TRIES,
+                                    argo_cdn::ARGO_CAPTURE_INTERVAL,
+                                )?;
+                        }
+                        if cfg.vless_domain.is_none() {
+                            cfg.vless_domain =
+                                argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
+                                    &root.join("etc/ddr/argo-vless.log"),
+                                    capture_since,
+                                    argo_cdn::ARGO_CAPTURE_TRIES,
+                                    argo_cdn::ARGO_CAPTURE_INTERVAL,
+                                )?;
+                        }
+                        if cfg.vmess_domain.is_none() || cfg.vless_domain.is_none() {
+                            return Err(werr(
+                                "argo temp: cloudflared started but no trycloudflare domain captured from etc/ddr/argo-*.log; tunnel not claimed ready",
+                            ));
+                        }
+                        cfg.validate().map_err(werr)?;
+                        Ok(())
+                    })();
+                    if let Err(e) = boot {
+                        return Err(match argo_temp_rollback(
                             root,
                             exec,
-                            &bootstrap_opts(args, g),
-                            false,
-                            init == schema::Init::Systemd,
-                        )?);
-                    }
-                    let boot_inbounds: Vec<Value> = serde_json::from_str(
-                        &argo_cdn::render_argo_ws_inbounds_json(&cfg).map_err(werr)?,
-                    )
-                    .map_err(|e| werr(e.to_string()))?;
-                    let mut boot_extra: Vec<(String, Vec<u8>, u32)> = Vec::new();
-                    for u in ["argo-vmess", "argo-vless"] {
-                        let (rel, text, mode) = match init {
-                            schema::Init::Systemd => (
-                                format!("etc/systemd/system/{u}.service"),
-                                argo_cdn::render_argo_systemd_unit(u, &cfg).map_err(werr)?,
-                                0o600,
-                            ),
-                            schema::Init::OpenRc => (
-                                format!("etc/init.d/{u}"),
-                                argo_cdn::render_argo_openrc_unit(u, &cfg).map_err(werr)?,
-                                0o755,
-                            ),
-                        };
-                        boot_extra.push((rel, text.into_bytes(), mode));
-                    }
-                    pre_notes.extend(argo_prepare(root, init, &["argo-vmess", "argo-vless"])?);
-                    pre_notes.extend(winbounds(
-                        root,
-                        sb,
-                        true,
-                        boot_inbounds,
-                        &[],
-                        &[("vmess", "VMess-Argo"), ("vless", "VLESS-Argo")],
-                        &[],
-                        &boot_extra,
-                    )?);
-                    wsvc(g, exec, init, "restart", "sing-box", &mut pre_notes)?;
-                    let capture_since = now_epoch();
-                    for u in ["argo-vmess", "argo-vless"] {
-                        wsvc(g, exec, init, "enable-now", u, &mut pre_notes)?;
-                    }
-                    if cfg.vmess_domain.is_none() {
-                        cfg.vmess_domain =
-                            argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
-                                &root.join("etc/ddr/argo-vmess.log"),
-                                capture_since,
-                                argo_cdn::ARGO_CAPTURE_TRIES,
-                                argo_cdn::ARGO_CAPTURE_INTERVAL,
-                            )?;
-                    }
-                    if cfg.vless_domain.is_none() {
-                        cfg.vless_domain =
-                            argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
-                                &root.join("etc/ddr/argo-vless.log"),
-                                capture_since,
-                                argo_cdn::ARGO_CAPTURE_TRIES,
-                                argo_cdn::ARGO_CAPTURE_INTERVAL,
-                            )?;
-                    }
-                    if cfg.vmess_domain.is_none() || cfg.vless_domain.is_none() {
-                        return Err(werr(
-                            "argo temp: cloudflared started but no trycloudflare domain captured from etc/ddr/argo-*.log; tunnel not claimed ready",
-                        ));
+                            init,
+                            live_allowed(g),
+                            &snap,
+                            prior_state,
+                            prior_sb,
+                            &mut pre_notes,
+                        ) {
+                            Ok(()) => wop(format!(
+                                "{e}; boot rolled back (tunnels stopped, pre-boot config/units restored)"
+                            )),
+                            Err(re) => std::io::Error::other(format!(
+                                "PARTIAL(rc5): {e}; rollback incomplete: {re}"
+                            )),
+                        });
                     }
                 }
                 cfg.validate().map_err(werr)?;
@@ -7725,6 +8135,37 @@ fn wired_cmd(
                 Ok(notes)
             }
             "off" => {
+                // b27-3: read+parse state BEFORE touching the
+                // live config; only NotFound is ignorable. A
+                // corrupt/unreadable state aborts with the
+                // inbound still in place, never Ok with
+                // enabled=1 persisted. The disabled state
+                // rides the same Tx as the inbound removal.
+                let extra: Vec<(String, Vec<u8>, u32)> = match crate::safe_open::read_capped_string(
+                    root.join("etc/ddr/xhttp-cdn/state.env"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                ) {
+                    Ok(text) => {
+                        let mut cfg =
+                                argo_cdn::XhttpCdnConfig::parse_state(&text).map_err(|e| {
+                                    werr(format!(
+                                        "xhttp-cdn off: state.env is corrupt ({e}); inbound left in place, fix or remove state.env then retry"
+                                    ))
+                                })?;
+                        cfg.enabled = false;
+                        vec![(
+                            "etc/ddr/xhttp-cdn/state.env".into(),
+                            cfg.render_state().map_err(werr)?.into_bytes(),
+                            0o600,
+                        )]
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+                    Err(e) => {
+                        return Err(werr(format!(
+                            "xhttp-cdn off: cannot read state.env ({e}); inbound left in place"
+                        )))
+                    }
+                };
                 let mut notes = winbounds(
                     root,
                     xr,
@@ -7733,24 +8174,8 @@ fn wired_cmd(
                     &[argo_cdn::XHTTP_CDN_TAG],
                     &[("vless", "XHTTP-CDN")],
                     &[],
-                    &[],
+                    &extra,
                 )?;
-                if let Ok(text) = crate::safe_open::read_capped_string(
-                    root.join("etc/ddr/xhttp-cdn/state.env"),
-                    crate::safe_open::CAP_CONFIG_BYTES,
-                ) {
-                    if let Ok(mut cfg) = argo_cdn::XhttpCdnConfig::parse_state(&text) {
-                        cfg.enabled = false;
-                        notes.extend(wwrite(
-                            root,
-                            &[(
-                                "etc/ddr/xhttp-cdn/state.env".into(),
-                                cfg.render_state().map_err(werr)?.into_bytes(),
-                                0o600,
-                            )],
-                        )?);
-                    }
-                }
                 wsvc(g, exec, init, "restart", "xray", &mut notes)?;
                 Ok(notes)
             }
@@ -8140,6 +8565,11 @@ fn wired_cmd(
                 write_set.push((rel, bytes, 0o600));
             }
             write_set.extend(geo_files);
+            // b26-2 (same splice shape as routing_sync):
+            // snapshot before commit, restore + restart-back
+            // on any restart failure.
+            let snap_rels: Vec<&str> = write_set.iter().map(|(rel, _, _)| rel.as_str()).collect();
+            let snap = snapshot_files(root, &snap_rels)?;
             notes.extend(wwrite(root, &write_set)?);
             notes.push(format!("warp rules owner={owner} count={} (managed rules rebuilt; foreign routing rules preserved)", rules.len()));
             let mut restart_units: Vec<&str> = Vec::new();
@@ -8149,7 +8579,15 @@ fn wired_cmd(
             if s_present {
                 restart_units.push("sing-box");
             }
-            restart_cores_present(g, exec, init, &restart_units, &mut notes)?;
+            restart_or_restore(
+                root,
+                live_allowed(g),
+                exec,
+                init,
+                &restart_units,
+                &snap,
+                &mut notes,
+            )?;
             Ok(notes)
         }
         "guard" => guard_cmd(args, g, exec, init),
@@ -8696,7 +9134,7 @@ fn wired_cmd(
                     .ok_or_else(|| {
                         werr("health probe-dns --server IP [--port 53] [--name example.com]")
                     })?;
-                let port: u16 = arg("--port").and_then(|v| v.parse().ok()).unwrap_or(53);
+                let port: u16 = wport(arg("--port"), 53)?;
                 let name = arg("--name").unwrap_or_else(|| "example.com".into());
                 let mut samples = Vec::new();
                 for _ in 0..3 {
@@ -9246,7 +9684,25 @@ fn wired_cmd(
                         )
                         .unwrap_or_default(),
                     );
-                    let port_of = |k: &str, d: u16| env.get(k).parse().unwrap_or(d);
+                    // b28-3: a present-but-invalid env port is
+                    // a config error, never silently the
+                    // default (wrong-endpoint export). Absent
+                    // (empty) keeps the default; 0 is invalid.
+                    let port_of = |k: &str, d: u16| -> std::io::Result<u16> {
+                        let v = env.get(k);
+                        if v.is_empty() {
+                            return Ok(d);
+                        }
+                        v.parse::<u16>()
+                            .ok()
+                            .filter(|p| *p > 0)
+                            .ok_or_else(|| {
+                                werr(format!(
+                                    "ops clash: {k}={v:?} is not a valid port (1-65535); refusing to export a node for the wrong port"
+                                ))
+                            })
+                    };
+                    let mut clash_notes: Vec<String> = Vec::new();
                     let sni_of = |keys: &[&str]| {
                         for k in keys {
                             let v = env.get(k);
@@ -9305,7 +9761,7 @@ fn wired_cmd(
                         nodes.push(ops::ClashNode::Vision {
                             name: "VLESS-Vision-Reality".into(),
                             server: server.clone(),
-                            port: port_of("VLESS_PORT", 443),
+                            port: port_of("VLESS_PORT", 443)?,
                             uuid: secrets.uuid.clone(),
                             sni: sni_of(&["VISION_SNI", "VLESS_SNI"]),
                             public_key: secrets.reality_public_key.clone(),
@@ -9347,7 +9803,7 @@ fn wired_cmd(
                         nodes.push(ops::ClashNode::Xhttp {
                             name: "VLESS-XHTTP-Reality".into(),
                             server: server.clone(),
-                            port: port_of("XHTTP_PORT", 2053),
+                            port: port_of("XHTTP_PORT", 2053)?,
                             uuid: secrets.uuid.clone(),
                             sni: sni_of(&["XHTTP_SNI", "VLESS_SNI"]),
                             public_key: secrets.reality_public_key.clone(),
@@ -9367,7 +9823,7 @@ fn wired_cmd(
                         nodes.push(ops::ClashNode::Ss {
                             name: "SS-2022".into(),
                             server: server.clone(),
-                            port: port_of("SS_PORT", 8443),
+                            port: port_of("SS_PORT", 8443)?,
                             cipher: cipher.into(),
                             password: secrets.password.clone(),
                         });
@@ -9387,20 +9843,32 @@ fn wired_cmd(
                                 cert::hy2_cert_pin_colon(&root.join(core::HY2_CERT_REL)),
                             )
                         };
-                        nodes.push(ops::ClashNode::Hy2 {
-                            name: "Hysteria2".into(),
-                            server: server.clone(),
-                            port: port_of("HY2_BASE_PORT", 443),
-                            password: secrets.hy2_password.clone(),
-                            sni,
-                            fingerprint,
-                            ports: None,
-                            obfs_password: if secrets.hy2_obfs.is_empty() {
-                                None
-                            } else {
-                                Some(secrets.hy2_obfs.clone())
-                            },
-                        });
+                        // b28-1: no domain + no readable pin =
+                        // omit the node (like TUIC below), never
+                        // an unauthenticated skip-cert-verify
+                        // export; render_clash_yaml would refuse
+                        // the whole file, losing the other nodes.
+                        if sni.is_none() && fingerprint.is_none() {
+                            clash_notes.push(
+                                "hy2 node omitted: HY2_DOMAIN empty and no readable certificate fingerprint pin"
+                                    .into(),
+                            );
+                        } else {
+                            nodes.push(ops::ClashNode::Hy2 {
+                                name: "Hysteria2".into(),
+                                server: server.clone(),
+                                port: port_of("HY2_BASE_PORT", 443)?,
+                                password: secrets.hy2_password.clone(),
+                                sni,
+                                fingerprint,
+                                ports: None,
+                                obfs_password: if secrets.hy2_obfs.is_empty() {
+                                    None
+                                } else {
+                                    Some(secrets.hy2_obfs.clone())
+                                },
+                            });
+                        }
                     }
                     // TUIC node (v206): from the live sing-box
                     // tuic inbound + its self-signed cert pin.
@@ -9446,16 +9914,29 @@ fn wired_cmd(
                         } else {
                             cert::hy2_cert_pin_colon(&root.join(&cert_rel))
                         };
-                        if let Some(fingerprint) = fingerprint {
+                        // b28-4: absent listen_port defaults
+                        // 443; a present invalid/out-of-range/0
+                        // value omits the node, never exports
+                        // the wrong endpoint.
+                        let tuic_port: Option<u16> = match ib.get("listen_port") {
+                            None => Some(443),
+                            Some(v) => v
+                                .as_u64()
+                                .filter(|p| (1..=65535).contains(p))
+                                .map(|p| p as u16),
+                        };
+                        if tuic_port.is_none() {
+                            clash_notes.push(
+                                "tuic node omitted: listen_port present but not a valid port (1-65535)"
+                                    .into(),
+                            );
+                        }
+                        if let (Some(fingerprint), Some(tuic_port)) = (fingerprint, tuic_port) {
                             if !uuid.is_empty() && !password.is_empty() {
                                 nodes.push(ops::ClashNode::Tuic {
                                     name: "TUIC".into(),
                                     server: server.clone(),
-                                    port: ib
-                                        .get("listen_port")
-                                        .and_then(|v| v.as_u64())
-                                        .and_then(|p| u16::try_from(p).ok())
-                                        .unwrap_or(443),
+                                    port: tuic_port,
                                     uuid,
                                     password,
                                     sni: ib
@@ -9484,6 +9965,7 @@ fn wired_cmd(
                         root,
                         &[("etc/ddr/A-Box-clash.yaml".into(), yaml.into_bytes(), 0o600)],
                     )?;
+                    notes.extend(clash_notes);
                     notes.push(format!(
                         "clash nodes={} (from saved secrets/.env only)",
                         nodes.len()
@@ -21432,6 +21914,498 @@ mod b22_b25_tests {
             "cur-data"
         );
         assert!(!old_data.exists(), "residual old_data left");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod b26_b28_tests {
+    use super::*;
+    use std::path::Path;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "abox-b26b28-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc/ddr")).unwrap();
+        dir
+    }
+    fn write(r: &Path, rel: &str, data: &str) {
+        let p = r.join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, data).unwrap();
+    }
+    fn global(r: &Path) -> Global {
+        Global {
+            root: r.to_path_buf(),
+            root_explicit: true,
+            state_dir: r.join("etc/ddr"),
+            state_explicit: true,
+            json: false,
+            lang: "en".into(),
+            lang_explicit: false,
+            force_fallback: false,
+            allow_nonroot: true,
+            live: false,
+            suppress_output: true,
+        }
+    }
+    fn run(r: &Path, cmd: &str, args: &[&str]) -> std::io::Result<Vec<String>> {
+        let g = global(r);
+        let mut exec = apply::RecordExecutor::new();
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        wired_cmd(cmd, &args, &g, &mut exec, schema::Init::Systemd)
+    }
+
+    #[test]
+    fn b26_sshd_include_full_glob() {
+        let r = tmp("sshdglob");
+        let outside = tmp("sshdglob-out");
+        write(&outside, "evil.conf", "PermitRootLogin yes\nBanner /evil\n");
+        write(&r, "etc/ssh/conf.d/10-a.conf", "MaxAuthTries 3\n");
+        write(&r, "etc/ssh/conf.d/99-z.conf", "LoginGraceTime 30\n");
+        write(&r, "etc/ssh/conf.d/notnum.conf", "MaxSessions 99\n");
+        write(&r, "etc/ssh/extra1.conf", "ClientAliveInterval 60\n");
+        write(&r, "etc/ssh/sub/deep.conf", "TCPKeepAlive no\n");
+        write(&r, "etc/ssh/aXbYc.conf", "X11Forwarding no\n");
+        write(&r, "etc/ssh/.hidden.conf", "Banner /hidden\n");
+        std::os::unix::fs::symlink(
+            outside.join("evil.conf"),
+            r.join("etc/ssh/conf.d/50-link.conf"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(&outside, r.join("etc/ssh/linkdir")).unwrap();
+        write(
+            &r,
+            "etc/ssh/sshd_config",
+            "Include conf.d/[0-9][0-9]-*.conf\nInclude extra?.conf\nInclude */deep.conf\nInclude a*b*c.conf\nInclude *.conf\nInclude linkdir/evil.conf\nPermitRootLogin prohibit-password\n",
+        );
+        let m = waudit_sshd(&r).unwrap();
+        assert_eq!(
+            m.get("maxauthtries").map(|s| s.as_str()),
+            Some("3"),
+            "{m:?}"
+        );
+        assert_eq!(
+            m.get("logingracetime").map(|s| s.as_str()),
+            Some("30"),
+            "{m:?}"
+        );
+        assert!(
+            !m.contains_key("maxsessions"),
+            "class matched non-digit: {m:?}"
+        );
+        assert_eq!(
+            m.get("clientaliveinterval").map(|s| s.as_str()),
+            Some("60"),
+            "{m:?}"
+        );
+        assert_eq!(
+            m.get("tcpkeepalive").map(|s| s.as_str()),
+            Some("no"),
+            "{m:?}"
+        );
+        assert_eq!(
+            m.get("x11forwarding").map(|s| s.as_str()),
+            Some("no"),
+            "{m:?}"
+        );
+        assert!(!m.contains_key("banner"), "dotfile/symlink leaked: {m:?}");
+        assert_eq!(
+            m.get("permitrootlogin").map(|s| s.as_str()),
+            Some("prohibit-password"),
+            "{m:?}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+        let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn b26_acme_chain_and_key_required() {
+        if std::process::Command::new("openssl")
+            .arg("version")
+            .output()
+            .map(|o| !o.status.success())
+            .unwrap_or(true)
+        {
+            return;
+        }
+        let r = tmp("acmechain");
+        let run_ssl = |args: &[&str]| {
+            std::process::Command::new("openssl")
+                .args(args)
+                .current_dir(&r)
+                .output()
+                .map(|o| o.status.success())
+                .unwrap_or(false)
+        };
+        write(
+            &r,
+            "ca.cnf",
+            "basicConstraints=critical,CA:TRUE,pathlen:0\nkeyUsage=critical,keyCertSign,cRLSign\n",
+        );
+        write(
+            &r,
+            "leaf.cnf",
+            "subjectAltName=DNS:hy2.example.com\nextendedKeyUsage=serverAuth\n",
+        );
+        assert!(run_ssl(&[
+            "req",
+            "-x509",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "root.key",
+            "-out",
+            "root.crt",
+            "-days",
+            "2",
+            "-subj",
+            "/CN=Test Root CA",
+            "-addext",
+            "basicConstraints=critical,CA:TRUE"
+        ]));
+        assert!(run_ssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            "inter.key",
+            "-out",
+            "inter.csr",
+            "-subj",
+            "/CN=Test Inter CA"
+        ]));
+        assert!(run_ssl(&[
+            "x509",
+            "-req",
+            "-in",
+            "inter.csr",
+            "-CA",
+            "root.crt",
+            "-CAkey",
+            "root.key",
+            "-CAcreateserial",
+            "-out",
+            "inter.crt",
+            "-days",
+            "2",
+            "-extfile",
+            "ca.cnf"
+        ]));
+        let dir = "etc/hysteria/acme/certificates/ca/hy2.example.com";
+        std::fs::create_dir_all(r.join(dir)).unwrap();
+        assert!(run_ssl(&[
+            "req",
+            "-newkey",
+            "rsa:2048",
+            "-nodes",
+            "-keyout",
+            &format!("{dir}/hy2.example.com.key"),
+            "-out",
+            "leaf.csr",
+            "-subj",
+            "/CN=hy2.example.com"
+        ]));
+        assert!(run_ssl(&[
+            "x509",
+            "-req",
+            "-in",
+            "leaf.csr",
+            "-CA",
+            "inter.crt",
+            "-CAkey",
+            "inter.key",
+            "-CAcreateserial",
+            "-out",
+            "leaf.crt",
+            "-days",
+            "2",
+            "-extfile",
+            "leaf.cnf"
+        ]));
+        let full = format!(
+            "{}{}",
+            std::fs::read_to_string(r.join("leaf.crt")).unwrap(),
+            std::fs::read_to_string(r.join("inter.crt")).unwrap()
+        );
+        write(&r, &format!("{dir}/hy2.example.com.crt"), &full);
+        // Private CA not in trust store: not verified.
+        let notes = acme_verify(&r, "hy2.example.com", false, 0).unwrap();
+        assert!(
+            !notes.join(" ").contains("acme verified"),
+            "private-CA leaf verified: {notes:?}"
+        );
+        // Root installed in the system trust store: verified.
+        let root_crt = std::fs::read_to_string(r.join("root.crt")).unwrap();
+        write(&r, "etc/ssl/certs/ca-certificates.crt", &root_crt);
+        let notes = acme_verify(&r, "hy2.example.com", false, 0).unwrap();
+        assert!(
+            notes.join(" ").contains("acme verified"),
+            "trusted chain not verified: {notes:?}"
+        );
+        // Mismatched sibling key: not verified.
+        let inter_key = std::fs::read_to_string(r.join("inter.key")).unwrap();
+        write(&r, &format!("{dir}/hy2.example.com.key"), &inter_key);
+        let notes = acme_verify(&r, "hy2.example.com", false, 0).unwrap();
+        assert!(
+            !notes.join(" ").contains("acme verified"),
+            "mismatched key verified: {notes:?}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b26_restart_failure_restores_files() {
+        let r = tmp("restart-restore");
+        write(&r, "etc/ddr/a.txt", "old-a\n");
+        let snap = snapshot_files(&r, &["etc/ddr/a.txt", "etc/ddr/b.txt"]).unwrap();
+        wwrite(
+            &r,
+            &[
+                ("etc/ddr/a.txt".into(), b"new-a\n".to_vec(), 0o600),
+                ("etc/ddr/b.txt".into(), b"new-b\n".to_vec(), 0o600),
+            ],
+        )
+        .unwrap();
+        let mut exec = apply::RecordExecutor::new().fail_on("systemctl restart sing-box", "boom");
+        let mut notes = Vec::new();
+        let err = restart_or_restore(
+            &r,
+            true,
+            &mut exec,
+            schema::Init::Systemd,
+            &["xray", "sing-box"],
+            &snap,
+            &mut notes,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("PARTIAL(rc5)"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(r.join("etc/ddr/a.txt")).unwrap(),
+            "old-a\n"
+        );
+        assert!(!r.join("etc/ddr/b.txt").exists(), "new file not removed");
+        let log = apply::Executor::log(&exec).join(";");
+        assert_eq!(
+            log.matches("systemctl restart xray").count(),
+            2,
+            "xray not restarted back: {log}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b27_argo_temp_rollback_restores_and_disables() {
+        let r = tmp("argo-rollback");
+        write(&r, "etc/sing-box/config.json", "{\"old\":true}\n");
+        write(&r, "etc/ddr/subscribe/uri-list.txt", "old-link\n");
+        let snap = snapshot_files(
+            &r,
+            &[
+                "etc/sing-box/config.json",
+                core::subscription::TXT_REL,
+                core::subscription::B64_REL,
+                "etc/systemd/system/argo-vmess.service",
+                "etc/systemd/system/argo-vless.service",
+            ],
+        )
+        .unwrap();
+        // Simulate the boot writes.
+        wwrite(
+            &r,
+            &[
+                (
+                    "etc/sing-box/config.json".into(),
+                    b"{\"boot\":true}\n".to_vec(),
+                    0o600,
+                ),
+                (
+                    "etc/systemd/system/argo-vmess.service".into(),
+                    b"# Managed by A-Box\n".to_vec(),
+                    0o600,
+                ),
+                (
+                    "etc/systemd/system/argo-vless.service".into(),
+                    b"# Managed by A-Box\n".to_vec(),
+                    0o600,
+                ),
+            ],
+        )
+        .unwrap();
+        let mut exec = apply::RecordExecutor::new();
+        let mut notes = Vec::new();
+        argo_temp_rollback(
+            &r,
+            &mut exec,
+            schema::Init::Systemd,
+            true,
+            &snap,
+            false,
+            true,
+            &mut notes,
+        )
+        .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap(),
+            "{\"old\":true}\n"
+        );
+        assert!(!r.join("etc/systemd/system/argo-vmess.service").exists());
+        assert!(!r.join("etc/systemd/system/argo-vless.service").exists());
+        let log = apply::Executor::log(&exec).join(";");
+        assert!(log.contains("systemctl disable --now argo-vmess"), "{log}");
+        assert!(log.contains("systemctl disable --now argo-vless"), "{log}");
+        assert!(log.contains("systemctl restart sing-box"), "{log}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b27_xhttp_off_corrupt_state_aborts_before_removal() {
+        let r = tmp("xhttp-off");
+        write(
+            &r,
+            "usr/local/etc/xray/config.json",
+            "{\"inbounds\":[{\"tag\":\"xhttp-cdn\",\"protocol\":\"vless\",\"port\":2053}],\"outbounds\":[{\"tag\":\"direct\",\"protocol\":\"freedom\"}]}\n",
+        );
+        write(&r, "etc/ddr/xhttp-cdn/state.env", "garbage\n");
+        let err = run(&r, "xhttp-cdn", &["off"]).unwrap_err().to_string();
+        assert!(err.contains("corrupt"), "{err}");
+        let cfg = std::fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(cfg.contains("xhttp-cdn"), "inbound removed on abort: {cfg}");
+        // Valid state: off removes inbound and persists ENABLED=0.
+        let cfg_state = argo_cdn::XhttpCdnConfig::new(
+            "cdn.example.com",
+            "123e4567-e89b-42d3-a456-426614174000",
+        );
+        write(
+            &r,
+            "etc/ddr/xhttp-cdn/state.env",
+            &cfg_state.render_state().unwrap(),
+        );
+        run(&r, "xhttp-cdn", &["off"]).unwrap();
+        let cfg = std::fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(!cfg.contains("xhttp-cdn"), "inbound kept: {cfg}");
+        let state = std::fs::read_to_string(r.join("etc/ddr/xhttp-cdn/state.env")).unwrap();
+        assert!(state.contains("ENABLED=0"), "{state}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b27_warp_single_core_applies_to_present_core() {
+        // Falsification guard: absent xray config reads as the
+        // wcfg default object, so a sing-box-only deployment
+        // applies warp rules instead of aborting.
+        let r = tmp("warp-single");
+        write(
+            &r,
+            "etc/sing-box/config.json",
+            "{\"inbounds\":[],\"outbounds\":[{\"type\":\"direct\",\"tag\":\"direct\"}],\"route\":{\"final\":\"direct\",\"rules\":[]}}\n",
+        );
+        let notes = run(
+            &r,
+            "warp",
+            &["rule", "--match", "example.com", "--outbound", "direct"],
+        )
+        .unwrap();
+        assert!(notes.join(" ").contains("sing-box only"), "{notes:?}");
+        assert!(
+            !r.join("usr/local/etc/xray/config.json").exists(),
+            "ghost xray config created"
+        );
+        let sb = std::fs::read_to_string(r.join("etc/sing-box/config.json")).unwrap();
+        assert!(sb.contains("example.com"), "{sb}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b28_probe_dns_explicit_bad_port_errors() {
+        let r = tmp("probe-dns-port");
+        for bad in ["70000", "0", "abc"] {
+            let err = run(
+                &r,
+                "health",
+                &["probe-dns", "--server", "127.0.0.1", "--port", bad],
+            )
+            .unwrap_err()
+            .to_string();
+            assert!(err.contains("bad port"), "{bad}: {err}");
+        }
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b28_clash_invalid_env_port_and_unpinned_hy2() {
+        let r = tmp("clash-ports");
+        let psk = core::base64_encode(&[9u8; 32]);
+        write(
+            &r,
+            "etc/ddr/.env",
+            &format!("MODE=ALL\nSS_PASS={psk}\nSS_PORT=70000\nHY2_PASS=hy2pass\n"),
+        );
+        let err = run(&r, "ops", &["clash", "--server", "203.0.113.7"])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("SS_PORT"), "{err}");
+        // Valid SS port; Hy2 has no domain and no cert pin:
+        // node omitted with a note, SS node still exported.
+        write(
+            &r,
+            "etc/ddr/.env",
+            &format!("MODE=ALL\nSS_PASS={psk}\nSS_PORT=8443\nHY2_PASS=hy2pass\n"),
+        );
+        let notes = run(&r, "ops", &["clash", "--server", "203.0.113.7"]).unwrap();
+        assert!(notes.join(" ").contains("hy2 node omitted"), "{notes:?}");
+        let yaml = std::fs::read_to_string(r.join("etc/ddr/A-Box-clash.yaml")).unwrap();
+        assert!(yaml.contains("type: ss"), "{yaml}");
+        assert!(!yaml.contains("type: hysteria2"), "{yaml}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b28_clash_tuic_invalid_listen_port_omitted() {
+        let r = tmp("clash-tuic-port");
+        let psk = core::base64_encode(&[9u8; 32]);
+        write(
+            &r,
+            "etc/ddr/.env",
+            &format!("MODE=SS\nSS_PASS={psk}\nSS_PORT=8443\n"),
+        );
+        // Readable TUIC pin so only the port decides.
+        let crt = r.join("etc/sing-box/tuic.crt");
+        let key = r.join("etc/sing-box/tuic.key");
+        std::fs::create_dir_all(crt.parent().unwrap()).unwrap();
+        cert::generate_self_signed_cert_atomically(&key, &crt, "www.microsoft.com", "").unwrap();
+        for (port, want_tuic) in [("70000", false), ("0", false), ("8443", true)] {
+            write(
+                &r,
+                "etc/sing-box/config.json",
+                &format!(
+                    "{{\"inbounds\":[{{\"type\":\"shadowsocks\",\"tag\":\"ss-in\"}},{{\"type\":\"tuic\",\"tag\":\"tuic-in\",\"listen_port\":{port},\"users\":[{{\"uuid\":\"123e4567-e89b-42d3-a456-426614174000\",\"password\":\"pw\"}}],\"tls\":{{\"certificate_path\":\"/etc/sing-box/tuic.crt\",\"server_name\":\"www.microsoft.com\"}}}}],\"outbounds\":[]}}\n"
+                ),
+            );
+            let notes = run(&r, "ops", &["clash", "--server", "203.0.113.7"]).unwrap();
+            let yaml = std::fs::read_to_string(r.join("etc/ddr/A-Box-clash.yaml")).unwrap();
+            assert_eq!(
+                yaml.contains("type: tuic"),
+                want_tuic,
+                "port={port}: {yaml}"
+            );
+            if !want_tuic {
+                assert!(
+                    notes.join(" ").contains("tuic node omitted"),
+                    "port={port}: {notes:?}"
+                );
+            }
+        }
         let _ = std::fs::remove_dir_all(&r);
     }
 }

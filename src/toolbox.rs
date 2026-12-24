@@ -30,6 +30,45 @@ fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
 
+/// Restore a pre-write snapshot (Some = old bytes, None = was
+/// absent). Returns one string per file that could NOT be
+/// restored (b11-1/b11-2: rollback failure must be reported, not
+/// swallowed -- the double-fault case is exactly ENOSPC/EIO,
+/// where the rollback write fails for the same reason).
+fn rollback_files(targets: &[PathBuf], snapshot: &[Option<Vec<u8>>], mode: u32) -> Vec<String> {
+    let mut failures = Vec::new();
+    for (t, old) in targets.iter().zip(snapshot.iter()) {
+        let r = match old {
+            Some(bytes) => tx::atomic_write(t, bytes, mode),
+            None => match fs::remove_file(t) {
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                other => other,
+            },
+        };
+        if let Err(e) = r {
+            failures.push(format!("{}: {e}", t.display()));
+        }
+    }
+    failures
+}
+
+/// Merge an original failure with any rollback failures into one
+/// error the caller cannot misread as "nothing changed".
+fn err_with_rollback(e: io::Error, what: &str, failures: Vec<String>) -> io::Error {
+    if failures.is_empty() {
+        e
+    } else {
+        io::Error::new(
+            e.kind(),
+            format!(
+                "{e}; ROLLBACK ALSO FAILED for {what} ({} file(s) not restored: {});                  state may be mixed -- re-run to repair",
+                failures.len(),
+                failures.join(", ")
+            ),
+        )
+    }
+}
+
 /// Install already-downloaded .dat bytes after parse verification.
 /// Empty CN sets refuse (a truncated download must never replace a
 /// working pair). Returns notes.
@@ -116,18 +155,10 @@ pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result
     let mut notes = match install {
         Ok(notes) => notes,
         Err(e) => {
-            // Best-effort restore; the original error is the verdict.
-            for (t, old) in targets.iter().zip(snapshot.iter()) {
-                match old {
-                    Some(bytes) => {
-                        let _ = tx::atomic_write(t, bytes, 0o644);
-                    }
-                    None => {
-                        let _ = fs::remove_file(t);
-                    }
-                }
-            }
-            return Err(e);
+            // Restore the snapshot; if that also fails the error
+            // says so and names the unrestored files (b11-1).
+            let failures = rollback_files(&targets, &snapshot, 0o644);
+            return Err(err_with_rollback(e, "geo pair", failures));
         }
     };
     let init = Init::detect(root);
@@ -721,8 +752,37 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
     }
     let text = core::subscription::merge_owned(&existing, &strip, &links);
     let total = core::subscription::count(&text);
-    for (rel, data) in core::subscription::files(&text) {
-        tx::atomic_write(&root.join(&rel), &data, 0o600)?;
+    // b11-2: uri-list.txt + subscription.base64 are one logical
+    // write. Snapshot both first; a failure on the second write
+    // rolls the first back (and reports rollback failure) instead
+    // of leaving the pair inconsistent while returning Err.
+    let sub_files = core::subscription::files(&text);
+    let sub_targets: Vec<PathBuf> = sub_files.iter().map(|(rel, _)| root.join(rel)).collect();
+    let mut sub_snapshot: Vec<Option<Vec<u8>>> = Vec::new();
+    for t in &sub_targets {
+        match crate::safe_open::read_capped(t, crate::safe_open::CAP_LARGE_BYTES) {
+            Ok(bytes) => sub_snapshot.push(Some(bytes)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => sub_snapshot.push(None),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "subscription snapshot {} unreadable: {e}; subscription left unchanged",
+                        t.display()
+                    ),
+                ))
+            }
+        }
+    }
+    let write_both = (|| -> io::Result<()> {
+        for ((_, data), t) in sub_files.iter().zip(sub_targets.iter()) {
+            tx::atomic_write(t, data, 0o600)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = write_both {
+        let failures = rollback_files(&sub_targets, &sub_snapshot, 0o600);
+        return Err(err_with_rollback(e, "subscription", failures));
     }
     notes.push(format!(
         "subscription rebuilt: {total} link(s) -> etc/ddr/subscribe/uri-list.txt (+ subscription.base64)"
@@ -1072,15 +1132,49 @@ fn run_controlled_inner(
         cmd.stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        // Own process group (ds110) so the timeout kill reaches
-        // grandchildren; inherit mode keeps the terminal's
-        // foreground group (job control) and relies on the
-        // /proc descendant sweep in kill_tree instead.
+    }
+    // Own process group in BOTH modes (b12-1): group kill is the
+    // only reliable way to reach backgrounded grandchildren on
+    // normal exit -- a /proc snapshot alone races a fast-exiting
+    // script. Inherit mode hands the terminal foreground to the
+    // child's group below (job control), so interactive scripts
+    // still read the tty and get Ctrl-C directly.
+    {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+        // The parent ignores SIGTTOU around tcsetpgrp; the child
+        // must not inherit ignored job-control dispositions.
+        unsafe {
+            cmd.pre_exec(|| {
+                for sig in [libc::SIGINT, libc::SIGTSTP, libc::SIGTTIN, libc::SIGTTOU] {
+                    libc::signal(sig, libc::SIG_DFL);
+                }
+                Ok(())
+            });
+        }
     }
     let mut child = cmd.spawn()?;
     let child_pid = child.id();
+    // Hand terminal foreground to the child group (inherit only,
+    // and only when stdin is a tty); restored on every exit path.
+    let mut fg_handed_over = false;
+    if inherit && unsafe { libc::isatty(0) } == 1 {
+        unsafe {
+            let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+            fg_handed_over = libc::tcsetpgrp(0, child_pid as libc::pid_t) == 0;
+            libc::signal(libc::SIGTTOU, prev);
+        }
+    }
+    let restore_fg = |handed: &mut bool| {
+        if *handed {
+            unsafe {
+                let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
+                libc::tcsetpgrp(0, libc::getpgrp());
+                libc::signal(libc::SIGTTOU, prev);
+            }
+            *handed = false;
+        }
+    };
     // Drain stdout concurrently: waiting for exit before reading
     // deadlocked against any child printing more than the pipe
     // buffer (it blocked on write, we blocked on wait, and the
@@ -1111,32 +1205,79 @@ fn run_controlled_inner(
     let deadline = Instant::now()
         .checked_add(timeout)
         .unwrap_or_else(Instant::now);
+    // Belt for setsid escapees from the child's group: snapshot
+    // descendants (pid+starttime) while the child is alive --
+    // after it exits they reparent to init and a ppid sweep
+    // finds nothing. Accumulated across the run; starttime
+    // guards against pid reuse at kill time.
+    let mut seen_descendants: std::collections::HashMap<u32, u64> =
+        std::collections::HashMap::new();
+    let mut poll_tick: u32 = 0;
     loop {
-        if let Some(status) = child.try_wait()? {
-            let out = if inherit {
-                String::new()
-            } else {
-                // Bounded: a grandchild holding stdout must not
-                // hang us after the child exited; kill the group
-                // so the reader thread ends instead of leaking.
-                match orx.recv_timeout(Duration::from_millis(500)) {
-                    Ok(out) => out,
-                    Err(_) => {
-                        kill_tree(child_pid, true);
-                        orx.recv_timeout(Duration::from_millis(500))
-                            .unwrap_or_default()
-                    }
+        {
+            poll_tick += 1;
+            if poll_tick % 5 == 1 {
+                for (pid, start) in snapshot_descendants(child_pid) {
+                    seen_descendants.insert(pid, start);
                 }
-            };
-            return Ok((status.code().unwrap_or(-1), out));
+            }
+        }
+        // Peek exit WITHOUT reaping (WNOWAIT): while the child is
+        // a zombie its pid/pgid cannot be recycled, so the
+        // descendant cleanup below cannot hit an unrelated
+        // process group. Reap only after cleanup.
+        match child_state_peek(child_pid) {
+            ChildState::Stopped => {
+                // Ctrl-Z on the foreground child: we are not a
+                // job-control shell and cannot fg/bg it; kill the
+                // tree and hand the terminal back instead of
+                // wedging the menu until the hard timeout.
+                kill_tree(child_pid, true);
+                let targets: Vec<(u32, u64)> =
+                    seen_descendants.iter().map(|(p, st)| (*p, *st)).collect();
+                kill_checked(&targets, libc::SIGKILL);
+                let _ = child.kill();
+                let _ = child.wait();
+                restore_fg(&mut fg_handed_over);
+                return Err(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    format!("{prog} stopped (job control); killed"),
+                ));
+            }
+            ChildState::Exited => {
+                // b12-1: unconditional cleanup on normal exit too --
+                // group kill plus snapshot-checked setsid escapees. A
+                // backgrounded grandchild used to survive with our
+                // privileges after the script returned.
+                kill_tree(child_pid, true);
+                let targets: Vec<(u32, u64)> =
+                    seen_descendants.iter().map(|(p, st)| (*p, *st)).collect();
+                kill_checked(&targets, libc::SIGKILL);
+                let status = child.wait()?;
+                restore_fg(&mut fg_handed_over);
+                let out = if inherit {
+                    String::new()
+                } else {
+                    // Bounded: reader ends on pipe EOF once the group
+                    // is dead; never hang on a setsid escapee.
+                    orx.recv_timeout(Duration::from_millis(500))
+                        .unwrap_or_default()
+                };
+                return Ok((status.code().unwrap_or(-1), out));
+            }
+            ChildState::Running => {}
         }
         if Instant::now() >= deadline {
             // Hard timeout means the whole tree (ds110):
             // Child::kill alone left bash/python grandchildren
             // running with our privileges after we returned.
-            kill_tree(child_pid, !inherit);
+            kill_tree(child_pid, true);
+            let targets: Vec<(u32, u64)> =
+                seen_descendants.iter().map(|(p, st)| (*p, *st)).collect();
+            kill_checked(&targets, libc::SIGKILL);
             let _ = child.kill();
             let _ = child.wait();
+            restore_fg(&mut fg_handed_over);
             if !inherit {
                 let _ = orx.recv_timeout(Duration::from_millis(500));
             }
@@ -1149,57 +1290,139 @@ fn run_controlled_inner(
     }
 }
 
+/// /proc snapshot: pid -> (ppid, starttime). Starttime
+/// (field 22) distinguishes a pid from its later reuse.
+fn proc_table() -> std::collections::HashMap<u32, (u32, u64)> {
+    let mut table = std::collections::HashMap::new();
+    if let Ok(rd) = fs::read_dir("/proc") {
+        for e in rd.flatten() {
+            let Ok(pid) = e.file_name().to_string_lossy().parse::<u32>() else {
+                continue;
+            };
+            if let Some(info) = proc_info(pid) {
+                table.insert(pid, info);
+            }
+        }
+    }
+    table
+}
+
+fn proc_info(pid: u32) -> Option<(u32, u64)> {
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // comm may contain spaces/parens; fields after ") " start at
+    // field 3 (state), so ppid is index 1 and starttime (field
+    // 22) is index 19.
+    let rest = stat.rsplit(") ").next()?;
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let ppid = fields.get(1)?.parse::<u32>().ok()?;
+    let start = fields.get(19)?.parse::<u64>().ok()?;
+    Some((ppid, start))
+}
+
+fn descendants_of(
+    root: u32,
+    table: &std::collections::HashMap<u32, (u32, u64)>,
+) -> Vec<(u32, u64)> {
+    let mut out: Vec<(u32, u64)> = Vec::new();
+    let mut seen: std::collections::HashSet<u32> = std::collections::HashSet::new();
+    let mut frontier = vec![root];
+    seen.insert(root);
+    while let Some(parent) = frontier.pop() {
+        for (pid, (ppid, start)) in table {
+            if *ppid == parent && seen.insert(*pid) {
+                out.push((*pid, *start));
+                frontier.push(*pid);
+            }
+        }
+    }
+    out
+}
+
+fn snapshot_descendants(root: u32) -> Vec<(u32, u64)> {
+    descendants_of(root, &proc_table())
+}
+
+/// Signal only pids whose starttime still matches the snapshot
+/// (a recycled pid is a different process and is left alone).
+fn kill_checked(targets: &[(u32, u64)], sig: i32) {
+    for (pid, start) in targets {
+        if proc_info(*pid).map(|(_, st)| st) == Some(*start) {
+            unsafe {
+                libc::kill(*pid as i32, sig);
+            }
+        }
+    }
+}
+
+enum ChildState {
+    Running,
+    Exited,
+    Stopped,
+}
+
+/// Peek child state WITHOUT reaping (waitid WNOWAIT): while the
+/// child is a zombie its pid/pgid cannot be recycled, so the
+/// descendant cleanup cannot hit an unrelated process group.
+/// Errors read as Running -- the deadline path is the backstop.
+fn child_state_peek(pid: u32) -> ChildState {
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid,
+            &mut info,
+            libc::WEXITED | libc::WUNTRACED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if rc != 0 || unsafe { info.si_pid() } == 0 {
+        return ChildState::Running;
+    }
+    match info.si_code {
+        libc::CLD_STOPPED | libc::CLD_TRAPPED => ChildState::Stopped,
+        _ => ChildState::Exited,
+    }
+}
+
 /// SIGKILL a child and everything it spawned. With `group`, the
 /// child leads its own process group and kill(-pid) reaches the
 /// whole group (including reparented grandchildren); the /proc
 /// descendant sweep additionally covers inherit mode, where the
 /// child shares our foreground group and kill(-pid) would kill
-/// us. Best-effort: races with exiting processes are ignored.
+/// us. b12-2: the sweep first SIGSTOPs the whole tree and
+/// rescans until the descendant set is stable -- a stopped
+/// parent cannot fork new children past the snapshot, closing
+/// the single-snapshot race. Best-effort: races with exiting
+/// processes are ignored.
 fn kill_tree(pid: u32, group: bool) {
+    let mut descendants: Vec<(u32, u64)> = Vec::new();
+    for _ in 0..8 {
+        let table = proc_table();
+        let found = descendants_of(pid, &table);
+        // Stop root + descendants, then rescan: anything forked
+        // between snapshot and stop shows up in the next round.
+        if table.contains_key(&pid) {
+            unsafe {
+                libc::kill(pid as i32, libc::SIGSTOP);
+            }
+        }
+        kill_checked(&found, libc::SIGSTOP);
+        let stable =
+            found.len() == descendants.len() && found.iter().all(|d| descendants.contains(d));
+        descendants = found;
+        if stable {
+            break;
+        }
+    }
     if group {
         unsafe {
             libc::kill(-(pid as i32), libc::SIGKILL);
         }
     }
-    // Descendant sweep via /proc ppid links (snapshot first,
-    // then kill leaves-up so parents cannot respawn mid-sweep
-    // unnoticed -- they are killed in the same pass).
-    let mut ppid_of: std::collections::HashMap<u32, u32> = std::collections::HashMap::new();
-    if let Ok(rd) = fs::read_dir("/proc") {
-        for e in rd.flatten() {
-            let Ok(p) = e.file_name().to_string_lossy().parse::<u32>() else {
-                continue;
-            };
-            let Ok(stat) = fs::read_to_string(format!("/proc/{p}/stat")) else {
-                continue;
-            };
-            // comm may contain spaces/parens; fields after ") "
-            // are state, ppid, ...
-            let Some(rest) = stat.rsplit(") ").next() else {
-                continue;
-            };
-            let mut fields = rest.split_whitespace();
-            let _state = fields.next();
-            if let Some(ppid) = fields.next().and_then(|v| v.parse::<u32>().ok()) {
-                ppid_of.insert(p, ppid);
-            }
-        }
-    }
-    let mut frontier = vec![pid];
-    let mut descendants = Vec::new();
-    while let Some(parent) = frontier.pop() {
-        for (p, ppid) in &ppid_of {
-            if *ppid == parent && *p != pid {
-                descendants.push(*p);
-                frontier.push(*p);
-            }
-        }
-    }
-    for p in descendants.iter().rev() {
-        unsafe {
-            libc::kill(*p as i32, libc::SIGKILL);
-        }
-    }
+    // Leaves-up so parents cannot respawn mid-sweep; they are
+    // stopped and killed in the same pass regardless.
+    let mut rev = descendants.clone();
+    rev.reverse();
+    kill_checked(&rev, libc::SIGKILL);
     unsafe {
         libc::kill(pid as i32, libc::SIGKILL);
     }
@@ -1946,6 +2169,14 @@ pub fn run_builtin_benchmark(
                 if n == 0 {
                     break;
                 }
+                // b12-3: verify content, not just length -- a
+                // same-length corruption must not report success.
+                if buf[..n].iter().any(|&b| b != 0xa5) {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "disk bench read-back content mismatch (expected 0xa5 pattern)",
+                    ));
+                }
                 total += n as u64;
             }
         }
@@ -2136,7 +2367,6 @@ pub fn download_source_lines() -> Vec<String> {
         "test tools (bench.sh/Check.Place): upstream only on pinned SHA-256 match, else signed test-tools-mirror; A-Check: signed mirror only".into(),
         "mirror metadata (SHA256SUMS) is Ed25519-signed; verification is fail-closed".into(),
         "mirror candidates must pass signed SHA-256, structure and syntax checks before they run".into(),
-        "upstream latest scripts are NOT digest-pinned: structural + bash -n only, source and SHA-256 shown for confirmation before running".into(),
     ]
 }
 
@@ -2444,7 +2674,21 @@ fn snapshot_timezone(root: &Path) -> io::Result<()> {
                 return Err(e);
             }
             if let Err(e) = fs::rename(&tmp, &dir) {
-                let _ = fs::rename(&park, &dir);
+                // b13-4: if restoring the parked old snapshot also
+                // fails, name the park path in the error and keep
+                // it -- it holds the only intact rollback point,
+                // under a random name nobody could guess.
+                if let Err(re) = fs::rename(&park, &dir) {
+                    let _ = fs::remove_dir_all(&tmp);
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "timezone snapshot swap failed: {e}; restoring previous                              snapshot from {} also failed: {re}; previous snapshot                              preserved at {}",
+                            park.display(),
+                            park.display()
+                        ),
+                    ));
+                }
                 let _ = fs::remove_dir_all(&tmp);
                 return Err(e);
             }
@@ -2523,12 +2767,66 @@ pub fn apply_timezone(root: &Path, tz: &str, use_timedatectl: bool) -> io::Resul
     }
     if applied_via == "zoneinfo files" {
         if let Err(e) = apply_timezone_files(root, tz) {
-            let _ = restore_timezone(root);
-            return Err(e);
+            // b13-3: a failed rollback leaves the timezone half
+            // applied; say so and point at the retained snapshot
+            // instead of reporting only the apply error.
+            match restore_timezone(root) {
+                Ok(_) => return Err(e),
+                Err(re) => {
+                    return Err(io::Error::new(
+                        e.kind(),
+                        format!(
+                            "timezone apply failed: {e}; ROLLBACK ALSO FAILED: {re};                              timezone may be half-applied, snapshot retained at {}",
+                            root.join(TZ_ROLLBACK_REL).display()
+                        ),
+                    ))
+                }
+            }
         }
     }
     notes.push(format!("timezone set to {tz} via {applied_via}"));
     Ok(notes)
+}
+
+/// One snapshot entry: Ok(true) = regular file present,
+/// Ok(false) = absent, Err = symlink/other (b13-1: entries are
+/// never followed -- a planted link inside the snapshot dir
+/// must not redirect the restore read outside it).
+fn tz_snapshot_entry(dir: &Path, name: &str) -> io::Result<bool> {
+    match fs::symlink_metadata(dir.join(name)) {
+        Ok(md) if md.file_type().is_file() => Ok(true),
+        Ok(_) => Err(invalid(format!(
+            "timezone snapshot entry {name} is not a regular file; refusing restore"
+        ))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e),
+    }
+}
+
+/// Random sibling temp path next to `dest` (same directory, so
+/// the final rename is atomic and replaces a symlink dest
+/// itself rather than following it -- b13-2).
+fn tz_temp_sibling(dest: &Path) -> io::Result<PathBuf> {
+    use std::io::Read as _;
+    let parent = dest
+        .parent()
+        .ok_or_else(|| invalid("tz dest has no parent"))?;
+    for _ in 0..64 {
+        let mut rand = [0u8; 8];
+        fs::File::open("/dev/urandom")?.read_exact(&mut rand)?;
+        let tmp = parent.join(format!(
+            ".tz-restore-{}-{:016x}",
+            std::process::id(),
+            u64::from_le_bytes(rand)
+        ));
+        if fs::symlink_metadata(&tmp).is_err() {
+            return Ok(tmp);
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "cannot allocate tz restore temp name",
+    ))
 }
 
 /// Restore the pre-apply snapshot (Bash restore_timezone_snapshot,
@@ -2536,13 +2834,48 @@ pub fn apply_timezone(root: &Path, tz: &str, use_timedatectl: bool) -> io::Resul
 /// recorded name via timedatectl afterwards).
 pub fn restore_timezone(root: &Path) -> io::Result<Vec<String>> {
     let dir = root.join(TZ_ROLLBACK_REL);
-    if !dir.join("timezone").is_file() {
+    // b13-1: align with snapshot_timezone's hostile stance -- the
+    // rollback dir itself must be a real directory, never a link
+    // (sandbox root: a planted etc/.tz-rollback link would read
+    // and write outside the sandbox).
+    match fs::symlink_metadata(&dir) {
+        Ok(md) if md.file_type().is_dir() => {}
+        Ok(_) => {
+            return Err(invalid(
+                "timezone rollback path is not a directory; refusing restore",
+            ))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "no timezone rollback snapshot available",
+            ))
+        }
+        Err(e) => return Err(e),
+    }
+    // Sandbox root: dest-side intermediate components must not be
+    // links either (production root `/` is root-owned/trusted,
+    // mirroring the DS91 exemption in menu_info).
+    if root != Path::new("/") {
+        for rel in ["etc", "etc/ddr"] {
+            match fs::symlink_metadata(root.join(rel)) {
+                Ok(md) if md.file_type().is_dir() => {}
+                Ok(_) => {
+                    return Err(invalid(format!(
+                        "{rel} is not a directory; refusing timezone restore"
+                    )))
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    if !tz_snapshot_entry(&dir, "timezone")? {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             "no timezone rollback snapshot available",
         ));
     }
-    let name = crate::safe_open::read_capped_string(
+    let name = crate::safe_open::read_capped_string_nofollow(
         dir.join("timezone"),
         crate::safe_open::CAP_CONFIG_BYTES,
     )
@@ -2566,42 +2899,61 @@ pub fn restore_timezone(root: &Path) -> io::Result<Vec<String>> {
         ),
     ] {
         let dest = root.join(rel);
-        if dir.join(link_name).is_file() {
-            let target = crate::safe_open::read_capped(
+        if tz_snapshot_entry(&dir, link_name)? {
+            let target = crate::safe_open::read_capped_nofollow(
                 dir.join(link_name),
                 crate::safe_open::CAP_CONFIG_BYTES,
             )?;
-            if target.is_empty() {
-                return Err(invalid(format!("saved {link_name} target is empty")));
+            if target.is_empty() || target.contains(&0) || target.len() > 4095 {
+                return Err(invalid(format!(
+                    "saved {link_name} target is empty/invalid"
+                )));
             }
             match fs::symlink_metadata(&dest) {
                 Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
                     return Err(invalid(format!("{rel} is a directory; refusing")));
                 }
-                Ok(_) => fs::remove_file(&dest)?,
-                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e),
+                Ok(_) | Err(_) => {}
             }
+            // b13-2: build the link at a temp name and rename over
+            // dest -- never delete dest first, so a symlink()
+            // failure cannot leave the entry missing.
             use std::os::unix::ffi::OsStringExt;
-            std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &dest)?;
-        } else if dir.join(copy_name).is_file() {
-            let data = crate::safe_open::read_capped(
+            let tmp = tz_temp_sibling(&dest)?;
+            if let Err(e) = std::os::unix::fs::symlink(std::ffi::OsString::from_vec(target), &tmp) {
+                return Err(e);
+            }
+            if let Err(e) = fs::rename(&tmp, &dest) {
+                let _ = fs::remove_file(&tmp);
+                return Err(e);
+            }
+        } else if tz_snapshot_entry(&dir, copy_name)? {
+            let data = crate::safe_open::read_capped_nofollow(
                 dir.join(copy_name),
                 crate::safe_open::CAP_LARGE_BYTES,
             )?;
-            // Legacy snapshots saved symlink target *content*
-            // under etc-timezone (+ was-symlink marker) and the
-            // live path may still be that symlink: replace the
-            // link, never write through it.
             match fs::symlink_metadata(&dest) {
-                Ok(md) if md.file_type().is_symlink() => fs::remove_file(&dest)?,
+                Ok(md) if md.file_type().is_symlink() => {
+                    // b13-2: atomic_write refuses symlink targets;
+                    // write a temp sibling and rename over the
+                    // link instead of deleting it first (a failed
+                    // write then leaves the old link intact).
+                    let tmp = tz_temp_sibling(&dest)?;
+                    if let Err(e) = tx::atomic_write(&tmp, &data, 0o644) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                    if let Err(e) = fs::rename(&tmp, &dest) {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(e);
+                    }
+                }
                 Ok(md) if !md.is_file() => {
                     return Err(invalid(format!("{rel} is not a regular file; refusing")));
                 }
-                _ => {}
+                _ => tx::atomic_write(&dest, &data, 0o644)?,
             }
-            tx::atomic_write(&dest, &data, 0o644)?;
-        } else if dir.join(absent_name).exists() {
+        } else if tz_snapshot_entry(&dir, absent_name)? {
             match fs::symlink_metadata(&dest) {
                 Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
                     return Err(invalid(format!("{rel} is a directory; refusing")));
@@ -3038,6 +3390,120 @@ mod ds110_tests {
             EXISTING
         );
         let _ = fs::remove_dir_all(&r);
+    }
+
+    // b12-1: normal exit must also clean up backgrounded
+    // grandchildren (capture: group kill; inherit: snapshot).
+    #[test]
+    fn b12_run_controlled_normal_exit_kills_grandchild() {
+        for inherit in [false, true] {
+            let r = root(if inherit {
+                "exit-gc-inherit"
+            } else {
+                "exit-gc"
+            });
+            let pidfile = r.join("gc.pid");
+            let script_path = r.join("gc.sh");
+            fs::write(
+                &script_path,
+                format!("sleep 30 & echo $! > {}; exit 0\n", pidfile.display()),
+            )
+            .unwrap();
+            let argv = vec!["bash".into(), script_path.to_string_lossy().into_owned()];
+            let (rc, _) = run_controlled(&argv, Duration::from_secs(10), inherit).unwrap();
+            assert_eq!(rc, 0);
+            let gc: u32 = fs::read_to_string(&pidfile)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap();
+            // Killed grandchild may linger as zombie under init
+            // briefly; poll for disappearance or zombie state.
+            let mut dead = false;
+            for _ in 0..50 {
+                match fs::read_to_string(format!("/proc/{gc}/stat")) {
+                    Err(_) => {
+                        dead = true;
+                        break;
+                    }
+                    Ok(stat) => {
+                        let state = stat
+                            .rsplit(") ")
+                            .next()
+                            .and_then(|rest| rest.split_whitespace().next())
+                            .unwrap_or("");
+                        if state == "Z" || state == "X" {
+                            dead = true;
+                            break;
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            assert!(
+                dead,
+                "grandchild {gc} survived normal exit (inherit={inherit})"
+            );
+            let _ = fs::remove_dir_all(&r);
+        }
+    }
+
+    // b11-1/b11-2: rollback failures are named, not swallowed.
+    #[test]
+    fn b11_rollback_files_reports_failures() {
+        let r = root("rollback-report");
+        let bad = r.join("a-directory");
+        fs::create_dir_all(&bad).unwrap();
+        let failures = rollback_files(&[bad], &[Some(b"old".to_vec())], 0o644);
+        assert_eq!(failures.len(), 1);
+        let err = err_with_rollback(io::Error::other("original"), "test", failures);
+        assert!(err.to_string().contains("ROLLBACK ALSO FAILED"), "{err}");
+        // Absent-target rollback is a no-op success.
+        assert!(rollback_files(&[r.join("gone.txt")], &[None], 0o644).is_empty());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    // b13-1: symlinked snapshot dir/entry refused; b13-2: link
+    // restore renames over an existing dest.
+    #[test]
+    fn b13_restore_timezone_refuses_symlink_snapshot() {
+        let r = root("tz-symlink");
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        fs::create_dir_all(r.join("elsewhere")).unwrap();
+        fs::write(r.join("elsewhere/timezone"), "UTC\n").unwrap();
+        std::os::unix::fs::symlink(r.join("elsewhere"), r.join("etc/ddr/.tz-rollback")).unwrap();
+        assert!(restore_timezone(&r).is_err());
+        fs::remove_file(r.join("etc/ddr/.tz-rollback")).unwrap();
+        // Real snapshot with a symlinked entry: also refused.
+        fs::create_dir_all(r.join("etc/ddr/.tz-rollback")).unwrap();
+        fs::write(r.join("etc/ddr/.tz-rollback/timezone"), "UTC\n").unwrap();
+        std::os::unix::fs::symlink(
+            "/usr/share/zoneinfo/UTC",
+            r.join("etc/ddr/.tz-rollback/localtime-link"),
+        )
+        .unwrap();
+        assert!(restore_timezone(&r).is_err());
+        // Valid link snapshot replaces existing dest via rename.
+        fs::remove_file(r.join("etc/ddr/.tz-rollback/localtime-link")).unwrap();
+        fs::write(
+            r.join("etc/ddr/.tz-rollback/localtime-link"),
+            "/usr/share/zoneinfo/UTC",
+        )
+        .unwrap();
+        fs::write(r.join("etc/localtime"), b"old").unwrap();
+        restore_timezone(&r).unwrap();
+        assert_eq!(
+            fs::read_link(r.join("etc/localtime")).unwrap(),
+            PathBuf::from("/usr/share/zoneinfo/UTC")
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn b12_download_source_lines_consistent() {
+        let lines = download_source_lines().join("\n");
+        assert!(lines.contains("pinned SHA-256"));
+        assert!(!lines.contains("NOT digest-pinned"), "{lines}");
     }
 
     // #8 bare hash / multiple '*' refused.

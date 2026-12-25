@@ -32,7 +32,7 @@ for line in open(sys.argv[1]):
         continue
     i, name, digest = line.split("\t")
     rows.append({"id": int(i), "name": name, "digest": "sha256:" + digest})
-print(json.dumps(rows))
+print(json.dumps([rows]))  # --paginate --slurp: array of pages
 PY
     ;;
   "api -X")

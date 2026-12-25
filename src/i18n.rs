@@ -208,11 +208,17 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
         if let Some(hit) = set.get(key) {
             return hit;
         }
+        // B-C37: cap distinct unknown-key leaks; beyond the
+        // cap return a static placeholder instead of leaking
+        // unbounded caller-controlled strings.
+        if set.len() >= 256 {
+            return "unknown";
+        }
         let leaked: &'static str = Box::leak(key.to_string().into_boxed_str());
         set.insert(leaked);
         return leaked;
     }
-    Box::leak(key.to_string().into_boxed_str())
+    "unknown"
 }
 
 /// tr + sequential %s substitution (extra args ignored, missing
@@ -462,5 +468,26 @@ mod arena_d_tests {
         assert_eq!(normalize_lang("zh_Hant_TW.UTF-8"), Some("zh-tw"));
         assert_eq!(normalize_lang("zh-Hans"), Some("zh"));
         assert_eq!(normalize_lang("en-GB"), Some("en"));
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_i18n_data {
+    use super::*;
+    #[test]
+    fn all_keys_decode_all_languages() {
+        // B-S16: full-table decode fixture.
+        let keys = keys_table().expect("key table decodes");
+        assert_eq!(KEYS_PER_LANG, 2193);
+        let mut prev = "";
+        for i in 0..KEYS_PER_LANG {
+            let k = keys.at(i);
+            assert!(!k.is_empty() && k > prev, "key {i} sorted/unique");
+            prev = k;
+            for lang in TR_LANGS {
+                let v = lookup(lang, k).unwrap_or_else(|| panic!("{lang}/{k}"));
+                assert!(!v.is_empty(), "{lang}/{k} empty");
+            }
+        }
     }
 }

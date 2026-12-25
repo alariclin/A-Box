@@ -80,9 +80,12 @@ def canonical_bytes(meta):
         die("meta is not a JSON object")
     body = {k: v for k, v in meta.items() if k != "signature"}
     check_no_floats(body)
-    return PREFIX + json.dumps(
-        body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
-    ).encode("utf-8")
+    try:
+        return PREFIX + json.dumps(
+            body, sort_keys=True, separators=(",", ":"), ensure_ascii=False
+        ).encode("utf-8")
+    except UnicodeEncodeError:
+        die("meta contains lone surrogates; not canonical-encodable")
 
 
 def validate_meta(meta, *, require_signature):
@@ -93,15 +96,23 @@ def validate_meta(meta, *, require_signature):
     if meta.get("arch") not in ARCHES:
         die(f"arch {meta.get('arch')!r} not in {ARCHES}")
     version = meta.get("version")
-    if not isinstance(version, str) or not re.fullmatch(r"\d+(\.\d+)*", version):
-        die(f"version {version!r} is not a numeric tuple (downgrade gate)")
+    # B-C30: exactly 3 canonical components, u32 range.
+    if not isinstance(version, str) or not re.fullmatch(
+        r"(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)", version
+    ) or any(int(x) > 2**32 - 1 for x in version.split(".")):
+        die(f"version {version!r} is not canonical semver x.y.z")
     for k in ("build_epoch", "seq", "expires", "size"):
         if not isinstance(meta.get(k), int) or isinstance(meta.get(k), bool):
             die(f"{k} missing or not an integer")
-    if meta["seq"] <= 0:
-        die("seq must be > 0")
-    if meta["expires"] <= 0:
-        die("expires must be > 0 (never-expires refused)")
+    if not (0 < meta["seq"] < 2**64):
+        die("seq must be in 1..2^64-1")
+    if meta["build_epoch"] <= 0 or meta["build_epoch"] >= 2**64:
+        die("build_epoch must be in 1..2^64-1")
+    if meta["size"] <= 0:
+        die("size must be > 0 (empty package refused)")
+    now = int(time.time())
+    if meta["expires"] <= now or meta["expires"] > now + 366 * 86400:
+        die("expires must be future and within 366 days (never-expires refused)")
     if not re.fullmatch(r"[0-9a-f]{64}", str(meta.get("sha256", ""))):
         die("sha256 must be 64 lowercase hex")
     if not isinstance(meta.get("build"), str) or not meta["build"]:
@@ -119,14 +130,38 @@ def validate_meta(meta, *, require_signature):
 
 
 def load_meta(path):
-    with open(path, encoding="utf-8") as f:
-        return json.load(f)
+    def no_dup(pairs):
+        obj = {}
+        for k, v in pairs:
+            if k in obj:
+                die(f"duplicate JSON key {k!r}")
+            obj[k] = v
+        return obj
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f, object_pairs_hook=no_dup)
+    except (ValueError, UnicodeDecodeError) as e:
+        die(f"meta is not valid JSON: {e}")
 
 
 def write_meta(meta, path):
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(meta, f, sort_keys=True, indent=2, ensure_ascii=False)
-        f.write("\n")
+    if os.path.islink(path):
+        die(f"refusing to write through symlink {path}")
+    d = os.path.dirname(os.path.abspath(path))
+    fd, tmp = tempfile.mkstemp(dir=d, prefix=".ota-meta-")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(meta, f, sort_keys=True, indent=2, ensure_ascii=False)
+            f.write("\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def pem_from_seed_b64(b64):
@@ -207,7 +242,11 @@ def pkg_digest_size(path):
 
 
 def cmd_mint(a):
+    if not (1 <= a.expires_days <= 366):
+        die("--expires-days must be 1..366")
     digest, size = pkg_digest_size(a.pkg)
+    if size <= 0:
+        die("package is empty; refusing mint")
     meta = {
         "protocol": PROTOCOL,
         "version": a.version,
@@ -238,13 +277,18 @@ def cmd_sign(a):
             die(f"env {a.key_env} is empty/unset; cannot sign (fail closed)")
         priv = pem_from_seed_b64(b64)
     elif a.key_file:
+        st = os.stat(a.key_file)
+        if st.st_mode & 0o077:
+            die("key file must be mode 0600 or stricter")
         priv = open(a.key_file, encoding="utf-8").read()
     else:
         die("sign needs --key-env or --key-file")
     sig, derived_pub = sign_bytes(canonical_bytes(meta), priv)
     if len(sig) != 64:
         die("signature is not 64 raw bytes")
-    if a.expect_pubkey_b64 and derived_pub != a.expect_pubkey_b64:
+    if not a.expect_pubkey_b64:
+        die("sign requires --expect-pubkey-b64 (wrong-key guard)")
+    if derived_pub != a.expect_pubkey_b64:
         die("signing key does not match the expected public key; refusing")
     # Self-verify before anything is written out.
     if not verify_bytes(canonical_bytes(meta), sig, derived_pub):

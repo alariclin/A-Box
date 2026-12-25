@@ -67,7 +67,12 @@ pub fn valid_domain(domain: &str) -> bool {
 /// plan struct in this module except the rendered ACME YAML the
 /// caller explicitly asked for.
 pub fn valid_single_line_secret(value: &str, max_len: usize) -> bool {
-    !value.is_empty() && value.chars().count() <= max_len && !value.chars().any(|c| c.is_control())
+    !value.is_empty()
+        && value == value.trim()
+        && value.chars().count() <= max_len
+        && !value
+            .chars()
+            .any(|c| c.is_control() || c == '\u{7f}' || c.is_whitespace())
 }
 
 /// `x.y.z` with digit components (Bash `^[0-9]+\.[0-9]+\.[0-9]+$`).
@@ -396,6 +401,11 @@ pub fn wallos_state_text(spec: &WallosSpec) -> PResult<String> {
         "IMAGE={}\nPORT={}\nTZ={}\nBIND={}\n",
         spec.image, spec.port, spec.tz, spec.bind
     );
+    // B-C19: bind6 must round-trip or repair silently drops
+    // the IPv6 publication.
+    if let Some(b6) = &spec.bind6 {
+        out.push_str(&format!("BIND6={b6}\n"));
+    }
     if let Some(mode) = spec.mode {
         out.push_str(&format!("MODE={}\n", mode.as_str()));
         if mode == WallosMode::CfTunnel {
@@ -471,6 +481,7 @@ pub fn wallos_spec_from_state(state: &BTreeMap<String, String>) -> PResult<Wallo
             .ok_or_else(|| Invalid("state PORT missing/invalid".into()))?,
         tz: get("TZ").unwrap_or("UTC").to_string(),
         bind: get("BIND").unwrap_or("127.0.0.1").to_string(),
+        bind6: get("BIND6").map(|s| s.to_string()),
         mode,
         pubport,
         cfhost: get("CFHOST").map(|s| s.to_string()),
@@ -753,6 +764,9 @@ pub fn wallos_backup_rotation_delete(
                     .unwrap_or(false)
         })
         .collect();
+    // B-S08: duplicate paths count once.
+    cands.sort_by(|a, b| a.path.cmp(&b.path));
+    cands.dedup_by(|a, b| a.path == b.path);
     cands.sort_by(|a, b| {
         b.mtime_epoch
             .cmp(&a.mtime_epoch)
@@ -840,7 +854,7 @@ pub fn acme_order(
             AcmeChallenge::Http01
         }
         "dns" => {
-            if dns_provider != "cloudflare" {
+            if !dns_provider.trim().eq_ignore_ascii_case("cloudflare") {
                 return invalid("only Cloudflare DNS-01 ACME is built in");
             }
             if !valid_single_line_secret(cf_token, 512) {
@@ -1764,5 +1778,22 @@ mod tests {
         assert!(units[0]
             .1
             .contains("ExecStart=/usr/local/bin/abox-rs acme renew --root / --live\n"));
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_wallos {
+    use super::*;
+    #[test]
+    fn bind6_round_trips() {
+        let spec = WallosSpec {
+            bind6: Some("::1".into()),
+            ..WallosSpec::default()
+        };
+        let text = wallos_state_text(&spec).unwrap();
+        assert!(text.contains("BIND6=::1\n"), "{text}");
+        let back = wallos_spec_from_state(&wallos_parse_state(&text)).unwrap();
+        assert_eq!(back.bind6.as_deref(), Some("::1"));
+        assert_eq!(back.port_specs().len(), 2);
     }
 }

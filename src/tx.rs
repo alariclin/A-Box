@@ -368,6 +368,7 @@ pub fn atomic_write_owned(
     // mode: managed files are plain 0o777-max.
     let mut mode = mode & 0o777;
     let mut preserve_owner: Option<(u32, u32)> = None;
+    let mut checked_inode: Option<(libc::dev_t, libc::ino_t)> = None;
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
     let rc = unsafe {
         libc::fstatat(
@@ -391,6 +392,7 @@ pub fn atomic_write_owned(
                 "target is not a regular file",
             ));
         }
+        checked_inode = Some((st.st_dev, st.st_ino));
         if owner.is_none() {
             preserve_owner = Some((st.st_uid, st.st_gid));
             if st.st_gid != 0 {
@@ -465,6 +467,36 @@ pub fn atomic_write_owned(
         cleanup(&dir, &tmp_name);
         return Err(e);
     }
+    // sweep-v210 A4: re-verify the target is still the inode
+    // whose owner/mode we preserved. A swap during the tmp
+    // write would otherwise be silently destroyed by the
+    // rename (and inherit the old file's owner). This narrows
+    // but does not close the check->rename window (no atomic
+    // compare-and-rename on POSIX); the parent dir is
+    // root/service-owned in every managed tree.
+    {
+        let mut st2: libc::stat = unsafe { std::mem::zeroed() };
+        let rc2 = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                leaf.as_ptr(),
+                &mut st2,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        let now_inode = if rc2 == 0 {
+            Some((st2.st_dev, st2.st_ino))
+        } else {
+            None
+        };
+        if now_inode != checked_inode {
+            cleanup(&dir, &tmp_name);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "target changed during atomic write; refusing to replace a swapped file",
+            ));
+        }
+    }
     let rc = unsafe {
         libc::renameat(
             dir.as_raw_fd(),
@@ -489,6 +521,19 @@ struct Op {
     mode: u32,
     uid: u32,
     gid: u32,
+}
+
+/// Merge a primary error with a rollback result (DS2-04): a failed
+/// rollback must never be swallowed -- the journal is kept for recover
+/// and the operator has to see both failures.
+pub fn err_with_rollback(e: io::Error, rb: io::Result<()>) -> io::Error {
+    match rb {
+        Ok(()) => e,
+        Err(rb_e) => io::Error::new(
+            e.kind(),
+            format!("{e}; rollback ALSO failed (journal kept for recover): {rb_e}"),
+        ),
+    }
 }
 
 pub struct Tx {
@@ -698,7 +743,7 @@ impl Tx {
         // sees the op registered, rollback restores the backup).
         // An unreadable regular-file journal also keeps them.
         if let Err(e) = self.persist_ops() {
-            let on_disk = crate::safe_open::read_capped_string(
+            let on_disk = crate::safe_open::read_capped_string_nofollow(
                 self.journal.join("ops.tsv"),
                 crate::safe_open::CAP_CONFIG_BYTES,
             );
@@ -745,14 +790,7 @@ impl Tx {
     }
 
     pub fn write(&mut self, rel: &str, data: &[u8], mode: u32) -> io::Result<()> {
-        validate_rel(rel)?;
-        // H-15: managed ancestor dirs carry their classified
-        // mode (etc/ddr 0711, private subdirs 0700, cn-block
-        // 0755) before any bytes land; core config dirs stay
-        // abox-*-traversable (unmanaged here).
-        crate::safe_open::ensure_managed_ancestors(&self.root, rel)?;
-        self.backup_once(rel)?;
-        atomic_write(&self.root.join(rel), data, mode)
+        self.write_owned(rel, data, mode, None)
     }
 
     pub fn write_owned(
@@ -763,8 +801,37 @@ impl Tx {
         owner: Option<(u32, u32)>,
     ) -> io::Result<()> {
         validate_rel(rel)?;
+        // H-15: managed ancestor dirs carry their classified
+        // mode (etc/ddr 0711, private subdirs 0700, cn-block
+        // 0755) before any bytes land; core config dirs stay
+        // abox-*-traversable (unmanaged here).
         crate::safe_open::ensure_managed_ancestors(&self.root, rel)?;
         self.backup_once(rel)?;
+        // sweep-v210 A3: delete-then-write in one tx lost the
+        // original owner (atomic_write preserves only a file
+        // still present at rename time; after tx.delete the
+        // recreate landed root-owned 0600 and locked the
+        // service user out). The journaled op still knows the
+        // owner -- restore it, with the same group-read bit
+        // atomic_write would have preserved.
+        let (mode, owner) = match owner {
+            Some(o) => (mode, Some(o)),
+            None => match self.ops.iter().find(|o| o.rel == rel) {
+                Some(op)
+                    if op.existed
+                        && fs::symlink_metadata(self.root.join(rel))
+                            .is_err_and(|e| e.kind() == io::ErrorKind::NotFound) =>
+                {
+                    let mode = if op.gid != 0 {
+                        mode | (op.mode & 0o040)
+                    } else {
+                        mode
+                    };
+                    (mode, Some((op.uid, op.gid)))
+                }
+                _ => (mode, None),
+            },
+        };
         atomic_write_owned(&self.root.join(rel), data, mode, owner)
     }
 
@@ -892,6 +959,23 @@ pub(crate) fn unlink_rel(root: &Path, rel: &str) -> io::Result<()> {
 /// and recovery would replay stale backups over newer files
 /// (v207). Parent opened O_NOFOLLOW.
 fn remove_journal_durable(journal: &Path) -> io::Result<()> {
+    // sweep-v210 A4: never remove_dir_all through a swapped-in
+    // symlink; a non-directory journal path is an error the
+    // operator must see, not a recursive delete elsewhere.
+    match fs::symlink_metadata(journal) {
+        Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "tx journal {} is not a real directory; refusing remove",
+                    journal.display()
+                ),
+            ));
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+    }
     fs::remove_dir_all(journal)?;
     if let Some(parent) = journal.parent() {
         let c = cstr(parent.as_os_str().as_bytes())?;
@@ -949,7 +1033,7 @@ fn rollback_journal(root: &Path, journal: &Path) -> io::Result<()> {
     // KEPT for operator recovery. The previous shape folded every
     // failure into "no ops", deleted the journal, and reported
     // success over a half-applied tree.
-    let ops_text = match crate::safe_open::read_capped_string(
+    let ops_text = match crate::safe_open::read_capped_string_nofollow(
         journal.join("ops.tsv"),
         crate::safe_open::CAP_CONFIG_BYTES,
     ) {
@@ -1058,10 +1142,25 @@ pub fn recover(root: &Path) -> io::Result<usize> {
         // proceeding would start a new tx over a half-applied tree.
         Err(e) => return Err(e),
     };
-    // Deterministic order: oldest journal first (name sorts by
-    // the embedded timestamp/pid shape).
+    // Deterministic order: oldest journal first. sweep-v210
+    // A8: lexicographic name sort is NOT chronological --
+    // legacy `<nanos>-<pid>` sorts before every `tx-...`
+    // journal regardless of age, and nanos of different digit
+    // lengths misorder. Parse the embedded nanos/pid and sort
+    // numerically (unparseable/foreign names last, by name).
+    fn journal_sort_key(name: &str) -> (u8, u128, u64, String) {
+        let base = name.strip_suffix(".committed").unwrap_or(name);
+        let rest = base.strip_prefix("tx-").unwrap_or(base);
+        let mut parts = rest.split('-');
+        let nanos = parts.next().and_then(|s| s.parse::<u128>().ok());
+        let pid = parts.next().and_then(|s| s.parse::<u64>().ok());
+        match (nanos, pid) {
+            (Some(n), Some(p)) => (0, n, p, name.to_string()),
+            _ => (1, 0, 0, name.to_string()),
+        }
+    }
     let mut entries: Vec<_> = rd.collect::<io::Result<Vec<_>>>()?;
-    entries.sort_by_key(|e| e.file_name());
+    entries.sort_by_key(|e| journal_sort_key(&e.file_name().to_string_lossy()));
     let mut n = 0;
     for e in entries {
         let name = match e.file_name().into_string() {
@@ -1356,6 +1455,50 @@ mod leg2_tests {
         assert!(tx.delete("etc/ddr/pipe").is_err());
         assert!(fifo.exists());
         tx.rollback().unwrap();
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn sweep_a3_delete_then_write_preserves_group_read() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tmp("a3");
+        fs::create_dir_all(root.join("etc/ddr")).unwrap();
+        let f = root.join("etc/ddr/x");
+        fs::write(&f, b"old").unwrap();
+        fs::set_permissions(&f, fs::Permissions::from_mode(0o640)).unwrap();
+        let gid = fs::metadata(&f).unwrap().gid();
+        let mut tx = Tx::begin(&root).unwrap();
+        tx.delete("etc/ddr/x").unwrap();
+        tx.write("etc/ddr/x", b"new", 0o600).unwrap();
+        tx.commit().unwrap();
+        let mode = fs::metadata(&f).unwrap().permissions().mode() & 0o777;
+        if gid != 0 {
+            assert_eq!(mode, 0o640, "group-read lost on delete+recreate");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+    #[test]
+    fn sweep_a8_recover_chronological_not_lexicographic() {
+        // Older tx- journal + newer legacy journal, both
+        // restoring the same file: chronological order leaves
+        // the newer content; lexicographic (legacy first)
+        // would leave the older.
+        let root = tmp("a8");
+        fs::create_dir_all(root.join("etc/ddr/.tx")).unwrap();
+        fs::write(root.join("etc/ddr/x"), b"current").unwrap();
+        for (name, content) in [("tx-1000-1-aa", "older"), ("2000-1", "newer")] {
+            let j = root.join("etc/ddr/.tx").join(name);
+            fs::create_dir_all(j.join("backup/etc/ddr")).unwrap();
+            fs::write(j.join("backup/etc/ddr/x"), content).unwrap();
+            // SAFETY: getuid/getgid always succeed.
+            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            fs::write(
+                j.join("ops.tsv"),
+                format!("etc/ddr/x\t1\t600\t{uid}\t{gid}\n"),
+            )
+            .unwrap();
+        }
+        recover(&root).unwrap();
+        assert_eq!(fs::read(root.join("etc/ddr/x")).unwrap(), b"newer");
         let _ = fs::remove_dir_all(&root);
     }
     #[test]

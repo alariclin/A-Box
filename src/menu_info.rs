@@ -621,7 +621,13 @@ fn geo_lang(lang: &str) -> &'static str {
 }
 
 fn strip_ctrl(s: &str) -> String {
-    s.chars().filter(|c| !c.is_control()).collect()
+    s.chars()
+        .filter(|c| {
+            !c.is_control()
+                && !matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                    | '\u{200e}' | '\u{200f}' | '\u{feff}')
+        })
+        .collect()
 }
 
 /// Collect the panel from `root` + host probes (Bash
@@ -802,7 +808,7 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     // not currently blocked, Stop = blocked this period,
     // Off = no limit configured.
     let traffic_limit_gb: f64 = env.get("TRAFFIC_LIMIT_GB").parse().unwrap_or(0.0);
-    d.cells[12] = if traffic_limit_gb <= 0.0 {
+    d.cells[12] = if !traffic_limit_gb.is_finite() || traffic_limit_gb <= 0.0 {
         Off
     } else if nonempty_state(root, "etc/ddr/.traffic-block-state") {
         Stop
@@ -1262,12 +1268,21 @@ fn collect_network(root: &Path, lang: &str, env: &crate::envfile::EnvFile, d: &m
                 ]
                 .iter()
                 .any(|k| text.contains(k));
+            // B-C20: no ISP/org evidence at all -> unknown, not
+            // a confident residential/native verdict.
+            let has_evidence = [lines[5], lines[6], lines[7]]
+                .iter()
+                .any(|l| !l.trim().is_empty())
+                || mobile
+                || hosting;
             let kind = if mobile {
                 i18n::tr(lang, "mi_cell")
             } else if dc {
                 i18n::tr(lang, "mi_dc")
-            } else {
+            } else if has_evidence {
                 i18n::tr(lang, "mi_res")
+            } else {
+                "?"
             };
             let anycast = text.contains("as13335")
                 || text.contains("as209242")
@@ -1275,8 +1290,10 @@ fn collect_network(root: &Path, lang: &str, env: &crate::envfile::EnvFile, d: &m
                 || (!cc2.is_empty() && !cc.is_empty() && cc2 != cc);
             let origin = if anycast {
                 i18n::tr(lang, "mi_anycast")
-            } else {
+            } else if !cc.is_empty() && cc2 == cc {
                 i18n::tr(lang, "mi_native")
+            } else {
+                "?"
             };
             if !country.is_empty() {
                 d.geo = format!(
@@ -1370,7 +1387,7 @@ fn xray_node_name(ib: &Value) -> String {
         "vmess" => "VMess".into(),
         "trojan" => "Trojan".into(),
         "socks" => "SOCKS5".into(),
-        other => other.to_string(),
+        other => strip_ctrl(other),
     }
 }
 
@@ -1384,7 +1401,7 @@ fn singbox_node_name(ib: &Value) -> String {
         "tuic" => "TUIC".into(),
         "anytls" => "AnyTLS".into(),
         "shadowtls" => "ShadowTLS".into(),
-        other => other.to_string(),
+        other => strip_ctrl(other),
     }
 }
 
@@ -1442,7 +1459,7 @@ fn collect_nodes(
                         let name = xray_node_name(ib);
                         if ["Vision", "XHTTP", "VLESS", "Trojan", "VMess"].contains(&name.as_str())
                         {
-                            sni_rows.push((format!("{name}:{p}"), sn.to_string()));
+                            sni_rows.push((format!("{name}:{p}"), strip_ctrl(sn)));
                         }
                     }
                 }
@@ -1470,7 +1487,7 @@ fn collect_nodes(
                 && ["VLESS", "AnyTLS", "Trojan", "TUIC", "ShadowTLS"].contains(&name.as_str())
             {
                 if let Some(p) = port_of(ib) {
-                    sni_rows.push((format!("{name}:{p}"), sn.to_string()));
+                    sni_rows.push((format!("{name}:{p}"), strip_ctrl(sn)));
                 }
             }
         }
@@ -1525,7 +1542,7 @@ fn segment_label(
                 if ib.get("tag").and_then(|t| t.as_str()) == Some(tag) {
                     return Some(match port_of(ib) {
                         Some(p) => format!("{}:{p}", xray_node_name(ib)),
-                        None => tag.to_string(),
+                        None => strip_ctrl(tag),
                     });
                 }
             }
@@ -1563,7 +1580,7 @@ fn segment_label(
                     }
                     return Some(match port_of(ib) {
                         Some(p) => format!("{}:{p}", singbox_node_name(ib)),
-                        None => tag.to_string(),
+                        None => strip_ctrl(tag),
                     });
                 }
             }
@@ -1647,7 +1664,8 @@ fn collect_users(
                 if blocked || disabled {
                     continue; // Bash collect filters these out
                 }
-                let name = u.get("name").and_then(|n| n.as_str()).unwrap_or("");
+                let name = strip_ctrl(u.get("name").and_then(|n| n.as_str()).unwrap_or(""));
+                let name = name.as_str();
                 if name.is_empty() {
                     continue;
                 }
@@ -1656,7 +1674,11 @@ fn collect_users(
                 let mut tok = if core == "sing-box" || used == 0 {
                     format!("{name} -")
                 } else {
-                    let quota_gb = u.get("quota_gb").and_then(|n| n.as_f64()).unwrap_or(0.0);
+                    let quota_gb = u
+                        .get("quota_gb")
+                        .and_then(|n| n.as_f64())
+                        .filter(|q| q.is_finite() && *q >= 0.0)
+                        .unwrap_or(0.0);
                     let quota = (quota_gb * 1073741824.0) as u64;
                     if quota > 0 {
                         format!("{name} {}/{}", fmt_bytes(used), fmt_bytes(quota))
@@ -2592,5 +2614,21 @@ mod m17_panel_tests {
         assert_eq!(port_of(&json_port_value(&cfg)), Some(8443));
         let ib = serde_json::json!({"listen_port": "443"});
         assert_eq!(port_of(&ib), Some(443));
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_menu_info {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn raw_fields_sanitized() {
+        let ib = json!({"protocol":"evil\u{1b}[31m\u{202e}x"});
+        let name = xray_node_name(&ib);
+        assert!(
+            !name.contains('\u{1b}') && !name.contains('\u{202e}'),
+            "{name:?}"
+        );
+        assert_eq!(strip_ctrl("a\u{7}b"), "ab");
     }
 }

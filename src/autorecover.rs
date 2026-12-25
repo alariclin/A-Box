@@ -148,7 +148,15 @@ fn cfg_ports(cfg: &Value) -> Vec<u16> {
                     if let Some((lo, hi)) = part.split_once('-') {
                         if let (Some(lo), Some(hi)) = (parse_port_val(lo), parse_port_val(hi)) {
                             let (lo, hi) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-                            ports.extend(lo..=hi);
+                            // Cap expansion: a full-range hopping
+                            // spec must not allocate 65535 entries
+                            // per inbound (B-C26).
+                            if hi - lo <= 4096 {
+                                ports.extend(lo..=hi);
+                            } else {
+                                ports.push(lo);
+                                ports.push(hi);
+                            }
                         }
                     } else if let Some(p) = parse_port_val(part) {
                         ports.push(p);
@@ -249,6 +257,10 @@ fn expected_inbounds(root: &Path) -> (Vec<(u16, &'static str)>, bool, bool) {
     };
     let get = |k: &str| env.get(k).map(|s| s.as_str()).unwrap_or("");
     let core = get("CORE");
+    // B-C26: unknown CORE is unverifiable, not "xray".
+    if !matches!(core, "" | "xray" | "singbox" | "hysteria" | "shadowsocks") {
+        return (Vec::new(), false, true);
+    }
     let xray_core = !matches!(core, "singbox" | "hysteria" | "shadowsocks");
     let mut ports: Vec<(u16, &'static str)> = Vec::new();
     let mut unparseable = false;
@@ -330,7 +342,17 @@ fn coverage(root: &Path, cfg: &Value) -> i32 {
         return 2;
     }
     if expected.is_empty() {
-        return 0;
+        // B-C26: no expected ports but a config carrying data
+        // inbounds is unverifiable, not vacuous full cover.
+        let has_data = cfg
+            .get("inbounds")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .any(|ib| ib.get("tag").and_then(|t| t.as_str()) != Some("api"))
+            })
+            .unwrap_or(false);
+        return if has_data { 2 } else { 0 };
     }
     let inbounds = cfg
         .get("inbounds")
@@ -585,6 +607,14 @@ fn marker_append(root: &Path, status: &str, sha: &str, detail: &str) -> io::Resu
         text.push('\n');
     }
     text.push_str(&format!("{status} {sha} {} {detail}\n", now_epoch()));
+    // B-C26: prune to the last 500 records; an ever-growing
+    // marker eventually exceeds the 1MiB read cap and latches
+    // recovery off forever.
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() > 500 {
+        text = lines[lines.len() - 500..].join("\n");
+        text.push('\n');
+    }
     crate::safe_open::ensure_state_dir(root)?;
     crate::tx::atomic_write(&path, text.as_bytes(), 0o600)
 }
@@ -729,6 +759,69 @@ struct Candidate {
     coverage: i32,
 }
 
+/// True when a candidate config carries a client identity that
+/// the users registry has revoked/disabled/blocked (B-C26:
+/// backup fallback must not resurrect revoked users).
+fn candidate_has_revoked(root: &Path, cfg: &Value) -> bool {
+    let Ok(regs) = crate::users::list_registries(root) else {
+        return true; // corrupt registry: fail closed
+    };
+    let mut banned: Vec<String> = Vec::new();
+    for reg in &regs {
+        if reg.get("core").and_then(|v| v.as_str()) != Some("xray") {
+            continue;
+        }
+        if let Some(rows) = reg.get("revoked").and_then(|v| v.as_array()) {
+            for u in rows {
+                for f in ["uuid", "secret", "email"] {
+                    if let Some(v) = u.get(f).and_then(|x| x.as_str()) {
+                        if !v.is_empty() {
+                            banned.push(v.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(rows) = reg.get("users").and_then(|v| v.as_array()) {
+            for u in rows {
+                let off = u.get("disabled").and_then(|v| v.as_bool()) == Some(true)
+                    || u.get("blocked")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|b| !b.is_empty());
+                if off {
+                    for f in ["uuid", "secret", "email"] {
+                        if let Some(v) = u.get(f).and_then(|x| x.as_str()) {
+                            if !v.is_empty() {
+                                banned.push(v.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if banned.is_empty() {
+        return false;
+    }
+    let Some(inbounds) = cfg.get("inbounds").and_then(|v| v.as_array()) else {
+        return false;
+    };
+    inbounds.iter().any(|ib| {
+        ib.pointer("/settings/clients")
+            .and_then(|v| v.as_array())
+            .map(|clients| {
+                clients.iter().any(|c| {
+                    ["id", "password", "email"].iter().any(|f| {
+                        c.get(f)
+                            .and_then(|v| v.as_str())
+                            .is_some_and(|v| banned.iter().any(|b| b == v))
+                    })
+                })
+            })
+            .unwrap_or(false)
+    })
+}
+
 /// Desired-config candidate: strict file shape, offline test,
 /// exact expected-port equality, identity match with live.
 fn desired_candidate(root: &Path, live_cfg: Option<&Value>) -> Option<Candidate> {
@@ -769,6 +862,27 @@ fn desired_candidate(root: &Path, live_cfg: Option<&Value>) -> Option<Candidate>
         // clients/tags) still refuses.
         let desired_ids = identity(&cfg);
         if !identity(live).iter().all(|id| desired_ids.contains(id)) {
+            return None;
+        }
+        // B-C26: for tags present in live, desired must not add
+        // clients live does not have (revoked/foreign credential
+        // resurrection). Extra tags are the lost-inbound case.
+        let live_tags: Vec<&str> = live
+            .get("inbounds")
+            .and_then(|v| v.as_array())
+            .map(|a| {
+                a.iter()
+                    .filter_map(|ib| ib.get("tag").and_then(|t| t.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for id in &desired_ids {
+            let tag = id.split('|').next().unwrap_or("");
+            if live_tags.contains(&tag) && !identity(live).contains(id) {
+                return None;
+            }
+        }
+        if candidate_has_revoked(root, &cfg) {
             return None;
         }
     }
@@ -957,6 +1071,31 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
         lines.push("cleanup/publish todo pending; autorecover deferred".into());
         return out(2, lines);
     }
+    // B-C26/S09: run-level non-blocking lock (caller also holds
+    // the tx lock; this guards direct/cron overlap).
+    let _run_lock = {
+        use std::os::unix::io::AsRawFd;
+        let _ = crate::safe_open::ensure_state_dir(root);
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join("etc/ddr/.autorecover.lock"))
+        {
+            Ok(f) => {
+                if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+                    lines.push("another autorecover run holds the lock; deferred".into());
+                    return out(2, lines);
+                }
+                Some(f)
+            }
+            Err(e) => {
+                lines.push(format!("autorecover lock unavailable: {e}; inconclusive"));
+                return out(2, lines);
+            }
+        }
+    };
     let bad_bytes = match crate::safe_open::read_capped(&cfg_path, 16 * 1024 * 1024) {
         Ok(b) => b,
         Err(e) => {
@@ -1072,6 +1211,13 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
                     else {
                         continue;
                     };
+                    if candidate_has_revoked(root, &cfg) {
+                        lines.push(format!(
+                            "backup {} carries revoked/disabled user credential(s); skipped",
+                            src.display()
+                        ));
+                        continue;
+                    }
                     let cand = Candidate {
                         bytes,
                         source: format!("backup {}", src.display()),
@@ -1609,6 +1755,25 @@ mod tests {
         );
         let status = fs::read_to_string(root.join(STATUS_REL)).unwrap();
         assert!(status.contains("PARTIAL"), "{status}");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_autorecover {
+    use super::*;
+    #[test]
+    fn coverage_empty_expected_not_vacuous() {
+        let root = std::env::temp_dir().join(format!("abox-sweepb-ar-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/ddr")).unwrap();
+        fs::write(root.join("etc/ddr/.env"), "CORE=bogus\n").unwrap();
+        let cfg =
+            serde_json::json!({"inbounds":[{"tag":"vless-in","protocol":"vless","port":443}]});
+        assert_eq!(coverage(&root, &cfg), 2);
+        fs::write(root.join("etc/ddr/.env"), "CORE=xray\n").unwrap();
+        assert_eq!(coverage(&root, &cfg), 2);
+        assert_eq!(coverage(&root, &serde_json::json!({"inbounds":[]})), 0);
         let _ = fs::remove_dir_all(&root);
     }
 }

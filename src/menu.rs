@@ -905,7 +905,12 @@ pub fn deploy_preset(action: &str) -> Option<(&str, &str)> {
     if parts.next()? != "deploy" {
         return None;
     }
-    Some((parts.next()?, parts.next()?))
+    let (core, mode) = (parts.next()?, parts.next()?);
+    // B-C37: exact segment count, non-empty core/mode.
+    if parts.next().is_some() || core.is_empty() || mode.is_empty() {
+        return None;
+    }
+    Some((core, mode))
 }
 
 // ------------------------------------------------- semantic menus
@@ -1339,7 +1344,16 @@ pub fn deploy_prompts(mode: &str) -> (bool, bool, bool, bool, bool) {
 
 /// Empty = default; else a plain 1..=65535 port.
 pub fn parse_port(line: &str, default: u16) -> Result<u16, String> {
-    let t = line.trim();
+    // B-C37: normalize Persian/Arabic-Indic digits like menu choice.
+    let normalized: String = line
+        .chars()
+        .map(|c| match c {
+            '\u{06f0}'..='\u{06f9}' => char::from_u32('0' as u32 + c as u32 - 0x06f0).unwrap(),
+            '\u{0660}'..='\u{0669}' => char::from_u32('0' as u32 + c as u32 - 0x0660).unwrap(),
+            _ => c,
+        })
+        .collect();
+    let t = normalized.trim();
     if t.is_empty() {
         // L7: a 0 default is a caller bug, not a valid port.
         if default == 0 {
@@ -1422,7 +1436,12 @@ fn base64_decoded_len(s: &str) -> Option<usize> {
 /// SS-2022 need a base64 PSK of 16 or 32 bytes (core::ss_method);
 /// Hy2-only accepts any non-empty password without whitespace.
 pub fn password_ok(mode: &str, password: &str) -> Result<(), String> {
-    let p = password.trim();
+    // B-C37: caller stores the raw value; surrounding
+    // whitespace must be rejected, not trimmed-then-accepted.
+    if password != password.trim() {
+        return Err("password must not contain whitespace".to_string());
+    }
+    let p = password;
     if p.is_empty() {
         return Ok(());
     }
@@ -1430,7 +1449,10 @@ pub fn password_ok(mode: &str, password: &str) -> Result<(), String> {
         return Err("password must not contain whitespace".to_string());
     }
     let (_, has_ss, _, _, _) = deploy_prompts(mode);
-    if has_ss && !matches!(base64_decoded_len(p), Some(16) | Some(32)) {
+    if has_ss
+        && (!matches!(base64_decoded_len(p), Some(16) | Some(32))
+            || p.bytes().all(|b| b == b'A' || b == b'='))
+    {
         return Err("SS-2022 password must be base64 of 16 or 32 bytes \
              (Enter = auto-generate)"
             .to_string());
@@ -1562,5 +1584,19 @@ mod m17_hostname_tests {
         assert!(!valid_hostname("example.123"));
         assert!(!valid_hostname("localhost"));
         assert!(!valid_hostname("bad_host.example"));
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_menu {
+    use super::*;
+    #[test]
+    fn preset_port_password_edges() {
+        assert_eq!(deploy_preset("deploy:xray:ALL"), Some(("xray", "ALL")));
+        assert_eq!(deploy_preset("deploy:xray:ALL:extra"), None);
+        assert_eq!(deploy_preset("deploy::ALL"), None);
+        assert_eq!(parse_port("\u{06f4}\u{06f4}\u{06f3}", 1).unwrap(), 443);
+        assert!(password_ok("HY2", " secret").is_err());
+        assert!(password_ok("SS", "AAAAAAAAAAAAAAAAAAAAAA==").is_err());
     }
 }

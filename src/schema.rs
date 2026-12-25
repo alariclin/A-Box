@@ -877,8 +877,13 @@ pub fn merged_policy(mut cur: Value, updates: &Value, now_epoch: i64) -> Value {
             }
         }
     }
-    // version can never be downgraded by an update payload.
+    // B-C12: forced fields are re-forced AFTER updates; a
+    // manifest policy must not override source/whitelist/
+    // updated_at (comment always claimed forced).
     cur["version"] = json!(1);
+    cur["source"] = json!("Loyalsoldier/v2ray-rules-dat");
+    cur["whitelist"] = json!(preset_whitelist());
+    cur["updated_at"] = json!(now_epoch);
     if let Some(obj) = cur.as_object_mut() {
         obj.remove("rules");
     }
@@ -1383,5 +1388,23 @@ mod ds106_tests {
             assert!(d.join(rel).exists(), "cleanup path {rel:?} not real");
         }
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_schema {
+    use super::*;
+    #[test]
+    fn merged_policy_forced_fields_win() {
+        let out = merged_policy(
+            json!({}),
+            &json!({"version":9,"source":"evil","whitelist":["x"],"updated_at":0,"enabled":true}),
+            12345,
+        );
+        assert_eq!(out["version"], json!(1));
+        assert_eq!(out["source"], json!("Loyalsoldier/v2ray-rules-dat"));
+        assert_ne!(out["whitelist"], json!(["x"]));
+        assert_eq!(out["updated_at"], json!(12345));
+        assert_eq!(out["enabled"], json!(true));
     }
 }

@@ -32,16 +32,22 @@ struct RegistryLock {
     _file: Option<fs::File>,
 }
 thread_local! {
-    static REGISTRY_LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // B-S06: re-entrancy keyed by root; nested different root
+    // must take its own lock, not ride the outer one.
+    static REGISTRY_LOCK_STACK: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 impl Drop for RegistryLock {
     fn drop(&mut self) {
-        REGISTRY_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        REGISTRY_LOCK_STACK.with(|d| {
+            d.borrow_mut().pop();
+        });
     }
 }
 fn registry_lock(root: &Path) -> io::Result<RegistryLock> {
-    if REGISTRY_LOCK_DEPTH.with(|d| d.get()) > 0 {
-        REGISTRY_LOCK_DEPTH.with(|d| d.set(d.get() + 1));
+    let key = root.to_path_buf();
+    if REGISTRY_LOCK_STACK.with(|d| d.borrow().contains(&key)) {
+        REGISTRY_LOCK_STACK.with(|d| d.borrow_mut().push(key));
         return Ok(RegistryLock {
             _mutex: None,
             _file: None,
@@ -65,7 +71,7 @@ fn registry_lock(root: &Path) -> io::Result<RegistryLock> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    REGISTRY_LOCK_DEPTH.with(|d| d.set(1));
+    REGISTRY_LOCK_STACK.with(|d| d.borrow_mut().push(key));
     Ok(RegistryLock {
         _mutex: Some(guard),
         _file: Some(file),
@@ -130,7 +136,160 @@ fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
             return Err(bad("protocol is not a string"));
         }
     }
+    // B-C18: row-level shape. An enabled row missing name/secret/
+    // uuid used to sync as an empty credential; a non-bool
+    // `disabled` read as enabled; quota NaN/Inf/negative was
+    // written verbatim (NaN/Inf became null). Fail closed.
+    let rows_of = |key: &str| -> Vec<&Value> {
+        obj.get(key)
+            .and_then(|v| v.as_array())
+            .map(|a| a.iter().collect())
+            .unwrap_or_default()
+    };
+    let mut seen: Vec<(&str, String)> = Vec::new();
+    for (key, rows) in [("users", rows_of("users")), ("revoked", rows_of("revoked"))] {
+        for r in rows {
+            let name = r.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if !valid_name(name) {
+                return Err(bad("user row missing/bad name"));
+            }
+            for f in ["secret", "uuid", "login", "email", "flow", "blocked"] {
+                if let Some(v) = r.get(f) {
+                    if !v.is_string() {
+                        return Err(bad("user row field is not a string"));
+                    }
+                }
+            }
+            if let Some(v) = r.get("disabled") {
+                if !v.is_boolean() {
+                    return Err(bad("disabled is not a bool"));
+                }
+            }
+            if let Some(v) = r.get("password_only") {
+                if !v.is_boolean() {
+                    return Err(bad("password_only is not a bool"));
+                }
+            }
+            if let Some(q) = r.get("quota_gb") {
+                match q.as_f64() {
+                    Some(q) if q.is_finite() && q >= 0.0 => {}
+                    _ => return Err(bad("quota_gb not finite non-negative")),
+                }
+            }
+            let enabled = key == "users"
+                && r.get("disabled").and_then(|v| v.as_bool()) != Some(true)
+                && r.get("blocked")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty();
+            // Present-but-empty credential is corrupt; a row
+            // with no credential at all is a quota-only row and
+            // is refused at sync time, not load time.
+            if enabled {
+                for f in ["secret", "uuid"] {
+                    if let Some(v) = r.get(f).and_then(|v| v.as_str()) {
+                        if v.is_empty() || v.chars().any(|c| c.is_control()) {
+                            return Err(bad("enabled user empty secret/uuid"));
+                        }
+                    }
+                }
+            }
+            // Duplicate identity inside one list aliases two rows
+            // in every owned-set match. (users-vs-revoked same
+            // name is the legitimate re-add supersede path and is
+            // gated in add_user instead.)
+            // uuid is identity only for xray/vless registries;
+            // hy2/ss rows carry a placeholder uuid.
+            let proto = obj.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+            let uuid_identity = proto.contains("vless");
+            for f in ["name", "secret", "uuid", "login"] {
+                if f == "uuid" && !uuid_identity {
+                    continue;
+                }
+                // Secret is the credential only for password-auth
+                // protocols; vless rows may share a placeholder.
+                if f == "secret" && uuid_identity {
+                    continue;
+                }
+                if let Some(v) = r.get(f).and_then(|x| x.as_str()) {
+                    if v.is_empty() {
+                        continue;
+                    }
+                    let tag = if f == "name" { "name" } else { f };
+                    let scoped = format!("{key}:{v}");
+                    if seen.iter().any(|(t, x)| *t == tag && *x == scoped) {
+                        return Err(bad("duplicate user identity in registry"));
+                    }
+                    seen.push((tag, scoped));
+                }
+            }
+        }
+    }
     Ok(())
+}
+
+/// B-C01/C02: exactly one inbound may carry `tag`, and the
+/// containers sync rewrites must have the expected shape when
+/// present. Duplicate tag = second inbound keeps revoked
+/// credentials; wrong-typed settings/clients/users used to be
+/// silently replaced with empty collections.
+fn unique_inbound_mut<'a>(
+    cfg: &'a mut Value,
+    tag: &str,
+    core_name: &str,
+) -> io::Result<&'a mut Value> {
+    if !cfg.is_object() {
+        return Err(invalid(format!("{core_name} config is not a JSON object")));
+    }
+    match cfg.get("inbounds") {
+        Some(Value::Array(a)) => {
+            let n = a
+                .iter()
+                .filter(|i| i.get("tag").and_then(|v| v.as_str()) == Some(tag))
+                .count();
+            if n > 1 {
+                return Err(invalid(format!(
+                    "{core_name} config has {n} inbounds tagged {tag}; refusing sync (revocation would be incomplete)"
+                )));
+            }
+        }
+        Some(_) => return Err(invalid(format!("{core_name} inbounds is not an array"))),
+        None => {}
+    }
+    let inbound = cfg["inbounds"]
+        .as_array_mut()
+        .and_then(|a| {
+            a.iter_mut()
+                .find(|i| i.get("tag").and_then(|v| v.as_str()) == Some(tag))
+        })
+        .ok_or_else(|| invalid(format!("{core_name} inbound tag {tag} not found")))?;
+    if !inbound.is_object() {
+        return Err(invalid(format!(
+            "{core_name} inbound {tag} is not an object"
+        )));
+    }
+    if let Some(st) = inbound.get("settings") {
+        if !st.is_object() {
+            return Err(invalid(format!(
+                "{core_name} inbound {tag} settings is not an object; refusing to overwrite"
+            )));
+        }
+        if let Some(c) = st.get("clients") {
+            if !c.is_array() {
+                return Err(invalid(format!(
+                    "{core_name} inbound {tag} settings.clients is not an array; refusing to overwrite"
+                )));
+            }
+        }
+    }
+    if let Some(u) = inbound.get("users") {
+        if !u.is_array() {
+            return Err(invalid(format!(
+                "{core_name} inbound {tag} users is not an array; refusing to overwrite"
+            )));
+        }
+    }
+    Ok(inbound)
 }
 
 pub fn load_registry(root: &Path, core_name: &str, tag: &str) -> io::Result<Option<Value>> {
@@ -430,6 +589,14 @@ pub fn add_user(
     if !valid_name(name) {
         return Err(invalid(format!("bad user name {name:?}")));
     }
+    if let Some(q) = quota_gb {
+        if !q.is_finite() || q < 0.0 {
+            return Err(invalid("quota_gb must be finite and non-negative"));
+        }
+    }
+    if secret == Some("") {
+        return Err(invalid("empty secret supplied; omit it to generate one"));
+    }
     if core_name == "shadowsocks" {
         // N-19: shadowsocks-rust serves one shared password; a
         // registry user would mint a link that never worked and
@@ -524,6 +691,19 @@ pub fn add_user(
     };
     // Duplicate secret/login aliases two identities in every
     // owned-set match (sync revocation, Hy2 userpass): refuse.
+    // B-C18: a revoked tombstone's secret/login must not be
+    // re-minted under a different name (owned-set confusion);
+    // same-name re-add is the supersede path.
+    let revoked = reg["revoked"].as_array().cloned().unwrap_or_default();
+    if revoked.iter().any(|u| {
+        u.get("name").and_then(|v| v.as_str()) != Some(name)
+            && (u.get("secret").and_then(|v| v.as_str()) == Some(secret.as_str())
+                || u.get("login").and_then(|v| v.as_str()) == Some(name))
+    }) {
+        return Err(invalid(
+            "secret or login matches a revoked user; refusing reuse",
+        ));
+    }
     if users.iter().any(|u| {
         u.get("secret").and_then(|v| v.as_str()) == Some(secret.as_str())
             || u.get("login").and_then(|v| v.as_str()) == Some(name)
@@ -771,6 +951,19 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
         .as_array()
         .map(|a| a.iter().filter(|u| user_enabled(u)).cloned().collect())
         .unwrap_or_default();
+    // B-C18: sync must never write an empty credential.
+    for u in &enabled {
+        let secret = u.get("secret").and_then(|v| v.as_str()).unwrap_or("");
+        let uuid = u.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+        if (protocol.contains("vless") && uuid.is_empty())
+            || (!protocol.contains("vless") && secret.is_empty())
+        {
+            return Err(invalid(format!(
+                "enabled user {} missing credential; refusing sync",
+                u.get("name").and_then(|v| v.as_str()).unwrap_or("?")
+            )));
+        }
+    }
     let mut notes = Vec::new();
     match core_name {
         "xray" => {
@@ -780,13 +973,7 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                 crate::safe_open::CAP_CONFIG_BYTES,
             )?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let inbound = cfg["inbounds"]
-                .as_array_mut()
-                .and_then(|a| {
-                    a.iter_mut()
-                        .find(|i| i.get("tag").and_then(|v| v.as_str()) == Some(tag))
-                })
-                .ok_or_else(|| invalid(format!("xray inbound tag {tag} not found")))?;
+            let inbound = unique_inbound_mut(&mut cfg, tag, "xray")?;
             // N-19: the live inbound protocol is truth; the
             // registry string is only a cross-check. Guessing the
             // client shape from a stale registry wrote trojan
@@ -941,13 +1128,7 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                 crate::safe_open::CAP_CONFIG_BYTES,
             )?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-            let inbound = cfg["inbounds"]
-                .as_array_mut()
-                .and_then(|a| {
-                    a.iter_mut()
-                        .find(|i| i.get("tag").and_then(|v| v.as_str()) == Some(tag))
-                })
-                .ok_or_else(|| invalid(format!("sing-box inbound tag {tag} not found")))?;
+            let inbound = unique_inbound_mut(&mut cfg, tag, "sing-box")?;
             let itype = inbound
                 .get("type")
                 .and_then(|v| v.as_str())
@@ -1234,7 +1415,9 @@ fn strip_hy2_auth(text: &str) -> String {
     }
     loop {
         let lines: Vec<&str> = out.split_inclusive('\n').collect();
-        let Some(i) = lines.iter().position(|l| l.starts_with("auth:")) else {
+        let Some(i) = lines.iter().position(|l| {
+            l.starts_with("auth:") || l.starts_with("\"auth\":") || l.starts_with("'auth':")
+        }) else {
             return out;
         };
         let mut j = i + 1;
@@ -1272,6 +1455,25 @@ fn sync_hy2_yaml(
     inject_main: bool,
 ) -> io::Result<String> {
     let mut base = strip_hy2_auth(text);
+    // B-C18: an auth key in a shape strip_hy2_auth does not
+    // remove (indented, flow mapping) would leave a duplicate
+    // `auth:` after append. Fail closed instead.
+    for line in base.lines() {
+        let t = line.trim_start();
+        if t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with("auth:")
+            || t.starts_with("\"auth\":")
+            || t.starts_with("'auth':")
+            || t.starts_with("{auth:")
+            || t.contains(", auth:")
+        {
+            return Err(invalid(
+                "hy2 config has an auth block in an unsupported shape; refusing to append a duplicate auth key",
+            ));
+        }
+    }
     let mut block = String::from(HY2_USERS_BEGIN);
     if enabled.is_empty() {
         // No registry users: back to plain password auth for the
@@ -2028,7 +2230,7 @@ mod ds115_users {
 
     fn row(name: &str, secret: &str) -> Value {
         json!({"name": name, "login": name, "secret": secret,
-               "uuid": "11111111-1111-4111-8111-111111111111",
+               "uuid": format!("11111111-1111-4111-8111-{:012x}", name.bytes().fold(0u64, |a, b| a * 31 + b as u64)),
                "flow": "", "email": format!("t/{name}"),
                "disabled": false, "blocked": ""})
     }
@@ -2456,5 +2658,61 @@ mod neon_ch_tests {
         let added = add_user(&root, "xray", "xhttp", "vless", "alice", None, None).unwrap();
         assert_eq!(added["flow"], json!(""));
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_users {
+    use super::*;
+    #[test]
+    fn registry_row_shape_fail_closed() {
+        for bad in [
+            json!({"core":"xray","tag":"t","protocol":"vless","users":[{"name":"alice","secret":"","uuid":"u"}]}),
+            json!({"core":"xray","tag":"t","users":[{"name":"alice","secret":"s","uuid":""}]}),
+            json!({"core":"xray","tag":"t","users":[{"name":"alice","secret":"s","uuid":"u","quota_gb":-1}]}),
+            json!({"core":"xray","tag":"t","users":[{"name":"alice","secret":"s","uuid":"u","disabled":"true"}]}),
+            json!({"core":"xray","tag":"t","users":[
+                {"name":"alice","secret":"s","uuid":"u1"},
+                {"name":"bob","secret":"s","uuid":"u2"}]}),
+        ] {
+            assert!(validate_registry_shape(&bad, "t").is_err(), "{bad}");
+        }
+        let ok = json!({"core":"xray","tag":"t","users":[
+            {"name":"alice","secret":"s","uuid":"u","quota_gb":1.5}]});
+        assert!(validate_registry_shape(&ok, "t").is_ok());
+    }
+    #[test]
+    fn duplicate_tag_and_bad_shape_refused() {
+        let mut cfg = json!({"inbounds":[
+            {"tag":"vless-in","settings":{"clients":[]}},
+            {"tag":"vless-in","settings":{"clients":[]}}]});
+        assert!(unique_inbound_mut(&mut cfg, "vless-in", "xray").is_err());
+        let mut cfg = json!({"inbounds":[{"tag":"vless-in","settings":"foreign"}]});
+        assert!(unique_inbound_mut(&mut cfg, "vless-in", "xray").is_err());
+        let mut cfg = json!({"inbounds":[{"tag":"vless-in","settings":{"clients":{}}}]});
+        assert!(unique_inbound_mut(&mut cfg, "vless-in", "xray").is_err());
+        let mut cfg = json!({"inbounds":[{"tag":"vless-in","users":"foreign"}]});
+        assert!(unique_inbound_mut(&mut cfg, "vless-in", "sing-box").is_err());
+    }
+    #[test]
+    fn hy2_auth_odd_shapes() {
+        // quoted top-level auth is stripped, not duplicated
+        let out = sync_hy2_yaml(
+            "listen: :443\n\"auth\":\n  type: password\n  password: old\n",
+            &[],
+            "mainpw",
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.matches("auth:").count(), 1, "{out}");
+        assert!(!out.contains("old"), "{out}");
+        // indented auth fails closed
+        assert!(sync_hy2_yaml(
+            "listen: :443\n  auth:\n    type: password\n",
+            &[],
+            "mainpw",
+            true
+        )
+        .is_err());
     }
 }

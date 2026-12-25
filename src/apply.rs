@@ -98,7 +98,33 @@ fn routing_match_entry(tok: &str) -> Value {
 /// to the one routing-state rule shape: {id, match:[{type,value}],
 /// domains, action, owner, order}, unknown rule fields preserved.
 /// `domains` carries the plain/full domain values.
-fn routing_rule_norm(r: &Value, id: String, owner: &str, order: usize) -> Value {
+fn routing_rule_norm(r: &Value, id: String, owner: &str, order: usize) -> io::Result<Value> {
+    // B-C02/S11: a non-object rule or wrong-typed match/domains
+    // used to norm to {match:[],action:direct} -- foreign content
+    // silently rewritten, possibly direct-all downstream.
+    if !r.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "routing rule is not an object; refusing to normalize it away",
+        ));
+    }
+    match r.get("match") {
+        None | Some(Value::String(_)) | Some(Value::Array(_)) => {}
+        Some(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "routing rule match is neither string nor array; refusing",
+            ))
+        }
+    }
+    if let Some(d) = r.get("domains") {
+        if !d.is_array() || !d.as_array().unwrap().iter().all(|v| v.is_string()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "routing rule domains is not a string array; refusing",
+            ));
+        }
+    }
     let (matches, domains): (Vec<Value>, Vec<String>) = match r.get("match") {
         Some(Value::String(csv)) => {
             let mut ms = Vec::new();
@@ -168,7 +194,7 @@ fn routing_rule_norm(r: &Value, id: String, owner: &str, order: usize) -> Value 
     out.entry("action").or_insert_with(|| json!("direct"));
     out.insert("owner".into(), json!(owner));
     out.insert("order".into(), json!(order));
-    Value::Object(out)
+    Ok(Value::Object(out))
 }
 
 /// Build the unified routing-state value. There is ONE shape:
@@ -181,6 +207,22 @@ fn routing_rule_norm(r: &Value, id: String, owner: &str, order: usize) -> Value 
 /// outbounds preserved), force version:1, normalize rules,
 /// replace manifest-owned rules wholesale (idempotent).
 fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> io::Result<Value> {
+    if !cur.is_object() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "routing state is not an object; refusing to overwrite",
+        ));
+    }
+    for (k, arr) in [("rules", true), ("outbounds", true), ("presets", false)] {
+        if let Some(v) = cur.get(k) {
+            if (arr && !v.is_array()) || (!arr && !v.is_object()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("routing state {k} has wrong type; refusing to overwrite"),
+                ));
+            }
+        }
+    }
     // N-55: convergent + collision-free ids. Existing manifest
     // rule ids are reused in order (re-applying the same manifest
     // is byte-identical); fresh ids are allocated above rule_seq
@@ -258,7 +300,7 @@ fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> io::Result<Va
                     o.remove("id");
                 }
             }
-            rules.push(routing_rule_norm(&r2, fallback, owner, order));
+            rules.push(routing_rule_norm(&r2, fallback, owner, order)?);
         }
     }
     for (i, r) in manifest_rules.iter().enumerate() {
@@ -277,7 +319,7 @@ fn routing_state_unified(cur: &Value, manifest_rules: &[Value]) -> io::Result<Va
         if let Some(o) = r2.as_object_mut() {
             o.remove("id");
         }
-        rules.push(routing_rule_norm(&r2, id, "manifest", order));
+        rules.push(routing_rule_norm(&r2, id, "manifest", order)?);
     }
     // rule_seq floor: max r<digits> in use, never decreases.
     for r in &rules {
@@ -330,7 +372,13 @@ pub fn config_state_files(
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
-    if let Some(pol) = m.get("policy").filter(|v| v.is_object()) {
+    if let Some(pol) = m.get("policy") {
+        if !pol.is_object() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "manifest policy is not an object; refusing",
+            ));
+        }
         let rel = crate::schema::POLICY_REL;
         let cur = crate::schema::merged_policy(read_json(root, rel)?, pol, now);
         files.push((
@@ -343,6 +391,12 @@ pub fn config_state_files(
             0o600,
         ));
         policy_out = Some(cur);
+        if pol.get("rules").is_some_and(|v| !v.is_array()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "manifest policy.rules is not an array; refusing",
+            ));
+        }
         if let Some(rules) = pol.get("rules").and_then(|v| v.as_array()) {
             let rel2 = "etc/ddr/.routing-state";
             let st = routing_state_unified(&read_json(root, rel2)?, rules)?;
@@ -1309,7 +1363,7 @@ pub fn backup_verified_file(root: &Path, src: &Path, rel: &str) -> io::Result<Op
         std::path::PathBuf::from(p)
     };
     let expected_sha = read_sidecar_hex(&sha_sidecar)?;
-    if !ct_eq(&tx::sha256_hex(&bytes), &expected_sha) {
+    if !ct_eq(&tx::sha256_hex(&bytes), &expected_sha.to_ascii_lowercase()) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "legacy backup checksum verification failed",
@@ -1445,7 +1499,10 @@ fn stage_backup(src: &Path) -> io::Result<StagedBackup> {
                 format!("size mismatch: {rel}"),
             ));
         }
-        if !ct_eq(&tx::sha256_hex(&data), f["sha256"].as_str().unwrap_or("")) {
+        if !ct_eq(
+            &tx::sha256_hex(&data),
+            &f["sha256"].as_str().unwrap_or("").to_ascii_lowercase(),
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("sha256 mismatch: {rel}"),
@@ -1588,7 +1645,6 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
             format!("backup destination is a symlink: {}", dest.display()),
         ));
     }
-    let (key, key_hex) = ensure_backup_auth_key(root)?;
     // N27: stage every source first. A present symlink/non-regular
     // source -- final component or any directory component under
     // root -- refuses the whole backup before a single bundle
@@ -1643,6 +1699,15 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
     // never a mixed bundle at dest.
     // Arena-A: create enforces the same caps restore does, so a
     // bundle is never written that restore would self-reject.
+    // B-C07: restore refuses an empty bundle; create must too,
+    // instead of reporting a successful unusable backup.
+    if staged.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "nothing to back up (no backup files present); refusing to create an empty bundle restore would reject",
+        ));
+    }
+    let (key, key_hex) = ensure_backup_auth_key(root)?;
     if staged.len() > 10_000 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1759,29 +1824,11 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
             return Err(e);
         }
     };
-    if dest_exists {
-        // Park the old bundle, swap the new one in, then drop the
-        // old. On swap failure the old bundle goes back.
-        let old = unique_sibling_dir(&parent, &name, "old")?;
-        // unique_sibling_dir created it; rename needs it gone.
-        fs::remove_dir(&old)?;
-        if let Err(e) = fs::rename(dest, &old) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err(e);
-        }
-        if let Err(e) = fs::rename(&staging, dest) {
-            let _ = fs::rename(&old, dest);
-            let _ = fs::remove_dir_all(&staging);
-            return Err(e);
-        }
-        let _ = fs::remove_dir_all(&old);
-    } else if let Err(e) = fs::rename(&staging, dest) {
-        let _ = fs::remove_dir_all(&staging);
-        return Err(e);
-    }
-    if let Ok(d) = fs::File::open(&parent) {
-        let _ = d.sync_all();
-    }
+    // B-C13: recovery key lands BEFORE the swap; a key-write
+    // failure must not report failure after the bundle already
+    // replaced the old one. The key value is the same root key
+    // on re-create, so writing it early is harmless if the swap
+    // then fails.
     // Separated recovery key (Bash external-backup rule). Same
     // value on re-create; atomic_write keeps it 0600. The keys
     // directory under root is symlink-checked like every other
@@ -1809,6 +1856,48 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
             )?;
             chown_root_sidecar(&key_path)?;
         }
+    }
+    if dest_exists {
+        // Park the old bundle, swap the new one in, then drop the
+        // old. On swap failure the old bundle goes back.
+        // B-C13 TOCTOU: re-verify dest right before parking it.
+        bundle_dest_replaceable(dest)?;
+        let old = unique_sibling_dir(&parent, &name, "old")?;
+        // unique_sibling_dir created it; rename needs it gone.
+        fs::remove_dir(&old)?;
+        if let Err(e) = fs::rename(dest, &old) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        if let Err(e) = fs::rename(&staging, dest) {
+            let _ = fs::rename(&old, dest);
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+        // An operator file that landed in dest during the build
+        // must not be deleted with the old bundle: preserve and
+        // report instead.
+        match bundle_dest_replaceable(&old) {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&old);
+            }
+            Err(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "new bundle installed at {}, but the replaced directory {} contains non-bundle files and was preserved",
+                        dest.display(),
+                        old.display()
+                    ),
+                ));
+            }
+        }
+    } else if let Err(e) = fs::rename(&staging, dest) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e);
+    }
+    if let Ok(d) = fs::File::open(&parent) {
+        let _ = d.sync_all();
     }
     Ok(entries
         .iter()
@@ -2350,11 +2439,31 @@ pub fn ota_target_dir_warning(root: &Path) -> Option<String> {
     }
 }
 
+/// DS2-01: OTA target owner. tx.write preserves the old
+/// binary's owner, so a non-root-owned abox-rs stayed
+/// non-root-owned (replaceable by that user) and the
+/// post-commit verify then failed with the journal already
+/// gone. As root, install explicitly root-owned; sandbox
+/// non-root runs keep preserve semantics.
+fn ota_owner() -> Option<(u32, u32)> {
+    // SAFETY: geteuid has no preconditions.
+    (unsafe { libc::geteuid() } == 0).then_some((0, 0))
+}
+
 fn ota_verify_installed(root: &Path, changed: &mut Vec<String>) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let p = root.join(OTA_TARGET_REL);
-    let m = fs::metadata(&p)?;
-    if m.mode() & 0o777 != 0o755 {
+    // DS2-02: fs::metadata followed a swapped-in symlink (to
+    // any root-owned 0755 file) and accepted a directory.
+    // The installed target must be a regular non-symlink
+    // file, exactly 0755 including special bits.
+    let m = fs::symlink_metadata(&p)?;
+    if !m.file_type().is_file() || m.file_type().is_symlink() {
+        return Err(ota_invalid(format!(
+            "installed {OTA_TARGET_REL} is not a regular file (symlink/dir refused)"
+        )));
+    }
+    if m.mode() & 0o7777 != 0o755 {
         return Err(ota_invalid(format!(
             "installed {OTA_TARGET_REL} mode {:04o} != 0755",
             m.mode() & 0o7777
@@ -2868,7 +2977,7 @@ pub fn apply_ota_with_keys(
                 }
             }
         }
-        tx.write(OTA_TARGET_REL, &data, 0o755)?;
+        tx.write_owned(OTA_TARGET_REL, &data, 0o755, ota_owner())?;
         changed.push(OTA_TARGET_REL.into());
         tx.write("etc/ddr/.ota-seq", format!("{seq}\n").as_bytes(), 0o600)?;
         tx.write(
@@ -2879,12 +2988,14 @@ pub fn apply_ota_with_keys(
         // A fresh OTA resets the rollback cursor: the next rollback
         // starts from the newest retained generation again.
         tx.delete("etc/ddr/.ota-rollback-gen")?;
+        // DS2-01: verify BEFORE commit, while rollback can
+        // still restore the old binary/seq/version.
+        ota_verify_installed(root, &mut changed)?;
         Ok(())
     })();
     match r {
         Ok(()) => {
             tx.commit()?;
-            ota_verify_installed(root, &mut changed)?;
             Ok(changed)
         }
         Err(e) => Err(err_with_rollback(e, tx.rollback())),
@@ -3014,8 +3125,9 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
         format!("{}\n", blocked_list.join("\n"))
     };
     let mut tx = Tx::begin(root)?;
+    let mut changed = vec![OTA_TARGET_REL.into()];
     let r = (|| -> io::Result<()> {
-        tx.write(OTA_TARGET_REL, &data, 0o755)?;
+        tx.write_owned(OTA_TARGET_REL, &data, 0o755, ota_owner())?;
         // Keep the high-water seq: lowering it re-admits the bad OTA.
         if cur_seq > 0 {
             tx.write("etc/ddr/.ota-seq", format!("{cur_seq}\n").as_bytes(), 0o600)?;
@@ -3032,13 +3144,12 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
         if !blocked.is_empty() {
             tx.write("etc/ddr/.ota-blocked", blocked.as_bytes(), 0o600)?;
         }
+        ota_verify_installed(root, &mut changed)?;
         Ok(())
     })();
     match r {
         Ok(()) => {
             tx.commit()?;
-            let mut changed = vec![OTA_TARGET_REL.into()];
-            ota_verify_installed(root, &mut changed)?;
             Ok(changed)
         }
         Err(e) => Err(err_with_rollback(e, tx.rollback())),
@@ -3090,6 +3201,37 @@ mod leg_b_tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, data).unwrap();
+    }
+
+    #[test]
+    fn ds2_02_ota_verify_refuses_symlink_and_dir() {
+        let root = std::env::temp_dir().join(format!("abox-ds202-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("usr/local/bin")).unwrap();
+        let target = root.join(OTA_TARGET_REL);
+        // Symlink to a root-owned-style 0755 file: refused.
+        let real = root.join("real-bin");
+        std::fs::write(&real, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&real, &target).unwrap();
+        }
+        let mut changed = Vec::new();
+        assert!(ota_verify_installed(&root, &mut changed).is_err());
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        assert!(ota_verify_installed(&root, &mut changed).is_err());
+        std::fs::remove_dir(&target).unwrap();
+        std::fs::write(&target, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(ota_verify_installed(&root, &mut changed).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -3485,7 +3627,7 @@ mod leg_b_tests {
         let r = json!({"id":"r1","owner":"custom","action":"direct",
             "match":[{"type":"domain_full","value":"exact.example.org"},
                      {"type":"domain_suffix","value":"example.com"}]});
-        let norm = routing_rule_norm(&r, "r9".into(), "custom", 0);
+        let norm = routing_rule_norm(&r, "r9".into(), "custom", 0).unwrap();
         assert_eq!(norm["match"][0]["type"], json!("domain"), "{norm}");
         let domains: Vec<&str> = norm["domains"]
             .as_array()
@@ -4140,5 +4282,31 @@ mod neon_v209_ota_dir_tests {
         fs::set_permissions(d.join("usr/local/bin"), fs::Permissions::from_mode(0o755)).unwrap();
         assert!(ota_target_dir_warning(&d).is_none());
         let _ = fs::remove_dir_all(&d);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_apply {
+    use super::*;
+    #[test]
+    fn routing_bad_shapes_refused() {
+        assert!(routing_state_unified(&json!({"rules":"foreign"}), &[]).is_err());
+        assert!(routing_state_unified(&json!({"rules":["foreign"]}), &[]).is_err());
+        assert!(routing_state_unified(&json!({}), &[json!("foreign")]).is_err());
+        assert!(
+            routing_state_unified(&json!({"rules":[{"match":42,"action":"direct"}]}), &[]).is_err()
+        );
+        assert!(routing_state_unified(&json!({"presets":"foreign"}), &[]).is_err());
+        assert!(routing_state_unified(&json!({"outbounds":"foreign"}), &[]).is_err());
+    }
+    #[test]
+    fn backup_create_empty_root_refused() {
+        let root = std::env::temp_dir().join(format!("abox-sweepb-empty-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let dest = root.join("bundle");
+        assert!(backup_create(&root, &dest).is_err());
+        assert!(!dest.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 }

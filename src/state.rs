@@ -73,14 +73,23 @@ pub fn parse_version(v: &str) -> Option<(u64, u64, u64)> {
                 j += 1;
             }
             parts.push(cur);
-            if parts.len() >= 3 && parts[..3].iter().all(|p| !p.is_empty()) {
-                return Some((
-                    parts[0].parse().ok()?,
-                    parts[1].parse().ok()?,
-                    parts[2].parse().ok()?,
-                ));
+            // B-C25: exactly 3 parts (a 4-part run is an IP),
+            // first component not a calendar year (a date), and
+            // overflow continues the scan instead of giving up.
+            if parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.len() <= 6) {
+                if let (Ok(a), Ok(b), Ok(c)) = (
+                    parts[0].parse::<u64>(),
+                    parts[1].parse::<u64>(),
+                    parts[2].parse::<u64>(),
+                ) {
+                    if a < 1900 {
+                        return Some((a, b, c));
+                    }
+                }
             }
-            i = start + 1;
+            // Skip the whole digit/dot run: rescanning inside
+            // an IP/date finds a spurious 3-part tail.
+            i = if j > start + 1 { j } else { start + 1 };
         } else {
             i += 1;
         }
@@ -237,7 +246,14 @@ pub fn load(root_path: &Path, opts: &LoadOpts) -> Result<State, String> {
         }
     };
     {
-        let names = user_names;
+        let mut names = user_names;
+        if names.len() > 1000 {
+            users_problems.push(format!(
+                "users.d has {} entries; only first 1000 inspected",
+                names.len()
+            ));
+            names.truncate(1000);
+        }
         for name in names {
             if !name.ends_with(".json") {
                 continue;
@@ -940,7 +956,18 @@ fn core_summaries(
                 // Strict UTF-8 (ds109 sweep): a corrupt pin is
                 // no pin, not a lossy-rewritten string.
                 let s = match String::from_utf8(bytes) {
-                    Ok(t) => t.chars().filter(|c| !c.is_whitespace()).collect::<String>(),
+                    Ok(t) => {
+                        let t = t.trim().to_string();
+                        if t.chars().any(|c| c.is_whitespace()) {
+                            // "abc def" is a corrupt pin, not "abcdef".
+                            problems.push(format!(
+                                "core-history/{core}.pin contains internal whitespace"
+                            ));
+                            String::new()
+                        } else {
+                            t
+                        }
+                    }
                     Err(_) => {
                         problems.push(format!("core-history/{core}.pin is not valid UTF-8"));
                         String::new()
@@ -1073,8 +1100,23 @@ fn core_summaries(
 /// sample-fallback branches (ds109): private keys
 /// (`*key*.pem`, any case) are never parsed as certificates.
 fn is_cert_name(name: &str) -> bool {
+    // B-C25: structural, not substring: monkey.pem is a cert
+    // candidate, private.pem / server_key.pem are keys.
     let lower = name.to_ascii_lowercase();
-    (lower.ends_with(".crt") || lower.ends_with(".pem")) && !lower.contains("key")
+    if !(lower.ends_with(".crt") || lower.ends_with(".pem")) {
+        return false;
+    }
+    let stem = lower
+        .strip_suffix(".crt")
+        .or_else(|| lower.strip_suffix(".pem"))
+        .unwrap_or(&lower);
+    !(stem == "key"
+        || stem == "private"
+        || stem.ends_with("_key")
+        || stem.ends_with("-key")
+        || stem.ends_with(".key")
+        || stem.contains("private_key")
+        || stem.contains("privatekey"))
 }
 
 fn cert_summaries(
@@ -1109,7 +1151,13 @@ fn cert_summaries(
                     continue;
                 }
             };
-            for name in names {
+            if names.len() > 1000 {
+                problems.push(format!(
+                    "/{dir} has {} entries; only first 1000 inspected",
+                    names.len()
+                ));
+            }
+            for name in names.into_iter().take(1000) {
                 if !is_cert_name(&name) {
                     continue;
                 }
@@ -1200,7 +1248,53 @@ impl State {
             .and_then(|v| v.as_array())
             .map(|a| a.len())
             .unwrap_or(0);
-        json!({
+        fn redact(v: &Value) -> Value {
+            match v {
+                Value::String(s) => Value::String(
+                    s.chars()
+                        .map(|c| {
+                            if c.is_control()
+                                || matches!(c, '\u{202a}'..='\u{202e}'
+                                    | '\u{2066}'..='\u{2069}' | '\u{200e}'
+                                    | '\u{200f}' | '\u{feff}')
+                            {
+                                ' '
+                            } else {
+                                c
+                            }
+                        })
+                        .collect::<String>()
+                        .split(' ')
+                        .map(|tok| {
+                            if let Some((scheme, rest)) = tok.split_once("://") {
+                                if let Some((_, host)) = rest.rsplit_once('@') {
+                                    return format!("{scheme}://***@{host}");
+                                }
+                            }
+                            tok.to_string()
+                        })
+                        .collect::<Vec<_>>()
+                        .join(" "),
+                ),
+                Value::Array(a) => Value::Array(a.iter().map(redact).collect()),
+                Value::Object(m) => Value::Object(
+                    m.iter()
+                        .map(|(k, val)| {
+                            let val = if envfile::is_secret_key(k)
+                                && val.as_str().is_some_and(|s| !s.is_empty())
+                            {
+                                Value::String("<redacted>".into())
+                            } else {
+                                redact(val)
+                            };
+                            (k.clone(), val)
+                        })
+                        .collect(),
+                ),
+                other => other.clone(),
+            }
+        }
+        redact(&json!({
             "shadow": true,
             "read_only": true,
             "build": BUILD,
@@ -1246,7 +1340,7 @@ impl State {
             "cores": self.cores,
             "certificates": self.certs,
             "problems": self.problems,
-        })
+        }))
     }
 }
 
@@ -1563,5 +1657,20 @@ mod ds109_tests {
             total += chunk.len();
         }
         assert!(total <= 128 * 1024 + 8192, "forwarded {total}");
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_state {
+    use super::*;
+    #[test]
+    fn version_and_cert_name() {
+        assert_eq!(parse_version("Xray 26.11.9 (go1.25)"), Some((26, 11, 9)));
+        assert_eq!(parse_version("built 2026.12.25 ver 1.2.3"), Some((1, 2, 3)));
+        assert_eq!(parse_version("addr 203.0.113.7 only"), None);
+        assert!(is_cert_name("monkey.pem"));
+        assert!(!is_cert_name("private.pem"));
+        assert!(!is_cert_name("server_key.pem"));
+        assert!(is_cert_name("server.crt"));
     }
 }

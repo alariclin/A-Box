@@ -29,6 +29,7 @@ echo neon-ch-fixture-ran
 BIN
 chmod +x "$WORK/release/abox-rs-0.1.999-$ARCH"
 openssl genpkey -algorithm ED25519 -out "$WORK/test-key.pem" >/dev/null 2>&1 || exit 1
+chmod 600 "$WORK/test-key.pem"
 PUB_B64="$(openssl pkey -in "$WORK/test-key.pem" -pubout -outform DER 2>/dev/null \
   | tail -c 32 | openssl base64 -e -A)"
 [[ ${#PUB_B64} == 44 ]] || { echo "FAIL derive test pubkey"; exit 1; }
@@ -41,7 +42,7 @@ python3 scripts/ota-meta.py mint \
   --seq "$EPOCH" --expires $(( $(date +%s) + 86400 )) \
   --out "$WORK/meta.unsigned.json" >/dev/null || exit 1
 python3 scripts/ota-meta.py sign --meta "$WORK/meta.unsigned.json" \
-  --key-file "$WORK/test-key.pem" \
+  --key-file "$WORK/test-key.pem" --expect-pubkey-b64 "$PUB_B64" \
   --out "$WORK/release/ota-meta-$ARCH.json" >/dev/null || exit 1
 cp "$WORK/release/abox-rs-0.1.999-$ARCH" "$WORK/release-tampered/"
 python3 - "$WORK/release/ota-meta-$ARCH.json" "$WORK/release-tampered/ota-meta-$ARCH.json" <<'PY'

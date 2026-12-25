@@ -991,6 +991,8 @@ pub fn valid_xhttp_path(p: &str) -> bool {
     !p.is_empty()
         && p.split('/').skip(1).all(|seg| {
             !seg.is_empty()
+                && seg != "."
+                && seg != ".."
                 && seg
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
@@ -1216,12 +1218,23 @@ pub struct WgcfProfile {
 }
 
 fn valid_wg_key(k: &str) -> bool {
-    // 32-byte WireGuard key, base64: 44 chars, one '=' pad.
-    k.len() == 44
-        && k.ends_with('=')
-        && k[..43]
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    // 32-byte WireGuard key, base64: 44 chars, one '=' pad,
+    // canonical pad bits in the last data char (B-C40).
+    if k.len() != 44 || !k.ends_with('=') {
+        return false;
+    }
+    let val = |c: u8| -> Option<u8> {
+        match c {
+            b'A'..=b'Z' => Some(c - b'A'),
+            b'a'..=b'z' => Some(c - b'a' + 26),
+            b'0'..=b'9' => Some(c - b'0' + 52),
+            b'+' => Some(62),
+            b'/' => Some(63),
+            _ => None,
+        }
+    };
+    let bytes = k.as_bytes();
+    bytes[..43].iter().all(|&c| val(c).is_some()) && val(bytes[42]).is_some_and(|v| v & 0x03 == 0)
 }
 
 fn valid_cidr(c: &str, v6: bool) -> bool {
@@ -1249,9 +1262,14 @@ fn valid_cidr(c: &str, v6: bool) -> bool {
 pub fn parse_wgcf_profile(text: &str) -> Result<WgcfProfile> {
     let (mut priv_k, mut peer, mut endpoint) = (None, None, None);
     let (mut addr4, mut addr6) = (None::<String>, None::<String>);
+    let mut section = "";
     for raw in text.lines() {
         let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+        if line.starts_with('[') {
+            section = line.trim_matches(|c| c == '[' || c == ']');
+            continue;
+        }
+        if line.is_empty() || line.starts_with('#') {
             continue;
         }
         let Some((key, value)) = line.split_once('=') else {
@@ -1262,16 +1280,16 @@ pub fn parse_wgcf_profile(text: &str) -> Result<WgcfProfile> {
         let value = value.split(['#', ';']).next().unwrap_or("").trim();
         let (key, value) = (key.trim(), value);
         match key {
-            "PrivateKey" if priv_k.is_none() => {
+            "PrivateKey" if priv_k.is_none() && section == "Interface" => {
                 priv_k = Some(value.split_whitespace().next().unwrap_or("").to_string())
             }
-            "PublicKey" if peer.is_none() => {
+            "PublicKey" if peer.is_none() && section == "Peer" => {
                 peer = Some(value.split_whitespace().next().unwrap_or("").to_string())
             }
-            "Endpoint" if endpoint.is_none() => {
+            "Endpoint" if endpoint.is_none() && section == "Peer" => {
                 endpoint = Some(value.split_whitespace().next().unwrap_or("").to_string())
             }
-            "Address" => {
+            "Address" if section == "Interface" => {
                 for tok in value.split(',') {
                     let tok = tok.trim();
                     if tok.is_empty() {
@@ -2800,5 +2818,18 @@ mod arena_a_tests {
             state.contains(r#""domains":["api.example.com","example.org"]"#),
             "{state}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_argo {
+    use super::*;
+    #[test]
+    fn path_and_wg_key_edges() {
+        assert!(valid_xhttp_path("/abc/def-1"));
+        assert!(!valid_xhttp_path("/../etc"));
+        assert!(!valid_xhttp_path("/./x"));
+        assert!(valid_wg_key(&format!("{}=", "A".repeat(43))));
+        assert!(!valid_wg_key(&format!("{}B=", "A".repeat(42))));
     }
 }

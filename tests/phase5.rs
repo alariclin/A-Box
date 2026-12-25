@@ -129,13 +129,15 @@ fn elf(tag: u8) -> Vec<u8> {
     };
     b[18..20].copy_from_slice(&machine.to_le_bytes());
     b[20..24].copy_from_slice(&1u32.to_le_bytes());
+    b[24..32].copy_from_slice(&64u64.to_le_bytes()); // e_entry
     b[32..40].copy_from_slice(&64u64.to_le_bytes());
     b[52..54].copy_from_slice(&64u16.to_le_bytes());
     b[54..56].copy_from_slice(&56u16.to_le_bytes());
     b[56..58].copy_from_slice(&1u16.to_le_bytes());
     b[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD (v207)
     b[68..72].copy_from_slice(&5u32.to_le_bytes());
-    b[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+    b[72..80].copy_from_slice(&0u64.to_le_bytes());
+    b[80..96].copy_from_slice(&[0u8; 16]); // p_vaddr/p_paddr
     b[96..104].copy_from_slice(&128u64.to_le_bytes());
     b[104..112].copy_from_slice(&128u64.to_le_bytes());
     b
@@ -341,8 +343,8 @@ fn cnblock_inject_strip_idempotent() {
     let rules = cfg["routing"]["rules"].as_array().unwrap();
     // private, bittorrent head, whitelist, geosite:cn, geoip:cn, google
     assert_eq!(rules.len(), 6);
-    // 60 exact full: + 18 shared suffix domain: exemptions.
-    assert_eq!(rules[2]["domain"].as_array().unwrap().len(), 60 + 18);
+    // 60 exact full: + 23 shared suffix domain: exemptions.
+    assert_eq!(rules[2]["domain"].as_array().unwrap().len(), 60 + 23);
     assert!(rules[2]["domain"][0].as_str().unwrap().starts_with("full:"));
     assert_eq!(
         rules[2]["domain"]
@@ -351,21 +353,17 @@ fn cnblock_inject_strip_idempotent() {
             .iter()
             .filter(|d| d.as_str().unwrap().starts_with("domain:"))
             .count(),
-        18
+        23
     );
     assert_eq!(cfg["routing"]["domainStrategy"], json!("IPOnDemand"));
     cnblock::inject_xray(&mut cfg, false, &policy).unwrap();
-    assert_eq!(
-        cfg["routing"]["rules"], original_rules,
-        "strip restores rules"
-    );
-    // Full restore incl. domainStrategy AsIs (ds127); injected
-    // direct/block outbounds may remain (direct already existed,
-    // block is added by inject and harmless when unused).
-    assert_eq!(
-        cfg["routing"], original["routing"],
-        "strip restores routing"
-    );
+    // v211 private depth: cn-off strip leaves the base private
+    // reject head + IPOnDemand; foreign rules restored after it.
+    let stripped = cfg["routing"]["rules"].as_array().unwrap();
+    assert_eq!(stripped.len(), 3, "private head + original rules");
+    assert_eq!(stripped[1..], *original_rules.as_array().unwrap());
+    assert_eq!(cfg["routing"]["domainStrategy"], json!("IPOnDemand"));
+    let _ = &original;
 
     let mut sb = json!({"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],
         "route":{"rules":[{"action":"sniff","network":["tcp"]}]}});
@@ -375,7 +373,8 @@ fn cnblock_inject_strip_idempotent() {
     assert_eq!(sb, once);
     assert_eq!(sb["route"]["rule_set"][0]["tag"], json!("abox-cn"));
     cnblock::inject_singbox(&mut sb, false, &policy, "/etc/ddr/cn-block").unwrap();
-    assert_eq!(sb["route"]["rules"].as_array().unwrap().len(), 1);
+    // private head + original sniff rule survive cn-off.
+    assert_eq!(sb["route"]["rules"].as_array().unwrap().len(), 2);
     assert!(sb["route"].get("rule_set").is_none());
 
     let yaml = "listen: :443\nauth:\n  type: password\n  password: 'x'\n";

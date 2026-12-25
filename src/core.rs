@@ -1390,10 +1390,13 @@ fn install_core_inner(
                 registry_rel,
             })
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(match tx.rollback() {
+            Ok(()) => e,
+            Err(rb) => io::Error::new(
+                e.kind(),
+                format!("{e}; rollback ALSO failed (journal kept): {rb}"),
+            ),
+        }),
     }
 }
 
@@ -2760,7 +2763,9 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
     let rules = vec![
         json!({"type": "field", "inboundTag": [XRAY_API_TAG],
                "outboundTag": XRAY_API_TAG}),
-        json!({"type": "field", "ip": ["127.0.0.0/8", "::1/128"],
+        // Private-space depth (v211): full private reject in
+        // the base head, cn-block on or off.
+        json!({"type": "field", "ip": crate::cnblock::PRIVATE_CIDRS,
                "outboundTag": "block"}),
         json!({"type": "field", "protocol": ["bittorrent"],
                "outboundTag": "block"}),
@@ -2768,7 +2773,7 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
                "outboundTag": "block"}),
     ];
     Ok(json!({
-        "log": {"loglevel": "warning"},
+        "log": {"loglevel": "none"},
         "api": {"tag": XRAY_API_TAG,
                 "services": ["HandlerService", "LoggerService", "StatsService"]},
         "stats": {},
@@ -2780,7 +2785,8 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
         },
         "inbounds": inbounds,
         "outbounds": [
-            {"tag": "direct", "protocol": "freedom"},
+            {"tag": "direct", "protocol": "freedom",
+             "settings": {"domainStrategy": "UseIPv4v6"}},
             {"tag": "block", "protocol": "blackhole"},
             {"tag": XRAY_API_TAG, "protocol": "freedom"}
         ],
@@ -2904,10 +2910,10 @@ pub fn singbox_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value>
     let route = json!({"final": "direct", "auto_detect_interface": true,
         "rules": [{"network": ["tcp"], "action": "sniff"},
                   {"action": "resolve"},
-                  {"ip_cidr": ["127.0.0.0/8", "::1/128"], "action": "reject"},
+                  {"ip_cidr": crate::cnblock::PRIVATE_CIDRS, "action": "reject"},
                   {"protocol": "bittorrent", "action": "reject"}]});
     Ok(json!({
-        "log": {"level": "warn", "timestamp": true},
+        "log": {"disabled": true, "level": "panic", "timestamp": true},
         "inbounds": inbounds,
         // S2: no sing-box "block" outbound. It is deprecated
         // since sing-box 1.11 (removed in later releases) and
@@ -3085,14 +3091,9 @@ pub fn hy2_traffic_stats_block(secret: &str) -> String {
 /// cn-block off left loopback reachable). cnblock::inject_hy2_yaml
 /// strips this marked block before injecting the cn ACL and
 /// re-appends it on strip, so exactly one `acl:` key exists.
-pub const HY2_BASE_ACL_YAML: &str = concat!(
-    "# A-Box base ACL begin (managed)\n",
-    "acl:\n  inline:\n",
-    "    - reject(127.0.0.0/8)\n",
-    "    - reject(::1/128)\n",
-    "    - direct(all)\n",
-    "# A-Box base ACL end\n",
-);
+pub fn hy2_base_acl_yaml() -> String {
+    crate::cnblock::hy2_base_acl_yaml()
+}
 
 pub fn hysteria_yaml(spec: &DeploySpec, secrets: &Secrets) -> io::Result<String> {
     let placeholder = hex(&urandom(32)?);
@@ -3177,7 +3178,8 @@ pub fn hysteria_yaml_with_stats_secret(
     out.push_str(&hy2_traffic_stats_block(stats_secret));
     // H-04: base loopback ACL always; cnblock::inject_hy2_yaml
     // swaps it for the cn ACL when cn-block is on.
-    out.push_str(HY2_BASE_ACL_YAML);
+    out.push_str(&hy2_base_acl_yaml());
+    out.push_str(crate::cnblock::HY2_OUTBOUNDS_YAML);
     Ok(out)
 }
 
@@ -3192,7 +3194,8 @@ pub fn shadowsocks_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Va
         "method": secrets.ss_method()?,
         "mode": "tcp_and_udp",
         "timeout": 300,
-        "fast_open": false
+        "fast_open": false,
+        "no_delay": true
     }))
 }
 
@@ -4258,10 +4261,13 @@ pub fn apply_configs(
             }
             Ok(changed)
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(match tx.rollback() {
+            Ok(()) => e,
+            Err(rb) => io::Error::new(
+                e.kind(),
+                format!("{e}; rollback ALSO failed (journal kept): {rb}"),
+            ),
+        }),
     }
 }
 
@@ -5675,12 +5681,12 @@ mod neon_ch_tests {
 
     #[test]
     fn h04_native_hy2_yaml_carries_base_loopback_acl() {
-        // Exact bytes pinned: cnblock::HY2_BASE_ACL_YAML is the
-        // literal twin (standalone mounts cannot cross-reference).
-        assert_eq!(
-            HY2_BASE_ACL_YAML,
-            "# A-Box base ACL begin (managed)\nacl:\n  inline:\n    - reject(127.0.0.0/8)\n    - reject(::1/128)\n    - direct(all)\n# A-Box base ACL end\n"
-        );
+        // v211: base ACL is the full private set + mode-46
+        // direct outbound, cn-block on or off.
+        let base = hy2_base_acl_yaml();
+        for cidr in crate::cnblock::PRIVATE_CIDRS {
+            assert!(base.contains(&format!("reject({cidr})")), "{base}");
+        }
         let spec = DeploySpec {
             core: CoreKind::Hysteria,
             mode: "HY2".into(),
@@ -5692,7 +5698,8 @@ mod neon_ch_tests {
             ..Default::default()
         };
         let yaml = hysteria_yaml(&spec, &secrets).unwrap();
-        assert!(yaml.contains(HY2_BASE_ACL_YAML), "{yaml}");
+        assert!(yaml.contains(&base), "{yaml}");
+        assert!(yaml.contains("mode: 46"), "{yaml}");
         assert_eq!(yaml.matches("\nacl:").count(), 1, "{yaml}");
     }
 }

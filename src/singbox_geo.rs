@@ -573,9 +573,29 @@ fn derived_is_fresh(root: &Path, tag: &str) -> bool {
         GeoKind::Geosite => "geosite.dat",
         GeoKind::Geoip => "geoip.dat",
     };
+    // B-C08: mtime alone kept a truncated/corrupt/symlinked
+    // derived file forever. Fresh = regular file (not symlink),
+    // parseable source-format JSON with a rules array, and
+    // mtime not older than the .dat.
+    let derived_path = root.join(rule_set_rel(tag));
+    match std::fs::symlink_metadata(&derived_path) {
+        Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() > 0 => {}
+        _ => return false,
+    }
+    let Ok(bytes) =
+        crate::safe_open::read_capped_nofollow(&derived_path, crate::safe_open::CAP_LARGE_BYTES)
+    else {
+        return false;
+    };
+    let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    if !v.is_object() || !v.get("rules").map(|r| r.is_array()).unwrap_or(false) {
+        return false;
+    }
     let mtime = |p: &Path| std::fs::metadata(p).and_then(|m| m.modified()).ok();
     match (
-        mtime(&root.join(rule_set_rel(tag))),
+        mtime(&derived_path),
         mtime(&root.join(GEO_DIR_REL).join(dat_name)),
     ) {
         (Some(derived), Some(dat)) => derived >= dat,
@@ -623,6 +643,23 @@ pub fn ensure_geo_rule_sets(
             .cloned()
             .ok_or_else(|| invalid("sing-box config route.rule_set is not an array"))?,
     };
+    // B-C08: duplicate rule-set tags make sing-box refuse to
+    // start; find-first silently kept the duplicate.
+    {
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for d in &defs {
+            if let Some(t) = tag_of(d) {
+                if !seen.insert(t) {
+                    return Err(invalid(format!(
+                        "sing-box config has duplicate rule-set tag {t}; refusing"
+                    )));
+                }
+            }
+        }
+    }
+    if cfg.get("route").map(|r| !r.is_object()).unwrap_or(false) {
+        return Err(invalid("sing-box config route is not an object"));
+    }
     let mut prune: BTreeSet<String> = BTreeSet::new();
     for tag in &refs {
         if parse_geo_tag(tag).is_none() {
@@ -1227,5 +1264,29 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_geo {
+    use super::*;
+    #[test]
+    fn duplicate_rule_set_tag_refused() {
+        let root = std::env::temp_dir().join(format!("abox-sweepb-geo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let mut cfg = json!({"route":{"rules":[],"rule_set":[
+            {"type":"local","tag":"geosite-cn","format":"source","path":"/x"},
+            {"type":"local","tag":"geosite-cn","format":"source","path":"/y"}]}});
+        assert!(ensure_geo_rule_sets(&root, &mut cfg, &BTreeSet::new()).is_err());
+        // corrupt derived file is never "fresh"
+        let dir = root.join(RULE_SET_DIR_REL);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("geosite-cn.json"), b"{truncated").unwrap();
+        let geo = root.join(GEO_DIR_REL);
+        std::fs::create_dir_all(&geo).unwrap();
+        std::fs::write(geo.join("geosite.dat"), b"x").unwrap();
+        assert!(!derived_is_fresh(&root, "geosite-cn"));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

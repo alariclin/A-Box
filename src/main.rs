@@ -635,6 +635,27 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
                 g.state_explicit = true;
                 i += 2;
             }
+            // sweep-v210 A10: --root=DIR / --state-dir=DIR were
+            // unrecognised (only --lang= was), fell into rest as
+            // an unknown flag and poisoned sensitive globals
+            // after them. Same sensitivity gate as the
+            // two-token forms; empty value is not a root.
+            a if a.starts_with("--root=")
+                && a.len() > "--root=".len()
+                && sensitive_ok(positionals, seen_unknown_flag, &positional_words) =>
+            {
+                g.root = PathBuf::from(&a["--root=".len()..]);
+                g.root_explicit = true;
+                i += 1;
+            }
+            a if a.starts_with("--state-dir=")
+                && a.len() > "--state-dir=".len()
+                && sensitive_ok(positionals, seen_unknown_flag, &positional_words) =>
+            {
+                g.state_dir = PathBuf::from(&a["--state-dir=".len()..]);
+                g.state_explicit = true;
+                i += 1;
+            }
             "--lang" if i + 1 < args.len() => {
                 g.lang = args[i + 1].clone();
                 g.lang_explicit = true;
@@ -1580,8 +1601,7 @@ fn deploy_converge(
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     for (rel, _, _) in &files {
@@ -2912,12 +2932,12 @@ fn wcfg(root: &std::path::Path, rel: &str, singbox: bool) -> std::io::Result<Val
             }
         }
         Err(_) if singbox => Ok(
-            json!({"log":{"level":"warn","timestamp":true},"inbounds":[],
+            json!({"log":{"disabled":true,"level":"panic","timestamp":true},"inbounds":[],
             // S2: no deprecated sing-box block outbound (unreferenced).
             "outbounds":[{"type":"direct","tag":"direct"}],
             "route":{"final":"direct","auto_detect_interface":true,"rules":[]}}),
         ),
-        Err(_) => Ok(json!({"log":{"loglevel":"warning"},"inbounds":[],
+        Err(_) => Ok(json!({"log":{"loglevel":"none"},"inbounds":[],
             "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],
             "routing":{"domainStrategy":"AsIs","rules":[]}})),
     }
@@ -4574,6 +4594,21 @@ const TUNE_REL: &str = "etc/sysctl.d/99-A-Box-tune.conf";
 const TUNE_SNAP_REL: &str = "etc/ddr/tune-backup/sysctl.conf";
 const TUNE_BODY: &str = "# A-Box tuning\nnet.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv4.tcp_fastopen=3\nfs.file-max=1048576\n";
 
+/// v211: legacy tuning disabled IPv6 outright
+/// (net.ipv6.conf.*.disable_ipv6=1), which breaks dual-stack
+/// egress (UseIPv4v6 / mode 46). Strip those lines wherever
+/// A-Box owns the file (snapshot + restore); foreign sysctl
+/// files are never edited.
+fn strip_disable_ipv6(text: &str) -> String {
+    text.lines()
+        .filter(|l| {
+            let t = l.trim();
+            !(t.starts_with("net.ipv6.conf.") && t.contains(".disable_ipv6"))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
 /// N25 (optimize): apply tuning. The pre-tuning snapshot is
 /// written ONCE -- re-applying must never overwrite it with
 /// the already-tuned body, or restore would restore tuning.
@@ -4603,7 +4638,8 @@ fn optimize_apply(
         // If the current file already IS our tuning (snapshot
         // lost / old version), the pre-tuning state is "no
         // file", not the tuned body.
-        let snap_body = if prev == TUNE_BODY { "" } else { &prev };
+        let stripped = strip_disable_ipv6(&prev);
+        let snap_body = if prev == TUNE_BODY { "" } else { &stripped };
         tx::atomic_write(&snap_path, snap_body.as_bytes(), 0o600)?;
     }
     tx::atomic_write(&path, TUNE_BODY.as_bytes(), 0o644)?;
@@ -4654,7 +4690,7 @@ fn optimize_restore(
             Err(e) => return Err(e),
         }
     } else {
-        tx::atomic_write(&path, prev.as_bytes(), 0o644)?;
+        tx::atomic_write(&path, strip_disable_ipv6(&prev).as_bytes(), 0o644)?;
     }
     if live {
         exec.run(&["sysctl", "--system"]).map_err(|e| {
@@ -7350,8 +7386,42 @@ fn wired_cmd(
     exec: &mut dyn apply::Executor,
     init: schema::Init,
 ) -> std::io::Result<Vec<String>> {
-    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
-    let has = |flag: &str| args.iter().any(|a| a == flag);
+    // Value-aware flag scan (sweep-v210 wired audit): a flag
+    // spelling in value position (`--password --port`) or
+    // after `--` is data, not a flag -- the old windows/any
+    // scan read it as one.
+    let arg = |flag: &str| -> Option<String> {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--" {
+                return None;
+            }
+            if args[i] == flag {
+                return args.get(i + 1).cloned();
+            }
+            if VALUE_FLAGS.contains(&args[i].as_str()) {
+                i += 1;
+            }
+            i += 1;
+        }
+        None
+    };
+    let has = |flag: &str| -> bool {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--" {
+                return false;
+            }
+            if args[i] == flag {
+                return true;
+            }
+            if VALUE_FLAGS.contains(&args[i].as_str()) {
+                i += 1;
+            }
+            i += 1;
+        }
+        false
+    };
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let root = &g.root;
     let sb = "etc/sing-box/config.json";
@@ -10243,6 +10313,10 @@ fn wired_cmd(
                                 uid: m.uid(),
                                 gid: m.gid(),
                                 mode: m.mode(),
+                                size: m.len(),
+                                signature_ok: ops::swapfile_signature_ok(
+                                    &root.join(ops::SWAPFILE_PATH.trim_start_matches('/')),
+                                ),
                             }
                         }
                     };
@@ -12249,8 +12323,42 @@ fn phase5_read_only(cmd: &str, args: &[String]) -> bool {
 }
 
 fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
-    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
-    let has = |flag: &str| args.iter().any(|a| a == flag);
+    // Value-aware flag scan (sweep-v210 wired audit): a flag
+    // spelling in value position (`--password --port`) or
+    // after `--` is data, not a flag -- the old windows/any
+    // scan read it as one.
+    let arg = |flag: &str| -> Option<String> {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--" {
+                return None;
+            }
+            if args[i] == flag {
+                return args.get(i + 1).cloned();
+            }
+            if VALUE_FLAGS.contains(&args[i].as_str()) {
+                i += 1;
+            }
+            i += 1;
+        }
+        None
+    };
+    let has = |flag: &str| -> bool {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--" {
+                return false;
+            }
+            if args[i] == flag {
+                return true;
+            }
+            if VALUE_FLAGS.contains(&args[i].as_str()) {
+                i += 1;
+            }
+            i += 1;
+        }
+        false
+    };
     let read_only = phase5_read_only(cmd, args);
     if !read_only && !prod_apply_allowed(g) {
         return emit(
@@ -19934,6 +20042,25 @@ mod wcfg_tests {
     use super::*;
 
     #[test]
+    fn sweep_a10_root_equals_form_recognised() {
+        let (g, rest) = extract_globals(&[
+            "--root=/tmp/abox-a10-root".to_string(),
+            "--state-dir=/tmp/abox-a10-state".to_string(),
+            "--live".to_string(),
+            "health".to_string(),
+        ]);
+        assert!(g.root_explicit && g.state_explicit);
+        assert!(g.root.ends_with("abox-a10-root"), "{:?}", g.root);
+        assert!(g.state_dir.ends_with("abox-a10-state"), "{:?}", g.state_dir);
+        assert!(g.live, "--live after --root= must stay honoured");
+        assert_eq!(rest, vec!["health".to_string()]);
+        // Empty value is not a root: falls through as unknown.
+        let (g2, rest2) = extract_globals(&["--root=".to_string(), "health".to_string()]);
+        assert!(!g2.root_explicit || g2.root == std::path::Path::new("/"));
+        assert!(rest2.iter().any(|a| a == "--root="));
+    }
+
+    #[test]
     fn wcfg_non_object_config_errors_not_panics() {
         let root = std::env::temp_dir().join(format!(
             "abox-wcfg-{}-{:x}",
@@ -20232,12 +20359,14 @@ mod n22_29_tests {
         b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
         b[18..20].copy_from_slice(&machine.to_le_bytes());
         b[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+        b[24..32].copy_from_slice(&64u64.to_le_bytes()); // e_entry in PT_LOAD
         b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
         b[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
         b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
         b[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
         b[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
         b[68..72].copy_from_slice(&5u32.to_le_bytes());
+        b[72..96].copy_from_slice(&[0u8; 24]); // p_offset/p_vaddr/p_paddr
         b[96..104].copy_from_slice(&120u64.to_le_bytes()); // p_filesz
         b[104..112].copy_from_slice(&120u64.to_le_bytes());
         b.extend_from_slice(tag.as_bytes());

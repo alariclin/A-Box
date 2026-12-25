@@ -211,7 +211,7 @@ fn n40_n65_uninstall_keeps_backups_periodic_marker_gate() {
     write(
         &r,
         "etc/periodic/daily/abox-acme-renew",
-        "#!/bin/sh\n# Managed by A-Box: daily ACME renewal check.\nexec /usr/local/bin/abox-rs acme renew --root / --live\n",
+        "#!/bin/sh\n# Managed by A-Box: daily ACME renewal check (OpenRC periodic).\nexport ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1\nexec /usr/local/bin/abox-rs acme renew --root / --live\n",
     );
     let o = run(&r, &["uninstall", "--family", "full"]);
     // v207: unrecorded xray family = incomplete uninstall (Err),

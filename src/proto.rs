@@ -193,7 +193,11 @@ impl TrojanSpec {
                         "shortIds": [self.short_id],
                         "minClientVer": "1.8.2"
                     }
-                }
+                },
+                // Same sniffing as vless-in: without it domain
+                // cn-block/whitelist rules never see trojan
+                // traffic addressed by IP (v211 protocol audit).
+                "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}
             }),
             _ => json!({
                 "type": "trojan",
@@ -304,7 +308,8 @@ impl SocksSpec {
                     "listen": self.listen,
                     "port": self.port,
                     "protocol": "socks",
-                    "settings": settings
+                    "settings": settings,
+                    "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}
                 })
             }
             _ => {
@@ -343,7 +348,7 @@ impl SocksSpec {
 fn skeleton(core: CoreKind) -> Value {
     match core {
         CoreKind::SingBox => json!({
-            "log": {"level": "warn", "timestamp": true},
+            "log": {"disabled": true, "level": "panic", "timestamp": true},
             "inbounds": [],
             // S2: sing-box block outbound is deprecated/removed
             // upstream and unreferenced (reject action instead).
@@ -351,9 +356,10 @@ fn skeleton(core: CoreKind) -> Value {
             "route": {"final": "direct", "auto_detect_interface": true, "rules": []}
         }),
         _ => json!({
-            "log": {"loglevel": "warning"},
+            "log": {"loglevel": "none"},
             "inbounds": [],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"},
+            "outbounds": [{"tag": "direct", "protocol": "freedom",
+                           "settings": {"domainStrategy": "UseIPv4v6"}},
                           {"tag": "block", "protocol": "blackhole"}],
             "routing": {"domainStrategy": "AsIs", "rules": []}
         }),
@@ -390,6 +396,67 @@ fn port_span(ib: &Value) -> Option<(u64, u64)> {
             (Some(lo), Some(hi)) if lo <= hi => Some((lo, hi)),
             _ => Some((1, 65535)),
         },
+    }
+}
+
+/// All spans of a (possibly comma-list) port spec: "443,8443"
+/// is two singletons, not the full range (B-C16).
+fn port_spans(ib: &Value) -> Vec<(u64, u64)> {
+    if let Some(text) = ib.get("port").and_then(|v| v.as_str()) {
+        if text.contains(',') {
+            return text
+                .split(',')
+                .map(|part| {
+                    let part = part.trim();
+                    match part.split_once('-') {
+                        Some((a, b)) => {
+                            let (a, b) = (a.trim().parse::<u64>(), b.trim().parse::<u64>());
+                            match (a, b) {
+                                (Ok(lo), Ok(hi)) if lo >= 1 && lo <= hi && hi <= 65535 => (lo, hi),
+                                _ => (1, 65535),
+                            }
+                        }
+                        None => match part.parse::<u64>() {
+                            Ok(n) if (1..=65535).contains(&n) => (n, n),
+                            _ => (1, 65535),
+                        },
+                    }
+                })
+                .collect();
+        }
+    }
+    port_span(ib).into_iter().collect()
+}
+
+fn spans_any_overlap(a: &[(u64, u64)], b: &[(u64, u64)]) -> bool {
+    a.iter().any(|x| b.iter().any(|y| spans_overlap(*x, *y)))
+}
+
+/// Listen-address overlap: wildcard (absent/empty/0.0.0.0/::)
+/// overlaps everything; specific addresses overlap only when
+/// equal (v4-mapped v6 normalized). Loopback vs public and
+/// v4 vs v6 specifics can coexist (B-C16).
+fn listen_overlap(a: &Value, b: &Value) -> bool {
+    fn norm(ib: &Value) -> Option<String> {
+        let raw = ib
+            .get("listen")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .trim_matches(['[', ']'])
+            .to_ascii_lowercase();
+        match raw.as_str() {
+            "" | "0.0.0.0" | "::" | "*" => None,
+            _ => Some(
+                raw.strip_prefix("::ffff:")
+                    .map(|v| v.to_string())
+                    .unwrap_or(raw),
+            ),
+        }
+    }
+    match (norm(a), norm(b)) {
+        (None, _) | (_, None) => true,
+        (Some(x), Some(y)) => x == y,
     }
 }
 
@@ -432,11 +499,21 @@ fn transports(ib: &Value) -> (bool, bool) {
             }
             // Explicit network pin (xray settings.network /
             // sing-box network) narrows the bind.
-            let net = ib
+            // sing-box network may be an array ["tcp","udp"].
+            let net_val = ib
                 .pointer("/settings/network")
-                .or_else(|| ib.get("network"))
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
+                .or_else(|| ib.get("network"));
+            if let Some(arr) = net_val.and_then(|v| v.as_array()) {
+                let has = |n: &str| arr.iter().any(|v| v.as_str() == Some(n));
+                return match (has("tcp"), has("udp")) {
+                    (true, true) => (true, true),
+                    (false, true) => (false, true),
+                    (true, false) => (true, false),
+                    // Unknown/empty array: conservative both.
+                    (false, false) => (true, true),
+                };
+            }
+            let net = net_val.and_then(|v| v.as_str()).unwrap_or("");
             match net {
                 "udp" => (false, true),
                 "tcp,udp" | "udp,tcp" => (true, true),
@@ -467,7 +544,8 @@ pub fn check_cross_core_collision(
     target: CoreKind,
     inbound: &Value,
 ) -> io::Result<()> {
-    let Some(new_span) = port_span(inbound) else {
+    let new_spans = port_spans(inbound);
+    let Some(new_span) = new_spans.first().copied() else {
         return Ok(());
     };
     let new_port = new_span.0;
@@ -507,8 +585,9 @@ pub fn check_cross_core_collision(
         })?;
         if let Some(inbounds) = cfg.get("inbounds").and_then(|v| v.as_array()) {
             for ib in inbounds {
-                if port_span(ib).is_some_and(|sp| spans_overlap(sp, new_span))
+                if spans_any_overlap(&port_spans(ib), &new_spans)
                     && transports_overlap(ib, inbound)
+                    && listen_overlap(ib, inbound)
                 {
                     return Err(collide(
                         core.name(),
@@ -650,12 +729,26 @@ pub fn merge_inbound(cfg: &mut Value, inbound: Value) -> io::Result<bool> {
     // the xray api inbound on its configured port): merging
     // would produce a config that cannot bind. UDP-only types
     // (hysteria2/tuic) may share a number with TCP inbounds.
-    if let Some(new_span) = port_span(&inbound) {
+    // B-C01: duplicate tag inbound would survive the merge
+    // with its old credentials; refuse ambiguous config.
+    if inbounds
+        .iter()
+        .filter(|i| i.get("tag").and_then(|v| v.as_str()) == Some(tag.as_str()))
+        .count()
+        > 1
+    {
+        return Err(invalid(format!(
+            "config has duplicate inbound tag {tag}; refusing merge"
+        )));
+    }
+    let new_spans = port_spans(&inbound);
+    if let Some(new_span) = new_spans.first().copied() {
         for ib in inbounds.iter() {
             let other_tag = ib.get("tag").and_then(|v| v.as_str()).unwrap_or("");
             if other_tag != tag
-                && port_span(ib).is_some_and(|sp| spans_overlap(sp, new_span))
+                && spans_any_overlap(&port_spans(ib), &new_spans)
                 && transports_overlap(ib, &inbound)
+                && listen_overlap(ib, &inbound)
             {
                 return Err(invalid(format!(
                     "inbound {tag} port {} collides with existing inbound {other_tag}",
@@ -799,8 +892,7 @@ fn apply_addon_preserving(
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     let _ = tx::chown_service_config(root, &rel);
@@ -1071,8 +1163,7 @@ pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<S
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     Ok(vec![format!(
@@ -1184,21 +1275,31 @@ fn strip_routing_refs(cfg: &mut Value, tag: &str) -> usize {
         else {
             continue;
         };
-        let before = rules.len();
-        rules.retain_mut(|rule| {
-            let Some(obj) = rule.as_object_mut() else {
-                return true;
-            };
-            match obj.get_mut(field) {
-                Some(Value::Array(tags)) => {
-                    tags.retain(|t| t.as_str() != Some(tag));
-                    !tags.is_empty()
+        fn strip_in(rules: &mut Vec<Value>, field: &str, tag: &str) -> usize {
+            let before = rules.len();
+            rules.retain_mut(|rule| {
+                let Some(obj) = rule.as_object_mut() else {
+                    return true;
+                };
+                // Logical sub-rules (sing-box type:logical).
+                if let Some(Value::Array(sub)) = obj.get_mut("rules") {
+                    strip_in(sub, field, tag);
+                    if sub.is_empty() {
+                        return false;
+                    }
                 }
-                Some(Value::String(t)) => t != tag,
-                _ => true,
-            }
-        });
-        dropped += before - rules.len();
+                match obj.get_mut(field) {
+                    Some(Value::Array(tags)) => {
+                        tags.retain(|t| t.as_str() != Some(tag));
+                        !tags.is_empty()
+                    }
+                    Some(Value::String(t)) => t != tag,
+                    _ => true,
+                }
+            });
+            before - rules.len()
+        }
+        dropped += strip_in(rules, field, tag);
     }
     dropped
 }
@@ -1227,15 +1328,22 @@ fn registry_user_count(root: &Path, core_name: &str, tag: &str) -> io::Result<us
             "registry {rel} identity mismatch; refusing inbound delete"
         )));
     }
-    Ok(reg
-        .get("users")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter(|u| u.get("name").and_then(|v| v.as_str()) != Some("main"))
-                .count()
-        })
-        .unwrap_or(0))
+    // B-C16: non-array users is corrupt, not zero users --
+    // delete protection must fail closed.
+    let users = reg.get("users").and_then(|v| v.as_array()).ok_or_else(|| {
+        invalid(format!(
+            "registry {rel} users is not an array; refusing inbound delete"
+        ))
+    })?;
+    if users.iter().any(|u| !u.is_object()) {
+        return Err(invalid(format!(
+            "registry {rel} has non-object user row; refusing inbound delete"
+        )));
+    }
+    Ok(users
+        .iter()
+        .filter(|u| u.get("name").and_then(|v| v.as_str()) != Some("main"))
+        .count())
 }
 
 /// Delete ONE main-stack inbound (vless-in / xhttp / ss-in /
@@ -1428,9 +1536,18 @@ pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result
     // MODE: only rewritten when one is recorded; the remainder
     // either has a MODE name or MODE is cleared (see doc).
     let env_cur = read_env_cur(root)?;
+    // Last MODE= wins (shell semantics), `export MODE=` counts.
     let cur_mode = env_cur
         .lines()
-        .find_map(|l| l.strip_prefix("MODE="))
+        .filter_map(|l| {
+            let l = l.trim_start();
+            let l = l
+                .strip_prefix("export ")
+                .map(|r| r.trim_start())
+                .unwrap_or(l);
+            l.strip_prefix("MODE=")
+        })
+        .next_back()
         .unwrap_or("")
         .trim()
         .trim_matches(['"', '\''])
@@ -1465,7 +1582,8 @@ pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result
         Some(id) if !has(tag) => vec![id],
         _ => Vec::new(),
     };
-    let sub_text = subscription::strip(&subscription::read_existing(root), &strip);
+    let sub_existing = subscription::read_existing(root);
+    let sub_text = subscription::strip(&sub_existing, &strip);
 
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
@@ -1475,17 +1593,22 @@ pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result
             }
             None => tx.delete(&rel)?,
         }
-        tx.write("etc/ddr/.env", env_text.as_bytes(), 0o600)?;
-        for (rel2, data) in subscription::files(&sub_text) {
-            tx.write(&rel2, &data, 0o600)?;
+        // B-C16: a delete must not create .env/subscription
+        // files that never existed.
+        if !env_cur.is_empty() {
+            tx.write("etc/ddr/.env", env_text.as_bytes(), 0o600)?;
+        }
+        if !sub_existing.is_empty() {
+            for (rel2, data) in subscription::files(&sub_text) {
+                tx.write(&rel2, &data, 0o600)?;
+            }
         }
         Ok(())
     })();
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     let _ = tx::chown_service_config(root, &rel);
@@ -2242,5 +2365,54 @@ mod ds101_tests {
             "{cfg}"
         );
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_proto {
+    use super::*;
+    #[test]
+    fn merge_duplicate_tag_refused() {
+        let mut cfg = json!({"inbounds":[
+            {"tag":"vless-in","port":443},{"tag":"vless-in","port":8443}]});
+        assert!(merge_inbound(&mut cfg, json!({"tag":"vless-in","port":443})).is_err());
+    }
+    #[test]
+    fn transports_network_array_and_comma_ports() {
+        assert_eq!(
+            transports(&json!({"type":"vless","network":["tcp","udp"]})),
+            (true, true)
+        );
+        assert_eq!(
+            transports(&json!({"type":"vless","network":["udp"]})),
+            (false, true)
+        );
+        assert_eq!(
+            port_spans(&json!({"port":"443,8443"})),
+            vec![(443, 443), (8443, 8443)]
+        );
+        assert!(!spans_any_overlap(
+            &port_spans(&json!({"port":"443,8443"})),
+            &[(1000, 1000)]
+        ));
+    }
+    #[test]
+    fn listen_overlap_matrix() {
+        let lo = json!({"listen":"127.0.0.1"});
+        let pub_ = json!({"listen":"203.0.113.7"});
+        let wild = json!({});
+        let v6lo = json!({"listen":"::1"});
+        assert!(!listen_overlap(&lo, &pub_));
+        assert!(!listen_overlap(&lo, &v6lo));
+        assert!(listen_overlap(&lo, &wild));
+        assert!(listen_overlap(&lo, &json!({"listen":"::ffff:127.0.0.1"})));
+    }
+    #[test]
+    fn strip_routing_refs_logical() {
+        let mut cfg = json!({"route":{"rules":[
+            {"type":"logical","mode":"and","rules":[{"inbound":["hy2-in"]}]},
+            {"inbound":["vless-in"]}]}});
+        assert_eq!(strip_routing_refs(&mut cfg, "hy2-in"), 1);
+        assert_eq!(cfg["route"]["rules"].as_array().unwrap().len(), 1);
     }
 }

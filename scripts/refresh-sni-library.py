@@ -195,8 +195,8 @@ def resolve(host, timeout):
         if answers:
             return 0, answers
         rcode6, answers6, cnames6 = _doh_query(name, "AAAA", timeout)
-        if rcode6 is None:
-            return None, []
+        if rcode6 is None or rcode6 != 0:
+            return rcode6, []
         if answers6:
             return 0, answers6
         targets = cnames or cnames6
@@ -270,6 +270,19 @@ def main(argv=None):
     ap.add_argument("--doh-timeout", type=float, default=8.0)
     ap.add_argument("--tls-timeout", type=float, default=8.0)
     args = ap.parse_args(argv)
+    # B-C35: bounded workers/date; limit sampling never writes.
+    if not (1 <= args.workers <= 64):
+        print("--workers must be 1..64", file=sys.stderr); return 2
+    if args.limit < 0:
+        print("--limit must be >= 0", file=sys.stderr); return 2
+    if args.date:
+        try:
+            d = datetime.date.fromisoformat(args.date)
+        except ValueError:
+            print("--date must be YYYY-MM-DD", file=sys.stderr); return 2
+        today = datetime.datetime.now(datetime.timezone.utc).date()
+        if d > today or (today - d).days > 366:
+            print("--date out of reasonable range", file=sys.stderr); return 2
 
     with open(args.input, encoding="utf-8") as fh:
         hosts = parse_candidates(fh.read())
@@ -304,6 +317,8 @@ def main(argv=None):
     print(f"total={len(hosts)} kept={len(kept)} counts={counts}")
 
     if args.report:
+        if os.path.islink(args.report):
+            print("refusing to write report through symlink", file=sys.stderr); return 2
         report = {
             "date": date,
             "total": len(hosts),
@@ -323,17 +338,27 @@ def main(argv=None):
 
     if args.dry_run:
         return 0
+    if args.limit > 0:
+        print("--limit sampling run: refusing to write candidate file", file=sys.stderr)
+        return 2
     gate = write_gate_error(len(hosts), counts)
     if gate and not args.allow_small:
         print(f"write gate: {gate}", file=sys.stderr)
         return 1
     output = args.output or args.input
+    if os.path.islink(output):
+        print("refusing to write through symlink output", file=sys.stderr); return 2
     body = render_candidates(kept, date, len(hosts), counts)
     out_dir = os.path.dirname(os.path.abspath(output))
     fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".sni-candidates.")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as fh:
             fh.write(body)
+            fh.flush(); os.fsync(fh.fileno())
+        try:
+            os.chmod(tmp, os.stat(output).st_mode & 0o777)
+        except OSError:
+            os.chmod(tmp, 0o644)
         os.replace(tmp, output)
     except BaseException:
         try:

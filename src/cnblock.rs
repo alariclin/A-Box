@@ -11,10 +11,13 @@
 //! direct(suffix:shared table) before reject(geosite:cn) and
 //! reject(geoip:cn), same .dat files.
 //! - shadowsocks-rust: ss-cn.acl exported from the .dat pair with
-//!   generation-time subtraction of whitelist/exempt domain rules
-//!   (SS ACL has no domain-before-IP order, so the CIDR layer can
-//!   still block an exempt name resolving to a CN address: one
-//!   tier weaker, stated not hidden)
+//!   generation-time subtraction of whitelist/exempt domain rules,
+//!   plus an outbound_allow_list for the .cn exempt families and
+//!   complement regexes replacing the bare `cn` suffix (SS ACL
+//!   checks block before allow and has no domain-before-IP order,
+//!   so the CIDR layer can still block most exempt names
+//!   resolving to a CN address: one tier weaker, stated not
+//!   hidden)
 //!
 //! Inject/strip are idempotent: disabling restores the pre-inject
 //! rule list exactly (segment shapes match Bash cn_seg/is_wl_rule).
@@ -72,6 +75,15 @@ pub const PRIVATE_CIDRS: &[&str] = &[
     "2001::/32",
     "2001:db8::/32",
     "2002::/16",
+    // B-S02: IPv4-mapped private ranges (core may not normalize
+    // ::ffff:127.0.0.1 to the v4 form before matching).
+    "::ffff:0:0/104",
+    "::ffff:7f00:0/104",
+    "::ffff:a00:0/104",
+    "::ffff:ac10:0/108",
+    "::ffff:c0a8:0/112",
+    "::ffff:a9fe:0/112",
+    "::ffff:6440:0/106",
 ];
 /// Pre-v206 private segment shape: strip/re-inject must still
 /// recognise it or an upgraded config would stack segments and a
@@ -196,6 +208,24 @@ fn whitelist_universe() -> BTreeSet<&'static str> {
 /// depot CDN cache nodes assigned by Valve); steamcontent.com
 /// as a whole and steamstatic.com have no geosite:cn mis-kill
 /// evidence and are NOT exempted.
+/// .cn families (2026-12-25 mis-kill audit): geosite:cn ships
+/// the bare suffix `cn`, so EVERY .cn name is domain-blocked
+/// and the 198 exact whitelist entries contain no .cn name at
+/// all. Only the functional families are exempted, narrowly:
+/// googleapis.cn / gstatic.cn are the .cn mirrors of the
+/// admitted googleapis.com / gstatic.com families (fonts,
+/// services, oauth2, www live under googleapis.cn; www, fonts,
+/// ssl, csi, connectivitycheck under gstatic.cn, DNS-checked
+/// 2026-12-25); idmsa.apple.com.cn is Apple ID authentication
+/// (the .cn twin of exact-whitelisted idmsa.apple.com);
+/// smoot.apple.com.cn and smoot.apple.cn are the Siri/search
+/// api.smoot endpoints. NOT exempted: apple.com.cn / apple.cn
+/// as a whole (mainland store, developer, find and Private
+/// Relay gateway bodies, some on mainland addresses),
+/// icloud.com.cn and apple-dns.cn (mainland iCloud operated
+/// in China, resolving to mainland addresses -- kept blocked),
+/// google.cn (mainland service body), ggpht.cn (user content),
+/// doubleclick.cn (ads).
 pub const EXEMPT_SUFFIXES: &[&str] = &[
     "googleapis.com",
     "gstatic.com",
@@ -215,6 +245,11 @@ pub const EXEMPT_SUFFIXES: &[&str] = &[
     "globalsign.com",
     "crashlytics.com",
     "steampipe.steamcontent.com",
+    "googleapis.cn",
+    "gstatic.cn",
+    "idmsa.apple.com.cn",
+    "smoot.apple.com.cn",
+    "smoot.apple.cn",
 ];
 
 /// Suffix exemptions under policy: tier=off exempts nothing on
@@ -295,11 +330,36 @@ fn is_xray_wl_rule(r: &Value, universe: &BTreeSet<&str>) -> bool {
 
 fn is_xray_head(r: &Value) -> bool {
     *r == json!({"type":"field","ip":["127.0.0.0/8","::1/128"],"outboundTag":"block"})
+        || *r == json!({"type":"field","ip":PRIVATE_CIDRS,"outboundTag":"block"})
         || (r.get("inboundTag").is_some() && r.get("outboundTag") == r.pointer("/inboundTag/0"))
 }
 fn is_xray_bittorrent_head(r: &Value) -> bool {
     *r == json!({"type":"field","protocol":["bittorrent"],"outboundTag":"block"})
         || *r == json!({"type":"field","domain":["geosite:category-ads-all"],"outboundTag":"block"})
+}
+
+/// B-C02: a present-but-wrong-typed container is foreign/corrupt
+/// config, never an empty set to silently overwrite.
+fn shape_gate(cfg: &Value, path: &[&str], want_array: bool, what: &str) -> io::Result<()> {
+    let mut cur = cfg;
+    for k in path {
+        match cur.get(k) {
+            Some(v) => cur = v,
+            None => return Ok(()),
+        }
+    }
+    let ok = if want_array {
+        cur.is_array()
+    } else {
+        cur.is_object()
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{what} present but wrong type; refusing to overwrite foreign config"
+        )))
+    }
 }
 
 /// Inject (on=true) or strip (on=false) the CN segment in an Xray
@@ -310,7 +370,10 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
     }
     let seg = xray_segment();
     let universe = whitelist_universe();
-    if cfg.get("routing").map(|r| !r.is_object()).unwrap_or(true) {
+    shape_gate(cfg, &["routing"], false, "xray routing")?;
+    shape_gate(cfg, &["routing", "rules"], true, "xray routing.rules")?;
+    shape_gate(cfg, &["outbounds"], true, "xray outbounds")?;
+    if cfg.get("routing").is_none() {
         cfg["routing"] = json!({"domainStrategy":"IPOnDemand","rules":[]});
     }
     let rules = cfg
@@ -324,6 +387,16 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         .filter(|r| !is_xray_segment_rule(r) && !is_xray_wl_rule(r, &universe))
         .collect();
     if !on {
+        // Private-space depth (v211): stripping cn-block leaves
+        // the full private reject behind, after the head rules.
+        let mut rest = rest;
+        if had_seg && !rest.iter().any(|r| *r == seg[0]) {
+            let at = rest
+                .iter()
+                .position(|r| !is_xray_head(r))
+                .unwrap_or(rest.len());
+            rest.insert(at, seg[0].clone());
+        }
         cfg["routing"]["rules"] = json!(rest);
         // Inject forced IPOnDemand; strip restores the Xray
         // default so disabling cn-block does not leave the
@@ -349,6 +422,13 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
     }
     let wl = effective_whitelist(policy);
     let hktwmo = schema::policy_bool(policy, "block_hktwmo", false);
+    // Ads mis-kill (v211): category-ads-all contains exempt
+    // families (crashlytics.com); the ads head must sit AFTER
+    // the whitelist rule, never before it.
+    let ads_rule =
+        json!({"type":"field","domain":["geosite:category-ads-all"],"outboundTag":"block"});
+    let had_ads = rest.contains(&ads_rule);
+    let rest: Vec<Value> = rest.into_iter().filter(|r| *r != ads_rule).collect();
     let priv_at = rest
         .iter()
         .position(|r| !is_xray_head(r))
@@ -358,7 +438,9 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         .position(|r| !is_xray_bittorrent_head(r))
         .unwrap_or(rest.len() - priv_at);
     let mut out: Vec<Value> = rest[..priv_at].to_vec();
-    out.push(seg[0].clone());
+    if !out.contains(&seg[0]) {
+        out.push(seg[0].clone());
+    }
     out.extend(rest[priv_at..priv_at + head_len].iter().cloned());
     if !wl.is_empty() {
         // Private rule above, exemptions here, geosite:cn next:
@@ -373,6 +455,9 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
             "domain": domains,
             "outboundTag":"direct"}));
     }
+    if had_ads {
+        out.push(ads_rule);
+    }
     out.push(seg[1].clone());
     out.push(seg[2].clone());
     if hktwmo {
@@ -385,9 +470,25 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
     ensure_outbound(
         cfg,
         "direct",
-        json!({"protocol":"freedom","tag":"direct"}),
+        json!({"protocol":"freedom","tag":"direct",
+               "settings":{"domainStrategy":"UseIPv4v6"}}),
         true,
     )?;
+    // Existing direct freedom: IPv4-preferred dual-stack egress
+    // (UseIPv4v6, v211; mirrors Hy2 mode 46). Only the managed
+    // direct tag is patched; foreign settings keys survive.
+    if let Some(outs) = cfg.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
+        for o in outs.iter_mut() {
+            if o.get("tag").and_then(|v| v.as_str()) == Some("direct")
+                && o.get("protocol").and_then(|v| v.as_str()) == Some("freedom")
+            {
+                if o.get("settings").is_none() {
+                    o["settings"] = json!({});
+                }
+                o["settings"]["domainStrategy"] = json!("UseIPv4v6");
+            }
+        }
+    }
     ensure_outbound(
         cfg,
         "block",
@@ -403,6 +504,16 @@ fn ensure_outbound(cfg: &mut Value, tag: &str, entry: Value, front: bool) -> io:
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    if outs
+        .iter()
+        .filter(|o| o.get("tag").and_then(|v| v.as_str()) == Some(tag))
+        .count()
+        > 1
+    {
+        return Err(invalid(format!(
+            "duplicate outbound tag {tag:?}; refusing cn-block inject"
+        )));
+    }
     if let Some(existing) = outs
         .iter()
         .find(|o| o.get("tag").and_then(|v| v.as_str()) == Some(tag))
@@ -500,7 +611,11 @@ pub fn inject_singbox(
     }
     let seg = sb_segment();
     let universe = whitelist_universe();
-    if cfg.get("route").map(|r| !r.is_object()).unwrap_or(true) {
+    shape_gate(cfg, &["route"], false, "sing-box route")?;
+    shape_gate(cfg, &["route", "rules"], true, "sing-box route.rules")?;
+    shape_gate(cfg, &["route", "rule_set"], true, "sing-box route.rule_set")?;
+    shape_gate(cfg, &["outbounds"], true, "sing-box outbounds")?;
+    if cfg.get("route").is_none() {
         cfg["route"] = json!({});
     }
     let rules = cfg
@@ -528,6 +643,23 @@ pub fn inject_singbox(
         })
         .unwrap_or_default();
     if !on {
+        // Private-space depth (v211): strip leaves the full
+        // private reject after the head rules.
+        let mut rest = rest;
+        let had_seg = cfg
+            .pointer("/route/rules")
+            .and_then(|v| v.as_array())
+            .is_some_and(|rs| rs.iter().any(is_sb_segment_rule));
+        if had_seg && !rest.iter().any(|r| *r == seg[0]) {
+            let is_head = |r: &Value| {
+                *r == json!({"network":["tcp"],"action":"sniff"})
+                    || *r == json!({"action":"resolve"})
+                    || *r == json!({"ip_cidr":["127.0.0.0/8","::1/128"],"action":"reject"})
+                    || *r == seg[0]
+            };
+            let at = rest.iter().position(|r| !is_head(r)).unwrap_or(rest.len());
+            rest.insert(at, seg[0].clone());
+        }
         cfg["route"]["rules"] = json!(rest);
         if rs_rest.is_empty() {
             if let Some(route) = cfg["route"].as_object_mut() {
@@ -544,6 +676,7 @@ pub fn inject_singbox(
         *r == json!({"network":["tcp"],"action":"sniff"})
             || *r == json!({"action":"resolve"})
             || *r == json!({"ip_cidr":["127.0.0.0/8","::1/128"],"action":"reject"})
+            || *r == json!({"ip_cidr":SB_PRIVATE_CIDRS,"action":"reject"})
     };
     let priv_at = rest.iter().position(|r| !is_head(r)).unwrap_or(rest.len());
     let head_len = rest[priv_at..]
@@ -551,7 +684,9 @@ pub fn inject_singbox(
         .position(|r| *r != json!({"protocol":"bittorrent","action":"reject"}))
         .unwrap_or(rest.len() - priv_at);
     let mut out: Vec<Value> = rest[..priv_at].to_vec();
-    out.push(seg[0].clone());
+    if !out.contains(&seg[0]) {
+        out.push(seg[0].clone());
+    }
     out.extend(rest[priv_at..priv_at + head_len].iter().cloned());
     if !wl.is_empty() {
         // Private rule above, exemptions here, abox-cn next:
@@ -587,13 +722,30 @@ const HY2_ACL_BEGIN: &str = "# A-Box cn-block begin (managed)\n";
 /// unit tests on both sides pin the exact bytes).
 pub const HY2_BASE_ACL_BEGIN: &str = "# A-Box base ACL begin (managed)\n";
 pub const HY2_BASE_ACL_END: &str = "# A-Box base ACL end\n";
-pub const HY2_BASE_ACL_YAML: &str = concat!(
-    "# A-Box base ACL begin (managed)\n",
-    "acl:\n  inline:\n",
-    "    - reject(127.0.0.0/8)\n",
-    "    - reject(::1/128)\n",
-    "    - direct(all)\n",
-    "# A-Box base ACL end\n",
+/// Base ACL (cn-block off): the FULL private set, not loopback
+/// only -- private-space rejection is depth that must not depend
+/// on the cn toggle (v211).
+pub fn hy2_base_acl_yaml() -> String {
+    let mut out = String::from("# A-Box base ACL begin (managed)\nacl:\n  inline:\n");
+    for cidr in PRIVATE_CIDRS {
+        out.push_str(&format!("    - reject({cidr})\n"));
+    }
+    out.push_str("    - direct(all)\n# A-Box base ACL end\n");
+    out
+}
+/// Managed direct outbound, IPv4-preferred dual-stack (mode 46:
+/// IPv4 when available, else IPv6) -- mirrors Xray freedom
+/// UseIPv4v6 so family choice is consistent across cores (v211).
+pub const HY2_OUTBOUNDS_BEGIN: &str = "# A-Box outbounds begin (managed)\n";
+pub const HY2_OUTBOUNDS_END: &str = "# A-Box outbounds end\n";
+pub const HY2_OUTBOUNDS_YAML: &str = concat!(
+    "# A-Box outbounds begin (managed)\n",
+    "outbounds:\n",
+    "  - name: direct\n",
+    "    type: direct\n",
+    "    direct:\n",
+    "      mode: 46\n",
+    "# A-Box outbounds end\n",
 );
 const HY2_ACL_END: &str = "# A-Box cn-block end\n";
 /// Suffix exemptions are the shared EXEMPT_SUFFIXES table,
@@ -642,23 +794,56 @@ pub fn hy2_acl_yaml(policy: &Value) -> String {
 /// Inject/strip the managed acl block in a hysteria config.yaml text.
 /// A pre-existing unmanaged `acl:` section is never touched: inject
 /// refuses (caller must resolve), strip only removes our block.
+fn has_acl_key(text: &str) -> bool {
+    text.lines().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with('#')
+            && (t.starts_with("acl:")
+                || t.starts_with("\"acl\":")
+                || t.starts_with("'acl':")
+                || t.starts_with("{acl:")
+                || t.contains(", acl:"))
+    })
+}
+
+fn has_outbounds_key(text: &str) -> bool {
+    text.lines().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with('#') && (t.starts_with("outbounds:") || t.contains(", outbounds:"))
+    })
+}
+
+/// Append the managed mode-46 direct outbound unless the config
+/// already carries a foreign `outbounds:` section (never
+/// duplicate the key; foreign egress choice stays the operator's).
+fn push_hy2_outbounds(out: &mut String) {
+    if has_outbounds_key(out) {
+        return;
+    }
+    if !out.ends_with('\n') && !out.is_empty() {
+        out.push('\n');
+    }
+    out.push_str(HY2_OUTBOUNDS_YAML);
+}
+
 pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<String> {
     let stripped = strip_hy2_block(text);
     if !on {
         // H-04: strip leaves the base loopback ACL, never a bare
         // config. A foreign unmanaged acl: is left exactly as
         // found (appending ours would duplicate the acl: key).
-        if stripped.lines().any(|l| l.starts_with("acl:")) {
+        if has_acl_key(&stripped) {
             return Ok(stripped);
         }
         let mut out = stripped;
         if !out.ends_with('\n') && !out.is_empty() {
             out.push('\n');
         }
-        out.push_str(HY2_BASE_ACL_YAML);
+        out.push_str(&hy2_base_acl_yaml());
+        push_hy2_outbounds(&mut out);
         return Ok(out);
     }
-    if stripped.lines().any(|l| l.starts_with("acl:")) {
+    if has_acl_key(&stripped) {
         // Name the foreign entries: a hand-written block that is
         // one suffix outside the shared table must be diagnosable
         // from the error, not a bare refusal.
@@ -685,6 +870,7 @@ pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<Strin
         out.push('\n');
     }
     out.push_str(&hy2_acl_yaml(policy));
+    push_hy2_outbounds(&mut out);
     Ok(out)
 }
 
@@ -737,7 +923,14 @@ fn hy2_entry_managed(entry: &str, universe: &BTreeSet<&str>) -> bool {
 }
 
 fn acl_block_is_managed(block: &str) -> bool {
-    if block.contains("/etc/hysteria/abox-cn.acl") {
+    // Structural only: a comment/string mentioning the path is
+    // not ownership (B-C27).
+    if block.lines().any(|l| {
+        let t = l.trim();
+        t == "file: /etc/hysteria/abox-cn.acl"
+            || t == "acl: file: /etc/hysteria/abox-cn.acl"
+            || t == "file: \"/etc/hysteria/abox-cn.acl\""
+    }) {
         return true;
     }
     let universe = whitelist_universe();
@@ -763,12 +956,34 @@ fn acl_block_is_managed(block: &str) -> bool {
 /// Remove every managed acl block (marked, truncated-marked,
 /// Bash file-form, or unmarked cn-shaped inline), preserving the
 /// rest of the config byte-for-byte.
+fn find_line_marker(text: &str, marker: &str) -> Option<usize> {
+    if text.starts_with(marker) {
+        return Some(0);
+    }
+    text.find(&format!("\n{marker}")).map(|i| i + 1)
+}
+
 fn strip_hy2_block(text: &str) -> String {
     let mut out = text.to_string();
     // H-04: marked base ACL block (core::hysteria_yaml) strips
     // like the cn block; inject re-adds exactly one acl:.
-    while let Some(start) = out.find(HY2_BASE_ACL_BEGIN) {
-        match out[start..].find(HY2_BASE_ACL_END) {
+    while let Some(start) = find_line_marker(&out, HY2_OUTBOUNDS_BEGIN) {
+        match find_line_marker(&out[start..], HY2_OUTBOUNDS_END) {
+            Some(end_rel) => {
+                let end = start + end_rel + HY2_OUTBOUNDS_END.len();
+                out = format!("{}{}", &out[..start], &out[end..]);
+            }
+            None => {
+                let line_end = out[start..]
+                    .find('\n')
+                    .map(|i| start + i + 1)
+                    .unwrap_or(out.len());
+                out = format!("{}{}", &out[..start], &out[line_end..]);
+            }
+        }
+    }
+    while let Some(start) = find_line_marker(&out, HY2_BASE_ACL_BEGIN) {
+        match find_line_marker(&out[start..], HY2_BASE_ACL_END) {
             Some(end_rel) => {
                 let end = start + end_rel + HY2_BASE_ACL_END.len();
                 out = format!("{}{}", &out[..start], &out[end..]);
@@ -783,8 +998,8 @@ fn strip_hy2_block(text: &str) -> String {
         }
     }
     // Complete marked blocks first.
-    while let Some(start) = out.find(HY2_ACL_BEGIN) {
-        match out[start..].find(HY2_ACL_END) {
+    while let Some(start) = find_line_marker(&out, HY2_ACL_BEGIN) {
+        match find_line_marker(&out[start..], HY2_ACL_END) {
             Some(end_rel) => {
                 let end = start + end_rel + HY2_ACL_END.len();
                 out = format!("{}{}", &out[..start], &out[end..]);
@@ -963,12 +1178,16 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
             match (fno, fwire) {
                 (1, 2) => entry_code = String::from_utf8_lossy(payload).into_owned(),
                 (2, 2) => {
-                    let (mut ty, mut val) = (0u64, String::new());
+                    let (mut ty, mut val, mut has_attr) = (0u64, String::new(), false);
                     for item in fields(payload) {
                         let (dno, dwire, dp) = item?;
                         match (dno, dwire) {
                             (1, 0) => ty = varint_value(dp),
                             (2, 2) => val = String::from_utf8_lossy(dp).into_owned(),
+                            // Domain attribute (@cn etc.): conditional
+                            // entry; unconditional inclusion widens
+                            // the set (B-C27). Drop + count below.
+                            (3, 2) => has_attr = true,
                             _ => {}
                         }
                     }
@@ -983,7 +1202,7 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
                         } else {
                             val.to_ascii_lowercase()
                         };
-                        domains.push((ty, val));
+                        domains.push((if has_attr { u64::MAX } else { ty }, val));
                     }
                 }
                 _ => {}
@@ -997,6 +1216,10 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
                 // shaped (single label allowed: hk/tw/mo),
                 // keyword/regex must at least be control-free.
                 // Dropped entries are counted, never silent.
+                if ty == u64::MAX {
+                    sets.dropped += 1;
+                    continue;
+                }
                 let ok = match ty {
                     // Shard-29 #8: a regex that is exactly an ACL
                     // section header ([bypass_list]) or a comment
@@ -1070,11 +1293,22 @@ pub fn parse_geoip(data: &[u8], code: &str) -> io::Result<BTreeSet<String>> {
                 if prefix > (ip.len() as u64) * 8 {
                     continue;
                 }
-                let addr = if ip.len() == 4 {
-                    std::net::IpAddr::from([ip[0], ip[1], ip[2], ip[3]]).to_string()
-                } else if ip.len() == 16 {
+                // Mask host bits: 1.2.3.4/24 is 1.2.3.0/24
+                // (APNIC path already masks; B-C27).
+                let mut masked = ip.clone();
+                for (i, byte) in masked.iter_mut().enumerate() {
+                    let bit = (i as u64) * 8;
+                    if prefix <= bit {
+                        *byte = 0;
+                    } else if prefix < bit + 8 {
+                        *byte &= 0xffu8 << (bit + 8 - prefix);
+                    }
+                }
+                let addr = if masked.len() == 4 {
+                    std::net::IpAddr::from([masked[0], masked[1], masked[2], masked[3]]).to_string()
+                } else if masked.len() == 16 {
                     let mut b = [0u8; 16];
-                    b.copy_from_slice(&ip);
+                    b.copy_from_slice(&masked);
                     std::net::IpAddr::from(b).to_string()
                 } else {
                     continue;
@@ -1109,12 +1343,114 @@ pub fn ss_acl_text(
     ss_acl_text_exempt(sets, extra_cidrs, extra_suffixes, &[], &[]).0
 }
 
+/// Regex matching one DNS label that is none of `words`
+/// (ss-rust's regex has no lookahead, so word exclusion is a
+/// trie of diverge-at-position alternatives; the caller
+/// anchors the label with `\.` after it, which is what makes
+/// the proper-prefix alternatives exact). The empty
+/// alternative matches an empty label: a malformed host is
+/// blocked, never passed, by the patterns built on this.
+fn label_ne_regex(words: &[&str]) -> String {
+    fn inner(suffixes: &[String]) -> String {
+        if suffixes.is_empty() {
+            return "[^.]*".to_string();
+        }
+        let mut alts: Vec<String> = Vec::new();
+        if !suffixes.iter().any(|s| s.is_empty()) {
+            alts.push(String::new());
+        }
+        let mut firsts: std::collections::BTreeMap<char, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for s in suffixes {
+            let mut chars = s.chars();
+            if let Some(c) = chars.next() {
+                firsts.entry(c).or_default().push(chars.collect());
+            }
+        }
+        if firsts.is_empty() {
+            alts.push("[^.]+".to_string());
+        } else {
+            let class: String = firsts
+                .keys()
+                .map(|c| {
+                    if matches!(c, '-' | ']' | '^' | '\\') {
+                        format!("\\{c}")
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
+            alts.push(format!("[^.{class}][^.]*"));
+            for (c, subs) in &firsts {
+                let sub = inner(subs);
+                if sub.contains('|') {
+                    alts.push(format!("{c}(?:{sub})"));
+                } else {
+                    alts.push(format!("{c}{sub}"));
+                }
+            }
+        }
+        alts.join("|")
+    }
+    let words: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+    format!("(?:{})", inner(&words))
+}
+
+/// Block patterns for a bare-TLD suffix (`cn`) that contains
+/// exempt families: the exact complement of "under an exempt
+/// suffix" within the TLD, as regex lines. For every
+/// non-terminal node of the exempt label trie, hosts ending
+/// at that node whose next label is none of the node's
+/// children are blocked, plus the node's own apex; terminal
+/// nodes (the exempt suffixes themselves) pass with their
+/// whole subtree. Union of the patterns blocks every .cn
+/// name except the exempt families -- verified against a
+/// pass/block host matrix and real ssserver binaries
+/// (1.23.0 and 1.25.0, 2026-12-25).
+fn tld_complement_patterns(tld: &str, exempt_under: &[&str]) -> Vec<String> {
+    #[derive(Default)]
+    struct Node {
+        children: std::collections::BTreeMap<String, Node>,
+        terminal: bool,
+    }
+    let mut root = Node::default();
+    for e in exempt_under {
+        let labels: Vec<&str> = e.split('.').collect();
+        // labels last is the TLD itself; insert the rest
+        // right-to-left (com, then apple, then idmsa).
+        let mut node = &mut root;
+        for label in labels[..labels.len() - 1].iter().rev() {
+            node = node.children.entry(label.to_string()).or_default();
+        }
+        node.terminal = true;
+    }
+    fn walk(node: &Node, path_rev: &[String], out: &mut Vec<String>) {
+        if node.terminal {
+            return;
+        }
+        let domain = path_rev.iter().rev().cloned().collect::<Vec<_>>().join(".");
+        let escaped = domain.replace('.', "\\.");
+        let children: Vec<&str> = node.children.keys().map(|s| s.as_str()).collect();
+        out.push(format!(
+            "^(.+\\.)?{}\\.{escaped}$",
+            label_ne_regex(&children)
+        ));
+        out.push(format!("^{escaped}$"));
+        for (label, child) in &node.children {
+            let mut path = path_rev.to_vec();
+            path.push(label.clone());
+            walk(child, &path, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root, &[tld.to_string()], &mut out);
+    out
+}
+
 /// SS ACL with generation-time subtraction. SS ACL is a flat
-/// block list with no domain-before-IP ordering and (in the
-/// versions we can rely on) no allow-list priority we have
-/// verified, so exemption cannot be an allow section: exempt
-/// domain rules are subtracted from the derived block list
-/// itself, independently of the other cores' rule ordering.
+/// block list with no domain-before-IP ordering, so exemption
+/// is mostly subtraction from the derived block list itself,
+/// independently of the other cores' rule ordering.
 /// Returns (text, (full_subtracted, suffix_subtracted)).
 ///
 /// Subtraction, evaluated per rule kind:
@@ -1125,10 +1461,28 @@ pub fn ss_acl_text(
 ///   ||d would otherwise block the whitelisted host itself and
 ///   SS has no exact carve-out; dropping it also passes d's
 ///   subdomains, bounded to that whitelisted host's family).
-///   A suffix that merely CONTAINS a whitelist host
+///   A vendor suffix that merely CONTAINS a whitelist host
 ///   (||microsoft.com over download.microsoft.com) is kept --
 ///   dropping it would open the whole parent; that host stays
 ///   blocked on SS unless an exempt suffix covers it.
+/// - bare-TLD suffix (geosite:cn ships `cn` itself) containing
+///   exempt families: ||cn would nullify the .cn exemptions
+///   and ss-rust checks the block list BEFORE the allow list
+///   (verified in source and on ssserver 1.25.0, 2026-12-25:
+///   ||cn plus an allow entry still blocks), so ||cn is
+///   replaced by the exact complement regexes of
+///   tld_complement_patterns, and the exempt families are
+///   also emitted as an [outbound_allow_list] BEFORE the
+///   block section. On ss-rust >= 1.23.5 the allow entry then
+///   also wins over the geoip:cn CIDR stage (domain allow is
+///   checked before IP resolution); on the 1.23.0 floor the
+///   section is unknown and its entries fall into the default
+///   bypass/client list, where domain rules never match a
+///   client address -- the complement regexes alone carry the
+///   exemption there (both verified on real binaries). The
+///   allow-before-block order is load-bearing for that floor:
+///   after the block section, 1.23.0 would read the allow
+///   entries as block entries and re-block the exempt names.
 /// - keyword/regex: kept unconditionally. A keyword matches by
 ///   substring and a regex by pattern; neither can be carved
 ///   around an exempt name (ss-rust's regex has no lookahead),
@@ -1138,8 +1492,9 @@ pub fn ss_acl_text(
 ///   costs nothing today; a future keyword/regex matching an
 ///   exempt name is an SS residual, not a silent widening.
 /// - CIDRs (private + geoip:cn): never subtracted. An exempt
-///   name resolving to a CN address is still blocked on SS;
-///   that is the stated one-tier-weaker residual.
+///   name resolving to a CN address is still blocked on SS
+///   (except .cn exempt names on >= 1.23.5, via the allow
+///   list above); that is the stated one-tier-weaker residual.
 pub fn ss_acl_text_exempt(
     sets: &GeoSets,
     extra_cidrs: &BTreeSet<String>,
@@ -1149,12 +1504,38 @@ pub fn ss_acl_text_exempt(
 ) -> (String, (usize, usize)) {
     let wl: BTreeSet<&str> = whitelist.iter().map(|s| s.as_str()).collect();
     let under_exempt = |d: &str| exempt_suffixes.iter().any(|s| under_suffix(d, s));
+    // Bare-TLD suffixes in the derived set that contain exempt
+    // families (geosite:cn's `cn` over the .cn exemptions).
+    let tld_parents: Vec<&str> = sets
+        .suffix
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|d| {
+            !d.contains('.')
+                && exempt_suffixes
+                    .iter()
+                    .any(|e| *e != *d && under_suffix(e, d))
+        })
+        .collect();
     let mut sub_full = 0usize;
     let mut sub_suffix = 0usize;
     let mut out = String::from(
         "# Managed by A-Box: mainland block, derived from Loyalsoldier geoip/geosite.dat\n\
-         [accept_all]\n[outbound_block_list]\n",
+         [accept_all]\n",
     );
+    if !tld_parents.is_empty() {
+        // Allow BEFORE block: load-bearing on ss-rust 1.23.0,
+        // which has no outbound_allow_list section (see the
+        // function doc). Only the exempt families under the
+        // TLD go here, never the whole exempt table.
+        out.push_str("[outbound_allow_list]\n");
+        for e in exempt_suffixes {
+            if tld_parents.iter().any(|t| under_suffix(e, t)) {
+                out.push_str(&format!("||{e}\n"));
+            }
+        }
+    }
+    out.push_str("[outbound_block_list]\n");
     for c in PRIVATE_CIDRS {
         out.push_str(c);
         out.push('\n');
@@ -1170,6 +1551,22 @@ pub fn ss_acl_text_exempt(
     for d in &sets.suffix {
         if wl.contains(d.as_str()) || under_exempt(d) {
             sub_suffix += 1;
+            continue;
+        }
+        if tld_parents.contains(&d.as_str()) {
+            // ||cn replaced by its exact complement over the
+            // exempt families; every other .cn name stays
+            // blocked. Not counted as subtracted: the TLD is
+            // transformed, not dropped.
+            let exempt_under: Vec<&str> = exempt_suffixes
+                .iter()
+                .copied()
+                .filter(|e| *e != d.as_str() && under_suffix(e, d))
+                .collect();
+            for pattern in tld_complement_patterns(d, &exempt_under) {
+                out.push_str(&pattern);
+                out.push('\n');
+            }
             continue;
         }
         out.push_str(&format!("||{d}\n"));
@@ -1436,10 +1833,10 @@ pub fn derive_artifacts(root: &Path, geo_dir_rel: &str) -> io::Result<Vec<String
         changed.push(format!("{rel} ({} bytes)", data.len()));
     }
     changed.push(summary);
-    match schema::record_family(root, "cn-block", schema::Init::detect(root)) {
-        Ok(notes) => changed.extend(notes),
-        Err(e) => changed.push(format!("ownership cn-block: {e}")),
-    }
+    // Ownership record failure is not a note: artifacts without
+    // a record cannot be proven ours at uninstall (B-S12).
+    let notes = schema::record_family(root, "cn-block", schema::Init::detect(root))?;
+    changed.extend(notes);
     Ok(changed)
 }
 
@@ -1797,16 +2194,19 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             crate::safe_open::CAP_CONFIG_BYTES,
         )?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let before = cfg.clone();
         inject_xray(&mut cfg, on, &policy)?;
-        writes.push((
-            xray_rel.to_string(),
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
-            )
-            .into_bytes(),
-            0o600,
-        ));
+        if cfg != before {
+            writes.push((
+                xray_rel.to_string(),
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
+                )
+                .into_bytes(),
+                0o600,
+            ));
+        }
         notes.push(format!(
             "{xray_rel}: cn-block {}",
             if on { "on" } else { "off" }
@@ -1818,16 +2218,19 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             crate::safe_open::CAP_CONFIG_BYTES,
         )?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let before = cfg.clone();
         inject_singbox(&mut cfg, on, &policy, "/etc/ddr/cn-block")?;
-        writes.push((
-            sb_rel.to_string(),
-            format!(
-                "{}\n",
-                serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
-            )
-            .into_bytes(),
-            0o600,
-        ));
+        if cfg != before {
+            writes.push((
+                sb_rel.to_string(),
+                format!(
+                    "{}\n",
+                    serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
+                )
+                .into_bytes(),
+                0o600,
+            ));
+        }
         notes.push(format!(
             "{sb_rel}: cn-block {}",
             if on { "on" } else { "off" }
@@ -1893,15 +2296,12 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     if derived_needed {
-        match schema::record_family(root, "cn-block", schema::Init::detect(root)) {
-            Ok(n) => notes.extend(n),
-            Err(e) => notes.push(format!("ownership cn-block: {e}")),
-        }
+        let n = schema::record_family(root, "cn-block", schema::Init::detect(root))?;
+        notes.extend(n);
     }
     // Configs/units just edited: refresh recorded ownership hashes.
     notes.extend(schema::refresh_recorded_families(
@@ -2201,21 +2601,19 @@ mod shard29_cnblock {
             }),
             "no loopback reject injected: {rules:?}"
         );
-        // Strip removes the segment again (incl. legacy shape).
+        // Strip removes the cn segment; v211 private depth stays.
         inject_singbox(&mut cfg, false, &policy, "/etc/ddr/cn-block").unwrap();
-        assert!(
-            cfg["route"]["rules"].as_array().unwrap().is_empty(),
-            "{cfg}"
-        );
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1, "{cfg}");
+        assert_eq!(rules[0]["ip_cidr"], json!(PRIVATE_CIDRS));
         let mut legacy = json!({"route":{"rules":[
             {"ip_cidr":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16",
                         "169.254.0.0/16","100.64.0.0/10","fc00::/7","fe80::/10"],
              "action":"reject"}]},"outbounds":[]});
         inject_singbox(&mut legacy, false, &policy, "/etc/ddr/cn-block").unwrap();
-        assert!(
-            legacy["route"]["rules"].as_array().unwrap().is_empty(),
-            "legacy segment not stripped: {legacy}"
-        );
+        let rules = legacy["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1, "legacy upgraded to depth: {legacy}");
+        assert_eq!(rules[0]["ip_cidr"], json!(PRIVATE_CIDRS));
     }
 
     #[test]
@@ -2665,11 +3063,19 @@ mod route_b_hy2_acl {
         assert_eq!(inject_hy2_yaml(&out, true, &essential()).unwrap(), out);
         assert_eq!(
             inject_hy2_yaml(old, false, &essential()).unwrap(),
-            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
+            format!(
+                "listen: :443\n{}{}",
+                hy2_base_acl_yaml(),
+                HY2_OUTBOUNDS_YAML
+            )
         );
         assert_eq!(
             inject_hy2_yaml(&out, false, &essential()).unwrap(),
-            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
+            format!(
+                "listen: :443\n{}{}",
+                hy2_base_acl_yaml(),
+                HY2_OUTBOUNDS_YAML
+            )
         );
     }
 
@@ -2685,7 +3091,11 @@ mod route_b_hy2_acl {
         );
         assert_eq!(
             inject_hy2_yaml(&unmarked, false, &essential()).unwrap(),
-            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
+            format!(
+                "listen: :443\n{}{}",
+                hy2_base_acl_yaml(),
+                HY2_OUTBOUNDS_YAML
+            )
         );
     }
 
@@ -2745,6 +3155,9 @@ mod exempt_suffix_tests {
             "globalsign.com",
             "steampipe.steamcontent.com",
             "mzstatic.com",
+            // geosite:cn ships the bare TLD suffix: every .cn
+            // name hits it, exempt families included.
+            "cn",
         ];
         FULL.contains(&host) || SUFFIX.iter().any(|s| under_suffix(host, s))
     }
@@ -2758,6 +3171,17 @@ mod exempt_suffix_tests {
         "cacerts.globalsign.com",
         "alibaba.cdn.steampipe.steamcontent.com",
         "is6-ssl.mzstatic.com",
+        // .cn exempt families (2026-12-25): the known
+        // mis-killed names plus apex/deep-subdomain shapes.
+        "services.googleapis.cn",
+        "fonts.googleapis.cn",
+        "googleapis.cn",
+        "www.gstatic.cn",
+        "fonts.gstatic.cn",
+        "idmsa.apple.com.cn",
+        "api.smoot.apple.com.cn",
+        "api.smoot.apple.cn",
+        "api-cygni.smoot.apple.cn",
     ];
     const BLOCK: &[&str] = &[
         "www.baidu.com",
@@ -2768,6 +3192,24 @@ mod exempt_suffix_tests {
         "googleapis.com.evil.example",
         "www.microsoft.com",
         "store.steampowered.com",
+        // .cn names that stay blocked: mainland Apple/iCloud
+        // bodies, apple-dns.cn, google.cn, ads/user-content,
+        // and suffix lookalikes.
+        "www.apple.com.cn",
+        "store.apple.com.cn",
+        "developer.apple.com.cn",
+        "www.icloud.com.cn",
+        "setup.icloud.com.cn",
+        "apple-dns.cn",
+        "setup.fe.apple-dns.cn",
+        "www.google.cn",
+        "doubleclick.cn",
+        "lh3.ggpht.cn",
+        "evilgoogleapis.cn",
+        "googleapisx.cn",
+        "evilsmoot.apple.cn",
+        "ma-idmsa-prod.apple.com.cn",
+        "www.baidu.com.cn",
     ];
 
     #[test]
@@ -2790,8 +3232,78 @@ mod exempt_suffix_tests {
         ] {
             assert!(PRIVATE_CIDRS.contains(&cidr), "missing {cidr}");
         }
-        assert_eq!(PRIVATE_CIDRS.len(), 26); // F6/v207 expansion
-        assert_eq!(EXEMPT_SUFFIXES.len(), 18);
+        assert_eq!(PRIVATE_CIDRS.len(), 33); // B-S02 IPv4-mapped expansion
+        assert_eq!(EXEMPT_SUFFIXES.len(), 23); // +.cn functional families
+    }
+
+    #[test]
+    fn v211_private_depth_survives_cn_off_and_family_pref() {
+        // Xray: on -> UseIPv4v6 patched; off -> private stays.
+        let mut cfg = json!({"inbounds":[],"outbounds":[
+            {"tag":"direct","protocol":"freedom"},
+            {"tag":"block","protocol":"blackhole"}],
+            "routing":{"domainStrategy":"AsIs","rules":[{"type":"field","domain":["geosite:category-ads-all"],"outboundTag":"block"}]}});
+        inject_xray(&mut cfg, true, &full()).unwrap();
+        assert_eq!(
+            cfg["outbounds"][0]["settings"]["domainStrategy"],
+            json!("UseIPv4v6")
+        );
+        // Ads rule sits after the whitelist (crashlytics.com
+        // is in category-ads-all and must not be mis-killed).
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let wl_at = rules
+            .iter()
+            .position(|r| r.to_string().contains("domain:crashlytics.com"))
+            .unwrap();
+        let ads_at = rules
+            .iter()
+            .position(|r| r.to_string().contains("category-ads-all"))
+            .unwrap();
+        assert!(wl_at < ads_at, "ads before whitelist: {rules:?}");
+        inject_xray(&mut cfg, false, &full()).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert!(
+            rules.iter().any(|r| r["ip"] == json!(PRIVATE_CIDRS)),
+            "private must survive cn off: {rules:?}"
+        );
+        assert!(
+            !rules.iter().any(|r| r.to_string().contains("geosite:cn")),
+            "cn segment must be gone: {rules:?}"
+        );
+        // Re-on: exactly one private rule (no stacking).
+        inject_xray(&mut cfg, true, &full()).unwrap();
+        let n = cfg["routing"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| r["ip"] == json!(PRIVATE_CIDRS))
+            .count();
+        assert_eq!(n, 1);
+        // sing-box: off leaves private reject.
+        let mut sb = json!({"inbounds":[],"outbounds":[{"type":"direct","tag":"direct"}],
+            "route":{"final":"direct","rules":[
+                {"network":["tcp"],"action":"sniff"},{"action":"resolve"}]}});
+        inject_singbox(&mut sb, true, &full(), "/etc/ddr/cn-block").unwrap();
+        inject_singbox(&mut sb, false, &full(), "/etc/ddr/cn-block").unwrap();
+        let rules = sb["route"]["rules"].as_array().unwrap();
+        assert!(
+            rules.iter().any(|r| r["ip_cidr"] == json!(PRIVATE_CIDRS)),
+            "sb private must survive cn off: {rules:?}"
+        );
+        // Hy2: base ACL full private + mode 46, on and off;
+        // foreign outbounds never duplicated.
+        let off_yaml = inject_hy2_yaml("listen: :443\n", false, &full()).unwrap();
+        for cidr in PRIVATE_CIDRS {
+            assert!(off_yaml.contains(&format!("reject({cidr})")), "{off_yaml}");
+        }
+        assert!(off_yaml.contains("mode: 46"), "{off_yaml}");
+        let on_yaml = inject_hy2_yaml(&off_yaml, true, &full()).unwrap();
+        assert_eq!(on_yaml.matches("\noutbounds:").count(), 1, "{on_yaml}");
+        assert_eq!(on_yaml.matches("\nacl:").count(), 1, "{on_yaml}");
+        let foreign = "listen: :443\noutbounds:\n  - name: mine\n    type: direct\n";
+        let kept = inject_hy2_yaml(foreign, false, &full()).unwrap();
+        assert_eq!(kept.matches("\noutbounds:").count(), 1, "{kept}");
+        assert!(!kept.contains("mode: 46"), "{kept}");
     }
 
     #[test]
@@ -2971,6 +3483,7 @@ mod exempt_suffix_tests {
         let mut sets = GeoSets::default();
         for s in [
             "baidu.com",
+            "cn",
             "dl.delivery.mp.microsoft.com",
             "googleapis.com",
             "microsoft.com",
@@ -3028,7 +3541,57 @@ mod exempt_suffix_tests {
             acl.find("224.0.0.0/4").unwrap() < acl.find("||baidu.com").unwrap(),
             "private not first:\n{acl}"
         );
-        // Tier off subtracts nothing.
+        // .cn exempt families: allow section BEFORE the block
+        // section (load-bearing on ss-rust 1.23.0), carrying
+        // only the five .cn suffixes; ||cn itself replaced by
+        // the complement regexes, never kept (block is checked
+        // before allow, so a kept ||cn would nullify them).
+        let allow_at = acl.find("[outbound_allow_list]").expect("allow section");
+        let block_at = acl.find("[outbound_block_list]").expect("block section");
+        assert!(allow_at < block_at, "allow after block:\n{acl}");
+        for e in [
+            "googleapis.cn",
+            "gstatic.cn",
+            "idmsa.apple.com.cn",
+            "smoot.apple.com.cn",
+            "smoot.apple.cn",
+        ] {
+            let at = acl.find(&format!("||{e}\n")).expect(e);
+            assert!(allow_at < at && at < block_at, "{e} not in allow:\n{acl}");
+        }
+        assert!(!acl.contains("||googleapis.com\n"), "{acl}");
+        assert!(!acl.contains("\n||cn\n"), "bare ||cn kept:\n{acl}");
+        let patterns = tld_complement_patterns(
+            "cn",
+            &[
+                "googleapis.cn",
+                "gstatic.cn",
+                "idmsa.apple.com.cn",
+                "smoot.apple.com.cn",
+                "smoot.apple.cn",
+            ],
+        );
+        assert_eq!(patterns.len(), 8, "{patterns:?}");
+        for p in &patterns {
+            assert!(
+                acl.contains(&format!("{p}\n")),
+                "pattern {p} missing:\n{acl}"
+            );
+        }
+        // Apex lines pin the complement shape: non-terminal
+        // nodes blocked at apex, exempt apexes never emitted.
+        for apex in [
+            "^cn$\n",
+            "^apple\\.cn$\n",
+            "^com\\.cn$\n",
+            "^apple\\.com\\.cn$\n",
+        ] {
+            assert!(acl.contains(apex), "apex {apex:?} missing:\n{acl}");
+        }
+        assert!(!acl.contains("^googleapis\\.cn$"), "{acl}");
+        assert!(!acl.contains("^smoot\\.apple\\.cn$"), "{acl}");
+        // Tier off subtracts nothing and emits no allow section:
+        // ||cn stays as the plain TLD block.
         let (acl_off, sub_off) = ss_acl_text_exempt(
             &sets,
             &BTreeSet::new(),
@@ -3038,6 +3601,38 @@ mod exempt_suffix_tests {
         );
         assert_eq!(sub_off, (0, 0));
         assert!(acl_off.contains("|fonts.googleapis.com\n"), "{acl_off}");
+        assert!(acl_off.contains("\n||cn\n"), "{acl_off}");
+        assert!(!acl_off.contains("[outbound_allow_list]"), "{acl_off}");
+    }
+
+    #[test]
+    fn ss_cn_complement_patterns_exact() {
+        // Pin the generated complement: any drift here changes
+        // which .cn names SS blocks, so it must be reviewed
+        // against the pass/block matrix, not just re-blessed.
+        let patterns = tld_complement_patterns(
+            "cn",
+            &[
+                "googleapis.cn",
+                "gstatic.cn",
+                "idmsa.apple.com.cn",
+                "smoot.apple.com.cn",
+                "smoot.apple.cn",
+            ],
+        );
+        assert_eq!(
+            patterns,
+            vec![
+                r"^(.+\.)?(?:|[^.acg][^.]*|a(?:|[^.p][^.]*|p(?:|[^.p][^.]*|p(?:|[^.l][^.]*|l(?:|[^.e][^.]*|e[^.]+))))|c(?:|[^.o][^.]*|o(?:|[^.m][^.]*|m[^.]+))|g(?:|[^.os][^.]*|o(?:|[^.o][^.]*|o(?:|[^.g][^.]*|g(?:|[^.l][^.]*|l(?:|[^.e][^.]*|e(?:|[^.a][^.]*|a(?:|[^.p][^.]*|p(?:|[^.i][^.]*|i(?:|[^.s][^.]*|s[^.]+))))))))|s(?:|[^.t][^.]*|t(?:|[^.a][^.]*|a(?:|[^.t][^.]*|t(?:|[^.i][^.]*|i(?:|[^.c][^.]*|c[^.]+)))))))\.cn$",
+                r"^cn$",
+                r"^(.+\.)?(?:|[^.s][^.]*|s(?:|[^.m][^.]*|m(?:|[^.o][^.]*|o(?:|[^.o][^.]*|o(?:|[^.t][^.]*|t[^.]+)))))\.apple\.cn$",
+                r"^apple\.cn$",
+                r"^(.+\.)?(?:|[^.a][^.]*|a(?:|[^.p][^.]*|p(?:|[^.p][^.]*|p(?:|[^.l][^.]*|l(?:|[^.e][^.]*|e[^.]+)))))\.com\.cn$",
+                r"^com\.cn$",
+                r"^(.+\.)?(?:|[^.is][^.]*|i(?:|[^.d][^.]*|d(?:|[^.m][^.]*|m(?:|[^.s][^.]*|s(?:|[^.a][^.]*|a[^.]+))))|s(?:|[^.m][^.]*|m(?:|[^.o][^.]*|o(?:|[^.o][^.]*|o(?:|[^.t][^.]*|t[^.]+)))))\.apple\.com\.cn$",
+                r"^apple\.com\.cn$",
+            ]
+        );
     }
 
     #[test]
@@ -3062,11 +3657,19 @@ mod exempt_suffix_tests {
         assert_eq!(inject_hy2_yaml(&out, true, &full()).unwrap(), out);
         assert_eq!(
             inject_hy2_yaml(&text, false, &full()).unwrap(),
-            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
+            format!(
+                "listen: :443\n{}{}",
+                hy2_base_acl_yaml(),
+                HY2_OUTBOUNDS_YAML
+            )
         );
         assert_eq!(
             inject_hy2_yaml(&out, false, &full()).unwrap(),
-            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
+            format!(
+                "listen: :443\n{}{}",
+                hy2_base_acl_yaml(),
+                HY2_OUTBOUNDS_YAML
+            )
         );
     }
 
@@ -3085,7 +3688,11 @@ mod exempt_suffix_tests {
         assert!(out.contains("direct(fonts.googleapis.com)"), "{out}");
         assert_eq!(
             inject_hy2_yaml(&text, false, &full()).unwrap(),
-            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
+            format!(
+                "listen: :443\n{}{}",
+                hy2_base_acl_yaml(),
+                HY2_OUTBOUNDS_YAML
+            )
         );
     }
 
@@ -3133,8 +3740,11 @@ mod exempt_suffix_tests {
         );
         inject_xray(&mut cfg, false, &full()).unwrap();
         let rules = cfg["routing"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 1, "strip left managed residue: {rules:?}");
-        assert!(rules[0].to_string().contains("example.org"));
+        // v211: private depth stays; only the foreign rule and
+        // the private reject remain.
+        assert_eq!(rules.len(), 2, "strip left managed residue: {rules:?}");
+        assert_eq!(rules[0]["ip"], json!(PRIVATE_CIDRS));
+        assert!(rules[1].to_string().contains("example.org"));
     }
 
     #[test]
@@ -3156,10 +3766,9 @@ mod exempt_suffix_tests {
             "manual suffix rule stacked: {rules:?}"
         );
         inject_singbox(&mut cfg, false, &full(), "/etc/ddr/cn-block").unwrap();
-        assert!(
-            cfg["route"]["rules"].as_array().unwrap().is_empty(),
-            "{cfg}"
-        );
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 1, "v211 private depth stays: {cfg}");
+        assert_eq!(rules[0]["ip_cidr"], json!(PRIVATE_CIDRS));
     }
 
     #[test]
@@ -3197,7 +3806,11 @@ mod neon_ch_tests {
     fn h04_hy2_strip_leaves_base_acl_single_key() {
         let policy = json!({"version":1,"cn_block":true,"whitelist_tier":"essential"});
         // Fresh native config shape (base ACL from core).
-        let native = format!("listen: :443\n{HY2_BASE_ACL_YAML}");
+        let native = format!(
+            "listen: :443\n{}{}",
+            hy2_base_acl_yaml(),
+            HY2_OUTBOUNDS_YAML
+        );
         let on = inject_hy2_yaml(&native, true, &policy).unwrap();
         assert_eq!(on.matches("\nacl:").count(), 1, "{on}");
         assert!(on.contains("reject(geosite:cn)"), "{on}");
@@ -3211,5 +3824,61 @@ mod neon_ch_tests {
         // Foreign acl untouched on strip.
         let foreign = "listen: :443\nacl:\n  inline:\n    - direct(all)\n";
         assert_eq!(inject_hy2_yaml(foreign, false, &policy).unwrap(), foreign);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_cnblock {
+    use super::*;
+    #[test]
+    fn bad_shapes_fail_closed() {
+        let pol = json!({"enabled":true});
+        for mut cfg in [
+            json!({"routing":{"rules":"foreign"}}),
+            json!({"routing":"foreign"}),
+            json!({"outbounds":"foreign","routing":{"rules":[]}}),
+        ] {
+            let before = cfg.clone();
+            assert!(inject_xray(&mut cfg, true, &pol).is_err(), "{before}");
+        }
+        for mut cfg in [
+            json!({"route":{"rules":{}}}),
+            json!({"route":{"rule_set":"foreign"}}),
+            json!({"route":"foreign"}),
+        ] {
+            assert!(inject_singbox(&mut cfg, true, &pol, "/etc/ddr/cn-block").is_err());
+        }
+        // duplicate outbound tag
+        let mut cfg = json!({"routing":{"rules":[]},
+            "outbounds":[{"protocol":"freedom","tag":"direct"},
+                         {"protocol":"freedom","tag":"direct"}]});
+        assert!(inject_xray(&mut cfg, true, &pol).is_err());
+    }
+    #[test]
+    fn hy2_acl_odd_shapes_refused_not_duplicated() {
+        let pol = json!({"enabled":true});
+        for text in [
+            "listen: :443\n  acl:\n    inline: []\n",
+            "listen: :443\n\"acl\":\n  inline: []\n",
+        ] {
+            assert!(inject_hy2_yaml(text, true, &pol).is_err(), "{text}");
+        }
+        // marker inside a comment/string is not a managed block
+        let text = "listen: :443\n# see # A-Box cn-block begin (managed)\nfoo: bar\n";
+        let out = inject_hy2_yaml(text, false, &pol).unwrap();
+        assert!(out.contains("foo: bar"), "{out}");
+        // path substring in comment does not make acl managed
+        assert!(!acl_block_is_managed(
+            "acl:\n  # /etc/hysteria/abox-cn.acl\n  inline:\n    - direct(all)\n"
+        ));
+    }
+    #[test]
+    fn geoip_host_bits_masked() {
+        let cidr = [0x0a, 4, 1, 2, 3, 4, 0x10, 24];
+        let mut entry = vec![0x0a, 2, b'C', b'N', 0x12, cidr.len() as u8];
+        entry.extend(cidr);
+        let mut data = vec![0x0a, entry.len() as u8];
+        data.extend(entry);
+        assert!(parse_geoip(&data, "CN").unwrap().contains("1.2.3.0/24"));
     }
 }

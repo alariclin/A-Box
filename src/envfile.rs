@@ -440,6 +440,47 @@ fn validate_semantics(m: &BTreeMap<String, String>) -> Vec<String> {
             p.push("SOCKS_PORT collides with xray api port 10085".into());
         }
     }
+    // B-C38: full collision matrix, not just SOCKS vs others.
+    // hy2 is UDP-only (may share with TCP-only legs); ss/socks
+    // bind both. VLESS_ENC legs count only while enabled.
+    {
+        let keys: &[(&str, bool, bool)] = &[
+            ("VLESS_PORT", true, false),
+            ("XHTTP_PORT", true, false),
+            ("SS_PORT", true, true),
+            ("HY2_BASE_PORT", false, true),
+            ("TROJAN_PORT", true, false),
+            ("SOCKS_PORT", true, true),
+            ("VLESS_ENC_PORT", true, false),
+            ("VLESS_ENC_XHTTP_PORT", true, false),
+            ("XHTTP_CDN_PORT", true, false),
+        ];
+        for (i, (a, at, au)) in keys.iter().enumerate() {
+            if g(a).is_empty()
+                || (matches!(*a, "VLESS_ENC_PORT" | "VLESS_ENC_XHTTP_PORT")
+                    && g("VLESS_ENC") == "0")
+            {
+                continue;
+            }
+            if *a != "SOCKS_PORT" && g(a) == "10085" {
+                p.push(format!("{a} collides with xray api port 10085"));
+            }
+            for (b, bt, bu) in &keys[i + 1..] {
+                if *a == "SOCKS_PORT" || *b == "SOCKS_PORT" {
+                    continue; // covered above with its own wording
+                }
+                if g(b).is_empty()
+                    || (matches!(*b, "VLESS_ENC_PORT" | "VLESS_ENC_XHTTP_PORT")
+                        && g("VLESS_ENC") == "0")
+                {
+                    continue;
+                }
+                if g(a) == g(b) && ((*at && *bt) || (*au && *bu)) {
+                    p.push(format!("{a} collides with {b}"));
+                }
+            }
+        }
+    }
     if mode == "SOCKS" && g("SOCKS_PORT").is_empty() {
         p.push(
             "MODE=SOCKS but SOCKS_PORT is empty (legacy sole-inbound shape, read-only: manifest deploy does not support it; the socks5 add-on is unaffected)"
@@ -543,5 +584,29 @@ mod arena_d_tests {
         // Outside quotes python shlex: backslash escapes the
         // newline itself (kept), it is not a line continuation.
         assert_eq!(shlex_split("a\\\nb").unwrap(), vec!["a\nb"]);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_envfile {
+    use super::parse_env;
+    #[test]
+    fn full_collision_matrix() {
+        let p = parse_env("CORE=xray\nMODE=ALL\nVLESS_PORT=443\nXHTTP_PORT=443\n").problems;
+        assert!(
+            p.iter()
+                .any(|s| s.contains("VLESS_PORT collides with XHTTP_PORT")),
+            "{p:?}"
+        );
+        // hy2 UDP shares with vless TCP: no collision
+        let p = parse_env("CORE=singbox\nMODE=ALL\nVLESS_PORT=443\nHY2_BASE_PORT=443\n").problems;
+        assert!(!p.iter().any(|s| s.contains("collides with HY2")), "{p:?}");
+        // ss binds both: collides with hy2 UDP
+        let p = parse_env("CORE=singbox\nMODE=ALL\nSS_PORT=443\nHY2_BASE_PORT=443\n").problems;
+        assert!(
+            p.iter()
+                .any(|s| s.contains("SS_PORT collides with HY2_BASE_PORT")),
+            "{p:?}"
+        );
     }
 }

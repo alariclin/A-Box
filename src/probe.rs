@@ -58,15 +58,72 @@ pub fn dns_query_packet(name: &str, ident: u16) -> io::Result<Vec<u8>> {
     Ok(pkt)
 }
 
-/// Bash validation, verbatim: len>=12, id match, QR, rcode 0, an>=1.
+/// Response validation: id, QR, opcode 0, not truncated, rcode
+/// 0, qd>=1, an>=1, and the question/answer sections actually
+/// parse inside the packet (B-C28: a forged/truncated header
+/// alone used to pass).
 pub fn dns_response_ok(resp: &[u8], ident: u16) -> bool {
     if resp.len() < 12 {
         return false;
     }
     let rid = u16::from_be_bytes([resp[0], resp[1]]);
     let flags = u16::from_be_bytes([resp[2], resp[3]]);
+    let qd = u16::from_be_bytes([resp[4], resp[5]]);
     let an = u16::from_be_bytes([resp[6], resp[7]]);
-    rid == ident && flags & 0x8000 != 0 && flags & 0x000f == 0 && an >= 1
+    if rid != ident
+        || flags & 0x8000 == 0
+        || flags & 0x7800 != 0
+        || flags & 0x0200 != 0
+        || flags & 0x000f != 0
+        || qd < 1
+        || an < 1
+    {
+        return false;
+    }
+    fn skip_name(resp: &[u8], mut pos: usize) -> Option<usize> {
+        loop {
+            let len = *resp.get(pos)? as usize;
+            if len == 0 {
+                return Some(pos + 1);
+            }
+            if len & 0xc0 == 0xc0 {
+                // compression pointer: 2 bytes, target in range
+                let b2 = *resp.get(pos + 1)? as usize;
+                let target = ((len & 0x3f) << 8) | b2;
+                if target >= resp.len() {
+                    return None;
+                }
+                return Some(pos + 2);
+            }
+            if len & 0xc0 != 0 || pos + 1 + len > resp.len() {
+                return None;
+            }
+            pos += 1 + len;
+        }
+    }
+    let mut pos = 12usize;
+    for _ in 0..qd {
+        pos = match skip_name(resp, pos) {
+            Some(p) if p + 4 <= resp.len() => p + 4,
+            _ => return false,
+        };
+    }
+    for _ in 0..an {
+        pos = match skip_name(resp, pos) {
+            Some(p) => p,
+            None => return false,
+        };
+        if pos + 10 > resp.len() {
+            return false;
+        }
+        let rdlen = u16::from_be_bytes([resp[pos + 8], resp[pos + 9]]) as usize;
+        pos += 10;
+        if pos + rdlen > resp.len() {
+            return false;
+        }
+        pos += rdlen;
+    }
+    true
 }
 
 fn random_u16() -> u16 {
@@ -151,6 +208,12 @@ fn run_probe_process(
     use std::process::Stdio;
     use std::sync::mpsc;
     const CAP: usize = 128 * 1024;
+    if argv.is_empty() || argv[0].is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "probe argv is empty",
+        ));
+    }
     let start = Instant::now();
     let deadline = start + timeout;
     let mut child = crate::safe_open::hardened_command(&argv[0])
@@ -488,7 +551,13 @@ fn dns_doh_probe_at(
 /// At-least-2/3 availability gate (dns_measure_v6_pair / prefer rounds):
 /// returns (successes, median_ms of successes) and pass means at least 2.
 pub fn dns_rounds_verdict(samples_ms: &[Option<f64>]) -> (usize, Option<f64>, bool) {
-    let mut ok: Vec<f64> = samples_ms.iter().flatten().copied().collect();
+    // NaN/negative samples are not successes (B-S03).
+    let mut ok: Vec<f64> = samples_ms
+        .iter()
+        .flatten()
+        .copied()
+        .filter(|v| v.is_finite() && *v >= 0.0)
+        .collect();
     let successes = ok.len();
     let median = if ok.is_empty() {
         None
@@ -511,13 +580,16 @@ pub fn dns_rounds_verdict(samples_ms: &[Option<f64>]) -> (usize, Option<f64>, bo
 pub fn ssh_ports_from_ss(text: &str) -> Vec<u16> {
     let mut ports: Vec<u16> = Vec::new();
     for line in text.lines() {
-        if !line.contains("sshd") {
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        // ss -tlnp: State Recv-Q Send-Q Local Peer users:(("sshd",...))
+        if fields.len() < 6 || fields[0] != "LISTEN" {
             continue;
         }
-        // Local Address:Port is field 4 (0-indexed 3) in ss -tlnp.
-        let Some(local) = line.split_whitespace().nth(3) else {
+        let proc_field = fields[5..].join(" ");
+        if !proc_field.contains("(\"sshd\"") && !proc_field.contains("((\"sshd\"") {
             continue;
-        };
+        }
+        let local = fields[3];
         if let Some((_, p)) = local.rsplit_once(':') {
             if let Ok(p) = p.parse::<u16>() {
                 if p > 0 && !ports.contains(&p) {
@@ -1330,9 +1402,23 @@ fn read_exact_deadline(
 
 /// One TLS smoke probe (Bash timeout 5s for the whole exchange).
 pub fn tls_smoke_probe(addr: SocketAddr, reality: bool, timeout: Duration) -> io::Result<()> {
+    if timeout.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "tls probe timeout is zero",
+        ));
+    }
     let deadline = Instant::now() + timeout;
     let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
-    stream.set_write_timeout(Some(timeout))?;
+    // Whole exchange shares one deadline (B-C28).
+    let remain = deadline.saturating_duration_since(Instant::now());
+    if remain.is_zero() {
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "tls probe deadline",
+        ));
+    }
+    stream.set_write_timeout(Some(remain))?;
     stream.write_all(&TLS_CLIENT_HELLO)?;
     let mut header = [0u8; 5];
     read_exact_deadline(&mut stream, &mut header, deadline)?;
@@ -1586,8 +1672,13 @@ pub enum RealityClass {
 /// prove the dest unverifiable; anything else is network.
 pub fn reality_probe_classify(log: &str, http_code: &str) -> RealityClass {
     let code = http_code.trim();
-    if code.len() == 3 && code.bytes().all(|b| b.is_ascii_digit()) && code != "000" {
-        return RealityClass::Verified;
+    // 407/408 are local proxy answers, 5xx may be the proxy
+    // itself failing: only an origin-shaped 1xx-4xx proves the
+    // handshake carried traffic (B-C28).
+    if let Ok(n) = code.parse::<u32>() {
+        if (100..=499).contains(&n) && n != 407 && n != 408 {
+            return RealityClass::Verified;
+        }
     }
     let l = log.to_ascii_lowercase();
     if l.contains("reality verification failed")
@@ -1868,7 +1959,11 @@ mod tests {
         assert_eq!(&pkt[..4], &[0x12, 0x34, 0x01, 0x00]);
         assert!(pkt.ends_with(&[0, 0, 1, 0, 1]));
         assert!(dns_query_packet("bad..name", 1).is_err());
+        // Header + question (example.com A IN) + answer RR
+        // (pointer to question, A IN, ttl, 1.2.3.4).
         let mut resp = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        resp.extend_from_slice(&pkt[12..]);
+        resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
         assert!(dns_response_ok(&resp, 0x1234));
         resp[7] = 0; // an=0
         assert!(!dns_response_ok(&resp, 0x1234));
@@ -1887,6 +1982,7 @@ mod tests {
             resp[3] = 0x80;
             resp[6] = 0;
             resp[7] = 1;
+            resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
             server.send_to(&resp, from).unwrap();
         });
         // This sandbox blocks UDP send entirely (EPERM even on
@@ -2685,5 +2781,36 @@ mod ds99_tests {
             curl_features_merge(None, Some("--tlsv1.3 --http2")),
             (true, true)
         );
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_probe {
+    use super::*;
+    #[test]
+    fn dns_and_classify_gates() {
+        // header-only forged response (an=1, no body) rejected
+        let mut forged = vec![0u8; 12];
+        forged[0..2].copy_from_slice(&0x1234u16.to_be_bytes());
+        forged[2..4].copy_from_slice(&0x8180u16.to_be_bytes());
+        forged[4..6].copy_from_slice(&1u16.to_be_bytes());
+        forged[6..8].copy_from_slice(&1u16.to_be_bytes());
+        assert!(!dns_response_ok(&forged, 0x1234));
+        // real-shaped: q example.com A, answer ptr A 1.2.3.4
+        let mut pkt = forged.clone();
+        pkt.extend_from_slice(&[7]);
+        pkt.extend_from_slice(b"example");
+        pkt.extend_from_slice(&[3]);
+        pkt.extend_from_slice(b"com");
+        pkt.extend_from_slice(&[0, 0, 1, 0, 1]);
+        pkt.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
+        assert!(dns_response_ok(&pkt, 0x1234));
+        assert_eq!(reality_probe_classify("", "407"), RealityClass::Network);
+        assert_eq!(reality_probe_classify("", "502"), RealityClass::Network);
+        assert_eq!(reality_probe_classify("", "404"), RealityClass::Verified);
+        assert_eq!(dns_rounds_verdict(&[Some(f64::NAN), Some(-1.0)]).0, 0);
+        let ss = "LISTEN 0 128 0.0.0.0:2222 0.0.0.0:* users:((\"sshd\",pid=1,fd=3))\n\
+                  LISTEN 0 128 0.0.0.0:443 0.0.0.0:* users:((\"sshd-helper\",pid=2,fd=3))";
+        assert_eq!(ssh_ports_from_ss(ss), vec![2222]);
     }
 }

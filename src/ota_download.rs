@@ -113,6 +113,22 @@ fn cleanup_stale_stages(root: &Path) {
                     || io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
             });
         let path = entry.path();
+        // B-C39: pid reuse must not pin a stage forever; no OTA
+        // run lasts 7 days.
+        let ancient = fs::symlink_metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > std::time::Duration::from_secs(7 * 24 * 3600));
+        if ancient {
+            match fs::symlink_metadata(&path) {
+                Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {
+                    let _ = fs::remove_dir_all(&path);
+                }
+                _ => {}
+            }
+            continue;
+        }
         match owner_alive {
             Some(true) => continue,
             None => {
@@ -278,6 +294,9 @@ fn update_available(info: &apply::OtaMetaInfo) -> io::Result<bool> {
     };
     match apply::ota_version_cmp(&info.version, current) {
         Some(std::cmp::Ordering::Greater) => Ok(true),
+        // B-C39: same-version re-release with higher seq (packaging
+        // fix) is an update too.
+        Some(std::cmp::Ordering::Equal) => Ok(info.seq > info.cur_seq),
         Some(_) => Ok(false),
         None => Err(invalid(format!(
             "ota version {:?} vs current {current:?} is not comparable; refusing",

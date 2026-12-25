@@ -99,6 +99,9 @@ impl Huffman {
                 return None;
             }
         }
+        // Incomplete codes are legal DEFLATE output (zlib
+        // routinely emits an incomplete distance table);
+        // rejecting them broke real zip members (v211 CI).
         let mut offs = [0u16; 16];
         for len in 1..15 {
             offs[len + 1] = offs[len] + counts[len];
@@ -359,6 +362,13 @@ pub fn inflate_limit(data: &[u8], limit: usize) -> Option<Vec<u8>> {
         if last == 1 {
             break;
         }
+    }
+    // B-C40: trailing garbage after the final block rejected
+    // (padding bits in the last consumed byte are allowed).
+    let consumed_bits = b.pos * 8 - b.bitcnt as usize;
+    let consumed_bytes = consumed_bits.div_ceil(8);
+    if b.data[consumed_bytes..].iter().any(|&x| x != 0) {
+        return None;
     }
     Some(out)
 }

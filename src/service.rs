@@ -306,8 +306,11 @@ fn identity_tool(root: &Path, name: &str) -> Option<std::path::PathBuf> {
 fn identity_tool_owned_by(root: &Path, name: &str, owner_uid: u32) -> Option<std::path::PathBuf> {
     for dir in ["usr/sbin", "sbin", "usr/bin", "bin"] {
         let p = root.join(dir).join(name);
-        if let Ok(m) = fs::metadata(&p) {
+        // B-S04: do not follow a planted symlink to a
+        // root-owned file elsewhere.
+        if let Ok(m) = fs::symlink_metadata(&p) {
             if m.is_file()
+                && !m.file_type().is_symlink()
                 && m.uid() == owner_uid
                 && m.permissions().mode() & 0o111 != 0
                 && m.permissions().mode() & 0o022 == 0
@@ -368,7 +371,13 @@ fn delete_created_user(root: &Path, user: &str) -> io::Result<()> {
 
 fn pick_shell(root: &Path) -> io::Result<&'static str> {
     for shell in NOLOGIN_SHELLS {
-        if root.join(shell.trim_start_matches('/')).exists() {
+        let p = root.join(shell.trim_start_matches('/'));
+        if fs::symlink_metadata(&p)
+            .map(|m| {
+                m.is_file() && !m.file_type().is_symlink() && m.permissions().mode() & 0o111 != 0
+            })
+            .unwrap_or(false)
+        {
             return Ok(shell);
         }
     }
@@ -837,8 +846,15 @@ pub fn apply_units(root: &Path, cores: &[&str], init: Init) -> io::Result<Vec<St
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
+        }
+    }
+    // B-C24: bound unit log growth where logrotate exists.
+    if root.join("etc/logrotate.d").is_dir() {
+        let cfg = "# Managed by A-Box\n/var/log/A-Box-*.log {\n    size 10M\n    rotate 3\n    missingok\n    notifempty\n    copytruncate\n}\n";
+        match tx::atomic_write(&root.join("etc/logrotate.d/abox"), cfg.as_bytes(), 0o644) {
+            Ok(()) => changed.push("etc/logrotate.d/abox".into()),
+            Err(e) => changed.push(format!("logrotate config failed: {e}")),
         }
     }
     for core in cores {
@@ -854,6 +870,10 @@ pub fn apply_units(root: &Path, cores: &[&str], init: Init) -> io::Result<Vec<St
 /// Retained history generations for a core:
 /// etc/ddr/core-history/<core>/<sha16>/binary (+ optional version file).
 pub fn history_generations(root: &Path, core: &str) -> Vec<(String, Option<String>)> {
+    // B-C24: core is a path component; whitelist it.
+    if core_service(core).is_err() {
+        return Vec::new();
+    }
     let dir = root.join(format!("etc/ddr/core-history/{core}"));
     let mut out = Vec::new();
     if let Ok(rd) = fs::read_dir(&dir) {
@@ -1043,14 +1063,43 @@ fn validate_history_elf(bytes: &[u8], gen_name: &str) -> io::Result<String> {
             u64::from_be_bytes(b)
         }
     };
+    // B-C24: entry point must be non-zero and inside an
+    // executable PT_LOAD; p_memsz >= p_filesz; PT_INTERP must
+    // be a NUL-terminated absolute path inside the file.
+    let e_entry: u64 = if class == 2 {
+        u64_at(24)
+    } else {
+        u32_at(24) as u64
+    };
+    if e_entry == 0 {
+        return Err(bad("e_entry is zero"));
+    }
     let mut loadable = false;
+    let mut entry_ok = false;
     for i in 0..phnum as u64 {
         let off = (phoff + i * phentsize as u64) as usize;
-        let (p_type, p_offset, p_filesz) = if class == 2 {
-            (u32_at(off), u64_at(off + 8), u64_at(off + 32))
+        let (p_type, p_flags, p_offset, p_vaddr, p_filesz, p_memsz) = if class == 2 {
+            (
+                u32_at(off),
+                u32_at(off + 4),
+                u64_at(off + 8),
+                u64_at(off + 16),
+                u64_at(off + 32),
+                u64_at(off + 40),
+            )
         } else {
-            (u32_at(off), u32_at(off + 4) as u64, u32_at(off + 16) as u64)
+            (
+                u32_at(off),
+                u32_at(off + 24),
+                u32_at(off + 4) as u64,
+                u32_at(off + 8) as u64,
+                u32_at(off + 16) as u64,
+                u32_at(off + 20) as u64,
+            )
         };
+        if p_memsz < p_filesz {
+            return Err(bad("p_memsz < p_filesz"));
+        }
         if (1..=4).contains(&p_type) && p_filesz > 0 {
             match p_offset.checked_add(p_filesz) {
                 Some(end) if end <= bytes.len() as u64 => {}
@@ -1058,11 +1107,26 @@ fn validate_history_elf(bytes: &[u8], gen_name: &str) -> io::Result<String> {
             }
             if p_type == 1 {
                 loadable = true;
+                if p_flags & 1 != 0
+                    && e_entry >= p_vaddr
+                    && e_entry < p_vaddr.saturating_add(p_memsz)
+                {
+                    entry_ok = true;
+                }
+            }
+            if p_type == 3 {
+                let seg = &bytes[p_offset as usize..(p_offset + p_filesz) as usize];
+                if seg.first() != Some(&b'/') || seg.last() != Some(&0) {
+                    return Err(bad("PT_INTERP is not an absolute NUL-terminated path"));
+                }
             }
         }
     }
     if !loadable {
         return Err(bad("no loadable PT_LOAD segment"));
+    }
+    if !entry_ok {
+        return Err(bad("e_entry outside executable PT_LOAD"));
     }
     let sha = tx::sha256_hex(bytes);
     if gen_name.len() == 16
@@ -1172,6 +1236,12 @@ pub fn rollback_core(
             if old_sha != new_sha {
                 let rel = format!("etc/ddr/core-history/{core}/{}/binary", &old_sha[..16]);
                 tx.write(&rel, old, 0o755)?;
+                // B-C24: stale version label in the same
+                // generation dir must not describe new bytes.
+                let vrel = format!("etc/ddr/core-history/{core}/{}/version", &old_sha[..16]);
+                if root.join(&vrel).exists() {
+                    tx.delete(&vrel)?;
+                }
                 notes.push(format!("retained current as {rel}"));
             }
         }
@@ -1181,8 +1251,7 @@ pub fn rollback_core(
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     // tx.write already lands 0o755; no post-commit chmod (it
@@ -1295,6 +1364,7 @@ mod ds107_tests {
         };
         b[18..20].copy_from_slice(&machine.to_le_bytes());
         b[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+        b[24..32].copy_from_slice(&64u64.to_le_bytes()); // e_entry in PT_LOAD
         b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
         b[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
         b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
@@ -1302,7 +1372,8 @@ mod ds107_tests {
                                                         // One PT_LOAD covering the whole file (v207 segment gate).
         b[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type=PT_LOAD
         b[68..72].copy_from_slice(&5u32.to_le_bytes()); // p_flags=R+X
-        b[72..80].copy_from_slice(&0u64.to_le_bytes()); // p_offset
+        b[72..80].copy_from_slice(&0u64.to_le_bytes());
+        b[80..96].copy_from_slice(&[0u8; 16]); // p_vaddr/p_paddr
         b[96..104].copy_from_slice(&128u64.to_le_bytes()); // p_filesz
         b[104..112].copy_from_slice(&128u64.to_le_bytes()); // p_memsz
         b
@@ -1508,5 +1579,16 @@ mod ds107_tests {
             .unwrap();
         crate::apply::live::validate_argv(&["/usr/sbin/userdel", "abox-xray"]).unwrap();
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_service {
+    use super::*;
+    #[test]
+    fn history_core_whitelist() {
+        let root = std::env::temp_dir();
+        assert!(history_generations(&root, "../etc").is_empty());
+        assert!(history_generations(&root, "bogus").is_empty());
     }
 }

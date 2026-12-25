@@ -155,7 +155,7 @@ fetch_assets() {
   # H-15: --slurp (see verify-publish-gate.sh): one merged
   # array across all pages, never last-page-only.
   gh api "repos/$REPO/releases/$rel_id/assets?per_page=100" --paginate --slurp \
-    --jq '[.[][] | {id: .id, name: .name, digest: (.digest // "")}]' \
+    | jq '[.[][] | {id: .id, name: .name, digest: (.digest // "")}]' \
     > "$WORK/assets.json" 2>/dev/null || {
     echo "ERROR: cannot list assets of Release $TAG" >&2; return 1; }
   jq -e 'type == "array"' "$WORK/assets.json" >/dev/null || {

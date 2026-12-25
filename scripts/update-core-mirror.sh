@@ -164,7 +164,7 @@ assert_elf_arch() {
 # B-C05: full paginated asset list for a release id.
 fetch_release_assets() { # $1=repo $2=release_id -> stdout JSON array
   gh api "repos/$1/releases/$2/assets?per_page=100" --paginate --slurp \
-    --jq '[.[][]]'
+    | jq '[.[][]]'
 }
 download_verified_asset() {
   local repo="$1" release_file="$2" upstream_name="$3" mirror_name="$4" kind="$5"

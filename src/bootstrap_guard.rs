@@ -3676,7 +3676,9 @@ fn reality_inbound_xhttp_path(root: &Path, core: &str, inbound_port: u16) -> Opt
 
 /// One live probe round: temporary same-core client on a loopback
 /// SOCKS port (per-round random SOCKS credentials, b10-2; curl
-/// presents them via --proxy-user), curl deterministic targets
+/// presents them via `--config -` stdin, never argv -- C-01:
+/// --proxy-user is refused by live::validate_argv and would
+/// expose the credential in ps), curl deterministic targets
 /// through it, classify. xhttp path is read from the inbound
 /// (b10-4), never defaulted.
 /// Handshake-failed is confirmed on a second fresh client before
@@ -3842,6 +3844,13 @@ pub fn reality_e2e_probe_live(
         let mut class = RealityClass::Network;
         if up {
             let socks = format!("127.0.0.1:{socks_port}");
+            // C-01: proxy credential rides the curl config stdin
+            // (hex-only by construction; escape anyway so a future
+            // charset change cannot break out of the quoted value).
+            let curl_cfg = format!(
+                "proxy-user = \"{}\"\n",
+                proxy_user.replace('\\', "\\\\").replace('"', "\\\"")
+            );
             for target in &targets {
                 let code = exec
                     .run_stdin(
@@ -3856,11 +3865,11 @@ pub fn reality_e2e_probe_live(
                             "8",
                             "--socks5-hostname",
                             &socks,
-                            "--proxy-user",
-                            &proxy_user,
+                            "--config",
+                            "-",
                             target,
                         ],
-                        b"",
+                        curl_cfg.as_bytes(),
                     )
                     .unwrap_or_default();
                 let log = crate::safe_open::read_capped_string(

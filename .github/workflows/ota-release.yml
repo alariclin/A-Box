@@ -1,9 +1,9 @@
 # Signed OTA release to the fixed `abox-ota` tag (Rust switch, v195).
 # workflow_dispatch only: publishing is a maintainer decision.
 #
-# Flow: drill (ephemeral key) -> dual musl build -> mint+sign+
-# verify metas (scripts/ota-release.sh, ABOX_OTA_REQUIRE_SIGN=1)
-# -> publish. Signing bytes are b"abox-ota-meta-v1\n" ||
+# Flow: drill (ephemeral key) -> dual musl build + unsigned
+# mint (scripts/ota-release.sh --allow-unsigned, no secret) ->
+# sign+verify metas (scripts/ota-meta.py only) -> publish. Signing bytes are b"abox-ota-meta-v1\n" ||
 # canonical_json, exactly what the Rust verifier checks; the old
 # sign-ota-meta.yml (no prefix) is retired, never use it for this.
 #
@@ -22,9 +22,9 @@
 #     never delete it or its versioned assets.
 #
 # Permissions: top level read-only. Only the publish job gets
-# contents:write, and both jobs that touch the signing
-# environment declare `environment: signing` (main-only
-# deployment policy; the secret exists only there).
+# contents:write. H-15: build (cargo, no secret) -> sign
+# (`environment: signing`, ota-meta.py only, no build) ->
+# publish (no signing environment).
 name: ota-release
 on:
   workflow_dispatch:
@@ -44,17 +44,18 @@ env:
   # not be fetchable on a runner; public stable + MSRV 1.88.
   RUSTUP_TOOLCHAIN: stable
 jobs:
-  build-sign:
-    name: build + sign (read-only)
+  # H-15: build and sign are separate jobs. The build job has
+  # NO signing environment/secret: cargo build executes
+  # build.rs/proc-macros/dependency code, which must never see
+  # the signing key. The sign job only runs ota-meta.py sign/
+  # verify over the built artifacts -- no building at all.
+  build:
+    name: build (no signing secret)
     runs-on: ubuntu-latest
-    environment: signing
     timeout-minutes: 30
     permissions:
       contents: read
     env:
-      # Signing key is step-level (build+sign step only), never
-      # job-wide: checkout/toolchain/drill steps must not see it.
-      ABOX_OTA_REQUIRE_SIGN: "1"
       EXPIRES_DAYS: ${{ inputs.expires_days }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
@@ -79,15 +80,61 @@ jobs:
             || { echo "::error::expires_days must be 1-4 digits"; exit 1; }
       # Ephemeral-key drill first: proves mint/sign/verify +
       # tamper rejection on this runner before the production
-      # key is used.
+      # key is used (in the sign job).
       - name: OTA signing drill (ephemeral key)
         shell: bash
         run: scripts/ota-release.sh --drill
-      - name: Build both musl arches, sign and verify metas
+      - name: Build both musl arches, mint unsigned metas
+        shell: bash
+        run: scripts/ota-release.sh --out dist/ota --expires-days "$EXPIRES_DAYS" --allow-unsigned
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: abox-ota-unsigned
+          path: |
+            dist/ota/abox-rs-*
+            dist/ota/ota-meta-x86_64.unsigned.json
+            dist/ota/ota-meta-aarch64.unsigned.json
+          if-no-files-found: error
+
+  sign:
+    name: sign metas (signing environment, no build)
+    needs: build
+    runs-on: ubuntu-latest
+    environment: signing
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: abox-ota-unsigned
+          path: dist/ota
+      # Only ota-meta.py runs here; the key exists solely in
+      # this step's env and no build code executes beside it.
+      - name: Sign and verify metas
         shell: bash
         env:
           ABOX_SIGNING_PRIVKEY_B64: ${{ secrets.ABOX_SIGNING_PRIVKEY_B64_ENV }}
-        run: scripts/ota-release.sh --out dist/ota --expires-days "$EXPIRES_DAYS"
+        run: |
+          set -Eeuo pipefail
+          [[ -n "$ABOX_SIGNING_PRIVKEY_B64" ]] \
+            || { echo "::error::signing key secret is empty"; exit 1; }
+          PROD_PUBKEY_B64="7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ="
+          for arch in x86_64 aarch64; do
+            version="$(python3 -c "import json;print(json.load(open('dist/ota/ota-meta-$arch.unsigned.json'))['version'])")"
+            python3 scripts/ota-meta.py sign \
+              --meta "dist/ota/ota-meta-$arch.unsigned.json" \
+              --key-env ABOX_SIGNING_PRIVKEY_B64 \
+              --expect-pubkey-b64 "$PROD_PUBKEY_B64" \
+              --out "dist/ota/ota-meta-$arch.json"
+            python3 scripts/ota-meta.py verify \
+              --meta "dist/ota/ota-meta-$arch.json" \
+              --pkg "dist/ota/abox-rs-$version-$arch" \
+              --pubkey-b64 "$PROD_PUBKEY_B64"
+          done
       - name: Show release manifest
         shell: bash
         run: |
@@ -105,9 +152,10 @@ jobs:
 
   publish:
     name: publish to abox-ota (write)
-    needs: build-sign
+    needs: sign
     runs-on: ubuntu-latest
-    environment: signing
+    # H-15: no signing environment here -- publish never
+    # references the signing secret.
     timeout-minutes: 15
     permissions:
       contents: write

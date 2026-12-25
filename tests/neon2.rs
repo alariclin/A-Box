@@ -449,10 +449,13 @@ fn hy2_acl_marker_variants() {
             .unwrap_or_else(|e| panic!("{text:?}: {e}"));
         assert_eq!(out.matches("\nacl:").count() + out.starts_with("acl:") as usize, 1, "{out}");
         assert!(out.contains("reject(geosite:cn)"), "{out}");
-        // Idempotent + strip restores a single acl-free config.
+        // Idempotent + strip restores only the base loopback ACL.
         assert_eq!(cnblock::inject_hy2_yaml(&out, true, &policy).unwrap(), out);
         let off = cnblock::inject_hy2_yaml(&out, false, &policy).unwrap();
-        assert!(!off.contains("acl:"), "{off}");
+        assert!(off.contains("reject(127.0.0.0/8)"), "{off}");
+        assert!(off.contains("reject(::1/128)"), "{off}");
+        assert!(!off.contains("reject(geosite:cn)"), "{off}");
+        assert_eq!(off.matches("\nacl:").count(), 1, "{off}");
     }
     // Truly unmanaged acl is still refused.
     assert!(

@@ -3076,6 +3076,21 @@ pub fn hy2_traffic_stats_block(secret: &str) -> String {
 /// placeholder that somehow lands unwritten-through-preserve is
 /// unknown to everyone (stats auth fails closed), never a known
 /// or password-derived value.
+/// H-04: base Hy2 ACL every native config carries, cn-block on
+/// or off: loopback destinations are rejected before direct(all)
+/// (Xray/sing-box have a base loopback head; Hy2 had none, so
+/// cn-block off left loopback reachable). cnblock::inject_hy2_yaml
+/// strips this marked block before injecting the cn ACL and
+/// re-appends it on strip, so exactly one `acl:` key exists.
+pub const HY2_BASE_ACL_YAML: &str = concat!(
+    "# A-Box base ACL begin (managed)\n",
+    "acl:\n  inline:\n",
+    "    - reject(127.0.0.0/8)\n",
+    "    - reject(::1/128)\n",
+    "    - direct(all)\n",
+    "# A-Box base ACL end\n",
+);
+
 pub fn hysteria_yaml(spec: &DeploySpec, secrets: &Secrets) -> io::Result<String> {
     let placeholder = hex(&urandom(32)?);
     hysteria_yaml_with_stats_secret(spec, secrets, &placeholder)
@@ -3157,7 +3172,9 @@ pub fn hysteria_yaml_with_stats_secret(
         serde_json::to_string(&spec.hy2_masq_url).map_err(io::Error::other)?
     ));
     out.push_str(&hy2_traffic_stats_block(stats_secret));
-    // acl cn-block block owned by cnblock::inject_hy2_yaml.
+    // H-04: base loopback ACL always; cnblock::inject_hy2_yaml
+    // swaps it for the cn ACL when cn-block is on.
+    out.push_str(HY2_BASE_ACL_YAML);
     Ok(out)
 }
 
@@ -5496,5 +5513,33 @@ mod ds32_tests {
             s.hy2_masq_url = good.into();
             assert!(s.validate().is_ok(), "{good} must pass: {:?}", s.validate());
         }
+    }
+}
+
+#[cfg(test)]
+mod neon_ch_tests {
+    use super::*;
+
+    #[test]
+    fn h04_native_hy2_yaml_carries_base_loopback_acl() {
+        // Exact bytes pinned: cnblock::HY2_BASE_ACL_YAML is the
+        // literal twin (standalone mounts cannot cross-reference).
+        assert_eq!(
+            HY2_BASE_ACL_YAML,
+            "# A-Box base ACL begin (managed)\nacl:\n  inline:\n    - reject(127.0.0.0/8)\n    - reject(::1/128)\n    - direct(all)\n# A-Box base ACL end\n"
+        );
+        let spec = DeploySpec {
+            core: CoreKind::Hysteria,
+            mode: "HY2".into(),
+            server: "203.0.113.7".into(),
+            ..Default::default()
+        };
+        let secrets = Secrets {
+            hy2_password: "hy2password123".into(),
+            ..Default::default()
+        };
+        let yaml = hysteria_yaml(&spec, &secrets).unwrap();
+        assert!(yaml.contains(HY2_BASE_ACL_YAML), "{yaml}");
+        assert_eq!(yaml.matches("\nacl:").count(), 1, "{yaml}");
     }
 }

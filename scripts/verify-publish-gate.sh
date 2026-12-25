@@ -148,8 +148,11 @@ rel_id="$(jq -r 'if (.tag_name == "core-binaries" and (.id | type == "number")) 
 [[ "$rel_id" =~ ^[0-9]+$ ]] || { echo "ERROR: core-binaries Release response malformed (id/tag_name)"; exit 1; }
 # DS13-F4: embedded .assets is a single unpaginated page; fetch the full
 # asset list via the paginated endpoint (same pattern as prune script).
-gh api "repos/$GITHUB_REPOSITORY/releases/$rel_id/assets?per_page=100" --paginate \
-  --jq '[.[] | {name: .name, digest: (.digest // "")}]' > "$TMPD/assets.json" 2>"$TMPD/gh.err" || {
+# H-15: --slurp merges every page into one array-of-pages;
+# without it each page printed its own JSON array and jq judged
+# only the last page (>100 assets hid page-1 assets).
+gh api "repos/$GITHUB_REPOSITORY/releases/$rel_id/assets?per_page=100" --paginate --slurp \
+  --jq '[.[][] | {name: .name, digest: (.digest // "")}]' > "$TMPD/assets.json" 2>"$TMPD/gh.err" || {
   echo "ERROR: cannot list core-binaries assets: $(cat "$TMPD/gh.err")"; exit 1; }
 jq -e 'type == "array" and all(.[]; (.name | type == "string"))' "$TMPD/assets.json" >/dev/null || {
   echo "ERROR: core-binaries asset list malformed"; exit 1; }

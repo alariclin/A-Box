@@ -283,10 +283,135 @@ fn gen_uuid() -> io::Result<String> {
 }
 
 fn gen_password() -> io::Result<String> {
+    gen_password_bytes(16)
+}
+
+fn gen_password_bytes(n: usize) -> io::Result<String> {
     use std::io::Read;
-    let mut b = [0u8; 16];
+    let mut b = vec![0u8; n];
     fs::File::open("/dev/urandom")?.read_exact(&mut b)?;
     Ok(core::base64_encode(&b))
+}
+
+/// H-10: SS2022 EIH key length for a method; None = legacy
+/// method (no iPSK/uPSK split, plain password clients).
+fn ss2022_key_len(method: &str) -> Option<usize> {
+    match method {
+        "2022-blake3-aes-128-gcm" => Some(16),
+        "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305" => Some(32),
+        _ => None,
+    }
+}
+
+fn is_ss_protocol(protocol: &str) -> bool {
+    let p = protocol.to_ascii_lowercase();
+    p.contains("shadowsocks") || p == "ss"
+}
+
+/// Method + server password (iPSK) of a live SS inbound, xray
+/// (settings.*) or sing-box (top-level) shape.
+fn ss_inbound_method_password(ib: &Value) -> (String, String) {
+    let method = ib
+        .get("method")
+        .or_else(|| ib.pointer("/settings/method"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    let password = ib
+        .get("password")
+        .or_else(|| ib.pointer("/settings/password"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_string();
+    (method, password)
+}
+
+/// H-10: resolve (method, server_secret) for an SS registry:
+/// live inbound is truth, registry capture is the fallback.
+/// For SS2022 the server_secret must decode to the method key
+/// length; anything else is refused, never minted into a link
+/// or live client that cannot authenticate.
+fn resolve_ss_server(
+    root: &Path,
+    core_name: &str,
+    tag: &str,
+    reg: &Value,
+) -> io::Result<Option<(String, String)>> {
+    let (mut method, mut server_secret) = match live_inbound(root, core_name, tag) {
+        Some(ib) => ss_inbound_method_password(&ib),
+        None => (String::new(), String::new()),
+    };
+    if method.is_empty() {
+        method = reg
+            .get("method")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+    }
+    if server_secret.is_empty() {
+        server_secret = reg
+            .get("server_secret")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+    }
+    if method.is_empty() {
+        return Ok(None);
+    }
+    if let Some(key_len) = ss2022_key_len(&method) {
+        match core::base64_decode(&server_secret).map(|b| b.len()) {
+            Some(n) if n == key_len => {}
+            _ => {
+                return Err(invalid(format!(
+                    "shadowsocks {core_name}/{tag}: SS2022 method {method} needs a \
+                     server_secret (iPSK) of base64({key_len} bytes) from the live \
+                     inbound; refusing to mint unusable users/links (H-10)"
+                )));
+            }
+        }
+        // Canonical base64 so link/sync bytes match the core's.
+        server_secret = core::base64_encode(&core::base64_decode(&server_secret).unwrap());
+    }
+    Ok(Some((method, server_secret)))
+}
+
+fn check_ss_user_secret(method: &str, secret: &str, who: &str) -> io::Result<()> {
+    if let Some(key_len) = ss2022_key_len(method) {
+        match core::base64_decode(secret).map(|b| b.len()) {
+            Some(n) if n == key_len => {}
+            _ => {
+                return Err(invalid(format!(
+                    "shadowsocks user {who}: secret must be base64({key_len} bytes) \
+                     for {method} (uPSK, same length as iPSK); refusing (H-10)"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// H-09: vision flow only on TCP. Live inbound network wins;
+/// without one, the registry protocol string is the only clue
+/// (xhttp/ws/grpc named there get no flow).
+fn vless_flow_for(root: &Path, core_name: &str, tag: &str, protocol: &str) -> &'static str {
+    if let Some(ib) = live_inbound(root, core_name, tag) {
+        let network = ib
+            .pointer("/streamSettings/network")
+            .and_then(|v| v.as_str())
+            .or_else(|| ib.pointer("/transport/type").and_then(|v| v.as_str()))
+            .unwrap_or("tcp");
+        return if network == "tcp" {
+            "xtls-rprx-vision"
+        } else {
+            ""
+        };
+    }
+    let p = protocol.to_ascii_lowercase();
+    if p.contains("xhttp") || p.contains("ws") || p.contains("grpc") {
+        ""
+    } else {
+        "xtls-rprx-vision"
+    }
 }
 
 /// Add a user (generating uuid/secret when not supplied). Duplicate
@@ -354,9 +479,48 @@ pub fn add_user(
             return Err(invalid("secret too long or contains control characters"));
         }
     }
+    // H-10: SS users are minted against the live inbound's
+    // method/iPSK (captured into the registry on first add), so
+    // the uPSK length matches and links can carry iPSK:uPSK.
+    let ss_server = if is_ss_protocol(protocol) || is_ss_protocol(&reg_protocol) {
+        match resolve_ss_server(root, core_name, tag, &reg)? {
+            Some(v) => Some(v),
+            None => {
+                return Err(invalid(format!(
+                    "shadowsocks {core_name}/{tag}: no live inbound to capture \
+                     method/server_secret from; deploy the SS inbound first (H-10)"
+                )));
+            }
+        }
+    } else {
+        None
+    };
+    if let Some((method, server_secret)) = &ss_server {
+        reg["method"] = json!(method);
+        if ss2022_key_len(method).is_some() {
+            reg["server_secret"] = json!(server_secret);
+        }
+    }
     let secret = match secret {
-        Some(s) if !s.is_empty() => s.to_string(),
-        _ => gen_password()?,
+        Some(s) if !s.is_empty() => {
+            if let Some((method, _)) = &ss_server {
+                check_ss_user_secret(method, s, name)?;
+                // Canonical base64 for SS2022 uPSK.
+                match ss2022_key_len(method) {
+                    Some(_) => core::base64_encode(&core::base64_decode(s).unwrap()),
+                    None => s.to_string(),
+                }
+            } else {
+                s.to_string()
+            }
+        }
+        _ => match &ss_server {
+            Some((method, _)) => match ss2022_key_len(method) {
+                Some(key_len) => gen_password_bytes(key_len)?,
+                None => gen_password()?,
+            },
+            None => gen_password()?,
+        },
     };
     // Duplicate secret/login aliases two identities in every
     // owned-set match (sync revocation, Hy2 userpass): refuse.
@@ -368,8 +532,10 @@ pub fn add_user(
             "secret or login already used by another user in {core_name}/{tag}"
         )));
     }
-    let flow = if protocol.contains("vless") {
-        "xtls-rprx-vision"
+    // H-09: flow only for TCP Vision; xhttp/xhttp-cdn/xhttp-enc
+    // clients carry no flow.
+    let flow = if protocol.to_ascii_lowercase().contains("vless") {
+        vless_flow_for(root, core_name, tag, protocol)
     } else {
         ""
     };
@@ -598,7 +764,7 @@ pub fn validate_sync_target(root: &Path, core_name: &str, tag: &str) -> io::Resu
 
 pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<String>> {
     let _lock = registry_lock(root)?;
-    let reg = load_registry(root, core_name, tag)?
+    let mut reg = load_registry(root, core_name, tag)?
         .ok_or_else(|| invalid(format!("no registry {core_name}/{tag}")))?;
     let protocol = reg.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
     let enabled: Vec<Value> = reg["users"]
@@ -680,13 +846,27 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                 .map(|a| a.iter().filter(|c| !owned(c)).cloned().collect())
                 .unwrap_or_default();
             if protocol.contains("shadowsocks") || protocol == "ss" {
-                let server_secret = reg
-                    .get("server_secret")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("");
-                if !server_secret.is_empty() {
+                // H-10: capture/validate iPSK+method and every
+                // uPSK length before writing anything live.
+                let (method, server_secret) =
+                    resolve_ss_server(root, core_name, tag, &reg)?.ok_or_else(|| {
+                        invalid(format!(
+                            "shadowsocks {core_name}/{tag}: live inbound has no method; refusing sync (H-10)"
+                        ))
+                    })?;
+                for u in &enabled {
+                    check_ss_user_secret(
+                        &method,
+                        u.get("secret").and_then(|v| v.as_str()).unwrap_or(""),
+                        u.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                    )?;
+                }
+                reg["method"] = json!(method);
+                if ss2022_key_len(&method).is_some() {
+                    reg["server_secret"] = json!(server_secret);
                     inbound["settings"]["password"] = json!(server_secret);
                 }
+                inbound["settings"]["method"] = json!(method);
                 let mut clients = kept_clients;
                 clients.extend(enabled.iter().map(|u| {
                     json!({
@@ -714,13 +894,24 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                 }));
                 inbound["settings"]["clients"] = json!(clients);
             } else if protocol.contains("vless") {
+                // H-09: flow only on TCP; xhttp (incl. cdn/enc
+                // legs) clients have no flow field at all, like
+                // the main xhttp client.
+                let network = inbound
+                    .pointer("/streamSettings/network")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("tcp")
+                    .to_string();
                 let mut clients = kept_clients;
                 clients.extend(enabled.iter().map(|u| {
-                    json!({
+                    let mut c = json!({
                         "id": u.get("uuid").cloned().unwrap_or(json!("")),
-                        "flow": u.get("flow").cloned().unwrap_or(json!("xtls-rprx-vision")),
                         "email": u.get("email").cloned().unwrap_or(json!("")),
-                    })
+                    });
+                    if network == "tcp" {
+                        c["flow"] = u.get("flow").cloned().unwrap_or(json!("xtls-rprx-vision"));
+                    }
+                    c
                 }));
                 inbound["settings"]["clients"] = json!(clients);
             } else {
@@ -817,13 +1008,45 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                     )));
                 }
             }
+            // H-10: sing-box SS capture/validate like xray.
+            if itype == "shadowsocks" {
+                let (method, server_secret) =
+                    resolve_ss_server(root, core_name, tag, &reg)?.ok_or_else(|| {
+                        invalid(format!(
+                            "shadowsocks {core_name}/{tag}: live inbound has no method; refusing sync (H-10)"
+                        ))
+                    })?;
+                for u in &enabled {
+                    check_ss_user_secret(
+                        &method,
+                        u.get("secret").and_then(|v| v.as_str()).unwrap_or(""),
+                        u.get("name").and_then(|v| v.as_str()).unwrap_or("?"),
+                    )?;
+                }
+                reg["method"] = json!(method);
+                inbound["method"] = json!(method);
+                if ss2022_key_len(&method).is_some() {
+                    reg["server_secret"] = json!(server_secret);
+                    inbound["password"] = json!(server_secret);
+                }
+            }
+            let sb_transport = inbound
+                .pointer("/transport/type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             list.extend(enabled.iter().map(|u| {
                 let name = u.get("name").cloned().unwrap_or(json!(""));
                 let secret = u.get("secret").cloned().unwrap_or(json!(""));
                 match itype.as_str() {
+                    // H-09: no vision flow over a transport.
                     "vless" => json!({"name": name,
                         "uuid": u.get("uuid").cloned().unwrap_or(json!("")),
-                        "flow": u.get("flow").cloned().unwrap_or(json!("xtls-rprx-vision"))}),
+                        "flow": if sb_transport.is_empty() {
+                            u.get("flow").cloned().unwrap_or(json!("xtls-rprx-vision"))
+                        } else {
+                            json!("")
+                        }}),
                     "vmess" => json!({"name": name,
                         "uuid": u.get("uuid").cloned().unwrap_or(json!(""))}),
                     "tuic" => json!({"name": name,
@@ -836,6 +1059,15 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                     // v207: sing-box Hysteria v1 uses auth_str, not
                     // password (hysteria2 keeps password).
                     "hysteria" => json!({"name": name, "auth_str": secret}),
+                    // H-11: sing-box Hy2 auth is the password field
+                    // verbatim and links carry login:secret (native
+                    // Hy2 userpass shape); sync must write
+                    // login:secret or the link never authenticates.
+                    "hysteria2" => json!({"name": name,
+                        "password": format!("{}:{}",
+                            u.get("login").and_then(|v| v.as_str())
+                                .unwrap_or_else(|| u.get("name").and_then(|v| v.as_str()).unwrap_or("")),
+                            u.get("secret").and_then(|v| v.as_str()).unwrap_or(""))}),
                     _ => json!({"name": name, "password": secret}),
                 }
             }));
@@ -931,6 +1163,15 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
             ));
         }
         _ => return Err(invalid(format!("bad users core {core_name}"))),
+    }
+    // H-10: persist captured SS method/server_secret so links
+    // keep working even if the live inbound later disappears.
+    if reg
+        .get("method")
+        .and_then(|v| v.as_str())
+        .is_some_and(|m| !m.is_empty())
+    {
+        write_registry(root, &reg)?;
     }
     // Live config rewritten without the revoked identities:
     // tombstones have done their job.
@@ -1150,6 +1391,78 @@ pub fn live_inbound_protocol(root: &Path, core_name: &str, tag: &str) -> Option<
     }
 }
 
+/// H-09: client encryption descriptor for an enc inbound, from
+/// the saved pair file etc/ddr/.vless-enc-pair. Fail-closed:
+/// no pair file / malformed descriptor / pair decryption not
+/// matching the live inbound means no link is minted (an
+/// encryption=none link against ML-KEM decryption never works).
+fn enc_encryption_descriptor(root: &Path, live_decryption: &str) -> io::Result<String> {
+    let text = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.vless-enc-pair"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .map_err(|e| {
+        invalid(format!(
+            "vless-enc link refused: pair file etc/ddr/.vless-enc-pair unreadable ({e}) (H-09)"
+        ))
+    })?;
+    let get = |key: &str| {
+        text.lines()
+            .find_map(|l| l.strip_prefix(key))
+            .unwrap_or_default()
+            .trim()
+            .to_string()
+    };
+    let (decryption, encryption) = (get("decryption="), get("encryption="));
+    let desc_ok = |v: &str, kind: &str| {
+        v.strip_prefix(&format!("mlkem768x25519plus.native.{kind}."))
+            .is_some_and(|rest| {
+                !rest.is_empty()
+                    && rest
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            })
+    };
+    if !desc_ok(&decryption, "600s") || !desc_ok(&encryption, "0rtt") {
+        return Err(invalid(
+            "vless-enc link refused: pair file descriptors malformed (H-09)",
+        ));
+    }
+    if decryption != live_decryption {
+        return Err(invalid(
+            "vless-enc link refused: pair file decryption does not match the live inbound (H-09)",
+        ));
+    }
+    Ok(encryption)
+}
+
+/// H-09: xhttp-cdn link parts from the saved state (clients dial
+/// the Cloudflare domain on 443, TLS, packet-up -- never the
+/// origin Reality shape). Fail-closed on missing/corrupt/
+/// disabled state.
+fn xhttp_cdn_link_parts(root: &Path) -> io::Result<(String, String, String)> {
+    let text = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/xhttp-cdn/state.env"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .map_err(|e| {
+        invalid(format!(
+            "xhttp-cdn link refused: state etc/ddr/xhttp-cdn/state.env unreadable ({e}) (H-09)"
+        ))
+    })?;
+    let cfg = crate::argo_cdn::XhttpCdnConfig::parse_state(&text).map_err(|e| {
+        invalid(format!(
+            "xhttp-cdn link refused: state corrupt ({e}) (H-09)"
+        ))
+    })?;
+    if !cfg.enabled {
+        return Err(invalid(
+            "xhttp-cdn link refused: xhttp-cdn is disabled in state (H-09)",
+        ));
+    }
+    Ok((cfg.domain, cfg.alpn, cfg.path))
+}
+
 /// Subscription links for enabled users of a registry, for every
 /// protocol a registry can carry. Caller supplies server host +
 /// reality public key/short id/sni fallbacks; port, SNI and SS
@@ -1221,7 +1534,9 @@ pub fn user_links_filtered(
     // Validate the protocol before filtering users: an unknown
     // protocol is an error even when no enabled/filtered user
     // would reach the dispatch below (shard-115).
-    let supported = (protocol.contains("vless") && !protocol.contains("enc"))
+    // H-09: enc registries are supported via the live inbound's
+    // decryption descriptor (fail-closed in the branch below).
+    let supported = protocol.contains("vless")
         || protocol.contains("hysteria")
         || protocol.contains("hy2")
         || protocol.contains("shadowsocks")
@@ -1252,28 +1567,55 @@ pub fn user_links_filtered(
         let uuid = u.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
         let frag = core::pct_encode(name);
         let uuid = &core::pct_encode(uuid);
-        let link = if protocol.contains("vless") && !protocol.contains("enc") {
-            if tag.contains("xhttp") || protocol.contains("xhttp") {
-                let path = ib
-                    .as_ref()
-                    .and_then(|i| {
-                        i.pointer("/streamSettings/xhttpSettings/path")
-                            .and_then(|v| v.as_str())
-                    })
-                    .unwrap_or("/xhttp");
-                format!(
-                    "vless://{uuid}@{host}:{port}?encryption=none&security=reality&sni={}&fp=chrome&pbk={pbk}&sid={sid}&type=xhttp&host={}&path={}&mode=stream-one#A-Box-{frag}",
-                    core::pct_encode(sni),
-                    core::pct_encode(sni),
-                    core::pct_encode(path)
-                )
+        let link = if protocol.contains("vless") {
+            // H-09: dispatch on the LIVE inbound (network /
+            // security / decryption), never tag/protocol
+            // substrings: xhttp-cdn is TLS+packet-up via the CF
+            // domain, enc legs need the ML-KEM encryption
+            // descriptor, flow only rides TCP.
+            let network = ib
+                .as_ref()
+                .and_then(|i| {
+                    i.pointer("/streamSettings/network")
+                        .and_then(|v| v.as_str())
+                        .or_else(|| i.pointer("/transport/type").and_then(|v| v.as_str()))
+                })
+                .unwrap_or(if protocol.contains("xhttp") {
+                    "xhttp"
+                } else {
+                    "tcp"
+                })
+                .to_string();
+            let security = ib
+                .as_ref()
+                .and_then(|i| {
+                    i.pointer("/streamSettings/security")
+                        .and_then(|v| v.as_str())
+                        .map(String::from)
+                        .or_else(|| {
+                            if i.pointer("/tls/reality/enabled").and_then(|v| v.as_bool())
+                                == Some(true)
+                            {
+                                Some("reality".into())
+                            } else if i.pointer("/tls/enabled").and_then(|v| v.as_bool())
+                                == Some(true)
+                            {
+                                Some("tls".into())
+                            } else {
+                                None
+                            }
+                        })
+                })
+                .unwrap_or_else(|| "reality".into());
+            let decryption = ib
+                .as_ref()
+                .and_then(|i| i.pointer("/settings/decryption").and_then(|v| v.as_str()))
+                .unwrap_or("none")
+                .to_string();
+            let flow_q = if network != "tcp" {
+                String::new()
             } else {
-                // Link flow mirrors the synced row flow: absent
-                // defaults to vision (as sync does), empty omits
-                // the parameter, a custom value rides verbatim
-                // (shard-115; hardcoding vision desynced links
-                // from live config).
-                let flow_q = match u.get("flow") {
+                match u.get("flow") {
                     None => "&flow=xtls-rprx-vision".to_string(),
                     Some(v) => {
                         let f = v.as_str().unwrap_or("");
@@ -1283,10 +1625,140 @@ pub fn user_links_filtered(
                             format!("&flow={}", core::pct_encode(f))
                         }
                     }
+                }
+            };
+            if decryption != "none" {
+                // Enc leg (vision-enc / xhttp-enc).
+                let encryption = enc_encryption_descriptor(root, &decryption)?;
+                if network == "xhttp" {
+                    let path = ib
+                        .as_ref()
+                        .and_then(|i| {
+                            i.pointer("/streamSettings/xhttpSettings/path")
+                                .and_then(|v| v.as_str())
+                        })
+                        .unwrap_or("/xhttp");
+                    format!(
+                        "vless://{uuid}@{host}:{port}?encryption={}&security=reality&sni={}&fp=chrome&pbk={pbk}&sid={sid}&type=xhttp&host={}&path={}&mode=stream-one#A-Box-{frag}",
+                        core::pct_encode(&encryption),
+                        core::pct_encode(sni),
+                        core::pct_encode(sni),
+                        core::pct_encode(path)
+                    )
+                } else {
+                    format!(
+                        "vless://{uuid}@{host}:{port}?encryption={}{flow_q}&security=reality&sni={}&fp=chrome&pbk={pbk}&sid={sid}&type=tcp&headerType=none#A-Box-{frag}",
+                        core::pct_encode(&encryption),
+                        core::pct_encode(sni)
+                    )
+                }
+            } else if tag == "xhttp-cdn" {
+                let (domain, alpn, path) = xhttp_cdn_link_parts(root)?;
+                format!(
+                    "vless://{uuid}@{domain}:443?encryption=none&security=tls&sni={}&fp=chrome&alpn={}&type=xhttp&host={}&path={}&mode=packet-up#A-Box-{frag}",
+                    core::pct_encode(&domain),
+                    core::pct_encode(&alpn),
+                    core::pct_encode(&domain),
+                    core::pct_encode(&path)
+                )
+            } else if network == "xhttp" {
+                let path = ib
+                    .as_ref()
+                    .and_then(|i| {
+                        i.pointer("/streamSettings/xhttpSettings/path")
+                            .and_then(|v| v.as_str())
+                    })
+                    .unwrap_or("/xhttp");
+                let mode = ib
+                    .as_ref()
+                    .and_then(|i| {
+                        i.pointer("/streamSettings/xhttpSettings/mode")
+                            .and_then(|v| v.as_str())
+                    })
+                    .filter(|m| matches!(*m, "auto" | "packet-up" | "stream-up" | "stream-one"))
+                    .unwrap_or("stream-one");
+                let xhost = ib
+                    .as_ref()
+                    .and_then(|i| {
+                        i.pointer("/streamSettings/xhttpSettings/host")
+                            .and_then(|v| v.as_str())
+                    })
+                    .filter(|h| !h.is_empty())
+                    .unwrap_or(sni);
+                if security == "tls" {
+                    format!(
+                        "vless://{uuid}@{host}:{port}?encryption=none&security=tls&sni={}&fp=chrome&type=xhttp&host={}&path={}&mode={mode}#A-Box-{frag}",
+                        core::pct_encode(sni),
+                        core::pct_encode(xhost),
+                        core::pct_encode(path)
+                    )
+                } else {
+                    format!(
+                        "vless://{uuid}@{host}:{port}?encryption=none&security=reality&sni={}&fp=chrome&pbk={pbk}&sid={sid}&type=xhttp&host={}&path={}&mode={mode}#A-Box-{frag}",
+                        core::pct_encode(sni),
+                        core::pct_encode(xhost),
+                        core::pct_encode(path)
+                    )
+                }
+            } else if network == "tcp" {
+                if security == "tls" {
+                    format!(
+                        "vless://{uuid}@{host}:{port}?encryption=none{flow_q}&security=tls&sni={}&fp=chrome&type=tcp&headerType=none#A-Box-{frag}",
+                        core::pct_encode(sni)
+                    )
+                } else if security == "none" {
+                    format!(
+                        "vless://{uuid}@{host}:{port}?encryption=none{flow_q}&security=none&type=tcp&headerType=none#A-Box-{frag}"
+                    )
+                } else {
+                    format!(
+                        "vless://{uuid}@{host}:{port}?encryption=none{flow_q}&security=reality&sni={}&fp=chrome&pbk={pbk}&sid={sid}&type=tcp&headerType=none#A-Box-{frag}",
+                        core::pct_encode(sni)
+                    )
+                }
+            } else {
+                // ws/grpc/httpupgrade/...: type from live inbound,
+                // no flow, security as configured.
+                let sec_q = if security == "reality" {
+                    format!(
+                        "security=reality&sni={}&fp=chrome&pbk={pbk}&sid={sid}",
+                        core::pct_encode(sni)
+                    )
+                } else if security == "tls" {
+                    format!("security=tls&sni={}&fp=chrome", core::pct_encode(sni))
+                } else {
+                    "security=none".to_string()
+                };
+                let extra = match network.as_str() {
+                    "ws" => {
+                        let path = ib
+                            .as_ref()
+                            .and_then(|i| {
+                                i.pointer("/streamSettings/wsSettings/path")
+                                    .and_then(|v| v.as_str())
+                            })
+                            .unwrap_or("/");
+                        format!(
+                            "&host={}&path={}",
+                            core::pct_encode(sni),
+                            core::pct_encode(path)
+                        )
+                    }
+                    "grpc" => {
+                        let svc = ib
+                            .as_ref()
+                            .and_then(|i| {
+                                i.pointer("/streamSettings/grpcSettings/serviceName")
+                                    .and_then(|v| v.as_str())
+                            })
+                            .unwrap_or("");
+                        format!("&serviceName={}", core::pct_encode(svc))
+                    }
+                    _ => String::new(),
                 };
                 format!(
-                    "vless://{uuid}@{host}:{port}?encryption=none{flow_q}&security=reality&sni={}&fp=chrome&pbk={pbk}&sid={sid}&type=tcp&headerType=none#A-Box-{frag}",
-                    core::pct_encode(sni)
+                    "vless://{uuid}@{host}:{port}?encryption=none&{sec_q}&type={}{extra}#A-Box-{frag}",
+                    core::pct_encode(&network)
                 )
             }
         } else if protocol.contains("hysteria") || protocol.contains("hy2") {
@@ -1349,34 +1821,21 @@ pub fn user_links_filtered(
                 }
             }
         } else if protocol.contains("shadowsocks") || protocol == "ss" {
-            let server_secret = reg
-                .get("server_secret")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let method = reg
-                .get("method")
-                .and_then(|v| v.as_str())
-                .filter(|m| !m.is_empty())
-                .map(String::from)
-                .or_else(|| {
-                    ib.as_ref().and_then(|i| {
-                        i.get("method")
-                            .or_else(|| i.pointer("/settings/method"))
-                            .and_then(|v| v.as_str())
-                            .map(String::from)
-                    })
-                })
-                .unwrap_or_else(|| {
-                    if secret.len() >= 40 {
-                        "2022-blake3-aes-256-gcm".into()
-                    } else {
-                        "2022-blake3-aes-128-gcm".into()
-                    }
-                });
-            let pass = if server_secret.is_empty() {
-                secret.to_string()
-            } else {
+            // H-10: method/iPSK from live inbound (registry
+            // capture fallback); SS2022 links carry iPSK:uPSK
+            // with both lengths validated, fail-closed.
+            let (method, server_secret) = resolve_ss_server(root, core_name, tag, &reg)?
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "shadowsocks {core_name}/{tag}: no live inbound/registry capture \
+                         for method/server_secret; refusing link (H-10)"
+                    ))
+                })?;
+            check_ss_user_secret(&method, secret, name)?;
+            let pass = if ss2022_key_len(&method).is_some() {
                 format!("{server_secret}:{secret}")
+            } else {
+                secret.to_string()
             };
             let userinfo = core::base64_encode(format!("{method}:{pass}").as_bytes())
                 .replace('+', "-")
@@ -1459,19 +1918,39 @@ pub fn user_links_filtered(
                 .pointer("/handshake/server")
                 .and_then(|v| v.as_str())
                 .unwrap_or(sni);
-            let server_secret = reg
-                .get("server_secret")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let eff = if server_secret.is_empty() {
-                secret.to_string()
-            } else {
-                format!("{server_secret}:{secret}")
-            };
+            // H-10: inner SS2022 iPSK from registry capture or
+            // the live inner inbound password; link carries
+            // iPSK:uPSK, lengths validated fail-closed.
             let method = ib
                 .as_ref()
                 .and_then(|i| i.get("method").and_then(|v| v.as_str()))
-                .unwrap_or("2022-blake3-aes-128-gcm");
+                .unwrap_or("2022-blake3-aes-128-gcm")
+                .to_string();
+            let mut server_secret = reg
+                .get("server_secret")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if server_secret.is_empty() {
+                if let Some(i) = &ib {
+                    server_secret = ss_inbound_method_password(i).1;
+                }
+            }
+            let eff = if let Some(key_len) = ss2022_key_len(&method) {
+                match core::base64_decode(&server_secret).map(|b| b.len()) {
+                    Some(n) if n == key_len => {}
+                    _ => {
+                        return Err(invalid(format!(
+                            "shadowtls {core_name}/{tag}: inner SS2022 iPSK missing or \
+                             not base64({key_len} bytes); refusing link (H-10)"
+                        )));
+                    }
+                }
+                check_ss_user_secret(&method, secret, name)?;
+                format!("{server_secret}:{secret}")
+            } else {
+                secret.to_string()
+            };
             let ub = core::base64_encode(format!("{method}:{eff}@{host}:{oport}").as_bytes())
                 .replace('+', "-")
                 .replace('/', "_")
@@ -1740,5 +2219,242 @@ mod ds115_users {
             "nobody"
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod neon_ch_tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> PathBuf {
+        let root =
+            std::env::temp_dir().join(format!("abox-neon-ch-users-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/ddr")).unwrap();
+        root
+    }
+    fn write(root: &Path, rel: &str, body: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, body).unwrap();
+    }
+    fn row(name: &str, secret: &str) -> Value {
+        json!({"name": name, "login": name, "secret": secret,
+               "uuid": "11111111-1111-4111-8111-111111111111",
+               "flow": "xtls-rprx-vision", "email": format!("t/{name}"),
+               "disabled": false, "blocked": ""})
+    }
+    const B64_32: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const B64_32_B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    const B64_16: &str = "AAAAAAAAAAAAAAAAAAAAAA==";
+
+    #[test]
+    fn h10_ss2022_add_captures_ipsk_and_mints_32b_upsk() {
+        let root = tmp("h10add");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            &format!(
+                r#"{{"inbounds":[{{"tag":"ss-in","protocol":"shadowsocks","port":8443,"settings":{{"method":"2022-blake3-aes-256-gcm","password":"{B64_32}","clients":[]}}}}]}}"#
+            ),
+        );
+        let added = add_user(&root, "xray", "ss-in", "shadowsocks", "alice", None, None).unwrap();
+        let secret = added["secret"].as_str().unwrap();
+        assert_eq!(
+            core::base64_decode(secret).map(|b| b.len()),
+            Some(32),
+            "{secret}"
+        );
+        let reg = load_registry(&root, "xray", "ss-in").unwrap().unwrap();
+        assert_eq!(reg["server_secret"], json!(B64_32));
+        assert_eq!(reg["method"], json!("2022-blake3-aes-256-gcm"));
+        // Operator secret of the wrong length is refused.
+        assert!(add_user(
+            &root,
+            "xray",
+            "ss-in",
+            "shadowsocks",
+            "bob",
+            Some(B64_16),
+            None
+        )
+        .is_err());
+        // Sync + link carry iPSK:uPSK.
+        sync_users(&root, "xray", "ss-in").unwrap();
+        let links = user_links(&root, "xray", "ss-in", "203.0.113.7", 8443, "", "", "").unwrap();
+        let userinfo = links[0]
+            .strip_prefix("ss://")
+            .unwrap()
+            .split('@')
+            .next()
+            .unwrap()
+            .replace('-', "+")
+            .replace('_', "/");
+        let decoded = String::from_utf8(core::base64_decode(&userinfo).unwrap()).unwrap();
+        assert_eq!(
+            decoded,
+            format!("2022-blake3-aes-256-gcm:{B64_32}:{secret}"),
+            "link must carry iPSK:uPSK"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h10_ss_link_without_ipsk_refused() {
+        let root = tmp("h10noipsk");
+        write_registry(
+            &root,
+            &json!({"core":"xray","tag":"ss-in","protocol":"shadowsocks",
+            "server_secret":"","method":"2022-blake3-aes-256-gcm",
+            "users":[row("alice", B64_32_B)]}),
+        )
+        .unwrap();
+        assert!(user_links(&root, "xray", "ss-in", "203.0.113.7", 8443, "", "", "").is_err());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h11_singbox_hy2_sync_password_is_login_secret() {
+        let root = tmp("h11");
+        write(
+            &root,
+            "etc/sing-box/config.json",
+            r#"{"inbounds":[{"type":"hysteria2","tag":"hy2-in","listen_port":443,"users":[]}]}"#,
+        );
+        write_registry(
+            &root,
+            &json!({"core":"sing-box","tag":"hy2-in","protocol":"hysteria2",
+            "users":[row("alice", "alicepw")]}),
+        )
+        .unwrap();
+        sync_users(&root, "sing-box", "hy2-in").unwrap();
+        let cfg: Value = serde_json::from_str(
+            &fs::read_to_string(root.join("etc/sing-box/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg["inbounds"][0]["users"][0]["password"],
+            json!("alice:alicepw")
+        );
+        assert_eq!(cfg["inbounds"][0]["users"][0]["name"], json!("alice"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h09_xhttp_sync_no_flow_and_cdn_link_from_state() {
+        let root = tmp("h09cdn");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"xhttp-cdn","protocol":"vless","port":2083,"settings":{"clients":[],"decryption":"none"},"streamSettings":{"network":"xhttp","security":"tls","xhttpSettings":{"mode":"packet-up","path":"/xhttp-cdn"}}}]}"#,
+        );
+        write(&root, "etc/ddr/xhttp-cdn/state.env",
+            "DOMAIN=cdn.example.invalid\nPORT=2083\nPATH=/xhttp-cdn\nUUID=11111111-1111-4111-8111-111111111111\nENABLED=1\nALPN=h2\nLISTEN=0.0.0.0\n");
+        write_registry(
+            &root,
+            &json!({"core":"xray","tag":"xhttp-cdn","protocol":"vless",
+            "users":[row("alice", "s")]}),
+        )
+        .unwrap();
+        sync_users(&root, "xray", "xhttp-cdn").unwrap();
+        let cfg: Value = serde_json::from_str(
+            &fs::read_to_string(root.join("usr/local/etc/xray/config.json")).unwrap(),
+        )
+        .unwrap();
+        let client = &cfg["inbounds"][0]["settings"]["clients"][0];
+        assert!(
+            client.get("flow").is_none(),
+            "xhttp client must have no flow: {client}"
+        );
+        let links = user_links(
+            &root,
+            "xray",
+            "xhttp-cdn",
+            "203.0.113.7",
+            2083,
+            "sni.example",
+            "pbk",
+            "sid",
+        )
+        .unwrap();
+        assert!(
+            links[0].contains("@cdn.example.invalid:443"),
+            "{}",
+            links[0]
+        );
+        assert!(links[0].contains("security=tls"), "{}", links[0]);
+        assert!(links[0].contains("mode=packet-up"), "{}", links[0]);
+        assert!(!links[0].contains("reality"), "{}", links[0]);
+        assert!(!links[0].contains("flow="), "{}", links[0]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h09_enc_link_needs_pair_descriptor() {
+        let root = tmp("h09enc");
+        let dec = "mlkem768x25519plus.native.600s.SERVERKEY_-1";
+        let enc = "mlkem768x25519plus.native.0rtt.CLIENTKEY_-2";
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            &format!(
+                r#"{{"inbounds":[{{"tag":"xhttp-enc","protocol":"vless","port":2054,"settings":{{"clients":[],"decryption":"{dec}"}},"streamSettings":{{"network":"xhttp","security":"reality","realitySettings":{{"serverNames":["sni.example"]}},"xhttpSettings":{{"mode":"stream-one","path":"/xhttp"}}}}}}]}}"#
+            ),
+        );
+        write_registry(
+            &root,
+            &json!({"core":"xray","tag":"xhttp-enc","protocol":"vless",
+            "users":[row("alice", "s")]}),
+        )
+        .unwrap();
+        // No pair file: fail-closed, never encryption=none.
+        assert!(user_links(
+            &root,
+            "xray",
+            "xhttp-enc",
+            "203.0.113.7",
+            2054,
+            "sni.example",
+            "pbk",
+            "sid"
+        )
+        .is_err());
+        write(
+            &root,
+            "etc/ddr/.vless-enc-pair",
+            &format!("decryption={dec}\nencryption={enc}\n"),
+        );
+        let links = user_links(
+            &root,
+            "xray",
+            "xhttp-enc",
+            "203.0.113.7",
+            2054,
+            "sni.example",
+            "pbk",
+            "sid",
+        )
+        .unwrap();
+        assert!(
+            links[0].contains(&format!("encryption={enc}")),
+            "{}",
+            links[0]
+        );
+        assert!(!links[0].contains("encryption=none"), "{}", links[0]);
+        assert!(!links[0].contains("flow="), "{}", links[0]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h09_add_user_xhttp_flow_empty() {
+        let root = tmp("h09add");
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"xhttp","protocol":"vless","port":2053,"settings":{"clients":[],"decryption":"none"},"streamSettings":{"network":"xhttp","security":"reality"}}]}"#,
+        );
+        let added = add_user(&root, "xray", "xhttp", "vless", "alice", None, None).unwrap();
+        assert_eq!(added["flow"], json!(""));
+        let _ = fs::remove_dir_all(&root);
     }
 }

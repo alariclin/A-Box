@@ -8,8 +8,11 @@
 #      GitHub Release,
 #   3. verifies the meta (Ed25519 signature via openssl, with a
 #      hardened pure-Python fallback for OpenSSL 1.1.1; without
-#      python3 it says so and falls back to HTTPS + sha256 +
-#      the README commit pin), and refuses meta older than this
+#      python3 the canonical bytes are built in shell from the
+#      fixed meta field set and still verified with openssl --
+#      H-01: unverifiable meta is refused by default, the old
+#      HTTPS+sha256-only path needs explicit opt-in
+#      ABOX_ALLOW_UNVERIFIED_META=1), and refuses meta older than this
 #      bootstrap's build epoch (anti-rollback floor),
 #   4. downloads abox-rs-<version>-<arch>, checks sha256+size,
 #   5. installs it to /usr/local/bin/abox-rs (root) or
@@ -25,6 +28,13 @@
 # Overrides (mirrors / testing):
 #   ABOX_OTA_BASE_URL   base URL of the abox-ota release assets
 #   ABOX_INSTALL_DIR    install directory for the abox-rs binary
+#   ABOX_ALLOW_UNVERIFIED_META=1
+#                       compatibility opt-in ONLY: install when
+#                       the meta signature cannot be verified at
+#                       all (no python3 and no usable openssl).
+#                       Default is fail-closed (H-01): sha256 in
+#                       an unverified meta proves nothing about
+#                       the meta itself.
 set -u
 
 # shellcheck disable=SC2034  # compat surface: read by old client OTA + CI gates
@@ -121,8 +131,10 @@ file_size() {
 
 # --- meta parsing ---------------------------------------------------
 # Preferred: python3 (strict JSON). Degraded: grep/sed extraction,
-# announced loudly; signature verification is then impossible and
-# integrity rests on HTTPS + sha256 + the pinned bootstrap commit.
+# announced loudly; signature verification then uses the shell+
+# openssl path (fixed field set, charset-validated values), and
+# any meta shape that path cannot reproduce exactly fails
+# verification closed (H-01).
 META_PROTOCOL='' META_VERSION='' META_BUILD='' META_BUILD_EPOCH=''
 META_ARCH='' META_SEQ='' META_EXPIRES='' META_SHA256='' META_SIZE=''
 META_SIGNATURE=''
@@ -251,6 +263,67 @@ verify_meta_crypto() {
     verify_ed25519_python "$1" "$2"
 }
 
+# verify_meta_signature_shell WORKDIR PUB_B64 -- no-python3 path
+# (H-01): rebuild the canonical signing bytes in shell from the
+# fixed, charset-validated meta fields (sorted keys, no
+# whitespace -- exactly ota-meta.py's canonical_json for this
+# field set; extra/escaped fields cannot reproduce and fail
+# closed), decode signature/pubkey with openssl base64, and
+# verify with openssl pkeyutl. Returns 0 verified, 1 failed,
+# 2 cannot verify (openssl missing/unusable).
+verify_meta_signature_shell() {
+    have openssl || return 2
+    [ -n "$META_SIGNATURE" ] || return 1
+    # Every interpolated value must be JSON-escape-free; main()
+    # already validated most, re-check all here fail-closed.
+    case "$META_ARCH$META_BUILD$META_PROTOCOL$META_SHA256$META_VERSION" in
+        *[!A-Za-z0-9._-]*) return 1 ;;
+    esac
+    case "$META_BUILD_EPOCH$META_EXPIRES$META_SEQ$META_SIZE" in
+        ''|*[!0-9]*) return 1 ;;
+    esac
+    {
+        printf 'abox-ota-meta-v1\n'
+        printf '{"arch":"%s","build":"%s","build_epoch":%s,"expires":%s,"protocol":"%s","seq":%s,"sha256":"%s","size":%s,"version":"%s"}' \
+            "$META_ARCH" "$META_BUILD" "$META_BUILD_EPOCH" "$META_EXPIRES" \
+            "$META_PROTOCOL" "$META_SEQ" "$META_SHA256" "$META_SIZE" "$META_VERSION"
+    } > "$1/msg" || return 2
+    printf '%s' "$META_SIGNATURE" | openssl base64 -d -A > "$1/sig" 2>/dev/null \
+        || return 1
+    [ "$(file_size "$1/sig")" = '64' ] || return 1
+    printf '%s' "$2" | openssl base64 -d -A > "$1/pub.raw" 2>/dev/null \
+        || return 2
+    [ "$(file_size "$1/pub.raw")" = '32' ] || return 2
+    # SubjectPublicKeyInfo DER prefix for Ed25519 + raw key, PEM.
+    {
+        printf '\060\052\060\005\006\003\053\145\160\003\041\000'
+        cat "$1/pub.raw"
+    } > "$1/pub.der" || return 2
+    {
+        printf '%s\n' '-----BEGIN PUBLIC KEY-----'
+        openssl base64 -e -A -in "$1/pub.der" 2>/dev/null
+        printf '\n%s\n' '-----END PUBLIC KEY-----'
+    } > "$1/pub.pem" || return 2
+    if openssl pkeyutl -verify -pubin -inkey "$1/pub.pem" -rawin \
+        -in "$1/msg" -sigfile "$1/sig" >/dev/null 2>&1; then
+        return 0
+    fi
+    # Distinguish "openssl cannot do Ed25519 -rawin" (1.1.1:
+    # cannot verify -> rc2, fail-closed/opt-in) from a genuine
+    # signature mismatch (rc1). A known-good-shape probe: asking
+    # openssl to parse the pubkey must succeed either way; the
+    # -rawin rejection happens before signature checking and
+    # also rejects a self-consistent test, so probe with the
+    # same command on a truncated sig: mismatch and unsupported
+    # both fail there too -- instead check the openssl version
+    # feature directly.
+    case "$(openssl version 2>/dev/null)" in
+        'OpenSSL 1.'*|'OpenSSL 0.'*|LibreSSL\ 2.*|LibreSSL\ 3.[0-3].*)
+            return 2 ;;
+    esac
+    return 1
+}
+
 # verify_meta_signature META_FILE WORKDIR
 # Ed25519 over b"abox-ota-meta-v1\n" || canonical_json(meta-signature),
 # exactly the Rust verifier's bytes (src/ed25519.rs). python3 builds
@@ -258,6 +331,23 @@ verify_meta_crypto() {
 # Returns 0 verified, 1 failed, 2 cannot verify (tools missing).
 verify_meta_signature() {
     if ! have python3; then
+        # H-01: shell+openssl verification, no silent skip.
+        if [ -z "$META_SIGNATURE" ]; then
+            log "meta carries no signature"
+            return 1
+        fi
+        _rc=2
+        for _entry in "${ABOX_SIGNING_PUBKEYS[@]}"; do
+            _label="${_entry%%:*}"
+            _pub="${_entry#*:}"
+            verify_meta_signature_shell "$2" "$_pub"
+            _rc=$?
+            if [ "$_rc" -eq 0 ]; then
+                log "meta signature verified via openssl (no python3; key: $_label)"
+                return 0
+            fi
+            [ "$_rc" -eq 1 ] && return 1
+        done
         return 2
     fi
     if [ -z "$META_SIGNATURE" ]; then
@@ -419,8 +509,14 @@ main() {
     if [ "$_verify_rc" -eq 1 ]; then
         die "meta Ed25519 signature verification FAILED; refusing"
     elif [ "$_verify_rc" -eq 2 ]; then
-        log "WARNING: python3 unavailable; signature NOT verified."
-        log "WARNING: integrity rests on HTTPS + sha256 + pinned bootstrap only."
+        # H-01 fail-closed: an unverifiable meta's sha256 only
+        # proves the package matches the (untrusted) meta.
+        if [ "${ABOX_ALLOW_UNVERIFIED_META:-}" = '1' ]; then
+            log "WARNING: meta signature could NOT be verified (no python3, no usable openssl)."
+            log "WARNING: ABOX_ALLOW_UNVERIFIED_META=1 set; proceeding on HTTPS + sha256 only (explicit compatibility opt-in)."
+        else
+            die "meta signature cannot be verified (need python3 or openssl >= 1.1.1 with Ed25519 -rawin support); refusing unverified meta. Compatibility opt-in: ABOX_ALLOW_UNVERIFIED_META=1"
+        fi
     fi
 
     # Install target.

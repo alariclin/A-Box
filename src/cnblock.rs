@@ -1027,9 +1027,7 @@ fn has_top_level_key(text: &str, key: &str) -> bool {
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
-        if !line.starts_with([' ', '\t'])
-            && (line.starts_with(&format!("{{{key}:")) || line.contains(&format!(", {key}:")))
-        {
+        if !line.starts_with([' ', '\t']) && crate::domain::yaml_flow_key_present(line, key) {
             return true;
         }
         let indent = line.len() - trimmed.len();
@@ -1188,6 +1186,9 @@ fn acl_block_is_managed(block: &str) -> bool {
         t == "file: /etc/hysteria/abox-cn.acl"
             || t == "acl: file: /etc/hysteria/abox-cn.acl"
             || t == "file: \"/etc/hysteria/abox-cn.acl\""
+            // R4-3: spaced/quoted header, same inline file form.
+            || (crate::domain::yaml_top_key(t) == Some("acl")
+                && t.contains("file: /etc/hysteria/abox-cn.acl"))
     }) {
         return true;
     }
@@ -1295,7 +1296,10 @@ fn strip_hy2_block(text: &str) -> String {
         let mut removed = false;
         let mut i = 0;
         while i < lines.len() {
-            if lines[i].starts_with("acl:") {
+            // R4-3: `acl :` / `"acl":` strip like `acl:` when
+            // the block shape is managed (has_top_level_key
+            // already recognised those spellings as present).
+            if crate::domain::yaml_top_key(lines[i]) == Some("acl") {
                 let mut j = i + 1;
                 while j < lines.len()
                     && (lines[j].starts_with([' ', '\t']) || lines[j].trim().is_empty())
@@ -4307,5 +4311,29 @@ mod local_dns_tests {
         assert!(!text.lines().any(|l| l == "::ffff:7f00:0/104"), "{text}");
         assert!(text.lines().any(|l| l == "::ffff:7f00:34/128"));
         assert!(text.lines().any(|l| l == "::ffff:7f00:36/127"));
+    }
+}
+
+#[cfg(test)]
+mod round4_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r4_3_spaced_quoted_managed_acl_strips_and_reinjects() {
+        // Managed-shape acl under a spaced/quoted header must
+        // strip like the plain form, not brick cn-block on.
+        for head in ["acl :", "\"acl\" :", "'acl':"] {
+            let text = format!(
+                "listen: :443\n{head}\n  inline:\n    - reject(127.0.0.0/8)\n    - reject(geosite:cn)\n    - direct(all)\n"
+            );
+            let on = inject_hy2_yaml(&text, true, &pol()).unwrap_or_else(|e| panic!("{head}: {e}"));
+            assert_eq!(on.matches("\nacl:").count(), 1, "{head}: {on}");
+            assert!(on.contains("reject(geoip:cn)"), "{head}: {on}");
+        }
+        // Foreign acl under spaced header still refuses.
+        let foreign = "listen: :443\nacl :\n  inline:\n    - direct(example.com)\n";
+        assert!(inject_hy2_yaml(foreign, true, &pol()).is_err());
     }
 }

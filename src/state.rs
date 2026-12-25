@@ -828,7 +828,10 @@ pub(crate) fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Opt
 fn hy2_listen_port(text: &str) -> Result<Option<u16>, String> {
     let mut found: Option<u16> = None;
     for line in text.lines() {
-        let Some(rest) = line.strip_prefix("listen:") else {
+        let Some(rest) = crate::domain::yaml_top_entry(line)
+            .filter(|(k, _)| *k == "listen")
+            .map(|(_, v)| v)
+        else {
             continue;
         };
         let rest = rest.split('#').next().unwrap_or("").trim();
@@ -1028,7 +1031,9 @@ fn core_summaries(
                     );
                     entry.insert(
                         "has_acl".into(),
-                        json!(text.lines().any(|l| l.starts_with("acl:"))),
+                        json!(text
+                            .lines()
+                            .any(|l| crate::domain::yaml_top_key(l) == Some("acl"))),
                     );
                 } else {
                     match jsonc::parse_jsonc(&text) {

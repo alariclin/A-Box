@@ -191,6 +191,78 @@ pub fn valid_domain(v: &str, rules: DomainRules) -> bool {
         }
 }
 
+// =====================================================================
+// Shared YAML top-level key recognition (R4-3). Lives in this
+// leaf module because every consumer (core/cnblock/users/
+// health/proto/toolbox/state/wallos_acme) already depends on
+// it, directly or transitively, in both the binary and the
+// standalone #[path] test harnesses; ops.rs is not reachable
+// from several of them.
+// =====================================================================
+
+/// R4-3: the top-level (column-0) YAML mapping key a line
+/// declares, tolerating every legal spelling of the key/colon:
+/// `key:`, `key :`, `"key":`, `"key" :`, `'key':`, `'key' :`.
+/// Strip/gate/preserve/cnblock each recognised only a subset,
+/// so a spaced or quoted header (`auth :`) was neither stripped
+/// nor refused and a duplicate key was appended. One parser for
+/// all of them. Indented lines are nested, never top-level.
+pub fn yaml_top_key(line: &str) -> Option<&str> {
+    yaml_top_entry(line).map(|(k, _)| k)
+}
+
+/// R4-3: like `yaml_top_key`, plus the value text after the
+/// colon (`listen : :443` -> ("listen", " :443")).
+pub fn yaml_top_entry(line: &str) -> Option<(&str, &str)> {
+    let line = line.trim_end_matches(['\n', '\r']);
+    if line.starts_with([' ', '\t', '#']) {
+        return None;
+    }
+    let (key, rest) = if let Some(r) = line.strip_prefix('"') {
+        let end = r.find('"')?;
+        (&r[..end], &r[end + 1..])
+    } else if let Some(r) = line.strip_prefix('\'') {
+        let end = r.find('\'')?;
+        (&r[..end], &r[end + 1..])
+    } else {
+        let end = line
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+            .unwrap_or(line.len());
+        if end == 0 {
+            return None;
+        }
+        (&line[..end], &line[end..])
+    };
+    if key.is_empty()
+        || !key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    {
+        return None;
+    }
+    // Optional spaces before the colon (`key : value`).
+    let rest = rest.trim_start_matches([' ', '\t']);
+    let value = rest.strip_prefix(':')?;
+    Some((key, value))
+}
+
+/// R4-3: a flow-mapping spelling of `key` on one line
+/// (`{auth: ...}`, `{ auth : ...}`, `..., "auth": ...}`), the
+/// shape block strippers cannot remove and gates must refuse.
+pub fn yaml_flow_key_present(line: &str, key: &str) -> bool {
+    for spelling in [key.to_string(), format!("\"{key}\""), format!("'{key}'")] {
+        for sep in [":", " :"] {
+            if line.contains(&format!("{{{spelling}{sep}"))
+                || line.contains(&format!("{{ {spelling}{sep}"))
+                || line.contains(&format!(", {spelling}{sep}"))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

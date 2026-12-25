@@ -4099,65 +4099,53 @@ fn restricted_ports(reg: &Registry) -> Vec<u16> {
         .collect()
 }
 
-/// R2-3 + S3-1: `-S ABOX` proves presence only if, per
-/// restricted port/proto, an unconditional DROP is reached
-/// before any unconditional ACCEPT/RETURN for that port.
-/// Existence alone blessed order holes: a foreign
-/// `-A ABOX -p tcp --dport 443 -j ACCEPT` (or RETURN) ahead
-/// of the DROP, or a source-restricted DROP, left the
-/// restriction bypassed while reconcile no-opped. Source-
-/// restricted ACCEPTs are the allowlist itself; the generated
-/// ssh tcp ACCEPT is exempt for ssh ports. Anything
-/// unrecognised replays (idempotent) rather than blessing.
-fn iptables_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
-    // (proto, port, verdict, unconditional)
-    let mut rules: Vec<(Option<&str>, Option<u16>, &str, bool)> = Vec::new();
-    for l in out.lines() {
-        let toks: Vec<&str> = l.split_whitespace().collect();
-        if toks.first() != Some(&"-A") || toks.get(1) != Some(&"ABOX") {
-            continue;
-        }
-        let proto = toks
-            .windows(2)
-            .find(|w| w[0] == "-p")
-            .map(|w| w[1])
-            .filter(|p| matches!(*p, "tcp" | "udp"));
-        let dport = toks
-            .windows(2)
-            .find(|w| w[0] == "--dport")
-            .and_then(|w| w[1].parse::<u16>().ok());
-        let verdict = toks
-            .windows(2)
-            .find(|w| w[0] == "-j")
-            .map(|w| w[1])
-            .or_else(|| toks.iter().find_map(|t| t.strip_prefix("--jump=")));
-        let Some(verdict) = verdict else { continue };
-        // Unconditional = no source restriction (or /0).
-        let src = toks.windows(2).find(|w| w[0] == "-s").map(|w| w[1]);
-        let unconditional = match src {
-            None => true,
-            Some(s) => s == "0.0.0.0/0" || s == "::/0",
-        };
-        rules.push((proto, dport, verdict, unconditional));
-    }
+/// R2-3 + S3-1 + R4-1: `-S ABOX` proves presence only if,
+/// per restricted port/proto, the generated unconditional DROP
+/// is reached before anything that could let traffic past it.
+/// S3-1 recognised only source restriction, so an iface/dest/
+/// sport/conntrack-restricted DROP, a foreign `-j OTHER` /
+/// `-g OTHER` ahead of the DROP, and (nft) a drop in a later
+/// chain all read as present while the restriction was
+/// bypassed. Now a rule counts only in exact generated shape
+/// (allowlist ACCEPT with a non-/0 source, ssh ACCEPT, DROP,
+/// trailing RETURN); any other ABOX rule ahead of the DROP --
+/// extra match tokens, unknown verdict, jump/goto -- replays
+/// (restore flushes the chain, so replay is idempotent and
+/// removes the foreign rule) rather than blessing it.
+#[derive(PartialEq)]
+enum FwRule<'a> {
+    /// Source-restricted ACCEPT (the allowlist itself).
+    Allow(&'a str, u16),
+    /// Unconditional ACCEPT (generated ssh shape).
+    Accept(&'a str, u16),
+    Drop(&'a str, u16),
+    /// RETURN or anything unrecognised: traffic may leave the
+    /// chain / be accepted elsewhere before the DROP.
+    Other,
+}
+
+fn fw_present(rules: &[FwRule], ports: &[u16], ssh_ports: &[u16]) -> bool {
     ports.iter().all(|port| {
         ["tcp", "udp"].iter().all(|proto| {
-            for (rp, rd, verdict, unconditional) in &rules {
-                let applies =
-                    (*rp == Some(*proto) || rp.is_none()) && (*rd == Some(*port) || rd.is_none());
-                if !applies || !unconditional {
-                    continue;
-                }
-                match *verdict {
-                    "DROP" if *rp == Some(*proto) && *rd == Some(*port) => return true,
-                    "ACCEPT" => {
+            for rule in rules {
+                match rule {
+                    FwRule::Allow(rp, rd) if rp == proto && rd == port => {}
+                    FwRule::Allow(_, _) => {}
+                    FwRule::Accept(rp, rd) => {
                         // Generated ssh accept: tcp, ssh port.
-                        if !(*proto == "tcp" && ssh_ports.contains(port)) {
+                        // Any other unconditional ACCEPT ahead of
+                        // the DROP bypasses that port/proto; an
+                        // ACCEPT for an unrelated port does not.
+                        if rp == proto
+                            && rd == port
+                            && !(*proto == "tcp" && ssh_ports.contains(port))
+                        {
                             return false;
                         }
                     }
-                    "RETURN" => return false,
-                    _ => {}
+                    FwRule::Drop(rp, rd) if rp == proto && rd == port => return true,
+                    FwRule::Drop(_, _) => {}
+                    FwRule::Other => return false,
                 }
             }
             false
@@ -4165,77 +4153,243 @@ fn iptables_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
     })
 }
 
-/// R2-3 + S3-1 nft twin: per restricted port/proto the first
-/// unconditional verdict rule covering it must be drop.
-/// `ip saddr {...} ... accept` is the allowlist; an
-/// unconditional accept/return ahead of the drop, or a
-/// saddr-restricted drop, no longer counts as present.
-/// Generated ssh tcp accept exempt for ssh ports.
-fn nft_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
-    let Some(at) = out.find("chain input") else {
-        return false;
-    };
-    // One rule per line in `nft list` output.
-    let mut rules: Vec<(Option<&str>, Vec<u16>, &str, bool)> = Vec::new();
-    for line in out[at..].lines() {
-        // Chain header (`type filter ... policy accept;`) is
-        // not a rule; its policy verdict must not read as an
-        // unconditional accept ahead of the drops.
-        if line.contains("type filter") || line.trim_start().starts_with("policy") {
+/// Exact generated iptables shape, as `-S` prints it:
+/// `-A ABOX -p <proto> [-s <src>] [-m <proto>] --dport <port>
+/// -j ACCEPT|DROP`, or `-A ABOX -j RETURN`. Any extra token
+/// (iface, dest, sport, conntrack, comment, negation, range)
+/// or a jump/goto target is Other.
+fn iptables_rule(toks: &[&str]) -> FwRule<'static> {
+    // Leak-free: proto is interned to a &'static str below.
+    let mut proto: Option<&'static str> = None;
+    let mut dport: Option<u16> = None;
+    let mut src: Option<&str> = None;
+    let mut verdict: Option<&str> = None;
+    let mut i = 2; // skip `-A ABOX`
+    while i < toks.len() {
+        match toks[i] {
+            "-p" => {
+                proto = match toks.get(i + 1) {
+                    Some(&"tcp") => Some("tcp"),
+                    Some(&"udp") => Some("udp"),
+                    _ => return FwRule::Other,
+                };
+                i += 2;
+            }
+            "-m" => {
+                // `-S` spells the proto match out (`-m tcp`);
+                // any other match module is a restriction the
+                // generated shape never carries.
+                match toks.get(i + 1) {
+                    Some(&"tcp") | Some(&"udp") => i += 2,
+                    _ => return FwRule::Other,
+                }
+            }
+            "-s" => {
+                src = toks.get(i + 1).copied();
+                if src.is_none() {
+                    return FwRule::Other;
+                }
+                i += 2;
+            }
+            "--dport" => {
+                dport = toks.get(i + 1).and_then(|v| v.parse::<u16>().ok());
+                if dport.is_none() {
+                    return FwRule::Other;
+                }
+                i += 2;
+            }
+            "-j" => {
+                verdict = toks.get(i + 1).copied();
+                if verdict.is_none() || i + 2 != toks.len() {
+                    return FwRule::Other;
+                }
+                i += 2;
+            }
+            _ => return FwRule::Other,
+        }
+    }
+    match (proto, dport, verdict) {
+        (Some(p), Some(d), Some("DROP")) if src.is_none() => FwRule::Drop(p, d),
+        (Some(p), Some(d), Some("ACCEPT")) => match src {
+            None => FwRule::Accept(p, d),
+            Some(s) if s != "0.0.0.0/0" && s != "::/0" => FwRule::Allow(p, d),
+            Some(_) => FwRule::Accept(p, d),
+        },
+        (None, None, Some("RETURN")) if src.is_none() => FwRule::Other,
+        _ => FwRule::Other,
+    }
+}
+
+fn iptables_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
+    let mut rules: Vec<FwRule> = Vec::new();
+    for l in out.lines() {
+        let toks: Vec<&str> = l.split_whitespace().collect();
+        if toks.first() != Some(&"-A") || toks.get(1) != Some(&"ABOX") {
             continue;
         }
-        let toks: Vec<&str> = line
-            .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '{' | '}'))
-            .filter(|t| !t.is_empty())
-            .collect();
-        let verdict = toks
-            .iter()
-            .copied()
-            .find(|t| matches!(*t, "accept" | "drop" | "return" | "reject"));
-        let Some(verdict) = verdict else { continue };
-        let mut proto = None;
-        let mut dports: Vec<u16> = Vec::new();
-        let mut i = 0;
-        while i + 1 < toks.len() {
-            if matches!(toks[i], "tcp" | "udp") && toks[i + 1] == "dport" {
-                proto = Some(toks[i]);
-                // Port set until verdict/comment token.
-                for t in &toks[i + 2..] {
-                    if let Ok(n) = t.parse::<u16>() {
-                        dports.push(n);
-                    } else {
-                        break;
-                    }
+        rules.push(iptables_rule(&toks));
+    }
+    fw_present(&rules, ports, ssh_ports)
+}
+
+/// Exact generated nft shape, as `nft list` prints it inside
+/// `chain input`: `[ip|ip6 saddr { ... }] <proto> dport
+/// [{] <ports> [}] accept|drop [comment "..."]`. Anything else
+/// (iifname/daddr/sport/ct restriction, jump/goto, return,
+/// reject, a drop in a later chain) is Other / not scanned.
+fn nft_rule(line: &str) -> FwRule<'static> {
+    let toks: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let mut i = 0;
+    let mut allow = false;
+    if matches!(toks.first(), Some(&"ip") | Some(&"ip6")) && toks.get(1) == Some(&"saddr") {
+        // saddr set: `{ a, b }` or a single address/prefix.
+        i = 2;
+        if toks.get(i) == Some(&"{") {
+            i += 1;
+            let mut n = 0;
+            while i < toks.len() && toks[i] != "}" {
+                // A /0 source is unconditional, not allowlist.
+                if matches!(toks[i], "0.0.0.0/0" | "::/0") {
+                    return FwRule::Other;
                 }
-                break;
+                n += 1;
+                i += 1;
+            }
+            if n == 0 || i >= toks.len() {
+                return FwRule::Other;
+            }
+            i += 1; // past `}`
+        } else {
+            match toks.get(i) {
+                Some(&"0.0.0.0/0") | Some(&"::/0") | None => return FwRule::Other,
+                Some(_) => i += 1,
+            }
+        }
+        allow = true;
+    }
+    let proto: &'static str = match toks.get(i) {
+        Some(&"tcp") => "tcp",
+        Some(&"udp") => "udp",
+        _ => return FwRule::Other,
+    };
+    if toks.get(i + 1) != Some(&"dport") {
+        return FwRule::Other;
+    }
+    i += 2;
+    let mut dports: Vec<u16> = Vec::new();
+    if toks.get(i) == Some(&"{") {
+        i += 1;
+        while i < toks.len() && toks[i] != "}" {
+            match toks[i].parse::<u16>() {
+                Ok(n) => dports.push(n),
+                Err(_) => return FwRule::Other,
             }
             i += 1;
         }
-        let unconditional = !toks.contains(&"saddr");
-        rules.push((proto, dports, verdict, unconditional));
+        if dports.is_empty() || i >= toks.len() {
+            return FwRule::Other;
+        }
+        i += 1;
+    } else {
+        match toks.get(i).and_then(|t| t.parse::<u16>().ok()) {
+            Some(n) => {
+                dports.push(n);
+                i += 1;
+            }
+            None => return FwRule::Other,
+        }
     }
-    ports.iter().all(|port| {
-        ["tcp", "udp"].iter().all(|proto| {
-            for (rp, rd, verdict, unconditional) in &rules {
-                let applies =
-                    (*rp == Some(*proto) || rp.is_none()) && (rd.contains(port) || rd.is_empty());
-                if !applies || !unconditional {
-                    continue;
-                }
-                match *verdict {
-                    "drop" if *rp == Some(*proto) && rd.contains(port) => return true,
-                    "accept" => {
-                        if !(*proto == "tcp" && ssh_ports.contains(port)) {
-                            return false;
-                        }
-                    }
-                    "return" => return false,
-                    _ => {}
+    let verdict = toks.get(i).copied();
+    i += 1;
+    // Optional trailing comment (generated ssh accept).
+    if toks.get(i) == Some(&"comment") {
+        i += 2; // comment + quoted string (one token in list output)
+    }
+    if i != toks.len() {
+        return FwRule::Other;
+    }
+    // Multi-port set: expand by returning the first port and
+    // letting the caller push the rest via nft_rules.
+    match verdict {
+        Some("drop") if !allow => FwRule::Drop(proto, dports[0]),
+        Some("accept") if allow => FwRule::Allow(proto, dports[0]),
+        Some("accept") => FwRule::Accept(proto, dports[0]),
+        _ => FwRule::Other,
+    }
+}
+
+/// One nft line can carry a port set; expand it to one rule
+/// per port so fw_present sees every covered port.
+fn nft_rules(line: &str) -> Vec<FwRule<'static>> {
+    let first = nft_rule(line);
+    // Re-derive the port set for expansion; nft_rule already
+    // validated the exact shape, so a plain scan is safe here.
+    let toks: Vec<&str> = line
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '{' | '}'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    let Some(at) = toks.iter().position(|t| *t == "dport") else {
+        return vec![first];
+    };
+    let mut ports = Vec::new();
+    for t in &toks[at + 1..] {
+        match t.parse::<u16>() {
+            Ok(n) => ports.push(n),
+            Err(_) => break,
+        }
+    }
+    if ports.len() <= 1 {
+        return vec![first];
+    }
+    ports
+        .iter()
+        .map(|p| match first {
+            FwRule::Allow(proto, _) => FwRule::Allow(proto, *p),
+            FwRule::Accept(proto, _) => FwRule::Accept(proto, *p),
+            FwRule::Drop(proto, _) => FwRule::Drop(proto, *p),
+            FwRule::Other => FwRule::Other,
+        })
+        .collect()
+}
+
+fn nft_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
+    // R4-1: scan only the input chain's brace scope; a drop in
+    // a later chain must not fake presence for an empty input.
+    let mut rules: Vec<FwRule> = Vec::new();
+    let mut depth: i32 = 0;
+    let mut in_input = false;
+    for line in out.lines() {
+        let trimmed = line.trim();
+        if !in_input {
+            if trimmed.starts_with("chain input") {
+                in_input = true;
+                depth = line.matches('{').count() as i32 - line.matches('}').count() as i32;
+                if depth <= 0 {
+                    break;
                 }
             }
-            false
-        })
-    })
+            continue;
+        }
+        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
+        if depth <= 0 {
+            break;
+        }
+        // Chain header (`type filter ... policy accept;`) is
+        // not a rule; its policy verdict must not read as an
+        // unconditional accept ahead of the drops.
+        if trimmed.is_empty()
+            || trimmed.starts_with('#')
+            || trimmed.contains("type filter")
+            || trimmed.starts_with("policy")
+        {
+            continue;
+        }
+        rules.extend(nft_rules(trimmed));
+    }
+    in_input && fw_present(&rules, ports, ssh_ports)
 }
 
 /// M14 probe reconciliation: iptables/nft rules do not survive
@@ -7041,6 +7195,77 @@ mod round2_live {
         ));
         assert!(nft_chain_present(
             "table inet abox {\n chain input {\n  tcp dport 22 accept comment \"abox-ssh\"\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
+            &[443],
+            &[22]
+        ));
+    }
+}
+
+#[cfg(test)]
+mod round4_live {
+    use super::*;
+    #[test]
+    fn r4_1_restricted_drop_and_foreign_jump_not_present() {
+        // iface-restricted DROP is not the unconditional drop.
+        assert!(!iptables_chain_present(
+            "-N ABOX\n-A ABOX -p tcp --dport 443 -i lo -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n",
+            &[443],
+            &[22]
+        ));
+        // dest/sport/conntrack-restricted DROP likewise.
+        for extra in [
+            "-d 192.0.2.1",
+            "--sport 12345",
+            "-m conntrack --ctstate NEW",
+        ] {
+            assert!(
+                !iptables_chain_present(
+                    &format!(
+                        "-N ABOX\n-A ABOX -p tcp {extra} --dport 443 -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n"
+                    ),
+                    &[443],
+                    &[22]
+                ),
+                "{extra}"
+            );
+        }
+        // Foreign jump/goto ahead of the DROP can ACCEPT first.
+        assert!(!iptables_chain_present(
+            "-N ABOX\n-A ABOX -p tcp --dport 443 -j OTHER\n-A ABOX -p tcp --dport 443 -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n",
+            &[443],
+            &[22]
+        ));
+        assert!(!iptables_chain_present(
+            "-N ABOX\n-A ABOX -p tcp --dport 443 -g OTHER\n-A ABOX -p tcp --dport 443 -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n",
+            &[443],
+            &[22]
+        ));
+        // Generated shape (-m tcp spelling from -S) still present.
+        assert!(iptables_chain_present(
+            "-N ABOX\n-A ABOX -p tcp -m tcp --dport 22 -j ACCEPT\n-A ABOX -p tcp -s 203.0.113.7/32 -m tcp --dport 443 -j ACCEPT\n-A ABOX -p udp -s 203.0.113.7/32 -m udp --dport 443 -j ACCEPT\n-A ABOX -p tcp -m tcp --dport 443 -j DROP\n-A ABOX -p udp -m udp --dport 443 -j DROP\n-A ABOX -j RETURN\n",
+            &[443],
+            &[22]
+        ));
+        // nft: iifname-restricted drop, jump-before-drop, and
+        // drop only in a later chain are not present.
+        assert!(!nft_chain_present(
+            "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  iifname \"lo\" tcp dport 443 drop\n  udp dport 443 drop\n }\n}\n",
+            &[443],
+            &[22]
+        ));
+        assert!(!nft_chain_present(
+            "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport 443 jump other\n  tcp dport 443 drop\n  udp dport 443 drop\n }\n chain other {\n  accept\n }\n}\n",
+            &[443],
+            &[22]
+        ));
+        assert!(!nft_chain_present(
+            "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n }\n chain other {\n  tcp dport 443 drop\n  udp dport 443 drop\n }\n}\n",
+            &[443],
+            &[22]
+        ));
+        // nft generated shape still present.
+        assert!(nft_chain_present(
+            "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport 22 accept comment \"abox-ssh\"\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  ip saddr { 203.0.113.7 } udp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
             &[443],
             &[22]
         ));

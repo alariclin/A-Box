@@ -3414,32 +3414,51 @@ fn sni_switch_and_restart(
     )))
 }
 
-/// Exact `sni=` query value in a link (stops at & or #).
+/// R4-6: exact `sni` query parameter value in a link. The old
+/// substring search read `xsni=old` (or a fragment mention) as
+/// the sni, so preflight passed and sync rewrote the wrong
+/// parameter while reporting "sni synced". Parse the query:
+/// parameter name must be exactly `sni`, value stops at &/#.
+/// Duplicate sni parameters with differing values are a
+/// mismatch (None), never a guess at which one clients use.
 fn link_sni_value(link: &str) -> Option<String> {
-    let start = link.find("sni=")? + 4;
-    let rest = &link[start..];
-    let end = rest.find(['&', '#']).unwrap_or(rest.len());
-    Some(rest[..end].to_string())
+    let query = link.split_once('?')?.1;
+    let query = query.split(['#', '\n', '\r']).next().unwrap_or("");
+    let mut found: Option<String> = None;
+    for param in query.split('&') {
+        if let Some(v) = param.strip_prefix("sni=") {
+            match &found {
+                None => found = Some(v.to_string()),
+                Some(prev) if prev == v => {}
+                Some(_) => return None,
+            }
+        }
+    }
+    found
 }
 
 fn replace_link_sni(link: &str, old: &str, new: &str) -> String {
+    // Rewrite only true `sni=<old>` query parameters; `xsni=`
+    // and fragment/path mentions stay byte-identical.
+    let Some((head, rest)) = link.split_once('?') else {
+        return link.to_string();
+    };
+    let (query, tail) = match rest.find(['#', '\n', '\r']) {
+        Some(i) => (&rest[..i], &rest[i..]),
+        None => (rest, ""),
+    };
     let needle = format!("sni={old}");
-    let mut out = String::with_capacity(link.len());
-    let mut rest = link;
-    while let Some(i) = rest.find(&needle) {
-        let after = &rest[i + needle.len()..];
-        // Exact value only: next char must end the value.
-        if after.is_empty() || after.starts_with(['&', '#', '\n', '\r']) {
-            out.push_str(&rest[..i]);
-            out.push_str(&format!("sni={new}"));
-            rest = after;
-        } else {
-            out.push_str(&rest[..i + needle.len()]);
-            rest = after;
-        }
-    }
-    out.push_str(rest);
-    out
+    let params: Vec<String> = query
+        .split('&')
+        .map(|p| {
+            if p == needle {
+                format!("sni={new}")
+            } else {
+                p.to_string()
+            }
+        })
+        .collect();
+    format!("{head}?{}{tail}", params.join("&"))
 }
 
 /// opt_reality_patrol: hourly gate (force bypasses), 3 consecutive
@@ -4559,7 +4578,17 @@ fn read_hy2_traffic_state(path: &Path) -> io::Result<Value> {
                     path.display()
                 ))
             })?;
-            if v.is_object() {
+            // R4-5: a non-object per-user entry (`{"alice":"x"}`)
+            // panicked traffic reset at entry["up"]= (rc101).
+            // Same corrupt-state contract as the top level:
+            // named Err, bytes preserved for manual recovery.
+            if let Some(obj) = v.as_object() {
+                if let Some((user, _)) = obj.iter().find(|(_, e)| !e.is_object()) {
+                    return Err(invalid_data(format!(
+                        "{} entry for {user} is not a JSON object; cumulative counters preserved on disk, fix or remove the file manually to resume hy2 quota accounting",
+                        path.display()
+                    )));
+                }
                 Ok(v)
             } else {
                 Err(invalid_data(format!(
@@ -5278,6 +5307,10 @@ fn user_guard_eval(
         };
         let mut reg_changed = false;
         let mut blocked_changed = false;
+        // R4-4: per-registry notes/changes merge only after the
+        // mutated registry passes sync's full shape validation.
+        let mut reg_notes: Vec<String> = Vec::new();
+        let mut reg_newly: Vec<(String, String, String)> = Vec::new();
         for u in users_arr.iter_mut() {
             let email = u
                 .get("email")
@@ -5385,17 +5418,36 @@ fn user_guard_eval(
             }
             if new_blocked != old_blocked {
                 blocked_changed = true;
-                notes.push(format!(
+                reg_notes.push(format!(
                     "user guard: {email} blocked {old_blocked:?} -> {new_blocked:?}"
                 ));
-                let pair = (core.clone(), tag.clone());
-                if !changed.contains(&pair) {
-                    changed.push(pair);
-                }
                 if old_blocked.is_empty() && !new_blocked.is_empty() && !disabled {
-                    newly_blocked.push((core.clone(), tag.clone(), email.clone()));
+                    reg_newly.push((core.clone(), tag.clone(), email.clone()));
                 }
             }
+        }
+        // R4-4: the row gate above checks only fields guard
+        // itself reads; sync loads through the full
+        // validate_registry_shape (name, duplicate identity,
+        // protocol/revoked shape, credential strings, tag
+        // charset). Committing blocked + planting a marker for
+        // a registry sync can never load retried forever while
+        // the blocked user stayed live. Validate the mutated
+        // registry (post-block, so a row guard just blocked is
+        // judged as sync will see it); on failure commit
+        // nothing, plant no marker, name the registry, and let
+        // the other registries enforce.
+        if let Err(e) = crate::users::validate_registry_shape(&reg, &name) {
+            failures.push(format!("{name} (sync cannot load registry: {e})"));
+            continue;
+        }
+        notes.extend(reg_notes);
+        if blocked_changed {
+            let pair = (core.clone(), tag.clone());
+            if !changed.contains(&pair) {
+                changed.push(pair);
+            }
+            newly_blocked.extend(reg_newly);
         }
         if reg_changed {
             // Plant sync-pending before commit ONLY when a
@@ -7323,7 +7375,7 @@ mod leg_g_tests {
         write(
             &root,
             "etc/ddr/users.d/xray__vless-in.json",
-            r#"{"core":"xray","tag":"vless-in","users":[{"email":"a@example.com","expire_at":1,"period":"2026-12"}]}"#,
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"alice","uuid":"11111111-1111-1111-1111-111111111111","email":"a@example.com","expire_at":1,"period":"2026-12"}]}"#,
         );
         // Plant a symlink where the marker must be written:
         // write_state refuses it, and that must surface in notes
@@ -9551,7 +9603,7 @@ mod round3_guard {
         let r = root("enc");
         fs::write(
             r.join("etc/ddr/users.d/xray__a%2Fb.json"),
-            r#"{"core":"xray","tag":"a/b","users":[{"email":"a/b/alice","expire_at":1,"period":"2026-12"}]}"#,
+            r#"{"core":"xray","tag":"a/b","protocol":"vless","users":[{"name":"alice","uuid":"11111111-1111-1111-1111-111111111111","email":"a/b/alice","expire_at":1,"period":"2026-12"}]}"#,
         )
         .unwrap();
         let (_, changed, newly, _, failure) = eval(&r);
@@ -9578,7 +9630,7 @@ mod round3_guard {
         fs::write(
             r.join("etc/ddr/users.d/xray__vless-in.json"),
             format!(
-                r#"{{"core":"xray","tag":"vless-in","users":[{{"email":"vless-in/alice","period":"2026-12","used_up":{},"used_down":1,"quota_gb":1}}]}}"#,
+                r#"{{"core":"xray","tag":"vless-in","protocol":"vless","users":[{{"name":"alice","uuid":"11111111-1111-1111-1111-111111111111","email":"vless-in/alice","period":"2026-12","used_up":{},"used_down":1,"quota_gb":1}}]}}"#,
                 i64::MAX
             ),
         )
@@ -9588,5 +9640,84 @@ mod round3_guard {
         assert_eq!(changed.len(), 1);
         assert_eq!(newly.len(), 1);
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod round4_guard {
+    use super::*;
+    fn root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-r4-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|x| x.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(d.join("etc/ddr/users.d")).unwrap();
+        d
+    }
+    #[test]
+    fn r4_4_sync_unloadable_registry_not_committed_no_marker() {
+        // name missing: guard row gate passes, sync
+        // validate_registry_shape refuses. Guard must not
+        // commit blocked or plant a marker sync can never clear.
+        let r = root("unloadable");
+        let p = r.join("etc/ddr/users.d/xray__vless-in.json");
+        let body = r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"email":"vless-in/alice","uuid":"11111111-1111-1111-1111-111111111111","expire_at":1,"period":"2026-12"}]}"#;
+        fs::write(&p, body).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let (_, changed, newly, markers, failure) = user_guard_eval(
+            &r,
+            &mut exec,
+            false,
+            1_700_000_000,
+            Some("2026-12"),
+            Some("12:00"),
+            None,
+        )
+        .unwrap();
+        assert!(failure.is_some(), "expected named failure");
+        assert!(changed.is_empty() && newly.is_empty() && markers.is_empty());
+        assert_eq!(fs::read_to_string(&p).unwrap(), body, "registry mutated");
+        assert!(!r
+            .join("etc/ddr/users.d/xray__vless-in.json.sync-pending")
+            .exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn r4_5_hy2_traffic_nonobject_entry_clean_err_not_panic() {
+        for shape in [r#"{"alice":"x"}"#, r#"{"alice":1}"#, r#"{"alice":[]}"#] {
+            let r = root("traffic");
+            let dir = ensure_opt_dir(&r).unwrap();
+            fs::write(dir.join("hy2-traffic.json"), shape).unwrap();
+            let res = hy2_traffic_reset_user(&r, &["alice"]);
+            assert!(res.is_err(), "{shape}: {res:?}");
+            let _ = fs::remove_dir_all(&r);
+        }
+    }
+    #[test]
+    fn r4_6_link_sni_param_boundary() {
+        let link = "vless://u@h:443?security=reality&xsni=old.example&sni=other.example#n";
+        assert_eq!(link_sni_value(link).as_deref(), Some("other.example"));
+        // No true sni param: xsni/fragment mentions do not count.
+        assert_eq!(
+            link_sni_value("vless://u@h:443?security=reality&xsni=old.example#sni=old.example"),
+            None
+        );
+        // Replace touches only the true sni param.
+        let out = replace_link_sni(
+            "vless://u@h:443?xsni=old.example&sni=old.example#n",
+            "old.example",
+            "new.example",
+        );
+        assert_eq!(out, "vless://u@h:443?xsni=old.example&sni=new.example#n");
+        // Normal generated shape unchanged.
+        assert_eq!(
+            link_sni_value("vless://u@h:443?security=reality&sni=old.example&fp=chrome#n")
+                .as_deref(),
+            Some("old.example")
+        );
     }
 }

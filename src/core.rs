@@ -3960,9 +3960,11 @@ pub fn yaml_top_block(text: &str, key: &str) -> Option<String> {
 /// (arena-c; blank-line case was ds33).
 fn yaml_top_block_range(text: &str, key: &str) -> Option<(usize, usize)> {
     let lines: Vec<&str> = text.lines().collect();
+    // R4-3: spaced/quoted header spellings (`acme :`,
+    // `"acme":`) are the same top-level block.
     let start = lines
         .iter()
-        .position(|l| l.starts_with(&format!("{key}:")))?;
+        .position(|l| crate::domain::yaml_top_key(l) == Some(key))?;
     let mut end = start + 1;
     let mut i = start + 1;
     while i < lines.len() {
@@ -4059,7 +4061,8 @@ fn preserve_hy2_yaml(root: &Path, generated: &[u8]) -> io::Result<Vec<u8>> {
             // directly above the live auth block, not anywhere in
             // the document.
             let managed = cur.lines().zip(cur.lines().skip(1)).any(|(prev, line)| {
-                prev == "# A-Box users begin (managed)" && line.starts_with("auth:")
+                prev == "# A-Box users begin (managed)"
+                    && crate::domain::yaml_top_key(line) == Some("auth")
             });
             if managed {
                 out.push_str("# A-Box users begin (managed)\n");
@@ -5801,5 +5804,24 @@ mod neon_v209_tests {
         let gen = r#"{"inbounds":[{"type":"vless","tag":"vless-in"}]}"#;
         assert!(preserve_json_config(&r, "etc/sing-box/config.json", gen.as_bytes()).is_err());
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod round4_core {
+    use super::*;
+    #[test]
+    fn r4_3_spaced_quoted_top_block_recognised() {
+        for head in ["acme :", "\"acme\" :", "'acme':", "acme:"] {
+            let text =
+                format!("listen: :443\n{head}\n  domains:\n    - example.com\ntls:\n  cert: x\n");
+            let block = yaml_top_block(&text, "acme").unwrap_or_else(|| panic!("{head}"));
+            assert!(block.contains("example.com"), "{head}: {block}");
+            let stripped = yaml_strip_top_block(&text, "acme");
+            assert!(!stripped.contains("example.com"), "{head}: {stripped}");
+            assert!(stripped.contains("tls:"), "{head}: {stripped}");
+        }
+        // Nested acme is not top-level.
+        assert!(yaml_top_block("masquerade:\n  acme :\n    x: y\n", "acme").is_none());
     }
 }

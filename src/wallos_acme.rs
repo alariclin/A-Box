@@ -1049,7 +1049,9 @@ pub struct AcmeConfigFacts {
 pub fn parse_hy2_acme_config(text: &str) -> AcmeConfigFacts {
     let mut f = AcmeConfigFacts {
         alt_port_80: hy2_config_altport80(text),
-        has_tls_block: text.lines().any(|l| l.starts_with("tls:")),
+        has_tls_block: text
+            .lines()
+            .any(|l| crate::domain::yaml_top_key(l) == Some("tls")),
         ..Default::default()
     };
     // YAML trailing comment: a `#` outside quotes, preceded by
@@ -1081,7 +1083,7 @@ pub fn parse_hy2_acme_config(text: &str) -> AcmeConfigFacts {
     let mut in_domains = false;
     for raw_line in text.lines() {
         let line = strip_comment(raw_line);
-        if line.starts_with("acme:") {
+        if crate::domain::yaml_top_key(line) == Some("acme") {
             in_acme = true;
             continue;
         }

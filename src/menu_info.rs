@@ -592,7 +592,18 @@ fn hy2_live_base_port(root: &Path, env: &crate::envfile::EnvFile) -> String {
     // Local copy: menu_info is also compiled standalone by
     // tests/menu_align.rs without the health module.
     for line in yaml.lines() {
-        let Some(rest) = line.strip_prefix("listen:") else {
+        // R4-3 spellings (`listen :`, `"listen":`); local list
+        // because this file also compiles standalone in tests.
+        let Some(rest) = [
+            "listen:",
+            "listen :",
+            "\"listen\":",
+            "\"listen\" :",
+            "'listen':",
+            "'listen' :",
+        ]
+        .iter()
+        .find_map(|p| line.strip_prefix(p)) else {
             continue;
         };
         let rest = rest.split('#').next().unwrap_or("").trim();

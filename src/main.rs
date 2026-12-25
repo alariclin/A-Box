@@ -10243,6 +10243,10 @@ fn wired_cmd(
                                 uid: m.uid(),
                                 gid: m.gid(),
                                 mode: m.mode(),
+                                size: m.len(),
+                                signature_ok: ops::swapfile_signature_ok(
+                                    &root.join(ops::SWAPFILE_PATH.trim_start_matches('/')),
+                                ),
                             }
                         }
                     };

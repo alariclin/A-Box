@@ -80,7 +80,9 @@ jobs:
           neon_ch_out="$(bash scripts/test-neon-ch.sh)"
           printf '%s\n' "$neon_ch_out"
           grep -q '^PASS ' <<<"$neon_ch_out"
-          ! grep -q '^SKIP ' <<<"$neon_ch_out"
+          if grep -q '^SKIP ' <<<"$neon_ch_out"; then
+            echo "test-neon-ch skipped checks" >&2; exit 1
+          fi
           python3 tools/matrix/test_live_cn_args.py
           python3 scripts/test-refresh-sni-library.py
           python3 scripts/test-workflow-gates.py

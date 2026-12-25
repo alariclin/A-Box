@@ -1316,7 +1316,7 @@ fn run_controlled_inner(
     loop {
         {
             poll_tick += 1;
-            if poll_tick % 5 == 1 {
+            if poll_tick % 25 == 1 && seen_descendants.len() < 10_000 {
                 for (pid, start) in snapshot_descendants(child_pid) {
                     seen_descendants.insert(pid, start);
                 }

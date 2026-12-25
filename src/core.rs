@@ -2765,7 +2765,7 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
                "outboundTag": XRAY_API_TAG}),
         // Private-space depth (v211): full private reject in
         // the base head, cn-block on or off.
-        json!({"type": "field", "ip": crate::cnblock::PRIVATE_CIDRS,
+        json!({"type": "field", "ip": crate::cnblock::XRAY_PRIVATE_CIDRS,
                "outboundTag": "block"}),
         json!({"type": "field", "protocol": ["bittorrent"],
                "outboundTag": "block"}),

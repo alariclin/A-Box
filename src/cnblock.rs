@@ -85,6 +85,40 @@ pub const PRIVATE_CIDRS: &[&str] = &[
     "::ffff:a9fe:0/112",
     "::ffff:6440:0/106",
 ];
+/// Xray private segment: PRIVATE_CIDRS minus the IPv4-mapped
+/// entries. Xray parses ::ffff:a00:0/104 as an IPv4 rule and
+/// refuses prefix > 32 ("illegal ip rule", S1 live 2026-12-25,
+/// xray 26.11.9) -- the whole config fails to load. Xray
+/// normalizes mapped destinations to IPv4 before matching, so
+/// the v4 entries already cover ::ffff:127.0.0.1 etc.
+pub const XRAY_PRIVATE_CIDRS: &[&str] = &[
+    "0.0.0.0/8",
+    "127.0.0.0/8",
+    "10.0.0.0/8",
+    "172.16.0.0/12",
+    "192.168.0.0/16",
+    "169.254.0.0/16",
+    "100.64.0.0/10",
+    "198.18.0.0/15",
+    "224.0.0.0/4",
+    "240.0.0.0/4",
+    "192.0.0.0/24",
+    "192.0.2.0/24",
+    "198.51.100.0/24",
+    "203.0.113.0/24",
+    "192.88.99.0/24",
+    "::/128",
+    "::1/128",
+    "fc00::/7",
+    "fe80::/10",
+    "ff00::/8",
+    "64:ff9b::/96",
+    "64:ff9b:1::/48",
+    "100::/64",
+    "2001::/32",
+    "2001:db8::/32",
+    "2002::/16",
+];
 /// Pre-v206 private segment shape: strip/re-inject must still
 /// recognise it or an upgraded config would stack segments and a
 /// strip would leave the old private rule behind.
@@ -277,7 +311,7 @@ fn under_suffix(host: &str, suffix: &str) -> bool {
 
 fn xray_segment() -> Vec<Value> {
     vec![
-        json!({"type":"field","ip":PRIVATE_CIDRS,"outboundTag":"block"}),
+        json!({"type":"field","ip":XRAY_PRIVATE_CIDRS,"outboundTag":"block"}),
         json!({"type":"field","domain":["geosite:cn"],"outboundTag":"block"}),
         json!({"type":"field","ip":["geoip:cn"],"outboundTag":"block"}),
         json!({"type":"field","domain":["domain:hk","domain:tw","domain:mo"],"outboundTag":"block"}),
@@ -289,6 +323,7 @@ fn xray_segment() -> Vec<Value> {
 /// pre-v206 private list), for strip/re-inject recognition.
 fn is_xray_segment_rule(r: &Value) -> bool {
     xray_segment().contains(r)
+        || *r == json!({"type":"field","ip":PRIVATE_CIDRS,"outboundTag":"block"})
         || *r == json!({"type":"field","ip":PRIVATE_CIDRS_LEGACY,"outboundTag":"block"})
         || *r == json!({"type":"field","ip":PRIVATE_CIDRS_LEGACY2,"outboundTag":"block"})
 }
@@ -330,6 +365,7 @@ fn is_xray_wl_rule(r: &Value, universe: &BTreeSet<&str>) -> bool {
 
 fn is_xray_head(r: &Value) -> bool {
     *r == json!({"type":"field","ip":["127.0.0.0/8","::1/128"],"outboundTag":"block"})
+        || *r == json!({"type":"field","ip":XRAY_PRIVATE_CIDRS,"outboundTag":"block"})
         || *r == json!({"type":"field","ip":PRIVATE_CIDRS,"outboundTag":"block"})
         || (r.get("inboundTag").is_some() && r.get("outboundTag") == r.pointer("/inboundTag/0"))
 }
@@ -3263,7 +3299,7 @@ mod exempt_suffix_tests {
         inject_xray(&mut cfg, false, &full()).unwrap();
         let rules = cfg["routing"]["rules"].as_array().unwrap();
         assert!(
-            rules.iter().any(|r| r["ip"] == json!(PRIVATE_CIDRS)),
+            rules.iter().any(|r| r["ip"] == json!(XRAY_PRIVATE_CIDRS)),
             "private must survive cn off: {rules:?}"
         );
         assert!(
@@ -3276,7 +3312,7 @@ mod exempt_suffix_tests {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|r| r["ip"] == json!(PRIVATE_CIDRS))
+            .filter(|r| r["ip"] == json!(XRAY_PRIVATE_CIDRS))
             .count();
         assert_eq!(n, 1);
         // sing-box: off leaves private reject.
@@ -3312,7 +3348,7 @@ mod exempt_suffix_tests {
         inject_xray(&mut cfg, true, &full()).unwrap();
         let rules = cfg["routing"]["rules"].as_array().unwrap();
         // Private rule first, complete, before any direct.
-        assert_eq!(rules[0]["ip"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules[0]["ip"], json!(XRAY_PRIVATE_CIDRS));
         assert_eq!(rules[0]["outboundTag"], json!("block"));
         let verdict = |host: &str| -> &'static str {
             for r in rules {
@@ -3717,7 +3753,7 @@ mod exempt_suffix_tests {
         let rules = cfg["routing"]["rules"].as_array().unwrap();
         assert_eq!(
             rules[0]["ip"],
-            json!(PRIVATE_CIDRS),
+            json!(XRAY_PRIVATE_CIDRS),
             "legacy private upgraded"
         );
         let wl_rules: Vec<&Value> = rules
@@ -3743,7 +3779,7 @@ mod exempt_suffix_tests {
         // v211: private depth stays; only the foreign rule and
         // the private reject remain.
         assert_eq!(rules.len(), 2, "strip left managed residue: {rules:?}");
-        assert_eq!(rules[0]["ip"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules[0]["ip"], json!(XRAY_PRIVATE_CIDRS));
         assert!(rules[1].to_string().contains("example.org"));
     }
 

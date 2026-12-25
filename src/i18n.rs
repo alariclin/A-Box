@@ -208,11 +208,17 @@ pub fn tr(lang: &str, key: &str) -> &'static str {
         if let Some(hit) = set.get(key) {
             return hit;
         }
+        // B-C37: cap distinct unknown-key leaks; beyond the
+        // cap return a static placeholder instead of leaking
+        // unbounded caller-controlled strings.
+        if set.len() >= 256 {
+            return "unknown";
+        }
         let leaked: &'static str = Box::leak(key.to_string().into_boxed_str());
         set.insert(leaked);
         return leaked;
     }
-    Box::leak(key.to_string().into_boxed_str())
+    "unknown"
 }
 
 /// tr + sequential %s substitution (extra args ignored, missing

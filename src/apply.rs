@@ -1870,7 +1870,19 @@ pub fn backup_create(root: &Path, dest: &Path) -> io::Result<Vec<String>> {
             return Err(e);
         }
         if let Err(e) = fs::rename(&staging, dest) {
-            let _ = fs::rename(&old, dest);
+            // S2-2: a failed restore leaves dest missing; the
+            // error must name where the old bundle is parked.
+            if let Err(restore_e) = fs::rename(&old, dest) {
+                let _ = fs::remove_dir_all(&staging);
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!(
+                        "bundle swap into {} failed ({e}); restoring the old bundle ALSO failed ({restore_e}); old bundle preserved at {}",
+                        dest.display(),
+                        old.display()
+                    ),
+                ));
+            }
             let _ = fs::remove_dir_all(&staging);
             return Err(e);
         }

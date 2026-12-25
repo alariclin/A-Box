@@ -3585,6 +3585,25 @@ fn registry_rows(root: &Path) -> io::Result<Vec<Value>> {
                 }
             }
         }
+        // R2-1 twin: canonical filename + unique identity, same
+        // contract as users::list_registries.
+        let core_name = v.get("core").and_then(|x| x.as_str()).unwrap_or("");
+        let tag = v.get("tag").and_then(|x| x.as_str()).unwrap_or("");
+        let enc = |x: &str| x.replace('%', "%25").replace('/', "%2F");
+        let canonical = format!("{}__{}.json", enc(core_name), enc(tag));
+        if core_name.is_empty() || tag.is_empty() || name != canonical {
+            return Err(bad(&format!(
+                "not the canonical registry file for {core_name}/{tag} ({canonical})"
+            )));
+        }
+        if out.iter().any(|r: &Value| {
+            r.get("core").and_then(|x| x.as_str()) == Some(core_name)
+                && r.get("tag").and_then(|x| x.as_str()) == Some(tag)
+        }) {
+            return Err(bad(&format!(
+                "duplicate registry identity {core_name}/{tag}"
+            )));
+        }
         out.push(v);
     }
     Ok(out)

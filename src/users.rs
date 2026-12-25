@@ -413,9 +413,70 @@ pub fn list_registries(root: &Path) -> io::Result<Vec<Value>> {
             )
         })?;
         validate_registry_shape(&v, &name)?;
+        // R2-1: filename must be the canonical <core>__<tag>.json
+        // for the content identity, and identities must be unique.
+        // A copy.json twin otherwise unions phantom users into
+        // live credentials that remove can never revoke.
+        let core_name = v.get("core").and_then(|x| x.as_str()).unwrap_or("");
+        let tag = v.get("tag").and_then(|x| x.as_str()).unwrap_or("");
+        let canonical = format!(
+            "{}__{}.json",
+            encode_component(core_name),
+            encode_component(tag)
+        );
+        if name != canonical {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "user registry {name} is not the canonical file for {core_name}/{tag} ({canonical}); refusing partial registry list"
+                ),
+            ));
+        }
+        if out.iter().any(|r: &Value| {
+            r.get("core").and_then(|x| x.as_str()) == Some(core_name)
+                && r.get("tag").and_then(|x| x.as_str()) == Some(tag)
+        }) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("duplicate user registry identity {core_name}/{tag}; refusing"),
+            ));
+        }
         out.push(v);
     }
     Ok(out)
+}
+
+/// R2-4: credential need by protocol family. vless/vmess are
+/// uuid-only, tuic needs both, everything else secret-only.
+/// An empty/unknown protocol needs both (fail closed: a missing
+/// uuid must never ride a secret-only gate into a vless live
+/// inbound, nor a missing secret into a password inbound).
+fn credential_needs(protocol: &str) -> (bool, bool) {
+    let p = protocol.to_ascii_lowercase();
+    if p.contains("tuic") {
+        (true, true)
+    } else if p.contains("vless") || p.contains("vmess") {
+        (true, false)
+    } else if p.is_empty() {
+        (true, true)
+    } else {
+        (false, true)
+    }
+}
+
+fn check_enabled_credentials(enabled: &[Value], protocol: &str) -> io::Result<()> {
+    let (need_uuid, need_secret) = credential_needs(protocol);
+    for u in enabled {
+        let secret = u.get("secret").and_then(|v| v.as_str()).unwrap_or("");
+        let uuid = u.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+        if (need_uuid && uuid.is_empty()) || (need_secret && secret.is_empty()) {
+            return Err(invalid(format!(
+                "enabled user {} missing credential; refusing sync",
+                u.get("name").and_then(|v| v.as_str()).unwrap_or("?")
+            )));
+        }
+    }
+    Ok(())
 }
 
 fn ensure_registry(root: &Path, core_name: &str, tag: &str, protocol: &str) -> io::Result<Value> {
@@ -951,18 +1012,21 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
         .as_array()
         .map(|a| a.iter().filter(|u| user_enabled(u)).cloned().collect())
         .unwrap_or_default();
-    // B-C18: sync must never write an empty credential.
-    for u in &enabled {
-        let secret = u.get("secret").and_then(|v| v.as_str()).unwrap_or("");
-        let uuid = u.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
-        if (protocol.contains("vless") && uuid.is_empty())
-            || (!protocol.contains("vless") && secret.is_empty())
-        {
-            return Err(invalid(format!(
-                "enabled user {} missing credential; refusing sync",
-                u.get("name").and_then(|v| v.as_str()).unwrap_or("?")
-            )));
-        }
+    // B-C18/R2-4: sync must never write an empty credential.
+    // Registry protocol gates first; the live inbound shape
+    // re-gates below (empty registry protocol needs both).
+    // Empty registry protocol on xray/sing-box defers to the
+    // live-shape re-gate in each branch; hy2 has no live
+    // protocol to read, so it gates secret-only here.
+    if !protocol.is_empty() || core_name == "hy2" {
+        check_enabled_credentials(
+            &enabled,
+            if protocol.is_empty() {
+                "hysteria2"
+            } else {
+                protocol
+            },
+        )?;
     }
     let mut notes = Vec::new();
     match core_name {
@@ -1010,6 +1074,7 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                 )));
             }
             let protocol = live_protocol.as_str();
+            check_enabled_credentials(&enabled, protocol)?;
             // Clients not owned by this registry (the main
             // credential, foreign entries) survive the sync;
             // registry-owned rows are rebuilt from enabled users
@@ -1189,6 +1254,7 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                     )));
                 }
             }
+            check_enabled_credentials(&enabled, &itype)?;
             // H-10: sing-box SS capture/validate like xray.
             if itype == "shadowsocks" {
                 let (method, server_secret) =
@@ -1314,6 +1380,12 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
                             .and_then(|v| v.as_str())
                             .unwrap_or("")
                             .to_string();
+                        if secret.is_empty() || login.is_empty() {
+                            return Err(invalid(format!(
+                                "enabled hy2 user {} missing credential; refusing sync",
+                                u.get("name").and_then(|v| v.as_str()).unwrap_or("?")
+                            )));
+                        }
                         match seen_login.iter().find(|(l, _)| *l == login) {
                             Some((_, s)) if *s != secret => {
                                 return Err(invalid(format!(
@@ -1767,6 +1839,16 @@ pub fn user_links_filtered(
         }
         let secret = u.get("secret").and_then(|v| v.as_str()).unwrap_or("");
         let uuid = u.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+        // R2-4: never mint an empty-credential link. Snell
+        // non-main rows are skipped by design, not gated.
+        if !(protocol.contains("snell") && name != "main") {
+            let (need_uuid, need_secret) = credential_needs(&protocol);
+            if (need_uuid && uuid.is_empty()) || (need_secret && secret.is_empty()) {
+                return Err(invalid(format!(
+                    "enabled user {name} missing credential; refusing to mint link"
+                )));
+            }
+        }
         let frag = core::pct_encode(name);
         let uuid = &core::pct_encode(uuid);
         let link = if protocol.contains("vless") {
@@ -2714,5 +2796,65 @@ mod sweep_v210_b_users {
             true
         )
         .is_err());
+    }
+}
+
+#[cfg(test)]
+mod round2_users {
+    use super::*;
+    fn root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!("abox-r2-users-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&r);
+        fs::create_dir_all(r.join("etc/ddr/users.d")).unwrap();
+        r
+    }
+    #[test]
+    fn r2_1_noncanonical_registry_refused() {
+        let r = root("copy");
+        let reg = json!({"core":"hy2","tag":"hy2-in","protocol":"hysteria2",
+            "users":[{"name":"alice","login":"alice","secret":"alicepw"}]});
+        write_registry(&r, &reg).unwrap();
+        assert_eq!(list_registries(&r).unwrap().len(), 1);
+        let twin = json!({"core":"hy2","tag":"hy2-in","protocol":"hysteria2",
+            "users":[{"name":"bob","login":"bob","secret":"bobpw"}]});
+        fs::write(
+            r.join("etc/ddr/users.d/copy.json"),
+            serde_json::to_string(&twin).unwrap(),
+        )
+        .unwrap();
+        assert!(list_registries(&r).is_err(), "phantom twin accepted");
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn r2_4_empty_protocol_vless_missing_uuid_refused_and_links_gated() {
+        let r = root("cred");
+        fs::create_dir_all(r.join("usr/local/etc/xray")).unwrap();
+        fs::write(
+            r.join("usr/local/etc/xray/config.json"),
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","settings":{"clients":[]}}]}"#,
+        )
+        .unwrap();
+        let reg = json!({"core":"xray","tag":"vless-in","protocol":"",
+            "users":[{"name":"alice","secret":"alicepw","email":"vless-in/alice"}]});
+        write_registry(&r, &reg).unwrap();
+        assert!(sync_users(&r, "xray", "vless-in").is_err());
+        let cfg = fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(!cfg.contains("\"id\": \"\""), "{cfg}");
+        // Links: vless registry, no uuid field.
+        let reg2 = json!({"core":"xray","tag":"vless-in","protocol":"vless",
+            "users":[{"name":"alice","secret":"alicepw","email":"vless-in/alice"}]});
+        write_registry(&r, &reg2).unwrap();
+        assert!(user_links(
+            &r,
+            "xray",
+            "vless-in",
+            "example.com",
+            443,
+            "sni.example.com",
+            "pbk",
+            "sid"
+        )
+        .is_err());
+        let _ = fs::remove_dir_all(&r);
     }
 }

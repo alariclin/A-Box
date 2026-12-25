@@ -833,8 +833,12 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
                         // false-firing on value bytes (-o/tmp/x
                         // contains x). Flag position only: the
                         // walk stops at the first value short.
+                        // S2-3: -0/-1/-2/-3 are the short forms
+                        // of --http1.0/--tlsv1/--sslv2/--sslv3;
+                        // the long sslv2/sslv3 are refused above.
                         'T' | 'F' | 'O' | 'J' | 'x' | 'D' | 'c' | 'E' | 'b' | 'U' | 'n' | 'a'
-                        | 'B' | 'l' | 'p' | 'P' | 'Q' | 'R' | 't' | 'Z' | 'C' | ':' => {
+                        | 'B' | 'l' | 'p' | 'P' | 'Q' | 'R' | 't' | 'Z' | 'C' | ':' | '0' | '1'
+                        | '2' | '3' => {
                             return Err(io::Error::new(
                                 io::ErrorKind::InvalidInput,
                                 format!("curl {a} refused"),
@@ -2512,6 +2516,16 @@ fn abox_jump_steps(bin: &str) -> Vec<FwStep> {
 /// proves nothing and prunes nothing.
 /// Delete every `-j ABOX` jump from INPUT by number
 /// (descending). Absent chain/table reads as no jumps.
+/// S2-1: any INPUT rule jumping to ABOX, including match/
+/// comment-carrying forms (`-A INPUT -m comment ... -j ABOX`)
+/// an older/foreign install may have left. Exact-shape-only
+/// matching left those behind and `-X ABOX` then failed.
+fn is_abox_jump(rule: &str) -> bool {
+    let toks: Vec<&str> = rule.split_whitespace().collect();
+    toks.windows(2).any(|w| w == ["-j", "ABOX"])
+        || toks.iter().any(|t| *t == "--jump=ABOX" || *t == "-jABOX")
+}
+
 fn remove_all_abox_jumps(exec: &mut dyn Executor, bin: &str) -> io::Result<()> {
     let (ok, out) = exec.run_status(&[bin, "-S", "INPUT"], b"")?;
     if !ok {
@@ -2524,7 +2538,7 @@ fn remove_all_abox_jumps(exec: &mut dyn Executor, bin: &str) -> io::Result<()> {
         .map(str::trim)
         .filter(|l| l.starts_with("-A INPUT"))
         .enumerate()
-        .filter(|(_, l)| *l == "-A INPUT -j ABOX")
+        .filter(|(_, l)| is_abox_jump(l))
         .map(|(i, _)| i + 1)
         .collect();
     for num in nums.iter().rev() {
@@ -2556,7 +2570,7 @@ fn prune_stale_abox_jumps(exec: &mut dyn Executor, bin: &str) -> io::Result<()> 
     let stale: Vec<usize> = rules
         .iter()
         .enumerate()
-        .filter(|(i, l)| *i > 0 && **l == "-A INPUT -j ABOX")
+        .filter(|(i, l)| *i > 0 && is_abox_jump(l))
         .map(|(i, _)| i + 1)
         .collect();
     for num in stale.iter().rev() {
@@ -4076,6 +4090,78 @@ pub fn remove_firewall_live(
     }
 }
 
+/// R2-3: restricted ports = registry ports with sources.
+fn restricted_ports(reg: &Registry) -> Vec<u16> {
+    reg.port_sources
+        .iter()
+        .filter(|(_, srcs)| !srcs.is_empty())
+        .map(|(p, _)| *p)
+        .collect()
+}
+
+/// R2-3: `-S ABOX` output proves presence only if every
+/// restricted port still has tcp+udp DROP rules. An emptied
+/// (flushed) chain lists fine with rc=0 and used to read as
+/// present -- fail-open. Token match tolerates iptables'
+/// `-m tcp` normalisation; anything unrecognised replays
+/// (idempotent) rather than blessing a hole.
+fn iptables_chain_present(out: &str, ports: &[u16]) -> bool {
+    ports.iter().all(|port| {
+        ["tcp", "udp"].iter().all(|proto| {
+            out.lines().any(|l| {
+                let toks: Vec<&str> = l.split_whitespace().collect();
+                toks.first() == Some(&"-A")
+                    && toks.get(1) == Some(&"ABOX")
+                    && toks.windows(2).any(|w| w == ["-p", proto])
+                    && toks
+                        .windows(2)
+                        .any(|w| w[0] == "--dport" && w[1] == port.to_string())
+                    && toks.windows(2).any(|w| w == ["-j", "DROP"])
+            })
+        })
+    })
+}
+
+/// R2-3: nft twin -- parse rule tokens inside `chain input`,
+/// require tcp+udp `dport {..port..} drop` per restricted
+/// port. Substring "drop" anywhere (comment, other chain,
+/// accept-less leftover) no longer counts.
+fn nft_chain_present(out: &str, ports: &[u16]) -> bool {
+    let Some(at) = out.find("chain input") else {
+        return false;
+    };
+    let body = &out[at..];
+    // Tokens: braces/commas/semicolons are delimiters; set
+    // membership only needs port tokens between dport and
+    // the verdict.
+    let toks: Vec<&str> = body
+        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '{' | '}'))
+        .filter(|t| !t.is_empty())
+        .collect();
+    ports.iter().all(|port| {
+        ["tcp", "udp"].iter().all(|proto| {
+            toks.windows(2).enumerate().any(|(i, w)| {
+                if w[0] != *proto || w[1] != "dport" {
+                    return false;
+                }
+                // Scan forward to the verdict: port must appear
+                // in the dport set and verdict must be drop.
+                let mut saw_port = false;
+                for t in &toks[i + 2..] {
+                    if *t == port.to_string() {
+                        saw_port = true;
+                    } else if *t == "drop" {
+                        return saw_port;
+                    } else if matches!(*t, "accept" | "return" | "reject") {
+                        return false;
+                    }
+                }
+                false
+            })
+        })
+    })
+}
+
 /// M14 probe reconciliation: iptables/nft rules do not survive
 /// reboot (ufw/firewalld persist themselves). The per-minute
 /// probe calls this; a missing ABOX chain/table or INPUT jump
@@ -4103,9 +4189,10 @@ pub fn fw_reconcile(root: &Path, exec: &mut dyn Executor) -> Vec<String> {
             // table / emptied chain still lists. The registry
             // names restricted ports, so the live chain must
             // still carry a drop rule (sweep-v210).
+            let ports = restricted_ports(&reg);
             let present = exec
                 .run_status(&["nft", "list", "table", "inet", "abox"], b"")
-                .map(|(ok, out)| ok && out.contains("chain input") && out.contains("drop"))
+                .map(|(ok, out)| ok && nft_chain_present(&out, &ports))
                 .unwrap_or(false);
             if !present {
                 let f = rooted("etc/ddr/fw/abox.nft");
@@ -4129,9 +4216,10 @@ pub fn fw_reconcile(root: &Path, exec: &mut dyn Executor) -> Vec<String> {
                 if bin == v6 && !ipv6_enabled(root) {
                     continue;
                 }
+                let ports = restricted_ports(&reg);
                 let chain = exec
                     .run_status(&[bin, "-S", "ABOX"], b"")
-                    .map(|(ok, _)| ok)
+                    .map(|(ok, out)| ok && iptables_chain_present(&out, &ports))
                     .unwrap_or(false);
                 // Jump existence is not enough (N-02): an
                 // ACCEPT head-inserted before the jump bypasses
@@ -6737,7 +6825,7 @@ mod neon_v209_fw_tests {
                 return Ok((
                     self.present,
                     if self.present {
-                        "table inet abox { chain input { tcp dport 443 drop } }".into()
+                        "table inet abox {\n chain input {\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}".into()
                     } else {
                         String::new()
                     },
@@ -6789,5 +6877,42 @@ mod neon_v209_fw_tests {
             invalid_pending_rows(&rows),
             vec!["pending-post|rm|-rf|/".to_string()]
         );
+    }
+}
+
+#[cfg(test)]
+mod round2_live {
+    use super::*;
+    #[test]
+    fn r2_3_empty_abox_chain_not_present() {
+        assert!(!iptables_chain_present("-N ABOX\n", &[443]));
+        assert!(!iptables_chain_present(
+            "-N ABOX\n-A ABOX -p tcp --dport 443 -j DROP\n",
+            &[443]
+        ));
+        assert!(iptables_chain_present(
+            "-N ABOX\n-A ABOX -p tcp -m tcp --dport 443 -j DROP\n-A ABOX -p udp -m udp --dport 443 -j DROP\n-A ABOX -j RETURN\n",
+            &[443]
+        ));
+        assert!(!nft_chain_present(
+            "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n }\n}\n",
+            &[443]
+        ));
+        // drop only in a comment / accept verdict does not count
+        assert!(!nft_chain_present(
+            "table inet abox {\n chain input {\n  tcp dport { 443 } accept comment \"drop\"\n  udp dport { 443 } accept\n }\n}\n",
+            &[443]
+        ));
+        assert!(nft_chain_present(
+            "table inet abox {\n chain input {\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
+            &[443]
+        ));
+    }
+    #[test]
+    fn s2_1_jump_with_match_recognised() {
+        assert!(is_abox_jump("-A INPUT -j ABOX"));
+        assert!(is_abox_jump("-A INPUT -m comment --comment x -j ABOX"));
+        assert!(!is_abox_jump("-A INPUT -p tcp --dport 443 -j ACCEPT"));
+        assert!(!is_abox_jump("-A INPUT -j ABOX2"));
     }
 }

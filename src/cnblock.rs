@@ -518,8 +518,19 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
             if o.get("tag").and_then(|v| v.as_str()) == Some("direct")
                 && o.get("protocol").and_then(|v| v.as_str()) == Some("freedom")
             {
-                if o.get("settings").is_none() {
-                    o["settings"] = json!({});
+                // R2-2: settings present but not an object used
+                // to panic on index-assign (rc101, policy already
+                // persisted, rollback bypassed). Refuse cleanly.
+                match o.get("settings") {
+                    None => {
+                        o["settings"] = json!({});
+                    }
+                    Some(v) if v.is_object() => {}
+                    Some(_) => {
+                        return Err(invalid(
+                            "xray direct outbound settings is not an object; refusing cn-block inject",
+                        ));
+                    }
                 }
                 o["settings"]["domainStrategy"] = json!("UseIPv4v6");
             }
@@ -830,23 +841,62 @@ pub fn hy2_acl_yaml(policy: &Value) -> String {
 /// Inject/strip the managed acl block in a hysteria config.yaml text.
 /// A pre-existing unmanaged `acl:` section is never touched: inject
 /// refuses (caller must resolve), strip only removes our block.
+// R2-6: only a top-level acl:/outbounds: counts. A nested
+// key (masquerade.proxy.acl, foo.outbounds) is not the
+// hysteria top-level section; matching it refused cn-block
+// on, or silently skipped the mode-46 outbounds. An indented
+// acl: with no mapping ancestor (odd shape under a scalar
+// key) still counts -- fail closed, never duplicate.
+// Flow-mapping forms on a column-0 line still count.
+fn has_top_level_key(text: &str, key: &str) -> bool {
+    // Ancestor mapping keys (indent) currently open.
+    let mut stack: Vec<usize> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with([' ', '\t'])
+            && (line.starts_with(&format!("{{{key}:")) || line.contains(&format!(", {key}:")))
+        {
+            return true;
+        }
+        let indent = line.len() - trimmed.len();
+        let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        let body_indent = indent + (trimmed.len() - body.len());
+        let Some((raw_key, value)) = body.split_once(':') else {
+            continue;
+        };
+        let k = raw_key.trim().trim_matches(['"', '\'']);
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            continue;
+        }
+        while stack.last().is_some_and(|i| *i >= body_indent) {
+            stack.pop();
+        }
+        if k == key && stack.is_empty() {
+            return true;
+        }
+        // Only a key with an empty (or comment-only) value can
+        // be a mapping ancestor for deeper keys.
+        let v = value.trim();
+        if v.is_empty() || v.starts_with('#') {
+            stack.push(body_indent);
+        }
+    }
+    false
+}
+
 fn has_acl_key(text: &str) -> bool {
-    text.lines().any(|l| {
-        let t = l.trim_start();
-        !t.starts_with('#')
-            && (t.starts_with("acl:")
-                || t.starts_with("\"acl\":")
-                || t.starts_with("'acl':")
-                || t.starts_with("{acl:")
-                || t.contains(", acl:"))
-    })
+    has_top_level_key(text, "acl")
 }
 
 fn has_outbounds_key(text: &str) -> bool {
-    text.lines().any(|l| {
-        let t = l.trim_start();
-        !t.starts_with('#') && (t.starts_with("outbounds:") || t.contains(", outbounds:"))
-    })
+    has_top_level_key(text, "outbounds")
 }
 
 /// Append the managed mode-46 direct outbound unless the config
@@ -972,6 +1022,13 @@ fn acl_block_is_managed(block: &str) -> bool {
     let universe = whitelist_universe();
     let mut saw_cn_reject = false;
     let mut saw_entry = false;
+    // R2-5: base ACL shape (private rejects + direct(all), no
+    // cn reject) is also ours -- a truncated base block that
+    // lost its end marker must strip, not brick cn-block on.
+    // A foreign block of exactly this shape is semantically
+    // identical to the base block we re-add.
+    let mut saw_private_reject = false;
+    let mut saw_direct_all = false;
     for line in block.lines() {
         let t = line.trim();
         let Some(entry) = t.strip_prefix("- ") else {
@@ -982,11 +1039,20 @@ fn acl_block_is_managed(block: &str) -> bool {
         if entry.contains(":cn)") && hy2_entry_managed(entry, &universe) {
             saw_cn_reject = true;
         }
+        if PRIVATE_CIDRS
+            .iter()
+            .any(|c| entry == format!("reject({c})"))
+        {
+            saw_private_reject = true;
+        }
+        if entry == "direct(all)" {
+            saw_direct_all = true;
+        }
         if !hy2_entry_managed(entry, &universe) {
             return false;
         }
     }
-    saw_entry && saw_cn_reject
+    saw_entry && (saw_cn_reject || (saw_private_reject && saw_direct_all))
 }
 
 /// Remove every managed acl block (marked, truncated-marked,
@@ -3916,5 +3982,42 @@ mod sweep_v210_b_cnblock {
         let mut data = vec![0x0a, entry.len() as u8];
         data.extend(entry);
         assert!(parse_geoip(&data, "CN").unwrap().contains("1.2.3.0/24"));
+    }
+}
+
+#[cfg(test)]
+mod round2_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r2_2_xray_direct_settings_nonobject_err_not_panic() {
+        let mut cfg = json!({"routing":{"rules":[]},
+            "outbounds":[{"protocol":"freedom","tag":"direct","settings":"x"}]});
+        assert!(inject_xray(&mut cfg, true, &pol()).is_err());
+        let mut cfg = json!({"routing":{"rules":[]},
+            "outbounds":[{"protocol":"freedom","tag":"direct","settings":[]}]});
+        assert!(inject_xray(&mut cfg, true, &pol()).is_err());
+    }
+    #[test]
+    fn r2_5_truncated_base_acl_strips_and_reinjects() {
+        let base = hy2_base_acl_yaml().replace(HY2_BASE_ACL_END, "");
+        let text = format!("listen: :443\n{base}");
+        let on = inject_hy2_yaml(&text, true, &pol()).unwrap();
+        assert!(on.contains("reject(geosite:cn)"), "{on}");
+        assert_eq!(on.matches("\nacl:").count(), 1, "{on}");
+        let off = inject_hy2_yaml(&text, false, &pol()).unwrap();
+        assert!(off.contains(HY2_BASE_ACL_END), "{off}");
+    }
+    #[test]
+    fn r2_6_nested_acl_outbounds_keys_ignored() {
+        let text = "listen: :443\nmasquerade:\n  proxy:\n    acl: x\nfoo:\n  outbounds: bar\n";
+        let on = inject_hy2_yaml(text, true, &pol()).unwrap();
+        assert!(on.contains("reject(geosite:cn)"), "{on}");
+        assert!(on.contains("mode: 46"), "{on}");
+        // Top-level foreign acl still refuses.
+        let foreign = "listen: :443\nacl:\n  inline:\n    - direct(example.com)\n";
+        assert!(inject_hy2_yaml(foreign, true, &pol()).is_err());
     }
 }

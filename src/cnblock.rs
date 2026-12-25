@@ -302,6 +302,26 @@ fn is_xray_bittorrent_head(r: &Value) -> bool {
         || *r == json!({"type":"field","domain":["geosite:category-ads-all"],"outboundTag":"block"})
 }
 
+/// B-C02: a present-but-wrong-typed container is foreign/corrupt
+/// config, never an empty set to silently overwrite.
+fn shape_gate(cfg: &Value, path: &[&str], want_array: bool, what: &str) -> io::Result<()> {
+    let mut cur = cfg;
+    for k in path {
+        match cur.get(k) {
+            Some(v) => cur = v,
+            None => return Ok(()),
+        }
+    }
+    let ok = if want_array { cur.is_array() } else { cur.is_object() };
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(format!(
+            "{what} present but wrong type; refusing to overwrite foreign config"
+        )))
+    }
+}
+
 /// Inject (on=true) or strip (on=false) the CN segment in an Xray
 /// config value. Pure function; caller persists.
 pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> {
@@ -310,7 +330,10 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
     }
     let seg = xray_segment();
     let universe = whitelist_universe();
-    if cfg.get("routing").map(|r| !r.is_object()).unwrap_or(true) {
+    shape_gate(cfg, &["routing"], false, "xray routing")?;
+    shape_gate(cfg, &["routing", "rules"], true, "xray routing.rules")?;
+    shape_gate(cfg, &["outbounds"], true, "xray outbounds")?;
+    if cfg.get("routing").is_none() {
         cfg["routing"] = json!({"domainStrategy":"IPOnDemand","rules":[]});
     }
     let rules = cfg
@@ -403,6 +426,16 @@ fn ensure_outbound(cfg: &mut Value, tag: &str, entry: Value, front: bool) -> io:
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    if outs
+        .iter()
+        .filter(|o| o.get("tag").and_then(|v| v.as_str()) == Some(tag))
+        .count()
+        > 1
+    {
+        return Err(invalid(format!(
+            "duplicate outbound tag {tag:?}; refusing cn-block inject"
+        )));
+    }
     if let Some(existing) = outs
         .iter()
         .find(|o| o.get("tag").and_then(|v| v.as_str()) == Some(tag))
@@ -500,7 +533,11 @@ pub fn inject_singbox(
     }
     let seg = sb_segment();
     let universe = whitelist_universe();
-    if cfg.get("route").map(|r| !r.is_object()).unwrap_or(true) {
+    shape_gate(cfg, &["route"], false, "sing-box route")?;
+    shape_gate(cfg, &["route", "rules"], true, "sing-box route.rules")?;
+    shape_gate(cfg, &["route", "rule_set"], true, "sing-box route.rule_set")?;
+    shape_gate(cfg, &["outbounds"], true, "sing-box outbounds")?;
+    if cfg.get("route").is_none() {
         cfg["route"] = json!({});
     }
     let rules = cfg
@@ -642,13 +679,25 @@ pub fn hy2_acl_yaml(policy: &Value) -> String {
 /// Inject/strip the managed acl block in a hysteria config.yaml text.
 /// A pre-existing unmanaged `acl:` section is never touched: inject
 /// refuses (caller must resolve), strip only removes our block.
+fn has_acl_key(text: &str) -> bool {
+    text.lines().any(|l| {
+        let t = l.trim_start();
+        !t.starts_with('#')
+            && (t.starts_with("acl:")
+                || t.starts_with("\"acl\":")
+                || t.starts_with("'acl':")
+                || t.starts_with("{acl:")
+                || t.contains(", acl:"))
+    })
+}
+
 pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<String> {
     let stripped = strip_hy2_block(text);
     if !on {
         // H-04: strip leaves the base loopback ACL, never a bare
         // config. A foreign unmanaged acl: is left exactly as
         // found (appending ours would duplicate the acl: key).
-        if stripped.lines().any(|l| l.starts_with("acl:")) {
+        if has_acl_key(&stripped) {
             return Ok(stripped);
         }
         let mut out = stripped;
@@ -658,7 +707,7 @@ pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<Strin
         out.push_str(HY2_BASE_ACL_YAML);
         return Ok(out);
     }
-    if stripped.lines().any(|l| l.starts_with("acl:")) {
+    if has_acl_key(&stripped) {
         // Name the foreign entries: a hand-written block that is
         // one suffix outside the shared table must be diagnosable
         // from the error, not a bare refusal.
@@ -737,7 +786,14 @@ fn hy2_entry_managed(entry: &str, universe: &BTreeSet<&str>) -> bool {
 }
 
 fn acl_block_is_managed(block: &str) -> bool {
-    if block.contains("/etc/hysteria/abox-cn.acl") {
+    // Structural only: a comment/string mentioning the path is
+    // not ownership (B-C27).
+    if block.lines().any(|l| {
+        let t = l.trim();
+        t == "file: /etc/hysteria/abox-cn.acl"
+            || t == "acl: file: /etc/hysteria/abox-cn.acl"
+            || t == "file: \"/etc/hysteria/abox-cn.acl\""
+    }) {
         return true;
     }
     let universe = whitelist_universe();
@@ -763,12 +819,19 @@ fn acl_block_is_managed(block: &str) -> bool {
 /// Remove every managed acl block (marked, truncated-marked,
 /// Bash file-form, or unmarked cn-shaped inline), preserving the
 /// rest of the config byte-for-byte.
+fn find_line_marker(text: &str, marker: &str) -> Option<usize> {
+    if text.starts_with(marker) {
+        return Some(0);
+    }
+    text.find(&format!("\n{marker}")).map(|i| i + 1)
+}
+
 fn strip_hy2_block(text: &str) -> String {
     let mut out = text.to_string();
     // H-04: marked base ACL block (core::hysteria_yaml) strips
     // like the cn block; inject re-adds exactly one acl:.
-    while let Some(start) = out.find(HY2_BASE_ACL_BEGIN) {
-        match out[start..].find(HY2_BASE_ACL_END) {
+    while let Some(start) = find_line_marker(&out, HY2_BASE_ACL_BEGIN) {
+        match find_line_marker(&out[start..], HY2_BASE_ACL_END) {
             Some(end_rel) => {
                 let end = start + end_rel + HY2_BASE_ACL_END.len();
                 out = format!("{}{}", &out[..start], &out[end..]);
@@ -783,8 +846,8 @@ fn strip_hy2_block(text: &str) -> String {
         }
     }
     // Complete marked blocks first.
-    while let Some(start) = out.find(HY2_ACL_BEGIN) {
-        match out[start..].find(HY2_ACL_END) {
+    while let Some(start) = find_line_marker(&out, HY2_ACL_BEGIN) {
+        match find_line_marker(&out[start..], HY2_ACL_END) {
             Some(end_rel) => {
                 let end = start + end_rel + HY2_ACL_END.len();
                 out = format!("{}{}", &out[..start], &out[end..]);
@@ -963,12 +1026,16 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
             match (fno, fwire) {
                 (1, 2) => entry_code = String::from_utf8_lossy(payload).into_owned(),
                 (2, 2) => {
-                    let (mut ty, mut val) = (0u64, String::new());
+                    let (mut ty, mut val, mut has_attr) = (0u64, String::new(), false);
                     for item in fields(payload) {
                         let (dno, dwire, dp) = item?;
                         match (dno, dwire) {
                             (1, 0) => ty = varint_value(dp),
                             (2, 2) => val = String::from_utf8_lossy(dp).into_owned(),
+                            // Domain attribute (@cn etc.): conditional
+                            // entry; unconditional inclusion widens
+                            // the set (B-C27). Drop + count below.
+                            (3, 2) => has_attr = true,
                             _ => {}
                         }
                     }
@@ -983,7 +1050,7 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
                         } else {
                             val.to_ascii_lowercase()
                         };
-                        domains.push((ty, val));
+                        domains.push((if has_attr { u64::MAX } else { ty }, val));
                     }
                 }
                 _ => {}
@@ -997,6 +1064,10 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
                 // shaped (single label allowed: hk/tw/mo),
                 // keyword/regex must at least be control-free.
                 // Dropped entries are counted, never silent.
+                if ty == u64::MAX {
+                    sets.dropped += 1;
+                    continue;
+                }
                 let ok = match ty {
                     // Shard-29 #8: a regex that is exactly an ACL
                     // section header ([bypass_list]) or a comment
@@ -1070,11 +1141,23 @@ pub fn parse_geoip(data: &[u8], code: &str) -> io::Result<BTreeSet<String>> {
                 if prefix > (ip.len() as u64) * 8 {
                     continue;
                 }
-                let addr = if ip.len() == 4 {
-                    std::net::IpAddr::from([ip[0], ip[1], ip[2], ip[3]]).to_string()
-                } else if ip.len() == 16 {
+                // Mask host bits: 1.2.3.4/24 is 1.2.3.0/24
+                // (APNIC path already masks; B-C27).
+                let mut masked = ip.clone();
+                for (i, byte) in masked.iter_mut().enumerate() {
+                    let bit = (i as u64) * 8;
+                    if prefix <= bit {
+                        *byte = 0;
+                    } else if prefix < bit + 8 {
+                        *byte &= 0xffu8 << (bit + 8 - prefix);
+                    }
+                }
+                let addr = if masked.len() == 4 {
+                    std::net::IpAddr::from([masked[0], masked[1], masked[2], masked[3]])
+                        .to_string()
+                } else if masked.len() == 16 {
                     let mut b = [0u8; 16];
-                    b.copy_from_slice(&ip);
+                    b.copy_from_slice(&masked);
                     std::net::IpAddr::from(b).to_string()
                 } else {
                     continue;
@@ -1436,10 +1519,10 @@ pub fn derive_artifacts(root: &Path, geo_dir_rel: &str) -> io::Result<Vec<String
         changed.push(format!("{rel} ({} bytes)", data.len()));
     }
     changed.push(summary);
-    match schema::record_family(root, "cn-block", schema::Init::detect(root)) {
-        Ok(notes) => changed.extend(notes),
-        Err(e) => changed.push(format!("ownership cn-block: {e}")),
-    }
+    // Ownership record failure is not a note: artifacts without
+    // a record cannot be proven ours at uninstall (B-S12).
+    let notes = schema::record_family(root, "cn-block", schema::Init::detect(root))?;
+    changed.extend(notes);
     Ok(changed)
 }
 
@@ -1797,8 +1880,10 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             crate::safe_open::CAP_CONFIG_BYTES,
         )?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let before = cfg.clone();
         inject_xray(&mut cfg, on, &policy)?;
-        writes.push((
+        if cfg != before {
+            writes.push((
             xray_rel.to_string(),
             format!(
                 "{}\n",
@@ -1806,7 +1891,8 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             )
             .into_bytes(),
             0o600,
-        ));
+            ));
+        }
         notes.push(format!(
             "{xray_rel}: cn-block {}",
             if on { "on" } else { "off" }
@@ -1818,8 +1904,10 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             crate::safe_open::CAP_CONFIG_BYTES,
         )?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        let before = cfg.clone();
         inject_singbox(&mut cfg, on, &policy, "/etc/ddr/cn-block")?;
-        writes.push((
+        if cfg != before {
+            writes.push((
             sb_rel.to_string(),
             format!(
                 "{}\n",
@@ -1827,7 +1915,8 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             )
             .into_bytes(),
             0o600,
-        ));
+            ));
+        }
         notes.push(format!(
             "{sb_rel}: cn-block {}",
             if on { "on" } else { "off" }
@@ -1898,10 +1987,8 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
         }
     }
     if derived_needed {
-        match schema::record_family(root, "cn-block", schema::Init::detect(root)) {
-            Ok(n) => notes.extend(n),
-            Err(e) => notes.push(format!("ownership cn-block: {e}")),
-        }
+        let n = schema::record_family(root, "cn-block", schema::Init::detect(root))?;
+        notes.extend(n);
     }
     // Configs/units just edited: refresh recorded ownership hashes.
     notes.extend(schema::refresh_recorded_families(
@@ -3211,5 +3298,60 @@ mod neon_ch_tests {
         // Foreign acl untouched on strip.
         let foreign = "listen: :443\nacl:\n  inline:\n    - direct(all)\n";
         assert_eq!(inject_hy2_yaml(foreign, false, &policy).unwrap(), foreign);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_cnblock {
+    use super::*;
+    #[test]
+    fn bad_shapes_fail_closed() {
+        let pol = json!({"enabled":true});
+        for mut cfg in [
+            json!({"routing":{"rules":"foreign"}}),
+            json!({"routing":"foreign"}),
+            json!({"outbounds":"foreign","routing":{"rules":[]}}),
+        ] {
+            let before = cfg.clone();
+            assert!(inject_xray(&mut cfg, true, &pol).is_err(), "{before}");
+        }
+        for mut cfg in [
+            json!({"route":{"rules":{}}}),
+            json!({"route":{"rule_set":"foreign"}}),
+            json!({"route":"foreign"}),
+        ] {
+            assert!(inject_singbox(&mut cfg, true, &pol, "/etc/ddr/cn-block").is_err());
+        }
+        // duplicate outbound tag
+        let mut cfg = json!({"routing":{"rules":[]},
+            "outbounds":[{"protocol":"freedom","tag":"direct"},
+                         {"protocol":"freedom","tag":"direct"}]});
+        assert!(inject_xray(&mut cfg, true, &pol).is_err());
+    }
+    #[test]
+    fn hy2_acl_odd_shapes_refused_not_duplicated() {
+        let pol = json!({"enabled":true});
+        for text in [
+            "listen: :443\n  acl:\n    inline: []\n",
+            "listen: :443\n\"acl\":\n  inline: []\n",
+        ] {
+            assert!(inject_hy2_yaml(text, true, &pol).is_err(), "{text}");
+        }
+        // marker inside a comment/string is not a managed block
+        let text = "listen: :443\n# see # A-Box cn-block begin (managed)\nfoo: bar\n";
+        let out = inject_hy2_yaml(text, false, &pol).unwrap();
+        assert!(out.contains("foo: bar"), "{out}");
+        // path substring in comment does not make acl managed
+        assert!(!acl_block_is_managed(
+            "acl:\n  # /etc/hysteria/abox-cn.acl\n  inline:\n    - direct(all)\n"));
+    }
+    #[test]
+    fn geoip_host_bits_masked() {
+        let cidr = [0x0a, 4, 1, 2, 3, 4, 0x10, 24];
+        let mut entry = vec![0x0a, 2, b'C', b'N', 0x12, cidr.len() as u8];
+        entry.extend(cidr);
+        let mut data = vec![0x0a, entry.len() as u8];
+        data.extend(entry);
+        assert!(parse_geoip(&data, "CN").unwrap().contains("1.2.3.0/24"));
     }
 }

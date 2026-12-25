@@ -424,7 +424,10 @@ fn xray_config_fields_and_cn_block_whitelist_first() {
     assert_eq!(rules[0]["inboundTag"][0], "api");
     assert_eq!(rules[0]["outboundTag"], "api");
     // v211 private depth: full private set in base head.
-    assert_eq!(rules[1]["ip"], serde_json::json!(cnblock::XRAY_PRIVATE_CIDRS));
+    assert_eq!(
+        rules[1]["ip"],
+        serde_json::json!(cnblock::XRAY_PRIVATE_CIDRS)
+    );
     assert_eq!(parsed["log"]["loglevel"], "none");
     assert_eq!(
         parsed["outbounds"][0]["settings"]["domainStrategy"],

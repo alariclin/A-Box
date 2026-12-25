@@ -179,11 +179,15 @@ fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
             let enabled = key == "users"
                 && r.get("disabled").and_then(|v| v.as_bool()) != Some(true)
                 && r.get("blocked").and_then(|v| v.as_str()).unwrap_or("").is_empty();
+            // Present-but-empty credential is corrupt; a row
+            // with no credential at all is a quota-only row and
+            // is refused at sync time, not load time.
             if enabled {
                 for f in ["secret", "uuid"] {
-                    match r.get(f).and_then(|v| v.as_str()) {
-                        Some(v) if !v.is_empty() && !v.chars().any(|c| c.is_control()) => {}
-                        _ => return Err(bad("enabled user missing secret/uuid")),
+                    if let Some(v) = r.get(f).and_then(|v| v.as_str()) {
+                        if v.is_empty() || v.chars().any(|c| c.is_control()) {
+                            return Err(bad("enabled user empty secret/uuid"));
+                        }
                     }
                 }
             }
@@ -948,6 +952,19 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
         .as_array()
         .map(|a| a.iter().filter(|u| user_enabled(u)).cloned().collect())
         .unwrap_or_default();
+    // B-C18: sync must never write an empty credential.
+    for u in &enabled {
+        let secret = u.get("secret").and_then(|v| v.as_str()).unwrap_or("");
+        let uuid = u.get("uuid").and_then(|v| v.as_str()).unwrap_or("");
+        if (protocol.contains("vless") && uuid.is_empty())
+            || (!protocol.contains("vless") && secret.is_empty())
+        {
+            return Err(invalid(format!(
+                "enabled user {} missing credential; refusing sync",
+                u.get("name").and_then(|v| v.as_str()).unwrap_or("?")
+            )));
+        }
+    }
     let mut notes = Vec::new();
     match core_name {
         "xray" => {
@@ -2651,7 +2668,7 @@ mod sweep_v210_b_users {
     #[test]
     fn registry_row_shape_fail_closed() {
         for bad in [
-            json!({"core":"xray","tag":"t","users":[{"name":"alice","uuid":"u"}]}),
+            json!({"core":"xray","tag":"t","protocol":"vless","users":[{"name":"alice","secret":"","uuid":"u"}]}),
             json!({"core":"xray","tag":"t","users":[{"name":"alice","secret":"s","uuid":""}]}),
             json!({"core":"xray","tag":"t","users":[{"name":"alice","secret":"s","uuid":"u","quota_gb":-1}]}),
             json!({"core":"xray","tag":"t","users":[{"name":"alice","secret":"s","uuid":"u","disabled":"true"}]}),

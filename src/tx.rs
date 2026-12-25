@@ -1489,7 +1489,13 @@ mod leg2_tests {
             let j = root.join("etc/ddr/.tx").join(name);
             fs::create_dir_all(j.join("backup/etc/ddr")).unwrap();
             fs::write(j.join("backup/etc/ddr/x"), content).unwrap();
-            fs::write(j.join("ops.tsv"), "etc/ddr/x\t1\t600\t0\t0\n").unwrap();
+            // SAFETY: getuid/getgid always succeed.
+            let (uid, gid) = unsafe { (libc::getuid(), libc::getgid()) };
+            fs::write(
+                j.join("ops.tsv"),
+                format!("etc/ddr/x\t1\t600\t{uid}\t{gid}\n"),
+            )
+            .unwrap();
         }
         recover(&root).unwrap();
         assert_eq!(fs::read(root.join("etc/ddr/x")).unwrap(), b"newer");

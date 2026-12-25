@@ -1390,10 +1390,13 @@ fn install_core_inner(
                 registry_rel,
             })
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(match tx.rollback() {
+            Ok(()) => e,
+            Err(rb) => io::Error::new(
+                e.kind(),
+                format!("{e}; rollback ALSO failed (journal kept): {rb}"),
+            ),
+        }),
     }
 }
 
@@ -4258,10 +4261,13 @@ pub fn apply_configs(
             }
             Ok(changed)
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(match tx.rollback() {
+            Ok(()) => e,
+            Err(rb) => io::Error::new(
+                e.kind(),
+                format!("{e}; rollback ALSO failed (journal kept): {rb}"),
+            ),
+        }),
     }
 }
 

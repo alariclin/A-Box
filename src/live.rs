@@ -113,6 +113,50 @@ pub const ABOX_SERVICE_USERS: &[&str] = &[
 /// ':' is not a digit (host:port stays a host, file:/path and
 /// file://path are schemes and are refused).
 fn curl_url_value_ok(v: &str) -> bool {
+    // DS2 suspicion 1: `file:80/path` parses as host:port in
+    // curl (proven: network attempt, no local read), but a
+    // known non-http scheme name in that position is never a
+    // legitimate A-Box host -- refuse it outright.
+    if let Some((scheme, rest)) = v.split_once(':') {
+        if rest.bytes().next().is_some_and(|b| b.is_ascii_digit())
+            && matches!(
+                scheme.to_ascii_lowercase().as_str(),
+                "file"
+                    | "ftp"
+                    | "ftps"
+                    | "dict"
+                    | "gopher"
+                    | "ldap"
+                    | "ldaps"
+                    | "imap"
+                    | "imaps"
+                    | "pop3"
+                    | "pop3s"
+                    | "smtp"
+                    | "smtps"
+                    | "telnet"
+                    | "tftp"
+                    | "scp"
+                    | "sftp"
+                    | "smb"
+                    | "smbs"
+                    | "rtsp"
+                    | "mqtt"
+                    | "ws"
+                    | "wss"
+            )
+        {
+            return false;
+        }
+    }
+    // sweep-v210 A1: URL globbing expands {a,b} alternatives
+    // before scheme dispatch, so {file:/etc/passwd} and
+    // {file,https}://... read local files while looking like
+    // no scheme at all. A-Box URLs never carry braces (a
+    // literal brace belongs percent-encoded); refuse them.
+    if v.contains('{') || v.contains('}') {
+        return false;
+    }
     match v.split_once(':') {
         Some((scheme, rest))
             if !scheme.is_empty()
@@ -447,6 +491,105 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
             "--oauth2-bearer",
             "--login-options",
             "--delegation",
+            // sweep-v210 A2: deny-list gaps proven against
+            // curl 8.5 --help all. --proto-default turns a
+            // schemeless path into a file: read; the rest are
+            // local-file read/write, credential-store, proxy,
+            // FTP/SMTP/TFTP command, auth-method or
+            // transfer-reset shapes with no A-Box use. Family
+            // prefixes (--proxy-*, --ftp-*, ...) are refused
+            // separately below so future members cannot reopen
+            // the gap one option at a time.
+            "--proto-default",
+            "--location-trusted",
+            "--netrc-optional",
+            "--quote",
+            "--prequote",
+            "--postquote",
+            "--pubkey",
+            "--random-file",
+            "--egd-file",
+            "--crlfile",
+            "--create-dirs",
+            "--create-file-mode",
+            "--xattr",
+            "--append",
+            "--list-only",
+            "--proxytunnel",
+            "--remote-time",
+            "--next",
+            "--parallel",
+            "--parallel-immediate",
+            "--parallel-max",
+            "--remove-on-error",
+            "--no-clobber",
+            "--clobber",
+            "--anyauth",
+            "--basic",
+            "--digest",
+            "--ntlm-wb",
+            "--sasl-ir",
+            "--socks4",
+            "--socks4a",
+            "--socks5-gssapi-nec",
+            "--socks5-gssapi-service",
+            "--ssl-allow-beast",
+            "--ssl-auto-client-cert",
+            "--ssl-no-revoke",
+            "--ssl-revoke-best-effort",
+            "--ssl-reqd",
+            "--sslv2",
+            "--sslv3",
+            "--tls13-ciphers",
+            "--tls-earlydata",
+            "--ca-native",
+            "--cert-status",
+            "--compressed-ssh",
+            "--continue-at",
+            "--dns-ipv4-addr",
+            "--dns-ipv6-addr",
+            "--doh-cert-status",
+            "--doh-insecure",
+            "--form-escape",
+            "--haproxy-protocol",
+            "--haproxy-clientip",
+            "--hostpubmd5",
+            "--hostpubsha256",
+            "--ipfs-gateway",
+            "--mail-auth",
+            "--mail-rcpt-allowfails",
+            "--metalink",
+            "--tftp-no-options",
+            "--trace-config",
+            "--trace-ids",
+            "--trace-time",
+        ];
+        // sweep-v210 A2: whole option families with no A-Box
+        // use. Exact-name lists rot as curl grows; a new
+        // --proxy-*/--ftp-*/--expand-* member must not slip
+        // through because nobody appended it above.
+        const CURL_REFUSED_PREFIXES: &[&str] = &[
+            "--proxy-",
+            "--ftp-",
+            "--expand-",
+            "--ssl-session",
+            "--ech",
+            "--vsock",
+            "--tftp-",
+            "--mail-",
+            "--doh-",
+            "--dns-",
+            "--haproxy-",
+            "--trace",
+            "--form-",
+            "--remote-",
+            "--upload-",
+            "--netrc",
+            "--etag-",
+            "--cert-",
+            "--key-",
+            "--socks5-gssapi",
+            "--ws-",
         ];
         // H-20: a `--config -` invocation carries its payload
         // (data/header/request/url) inside the config stdin, off
@@ -478,7 +621,15 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
                 ) || (a.starts_with('-')
                     && !a.starts_with("--")
                     && a.len() > 1
-                    && a[1..].chars().any(|c| matches!(c, 'd' | 'X')))
+                    // sweep-v210: walk the cluster in flag
+                    // position only -- a d/X inside an attached
+                    // value (-HAccept:...) is data, not an option.
+                    && a[1..].chars().take_while(|c| {
+                        !matches!(
+                            c,
+                            'A' | 'e' | 'm' | 'o' | 'r' | 'u' | 'w' | 'y' | 'Y' | 'z' | 'H'
+                        )
+                    }).any(|c| matches!(c, 'd' | 'X')))
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -501,6 +652,36 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
             // check may fire on it (and it cannot make the NEXT
             // token a value either).
             let was_value = prev_takes_value;
+            // sweep-v210 A1: `--` ends option parsing; every
+            // remaining token is a URL and gets the scheme
+            // gate (previously `--` itself was refused as an
+            // abbreviation prefix, which was safe but wrong,
+            // and `file:/path` bare tokens passed entirely --
+            // only `scheme://` was checked, so file:/etc/passwd
+            // and FILE:///etc/passwd both read local files).
+            if !was_value && *a == "--" {
+                for rest in it.by_ref() {
+                    if !curl_url_value_ok(rest) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("curl {rest} refused: non-http(s) scheme (sweep-v210)"),
+                        ));
+                    }
+                }
+                break;
+            }
+            if !was_value && !a.starts_with('-') && !curl_url_value_ok(a) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("curl {a} refused: non-http(s) scheme (sweep-v210)"),
+                ));
+            }
+            if !was_value && *a == "-" {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "curl bare - refused: URL must be explicit (sweep-v210)",
+                ));
+            }
             // H-05: --url's value is a URL, not opaque data: it
             // gets the same scheme gate as a bare URL token
             // (file:///etc/passwd must not ride --url).
@@ -531,7 +712,10 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
             // stay legal.
             if !was_value
                 && long.starts_with("--")
-                && !matches!(long, "--output" | "--data" | "--config" | "--url")
+                && !matches!(
+                    long,
+                    "--output" | "--data" | "--config" | "--url" | "--proto"
+                )
                 && CURL_REFUSED
                     .iter()
                     .chain(
@@ -554,6 +738,25 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
                             // refuse like the data family's.
                             "--header",
                             "--write-out",
+                            // sweep-v210 A2 family stems: an
+                            // abbreviation of a refused family
+                            // (--prox, --ftp-, --expand-d) must
+                            // refuse like the full name.
+                            "--proxy-",
+                            "--ftp-",
+                            "--expand-",
+                            "--ssl-session",
+                            "--vsock",
+                            "--tftp-",
+                            "--mail-",
+                            "--doh-",
+                            "--dns-",
+                            "--haproxy-",
+                            "--form-",
+                            "--remote-",
+                            "--upload-",
+                            "--socks5-gssapi",
+                            "--ws-",
                         ]
                         .iter(),
                     )
@@ -620,10 +823,35 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
                             }
                             break;
                         }
+                        // sweep-v210 A2: refused shorts in flag
+                        // position. The old whole-token scan
+                        // missed -t/-Q/-P/-a/-B/-l/-p/-R/-Z/-:
+                        // (telnet-option, quote, ftp-port,
+                        // append, use-ascii, list-only,
+                        // proxytunnel, remote-time, parallel,
+                        // next) and -C continue-at, while also
+                        // false-firing on value bytes (-o/tmp/x
+                        // contains x). Flag position only: the
+                        // walk stops at the first value short.
+                        'T' | 'F' | 'O' | 'J' | 'x' | 'D' | 'c' | 'E' | 'b' | 'U' | 'n' | 'a'
+                        | 'B' | 'l' | 'p' | 'P' | 'Q' | 'R' | 't' | 'Z' | 'C' | ':' => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                format!("curl {a} refused"),
+                            ));
+                        }
+                        // -K only as the exact `-K -` shape
+                        // (handled below); clustered/attached
+                        // config paths refuse here.
+                        'K' if *a != "-K" => {
+                            return Err(io::Error::new(
+                                io::ErrorKind::InvalidInput,
+                                "curl --config only from stdin",
+                            ));
+                        }
                         // Other value-taking shorts: the rest is
                         // their value, not more flags.
-                        'A' | 'b' | 'c' | 'C' | 'D' | 'e' | 'E' | 'F' | 'K' | 'm' | 'o' | 'P'
-                        | 'Q' | 'r' | 't' | 'T' | 'u' | 'U' | 'x' | 'X' | 'y' | 'Y' | 'z' => {
+                        'A' | 'e' | 'K' | 'm' | 'o' | 'r' | 'u' | 'X' | 'y' | 'Y' | 'z' => {
                             break;
                         }
                         _ => cluster_consumes_next = false,
@@ -660,10 +888,30 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
                                 | "--retry-delay"
                                 | "--limit-rate"
                                 | "--socks5-hostname"
+                                // sweep-v210: every other
+                                // value-taking long option the
+                                // gate allows, so its value is
+                                // never misread as a bare URL
+                                // (scanner/curl desync).
+                                | "--max-filesize"
+                                | "--noproxy"
+                                | "--retry-max-time"
+                                | "--max-redirs"
+                                | "--expect100-timeout"
+                                | "--keepalive-time"
+                                | "--speed-limit"
+                                | "--speed-time"
+                                | "--range"
+                                | "--time-cond"
+                                | "--request-target"
+                                | "--rate"
+                                | "--happy-eyeballs-timeout-ms"
                         )));
             if !was_value && (long == "--config" || *a == "-K") {
                 let ok = *a == "--config=-"
-                    || (long == "--config" && !a.contains('=') && it.next() == Some(&"-"));
+                    || ((long == "--config" || *a == "-K")
+                        && !a.contains('=')
+                        && it.next() == Some(&"-"));
                 if !ok {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidInput,
@@ -746,31 +994,12 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
                     }
                 }
             }
+            // Short refused flags are caught in flag position
+            // by the cluster walk above (sweep-v210); here the
+            // long exact names and refused families.
             if !was_value
                 && (CURL_REFUSED.contains(&long)
-                    || matches!(
-                        *a,
-                        "-T" | "-F" | "-J" | "-O" | "-D" | "-c" | "-x" | "-E" | "-b" | "-U" | "-n"
-                    )
-                    || (a.starts_with('-')
-                        && !a.starts_with("--")
-                        && a.len() > 2
-                        && a[1..].chars().any(|c| {
-                            matches!(
-                                c,
-                                'T' | 'F'
-                                    | 'O'
-                                    | 'J'
-                                    | 'K'
-                                    | 'x'
-                                    | 'D'
-                                    | 'c'
-                                    | 'E'
-                                    | 'b'
-                                    | 'U'
-                                    | 'n'
-                            )
-                        })))
+                    || CURL_REFUSED_PREFIXES.iter().any(|p| long.starts_with(p)))
             {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -1826,9 +2055,9 @@ impl FwSpec {
         ports.dedup();
         let mut sources: Vec<String> = Vec::new();
         for s in allowed_sources {
-            validate_source(s)?;
-            if !sources.contains(s) {
-                sources.push(s.clone());
+            let s = canonical_source(s)?;
+            if !sources.contains(&s) {
+                sources.push(s);
             }
         }
         Ok(Self {
@@ -1854,12 +2083,12 @@ impl FwSpec {
         for (port, sources) in map {
             let mut dedup: Vec<String> = Vec::new();
             for s in sources {
-                validate_source(s)?;
-                if !dedup.contains(s) {
+                let s = canonical_source(s)?;
+                if !dedup.contains(&s) {
                     dedup.push(s.clone());
                 }
-                if !union.contains(s) {
-                    union.push(s.clone());
+                if !union.contains(&s) {
+                    union.push(s);
                 }
             }
             port_sources.push((*port, dedup));
@@ -1900,7 +2129,22 @@ impl FwSpec {
 fn validate_source(s: &str) -> io::Result<()> {
     let bad = || io::Error::new(io::ErrorKind::InvalidInput, format!("bad source {s}"));
     let (addr, prefix) = match s.split_once('/') {
-        Some((a, p)) => (a, Some(p.parse::<u8>().map_err(|_| bad())?)),
+        Some((a, p)) => {
+            // sweep-v210 A9: u8::from_str accepts "+24", and
+            // "024" parses too -- neither spelling is one the
+            // backends echo back, so registry string identity
+            // and rule identity diverged (a "+24" allow could
+            // never be matched for deletion). Canonical
+            // decimal only: digits, no sign, no leading zero
+            // unless the value is exactly 0.
+            if p.is_empty()
+                || !p.bytes().all(|b| b.is_ascii_digit())
+                || (p.len() > 1 && p.starts_with('0'))
+            {
+                return Err(bad());
+            }
+            (a, Some(p.parse::<u8>().map_err(|_| bad())?))
+        }
         None => (s, None),
     };
     let ip: IpAddr = addr.parse().map_err(|_| bad())?;
@@ -1909,6 +2153,35 @@ fn validate_source(s: &str) -> io::Result<()> {
         return Err(bad());
     }
     Ok(())
+}
+
+/// Canonical spelling of a validated source: host bits masked
+/// off (1.2.3.4/24 -> 1.2.3.0/24) and the address in std
+/// Display form. Backends mask host bits themselves (or, nft,
+/// reject them), and the registry compares sources as
+/// strings: without canonicalisation the same network under
+/// two spellings installed twice and revoked once, leaving
+/// the other allow standing (sweep-v210 A9).
+fn canonical_source(s: &str) -> io::Result<String> {
+    validate_source(s)?;
+    let (addr, prefix) = match s.split_once('/') {
+        Some((a, p)) => (a, Some(p.parse::<u8>().unwrap_or(0))),
+        None => (s, None),
+    };
+    let ip: IpAddr = addr
+        .parse()
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, format!("bad source {s}")))?;
+    Ok(match (ip, prefix) {
+        (IpAddr::V4(v4), Some(p)) => {
+            let mask: u32 = if p == 0 { 0 } else { u32::MAX << (32 - p) };
+            format!("{}/{p}", std::net::Ipv4Addr::from(u32::from(v4) & mask))
+        }
+        (IpAddr::V6(v6), Some(p)) => {
+            let mask: u128 = if p == 0 { 0 } else { u128::MAX << (128 - p) };
+            format!("{}/{p}", std::net::Ipv6Addr::from(u128::from(v6) & mask))
+        }
+        (ip, None) => ip.to_string(),
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1943,6 +2216,11 @@ pub struct FwStep {
     /// old SSH copy only after its replacement is prepended, so
     /// an SSH allow exists at every instant.
     pub ufw_delete_ssh_comment: Option<(u16, String)>,
+    /// Journal encoding override for steps whose argv alone
+    /// does not describe them (SSH-allow revoke): the pending
+    /// row stores this argv instead, and pending_steps
+    /// expands it back into the real step(s).
+    pub journal_as: Option<Vec<String>>,
 }
 
 impl FwStep {
@@ -1957,6 +2235,7 @@ impl FwStep {
             check_first_jump: None,
             prune_stale_jumps: None,
             ufw_delete_ssh_comment: None,
+            journal_as: None,
         }
     }
     fn tolerated_already_enabled(mut self) -> Self {
@@ -1989,6 +2268,19 @@ fn registry_text_rows(
     other_rows: &[String],
 ) -> String {
     let mut out = format!("# backend={}\n", backend.name());
+    // DS2 suspicion 3: persist the SSH ports this apply
+    // installed allows for, so a later apply with a changed
+    // SSH port can revoke the old allow instead of leaving
+    // it standing forever (registry previously recorded no
+    // SSH state at all).
+    out.push_str(&format!(
+        "# ssh-ports={}\n",
+        spec.ssh_ports
+            .iter()
+            .map(u16::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    ));
     for (p, sources) in &spec.port_sources {
         for proto in ["tcp", "udp"] {
             for s in sources {
@@ -2013,6 +2305,7 @@ fn registry_text_rows(
 #[derive(Default)]
 struct Registry {
     backend: Option<FwBackend>,
+    ssh_ports: Vec<u16>,
     port_sources: std::collections::BTreeMap<u16, Vec<String>>,
     allow_rows: Vec<String>,
     other_rows: Vec<String>,
@@ -2027,6 +2320,14 @@ fn parse_registry(text: &str) -> Registry {
         }
         if let Some(name) = line.strip_prefix("# backend=") {
             reg.backend = FwBackend::parse(name);
+            continue;
+        }
+        if let Some(list) = line.strip_prefix("# ssh-ports=") {
+            reg.ssh_ports = list
+                .split(',')
+                .filter_map(|s| s.trim().parse::<u16>().ok())
+                .filter(|p| *p > 0)
+                .collect();
             continue;
         }
         let parts: Vec<&str> = line.split('|').collect();
@@ -2116,7 +2417,17 @@ fn read_text_under_root_nofollow(root: &Path, rel: &str, cap: u64) -> io::Result
             format!("{} too large", path.display()),
         ));
     }
-    Ok(Some(String::from_utf8_lossy(&buf).into_owned()))
+    // sweep-v210 A7: strict UTF-8. Lossy conversion invented
+    // U+FFFD in registry/unit rows, which the next rewrite
+    // then persisted -- silent corruption of foreign rows
+    // and a source spelling that no longer matched the live
+    // rule. Non-UTF8 state is an error, never a rewrite.
+    String::from_utf8(buf).map(Some).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} is not valid UTF-8: {e}", path.display()),
+        )
+    })
 }
 
 /// Backend recorded by a previous apply, if any (for remove).
@@ -2228,18 +2539,32 @@ fn prune_stale_abox_jumps(exec: &mut dyn Executor, bin: &str) -> io::Result<()> 
 /// Numbered ufw rules for one SSH port carrying exactly
 /// `comment` (v4 and v6 entries are separate numbers).
 fn ufw_numbered_ssh_rules(out: &str, port: u16, comment: &str) -> Vec<usize> {
+    // sweep-v210 A5: exact generated shape only. The old
+    // matcher (first field + ALLOW substring + comment)
+    // deleted same-shape foreign rules: a source-restricted
+    // `22/tcp ALLOW IN 1.2.3.4 # abox-ssh`, an OUT/FWD rule,
+    // or an interface-bound `22/tcp on eth0 ALLOW IN
+    // Anywhere # abox-ssh` all matched and were retired by
+    // number. Only `[n] <port>/tcp [(v6)] ALLOW IN Anywhere
+    // [(v6)] # <comment>` -- the shape gen_ufw installs --
+    // may be deleted.
     let want = format!("{port}/tcp");
     out.lines()
         .filter_map(|line| {
             let line = line.trim_start();
             let (num, rest) = line.strip_prefix('[')?.split_once(']')?;
             let num: usize = num.trim().parse().ok()?;
-            let mut fields = rest.split_whitespace();
-            if fields.next()? != want || !rest.contains("ALLOW") {
+            let (rule, rule_comment) = rest.rsplit_once('#')?;
+            if rule_comment.trim() != comment {
                 return None;
             }
-            let (_, rule_comment) = rest.rsplit_once('#')?;
-            (rule_comment.trim() == comment).then_some(num)
+            let fields: Vec<&str> = rule.split_whitespace().collect();
+            let shape_ok = match fields.as_slice() {
+                [to, "ALLOW", "IN", "Anywhere"] => *to == want,
+                [to, "(v6)", "ALLOW", "IN", "Anywhere", "(v6)"] => *to == want,
+                _ => false,
+            };
+            shape_ok.then_some(num)
         })
         .collect()
 }
@@ -2704,6 +3029,7 @@ fn rooted_steps(root: &Path, steps: &[FwStep]) -> Vec<FwStep> {
             check_first_jump: st.check_first_jump.clone(),
             prune_stale_jumps: st.prune_stale_jumps.clone(),
             ufw_delete_ssh_comment: st.ufw_delete_ssh_comment.clone(),
+            journal_as: st.journal_as.clone(),
         })
         .collect()
 }
@@ -2766,6 +3092,19 @@ pub fn is_not_exist_error(e: &io::Error) -> bool {
         || m.contains("could not delete nonexistent rule")
         || m.contains("could not delete non existent rule")
         || m.contains("not_enabled")
+}
+
+/// DS2-04: a rollback failure must surface with the original
+/// error, never `let _` -- a half-rolled-back registry with
+/// the journal kept is exactly what the caller must know.
+fn err_with_rollback(e: io::Error, rb: io::Result<()>) -> io::Error {
+    match rb {
+        Ok(()) => e,
+        Err(rb_e) => io::Error::new(
+            e.kind(),
+            format!("{e}; rollback ALSO failed (journal kept for recover): {rb_e}"),
+        ),
+    }
 }
 
 pub fn is_already_enabled_error(e: &io::Error) -> bool {
@@ -2899,14 +3238,11 @@ fn is_pending_row(row: &str) -> bool {
 }
 
 fn pending_row(phase: &str, step: &FwStep) -> Option<String> {
-    if step
-        .argv
-        .iter()
-        .any(|a| a.contains('|') || a.contains('\n'))
-    {
+    let argv = step.journal_as.as_ref().unwrap_or(&step.argv);
+    if argv.iter().any(|a| a.contains('|') || a.contains('\n')) {
         return None;
     }
-    Some(format!("pending-{phase}|{}", step.argv.join("|")))
+    Some(format!("pending-{phase}|{}", argv.join("|")))
 }
 
 /// Structural parse of a firewalld rich rule in the exact
@@ -2969,6 +3305,12 @@ fn valid_pending_argv(argv: &[String]) -> bool {
                 | "ip6tables-nft"
         ),
         ["nft", "delete", "table", "inet", "abox"] => true,
+        // SSH-allow revoke (DS2): expanded by pending_steps;
+        // conflict-checked against desired ssh_ports so a
+        // replay can never delete a still-wanted SSH allow.
+        ["abox-ssh-revoke", backend, port] => {
+            matches!(*backend, "ufw" | "firewalld") && port.parse::<u16>().is_ok_and(|n| n > 0)
+        }
         // Exact generated shapes only (b21-5): allow deletes
         // always name a concrete validated source, deny deletes
         // always `from any`. A planted `allow from any` (which
@@ -3029,14 +3371,71 @@ fn invalid_pending_rows(rows: &[String]) -> Vec<String> {
 
 fn pending_steps(rows: &[String], phase: &str) -> Vec<FwStep> {
     let prefix = format!("pending-{phase}|");
-    rows.iter()
+    let mut out = Vec::new();
+    for argv in rows
+        .iter()
         .filter_map(|r| r.strip_prefix(&prefix))
         .map(|rest| rest.split('|').map(str::to_string).collect::<Vec<_>>())
         .filter(|argv| valid_pending_argv(argv))
-        .map(|argv| {
-            FwStep::new(&argv.iter().map(String::as_str).collect::<Vec<_>>()).tolerated_not_exist()
-        })
-        .collect()
+    {
+        if argv.first().map(String::as_str) == Some("abox-ssh-revoke") {
+            let port: u16 = argv[2].parse().unwrap_or(0);
+            out.extend(ssh_revoke_steps(&argv[1], port));
+        } else {
+            out.push(
+                FwStep::new(&argv.iter().map(String::as_str).collect::<Vec<_>>())
+                    .tolerated_not_exist(),
+            );
+        }
+    }
+    out
+}
+
+/// Real steps revoking one old SSH port's allow, each
+/// journalled as the single abox-ssh-revoke row.
+fn ssh_revoke_steps(backend: &str, port: u16) -> Vec<FwStep> {
+    let journal = vec![
+        "abox-ssh-revoke".to_string(),
+        backend.to_string(),
+        port.to_string(),
+    ];
+    let mut steps = Vec::new();
+    match backend {
+        "ufw" => {
+            for comment in ["abox-ssh", "abox-ssh-final"] {
+                let mut step = FwStep::new(&["ufw", "status", "numbered"]);
+                step.ufw_delete_ssh_comment = Some((port, comment.into()));
+                step.journal_as = Some(journal.clone());
+                steps.push(step);
+            }
+        }
+        "firewalld" => {
+            for family in ["ipv4", "ipv6"] {
+                let rule = format!(
+                    "rule priority=\"-100\" family=\"{family}\" port port=\"{port}\" protocol=\"tcp\" accept"
+                );
+                for argv in [
+                    vec![
+                        "firewall-cmd".to_string(),
+                        format!("--remove-rich-rule={rule}"),
+                    ],
+                    vec![
+                        "firewall-cmd".to_string(),
+                        "--permanent".to_string(),
+                        format!("--remove-rich-rule={rule}"),
+                    ],
+                ] {
+                    let mut step =
+                        FwStep::new(&argv.iter().map(String::as_str).collect::<Vec<_>>())
+                            .tolerated_not_exist();
+                    step.journal_as = Some(journal.clone());
+                    steps.push(step);
+                }
+            }
+        }
+        _ => {}
+    }
+    steps
 }
 
 /// Backend identity a journal step acts on, iptables variant
@@ -3088,6 +3487,14 @@ fn pending_family_matches_backend(step: &FwStep, backend: FwBackend) -> bool {
 /// and replaying first left an open window when the re-assert
 /// then failed (ufw) or never ran (partial remove).
 fn pending_conflicts_with_desired(step: &FwStep, backend: FwBackend, desired: &FwSpec) -> bool {
+    if let Some(j) = &step.journal_as {
+        if j.first().map(String::as_str) == Some("abox-ssh-revoke") {
+            return j
+                .get(2)
+                .and_then(|p| p.parse::<u16>().ok())
+                .is_some_and(|p| desired.ssh_ports.contains(&p));
+        }
+    }
     let a: Vec<&str> = step.argv.iter().map(String::as_str).collect();
     match a.as_slice() {
         ["ufw", "--force", "delete", action, "proto", _proto, "from", src, "to", "any", "port", port] =>
@@ -3100,7 +3507,10 @@ fn pending_conflicts_with_desired(step: &FwStep, backend: FwBackend, desired: &F
             };
             match *action {
                 "deny" => desired.restricted_ports().contains(&port),
-                "allow" => desired.sources_for(port).iter().any(|s| s == src),
+                "allow" => desired
+                    .sources_for(port)
+                    .iter()
+                    .any(|s| canonical_source(src).is_ok_and(|c| &c == s)),
                 _ => false,
             }
         }
@@ -3114,9 +3524,12 @@ fn pending_conflicts_with_desired(step: &FwStep, backend: FwBackend, desired: &F
             match parse_firewalld_rich_rule(rule) {
                 Some((_prio, _fam, source, port, _proto, action)) => match action {
                     "drop" => desired.restricted_ports().contains(&port),
-                    "accept" => {
-                        source.is_some_and(|src| desired.sources_for(port).iter().any(|s| s == src))
-                    }
+                    "accept" => source.is_some_and(|src| {
+                        desired
+                            .sources_for(port)
+                            .iter()
+                            .any(|s| canonical_source(src).is_ok_and(|c| &c == s))
+                    }),
                     _ => false,
                 },
                 None => false,
@@ -3218,7 +3631,7 @@ pub fn apply_firewall_live(
                 let kept = merged.sources_for(*port);
                 let revoked: Vec<String> = old_sources
                     .iter()
-                    .filter(|s| !kept.contains(s))
+                    .filter(|s| !canonical_source(s).is_ok_and(|c| kept.contains(&c)))
                     .cloned()
                     .collect();
                 if !revoked.is_empty() {
@@ -3286,7 +3699,10 @@ pub fn apply_firewall_live(
         for (port, _) in &spec.port_sources {
             if let Some(old_sources) = old.port_sources.get(port) {
                 let kept = merged.sources_for(*port);
-                for s in old_sources.iter().filter(|s| !kept.contains(s)) {
+                for s in old_sources
+                    .iter()
+                    .filter(|s| !canonical_source(s).is_ok_and(|c| kept.contains(&c)))
+                {
                     for proto in ["tcp", "udp"] {
                         post_steps.push(
                             FwStep::new(&[
@@ -3329,6 +3745,18 @@ pub fn apply_firewall_live(
                     }
                 }
             }
+        }
+    }
+
+    // DS2 suspicion 3: SSH port changed since the recorded
+    // apply -- revoke the old port's SSH allow (new allow is
+    // already in the plan, applied first; these are post
+    // steps). Only same-backend: a switch's old-backend
+    // teardown above owns its rules, and ufw/firewalld SSH
+    // allows are otherwise deliberately kept.
+    if same_backend {
+        for old_port in old.ssh_ports.iter().filter(|p| !spec.ssh_ports.contains(p)) {
+            post_steps.extend(ssh_revoke_steps(backend.name(), *old_port));
         }
     }
 
@@ -3380,8 +3808,7 @@ pub fn apply_firewall_live(
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(err_with_rollback(e, tx.rollback()));
         }
     }
     // Order: new plan first (SSH first), then old-backend
@@ -3400,7 +3827,7 @@ pub fn apply_firewall_live(
     let gated_out: Vec<Vec<String>> = rooted
         .iter()
         .filter(|st| !steps.iter().any(|s| s.argv == st.argv))
-        .map(|st| st.argv.clone())
+        .map(|st| st.journal_as.clone().unwrap_or_else(|| st.argv.clone()))
         .collect();
     run_steps(exec, &steps, "firewall apply")?;
     if !journal_rows.is_empty() {
@@ -3425,8 +3852,7 @@ pub fn apply_firewall_live(
         match r {
             Ok(()) => tx.commit()?,
             Err(e) => {
-                let _ = tx.rollback();
-                return Err(e);
+                return Err(err_with_rollback(e, tx.rollback()));
             }
         }
     }
@@ -3551,15 +3977,19 @@ pub fn remove_firewall_live(
         match r {
             Ok(()) => tx.commit()?,
             Err(e) => {
-                let _ = tx.rollback();
-                return Err(e);
+                return Err(err_with_rollback(e, tx.rollback()));
             }
         }
     }
     run_steps(exec, &steps, "firewall remove")?;
     // M14: pending rows gated out above stay journalled.
     for st in &pending_replay {
-        if gated_out.contains(&st.argv) {
+        if gated_out.contains(&st.argv)
+            || st
+                .journal_as
+                .as_ref()
+                .is_some_and(|j| gated_out.contains(j))
+        {
             if let Some(row) = pending_row("post", st) {
                 if !kept_other.contains(&row) {
                     kept_other.push(row);
@@ -3608,10 +4038,7 @@ pub fn remove_firewall_live(
             tx.commit()?;
             Ok(changed)
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(err_with_rollback(e, tx.rollback())),
     }
 }
 
@@ -3638,9 +4065,13 @@ pub fn fw_reconcile(root: &Path, exec: &mut dyn Executor) -> Vec<String> {
     };
     match reg.backend {
         Some(FwBackend::Nftables) => {
+            // Table existence alone is not presence: a flushed
+            // table / emptied chain still lists. The registry
+            // names restricted ports, so the live chain must
+            // still carry a drop rule (sweep-v210).
             let present = exec
                 .run_status(&["nft", "list", "table", "inet", "abox"], b"")
-                .map(|(ok, _)| ok)
+                .map(|(ok, out)| ok && out.contains("chain input") && out.contains("drop"))
                 .unwrap_or(false);
             if !present {
                 let f = rooted("etc/ddr/fw/abox.nft");
@@ -3668,9 +4099,18 @@ pub fn fw_reconcile(root: &Path, exec: &mut dyn Executor) -> Vec<String> {
                     .run_status(&[bin, "-S", "ABOX"], b"")
                     .map(|(ok, _)| ok)
                     .unwrap_or(false);
+                // Jump existence is not enough (N-02): an
+                // ACCEPT head-inserted before the jump bypasses
+                // the chain. Present means first INPUT rule.
                 let jump = exec
-                    .run_status(&[bin, "-C", "INPUT", "-j", "ABOX"], b"")
-                    .map(|(ok, _)| ok)
+                    .run_status(&[bin, "-S", "INPUT"], b"")
+                    .map(|(ok, out)| {
+                        ok && out
+                            .lines()
+                            .find(|l| l.starts_with("-A INPUT"))
+                            .map(str::trim)
+                            == Some("-A INPUT -j ABOX")
+                    })
                     .unwrap_or(false);
                 if chain && jump {
                     continue;
@@ -3792,9 +4232,13 @@ pub fn remove_all_firewall_live(root: &Path, exec: &mut dyn Executor) -> io::Res
                 }
             }
             FwBackend::Ufw => {
+                // --force like every other ufw delete here:
+                // without it ufw prompts on stdin (empty in
+                // the executor) and the rule survives while
+                // the note claims removal (sweep-v210).
                 let argv = [
-                    "ufw", "delete", "allow", "proto", proto, "from", "any", "to", "any", "port",
-                    spec,
+                    "ufw", "--force", "delete", "allow", "proto", proto, "from", "any", "to",
+                    "any", "port", spec,
                 ];
                 match exec.run(&argv) {
                     Ok(_) => notes.push(format!("firewall: removed {spec}/{proto} (ufw)")),
@@ -4241,8 +4685,7 @@ pub fn allow_ports_live(
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(err_with_rollback(e, tx.rollback()));
         }
     }
     run_steps(exec, &steps, "allowPort")?;
@@ -5917,6 +6360,110 @@ mod arena_d_tests {
 }
 
 #[cfg(test)]
+mod sweep_v210_a_tests {
+    use super::*;
+    #[test]
+    fn a1_curl_bare_scheme_and_glob_refused() {
+        for bad in [
+            vec!["curl", "file:/etc/passwd"],
+            vec!["curl", "FILE:///etc/passwd"],
+            vec!["curl", "dict://127.0.0.1:9/x"],
+            vec!["curl", "{file:/etc/passwd}"],
+            vec!["curl", "{file,https}:///etc/passwd"],
+            vec!["curl", "--", "file:/etc/passwd"],
+            vec!["curl", "--url", "{file:/etc/passwd}"],
+            vec!["curl", "-"],
+        ] {
+            assert!(validate_argv(&bad).is_err(), "{bad:?}");
+        }
+        for ok in [
+            vec!["curl", "https://example.com/"],
+            vec!["curl", "example.com:8080/path"],
+            vec!["curl", "--", "https://example.com/"],
+            vec!["curl", "-o", "/tmp/x", "https://example.com/"],
+            vec![
+                "curl",
+                "-H",
+                "Accept: application/json",
+                "https://example.com/",
+            ],
+            vec!["curl", "-K", "-", "https://example.com/"],
+        ] {
+            assert!(validate_argv(&ok).is_ok(), "{ok:?}");
+        }
+    }
+    #[test]
+    fn a2_curl_deny_list_gaps_refused() {
+        for bad in [
+            vec!["curl", "--proto-default", "file", "/etc/passwd"],
+            vec!["curl", "--proto-d", "file", "/etc/passwd"],
+            vec!["curl", "--netrc-optional", "https://x.example/"],
+            vec!["curl", "--location-trusted", "https://x.example/"],
+            vec!["curl", "--quote", "DELE x", "https://x.example/"],
+            vec!["curl", "-Q", "DELE x", "https://x.example/"],
+            vec!["curl", "-t", "ECHO", "https://x.example/"],
+            vec!["curl", "-sQ", "DELE x", "https://x.example/"],
+            vec!["curl", "-a", "https://x.example/"],
+            vec!["curl", "-Z", "https://x.example/"],
+            vec!["curl", "-:", "https://x.example/"],
+            vec!["curl", "--next", "https://x.example/"],
+            vec!["curl", "--proxy-cacert", "/tmp/ca", "https://x.example/"],
+            vec!["curl", "--ftp-method", "nocwd", "https://x.example/"],
+            vec!["curl", "--expand-data", "{{x}}", "https://x.example/"],
+            vec!["curl", "--socks4a", "127.0.0.1:1080", "https://x.example/"],
+            vec![
+                "curl",
+                "--create-dirs",
+                "-o",
+                "/tmp/a/b",
+                "https://x.example/",
+            ],
+            vec!["curl", "--haproxy-protocol", "https://x.example/"],
+            vec!["curl", "--pubkey", "/tmp/k", "https://x.example/"],
+        ] {
+            assert!(validate_argv(&bad).is_err(), "{bad:?}");
+        }
+        // Value bytes are not flags: -o path containing x/c/U
+        // and a header value containing d/X stay legal.
+        for ok in [
+            vec!["curl", "-o/tmp/xUc", "https://x.example/"],
+            vec!["curl", "--max-filesize", "1024", "https://x.example/"],
+            vec!["curl", "--noproxy", "*", "https://x.example/"],
+            vec!["curl", "--http2", "https://x.example/"],
+        ] {
+            assert!(validate_argv(&ok).is_ok(), "{ok:?}");
+        }
+    }
+    #[test]
+    fn a5_ufw_same_shape_foreign_not_deleted() {
+        let out = "[ 1] 22/tcp ALLOW IN Anywhere # abox-ssh\n\
+                   [ 2] 22/tcp ALLOW IN 1.2.3.4 # abox-ssh\n\
+                   [ 3] 22/tcp ALLOW OUT Anywhere # abox-ssh\n\
+                   [ 4] 22/tcp on eth0 ALLOW IN Anywhere # abox-ssh\n\
+                   [ 5] 22/tcp (v6) ALLOW IN Anywhere (v6) # abox-ssh\n\
+                   [ 6] 22/tcp ALLOW FWD Anywhere # abox-ssh\n";
+        assert_eq!(ufw_numbered_ssh_rules(out, 22, "abox-ssh"), vec![1, 5]);
+    }
+    #[test]
+    fn a9_validate_source_canonical_prefix_and_host_bits() {
+        for bad in [
+            "1.2.3.0/+24",
+            "1.2.3.0/024",
+            "1.2.3.0/33",
+            "::1/+128",
+            "1.2.3.0/",
+        ] {
+            assert!(validate_source(bad).is_err(), "{bad}");
+        }
+        assert_eq!(canonical_source("1.2.3.4/24").unwrap(), "1.2.3.0/24");
+        assert_eq!(canonical_source("2001:db8::1/32").unwrap(), "2001:db8::/32");
+        assert_eq!(canonical_source("1.2.3.4").unwrap(), "1.2.3.4");
+        let spec = FwSpec::new(&[443], &["1.2.3.4/24".into(), "1.2.3.0/24".into()]).unwrap();
+        assert_eq!(spec.allowed_sources, vec!["1.2.3.0/24".to_string()]);
+    }
+}
+
+#[cfg(test)]
 mod neon_ch_tests {
     use super::*;
 
@@ -6151,6 +6698,16 @@ mod neon_v209_fw_tests {
             // jump prune reads -S INPUT; give it a first jump.
             if argv.contains(&"-S") && argv.contains(&"INPUT") {
                 return Ok((true, "-P INPUT ACCEPT\n-A INPUT -j ABOX\n".into()));
+            }
+            if argv.first() == Some(&"nft") && argv.contains(&"list") {
+                return Ok((
+                    self.present,
+                    if self.present {
+                        "table inet abox { chain input { tcp dport 443 drop } }".into()
+                    } else {
+                        String::new()
+                    },
+                ));
             }
             Ok((self.present, String::new()))
         }

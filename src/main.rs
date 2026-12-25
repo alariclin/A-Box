@@ -635,6 +635,27 @@ fn extract_globals(args: &[String]) -> (Global, Vec<String>) {
                 g.state_explicit = true;
                 i += 2;
             }
+            // sweep-v210 A10: --root=DIR / --state-dir=DIR were
+            // unrecognised (only --lang= was), fell into rest as
+            // an unknown flag and poisoned sensitive globals
+            // after them. Same sensitivity gate as the
+            // two-token forms; empty value is not a root.
+            a if a.starts_with("--root=")
+                && a.len() > "--root=".len()
+                && sensitive_ok(positionals, seen_unknown_flag, &positional_words) =>
+            {
+                g.root = PathBuf::from(&a["--root=".len()..]);
+                g.root_explicit = true;
+                i += 1;
+            }
+            a if a.starts_with("--state-dir=")
+                && a.len() > "--state-dir=".len()
+                && sensitive_ok(positionals, seen_unknown_flag, &positional_words) =>
+            {
+                g.state_dir = PathBuf::from(&a["--state-dir=".len()..]);
+                g.state_explicit = true;
+                i += 1;
+            }
             "--lang" if i + 1 < args.len() => {
                 g.lang = args[i + 1].clone();
                 g.lang_explicit = true;
@@ -7350,8 +7371,42 @@ fn wired_cmd(
     exec: &mut dyn apply::Executor,
     init: schema::Init,
 ) -> std::io::Result<Vec<String>> {
-    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
-    let has = |flag: &str| args.iter().any(|a| a == flag);
+    // Value-aware flag scan (sweep-v210 wired audit): a flag
+    // spelling in value position (`--password --port`) or
+    // after `--` is data, not a flag -- the old windows/any
+    // scan read it as one.
+    let arg = |flag: &str| -> Option<String> {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--" {
+                return None;
+            }
+            if args[i] == flag {
+                return args.get(i + 1).cloned();
+            }
+            if VALUE_FLAGS.contains(&args[i].as_str()) {
+                i += 1;
+            }
+            i += 1;
+        }
+        None
+    };
+    let has = |flag: &str| -> bool {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--" {
+                return false;
+            }
+            if args[i] == flag {
+                return true;
+            }
+            if VALUE_FLAGS.contains(&args[i].as_str()) {
+                i += 1;
+            }
+            i += 1;
+        }
+        false
+    };
     let sub = args.first().map(|s| s.as_str()).unwrap_or("");
     let root = &g.root;
     let sb = "etc/sing-box/config.json";
@@ -12249,8 +12304,42 @@ fn phase5_read_only(cmd: &str, args: &[String]) -> bool {
 }
 
 fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
-    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
-    let has = |flag: &str| args.iter().any(|a| a == flag);
+    // Value-aware flag scan (sweep-v210 wired audit): a flag
+    // spelling in value position (`--password --port`) or
+    // after `--` is data, not a flag -- the old windows/any
+    // scan read it as one.
+    let arg = |flag: &str| -> Option<String> {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--" {
+                return None;
+            }
+            if args[i] == flag {
+                return args.get(i + 1).cloned();
+            }
+            if VALUE_FLAGS.contains(&args[i].as_str()) {
+                i += 1;
+            }
+            i += 1;
+        }
+        None
+    };
+    let has = |flag: &str| -> bool {
+        let mut i = 0;
+        while i < args.len() {
+            if args[i] == "--" {
+                return false;
+            }
+            if args[i] == flag {
+                return true;
+            }
+            if VALUE_FLAGS.contains(&args[i].as_str()) {
+                i += 1;
+            }
+            i += 1;
+        }
+        false
+    };
     let read_only = phase5_read_only(cmd, args);
     if !read_only && !prod_apply_allowed(g) {
         return emit(
@@ -19932,6 +20021,25 @@ mod ds83_tests {
 #[cfg(test)]
 mod wcfg_tests {
     use super::*;
+
+    #[test]
+    fn sweep_a10_root_equals_form_recognised() {
+        let (g, rest) = extract_globals(&[
+            "--root=/tmp/abox-a10-root".to_string(),
+            "--state-dir=/tmp/abox-a10-state".to_string(),
+            "--live".to_string(),
+            "health".to_string(),
+        ]);
+        assert!(g.root_explicit && g.state_explicit);
+        assert!(g.root.ends_with("abox-a10-root"), "{:?}", g.root);
+        assert!(g.state_dir.ends_with("abox-a10-state"), "{:?}", g.state_dir);
+        assert!(g.live, "--live after --root= must stay honoured");
+        assert_eq!(rest, vec!["health".to_string()]);
+        // Empty value is not a root: falls through as unknown.
+        let (g2, rest2) = extract_globals(&["--root=".to_string(), "health".to_string()]);
+        assert!(!g2.root_explicit || g2.root == std::path::Path::new("/"));
+        assert!(rest2.iter().any(|a| a == "--root="));
+    }
 
     #[test]
     fn wcfg_non_object_config_errors_not_panics() {

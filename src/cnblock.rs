@@ -72,6 +72,15 @@ pub const PRIVATE_CIDRS: &[&str] = &[
     "2001::/32",
     "2001:db8::/32",
     "2002::/16",
+    // B-S02: IPv4-mapped private ranges (core may not normalize
+    // ::ffff:127.0.0.1 to the v4 form before matching).
+    "::ffff:0:0/104",
+    "::ffff:7f00:0/104",
+    "::ffff:a00:0/104",
+    "::ffff:ac10:0/108",
+    "::ffff:c0a8:0/112",
+    "::ffff:a9fe:0/112",
+    "::ffff:6440:0/106",
 ];
 /// Pre-v206 private segment shape: strip/re-inject must still
 /// recognise it or an upgraded config would stack segments and a
@@ -2877,7 +2886,7 @@ mod exempt_suffix_tests {
         ] {
             assert!(PRIVATE_CIDRS.contains(&cidr), "missing {cidr}");
         }
-        assert_eq!(PRIVATE_CIDRS.len(), 26); // F6/v207 expansion
+        assert_eq!(PRIVATE_CIDRS.len(), 33); // F6/v207 expansion
         assert_eq!(EXEMPT_SUFFIXES.len(), 18);
     }
 

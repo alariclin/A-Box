@@ -116,9 +116,13 @@ jobs:
           export GIT_CONFIG_KEY_0='http.https://github.com/.extraheader'
           GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
           export GIT_CONFIG_VALUE_0
-          git push --force-with-lease \
-            "https://github.com/${GITHUB_REPOSITORY}.git" \
-            "$branch"
+          expected="$(git ls-remote "https://github.com/${GITHUB_REPOSITORY}.git" "refs/heads/$branch" | awk '{print $1}')"
+          if [[ -n "$expected" ]]; then
+            git push --force-with-lease="$branch:$expected" \
+              "https://github.com/${GITHUB_REPOSITORY}.git" "$branch"
+          else
+            git push "https://github.com/${GITHUB_REPOSITORY}.git" "$branch"
+          fi
           unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           counts="$(python3 - <<'PY'
           import json, os

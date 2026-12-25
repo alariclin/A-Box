@@ -75,6 +75,12 @@ jobs:
           for f in scripts/*.sh; do bash -n "$f"; done
           shellcheck scripts/*.sh
           bash scripts/test-prune-core-mirror.sh
+          # B-C06: H-01 regression guard; script SKIPs with
+          # exit 0 when tools are missing, so assert PASS lines.
+          neon_ch_out="$(bash scripts/test-neon-ch.sh)"
+          printf '%s\n' "$neon_ch_out"
+          printf '%s\n' "$neon_ch_out" | grep -q '^PASS '
+          ! printf '%s\n' "$neon_ch_out" | grep -q '^SKIP '
           python3 tools/matrix/test_live_cn_args.py
           python3 scripts/test-refresh-sni-library.py
           python3 scripts/test-workflow-gates.py

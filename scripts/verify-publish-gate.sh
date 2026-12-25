@@ -22,6 +22,11 @@ VERIFIED="${1:-}"
 [[ -f "$VERIFIED/CORE-VERSIONS" && -f "$VERIFIED/SHA256SUMS" ]] || {
   echo "ERROR: verified/CORE-VERSIONS or verified/SHA256SUMS missing"; exit 1; }
 
+# B-C33: pubkey override only in explicit test mode, loud.
+if [[ -n "${ABOX_TRUSTED_PUBKEY_B64:-}" && "${ABOX_GATE_TEST_MODE:-0}" != 1 ]]; then
+  echo "ERROR: ABOX_TRUSTED_PUBKEY_B64 override refused outside ABOX_GATE_TEST_MODE=1"; exit 1
+fi
+[[ -n "${ABOX_TRUSTED_PUBKEY_B64:-}" ]] && echo "WARNING: trusted pubkey overridden (test mode)"
 TRUSTED_PUBKEY_B64="${ABOX_TRUSTED_PUBKEY_B64:-7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ=}"
 
 # Strict record parse (DS13-F5): every line exactly one key=value, no
@@ -41,6 +46,22 @@ for line in open(sys.argv[1], encoding="utf-8").read().splitlines():
 unknown = sorted(set(seen) - set(required)); missing = [k for k in required if k not in seen]
 if unknown or missing:
     print(f"ERROR: CORE-VERSIONS unknown={unknown} missing={missing}", file=sys.stderr); sys.exit(1)
+# B-C33: schema + timestamp + filename/version exactness.
+if seen["schema"] != "1":
+    print("ERROR: CORE-VERSIONS schema != 1", file=sys.stderr); sys.exit(1)
+import datetime
+try:
+    ts = datetime.datetime.strptime(seen["updated_at_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+except ValueError:
+    print("ERROR: updated_at_utc malformed", file=sys.stderr); sys.exit(1)
+now = datetime.datetime.now(datetime.timezone.utc)
+if ts > now + datetime.timedelta(days=1) or ts < now - datetime.timedelta(days=366):
+    print("ERROR: updated_at_utc out of window", file=sys.stderr); sys.exit(1)
+for core in ("Xray", "sing-box", "Hysteria", "Shadowsocks", "cloudflared", "wgcf"):
+    ver = seen[core].removeprefix("app/").removeprefix("v")
+    for k, v in seen.items():
+        if k.startswith(core + "-") and ver not in v:
+            print(f"ERROR: {k}={v} does not embed {core} version {ver}", file=sys.stderr); sys.exit(1)
 PYEOF
 tag_of() { grep "^$1=" "$VERIFIED/CORE-VERSIONS" | cut -d= -f2-; }
 
@@ -93,8 +114,8 @@ semver_cmp() {
   IFS=. read -r a1 a2 a3 <<< "$a"; IFS=. read -r b1 b2 b3 <<< "$b"
   for pair in "$a1:$b1" "$a2:$b2" "$a3:$b3"; do
     local x="${pair%%:*}" y="${pair##*:}"
-    [[ "$x" -lt "$y" ]] && { echo -1; return; }
-    [[ "$x" -gt "$y" ]] && { echo 1; return; }
+    (( 10#$x < 10#$y )) && { echo -1; return; }
+    (( 10#$x > 10#$y )) && { echo 1; return; }
   done
   echo 0
 }

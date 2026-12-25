@@ -53,7 +53,7 @@ concurrency:
 jobs:
   geo-mirror:
     name: Build, verify, sign, and publish Geo mirror assets
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'push' }}
     permissions:
       contents: write
     runs-on: ubuntu-latest

@@ -10298,6 +10298,10 @@ fn wired_cmd(
                                 uid: m.uid(),
                                 gid: m.gid(),
                                 mode: m.mode(),
+                                size: m.len(),
+                                signature_ok: ops::swapfile_signature_ok(
+                                    &root.join(ops::SWAPFILE_PATH.trim_start_matches('/')),
+                                ),
                             }
                         }
                     };
@@ -20340,12 +20344,14 @@ mod n22_29_tests {
         b[16..18].copy_from_slice(&3u16.to_le_bytes()); // ET_DYN
         b[18..20].copy_from_slice(&machine.to_le_bytes());
         b[20..24].copy_from_slice(&1u32.to_le_bytes()); // e_version
+        b[24..32].copy_from_slice(&64u64.to_le_bytes()); // e_entry in PT_LOAD
         b[32..40].copy_from_slice(&64u64.to_le_bytes()); // e_phoff
         b[52..54].copy_from_slice(&64u16.to_le_bytes()); // e_ehsize
         b[54..56].copy_from_slice(&56u16.to_le_bytes()); // e_phentsize
         b[56..58].copy_from_slice(&1u16.to_le_bytes()); // e_phnum
         b[64..68].copy_from_slice(&1u32.to_le_bytes()); // PT_LOAD
         b[68..72].copy_from_slice(&5u32.to_le_bytes());
+        b[72..96].copy_from_slice(&[0u8; 24]); // p_offset/p_vaddr/p_paddr
         b[96..104].copy_from_slice(&120u64.to_le_bytes()); // p_filesz
         b[104..112].copy_from_slice(&120u64.to_le_bytes());
         b.extend_from_slice(tag.as_bytes());

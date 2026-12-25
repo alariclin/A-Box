@@ -39,7 +39,7 @@ jobs:
     name: Build, verify, and publish recovery assets
     # P3-12 fix: never run the publishing job on pull requests; only the
     # read-only dry-run-validate job runs on PRs.
-    if: ${{ github.event_name != 'pull_request' }}
+    if: ${{ github.event_name != 'pull_request' && github.event_name != 'push' }}
     # N-13 fix: write permission scoped to this job only, not the whole workflow.
     permissions:
       contents: write
@@ -214,12 +214,13 @@ jobs:
           _mirror_base="https://github.com/${GITHUB_REPOSITORY}/releases/download/wallos-mirror"
           _mirror_pubkey_b64='7V4PBUUVpnfYhKu5LBxACxywpYEtvnDpVpvFnSrOujQ='
           _existing_assets=''
-          if gh release view wallos-mirror --json assets --jq '.assets[].name' > "$RUNNER_TEMP/wallos-existing-assets.txt" 2>/dev/null; then
+          _wm_id="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/wallos-mirror" --jq '.id' 2>/dev/null || true)"
+          if [[ "$_wm_id" =~ ^[0-9]+$ ]] && gh api "repos/${GITHUB_REPOSITORY}/releases/$_wm_id/assets?per_page=100" --paginate --jq '.[].name' > "$RUNNER_TEMP/wallos-existing-assets.txt" 2>/dev/null; then
             _existing_assets="$(cat "$RUNNER_TEMP/wallos-existing-assets.txt")"
           fi
           # No `head -n 3` in the pipeline: a closed pipe can SIGPIPE the
           # producer under pipefail. Slice the array instead.
-          mapfile -t _all_stable_tags < <(gh api repos/ellite/Wallos/releases --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$')
+          mapfile -t _all_stable_tags < <(gh api 'repos/ellite/Wallos/releases?per_page=100' --paginate --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' | grep -E '^v[0-9]+[.][0-9]+[.][0-9]+$')
           ((${#_all_stable_tags[@]} >= 2)) || { echo "::error::expected at least 2 stable Wallos releases, got ${#_all_stable_tags[@]}"; exit 1; }
           _latest_tags=("${_all_stable_tags[@]:0:2}")
           mapfile -t _published_tags < <(printf '%s\n' "$_existing_assets" | grep -oE '^wallos-manifest-v[0-9]+[.][0-9]+[.][0-9]+[.]txt$' | sed -E 's/^wallos-manifest-//; s/[.]txt$//' | sort -u || true)

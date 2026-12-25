@@ -99,8 +99,9 @@ pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result
         match crate::singbox_geo::derive_rule_set_bytes(&tag, geosite, geoip) {
             Ok(bytes) => geo_derived.push((crate::singbox_geo::rule_set_rel(&tag), bytes)),
             Err(e) => geo_notes.push(format!(
-                "rule-set {tag}: re-derive from new geo pair failed ({e}); \
-                 keeping existing {}",
+                "WARNING STALE rule-set {tag}: re-derive from new geo pair failed ({e}); \
+                 keeping existing {} -- routing still matches the OLD category; \
+                 remove the rule-set reference or restore the category",
                 crate::singbox_geo::rule_set_rel(&tag)
             )),
         }
@@ -162,9 +163,18 @@ pub fn install_geo_pair(root: &Path, geosite: &[u8], geoip: &[u8]) -> io::Result
         }
     };
     let init = Init::detect(root);
+    // B-C22: ownership record failure is not success.
     match schema::record_family(root, "xray", init) {
         Ok(n) => notes.extend(n),
-        Err(e) => notes.push(format!("ownership xray: {e}")),
+        Err(e) => {
+            return Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "geo pair installed but ownership record failed: {e}; notes: {}",
+                    notes.join(" | ")
+                ),
+            ))
+        }
     }
     Ok(notes)
 }
@@ -488,6 +498,13 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
         }
     };
     let env = crate::envfile::parse_env(&env_text);
+    // B-C22: invalid .env must not rebuild from defaults.
+    if !env.problems.is_empty() {
+        return Err(invalid(format!(
+            "etc/ddr/.env invalid ({}); refusing subscription rebuild",
+            env.problems.join("; ")
+        )));
+    }
     let server_owned;
     let server = if server.is_empty() {
         server_owned = env.get("LINK_IP").to_string();
@@ -555,6 +572,8 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
     }
     let secrets = core::load_secrets(root);
     core::subscription_links(&spec, &secrets)?;
+    // B-C22: validate registries before cert side effect.
+    let _ = users::list_registries(root)?;
     let hy2_pin = core::ensure_hy2_self_signed_cert(root, &spec)?;
     let mut links = core::subscription_links_with_pin(&spec, &secrets, hy2_pin.as_deref())?;
     let mut notes = Vec::new();
@@ -564,9 +583,12 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
     // kept only for tags actually present in a live config.
     // Env-only roots (no config at all) keep the old behavior.
     {
-        let mut present: Vec<String> = Vec::new();
+        let mut present: Vec<(String, String)> = Vec::new();
         let mut any_config = false;
-        for rel in ["usr/local/etc/xray/config.json", "etc/sing-box/config.json"] {
+        for (core_name, rel) in [
+            ("xray", "usr/local/etc/xray/config.json"),
+            ("sing-box", "etc/sing-box/config.json"),
+        ] {
             // An existing-but-unreadable/unparseable config is not
             // "no inbounds" (ds110): treating it as authoritative
             // with an empty present-set stripped every main link.
@@ -608,11 +630,14 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
                     })?;
                     for ib in a {
                         if let Some(t) = ib.get("tag").and_then(|v| v.as_str()) {
-                            present.push(if t == "vision" {
-                                "vless-in".into()
-                            } else {
-                                t.to_string()
-                            }); // legacy Bash tag alias
+                            present.push((
+                                core_name.to_string(),
+                                if t == "vision" {
+                                    "vless-in".into()
+                                } else {
+                                    t.to_string()
+                                },
+                            )); // legacy Bash tag alias
                         }
                     }
                 }
@@ -627,7 +652,7 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
                 // Top-level listen only: the nested trafficStats
                 // listen must not resurrect a deleted hy2 inbound.
                 if y.lines().any(|l| l.starts_with("listen:")) {
-                    present.push("hy2-in".into());
+                    present.push(("hysteria".into(), "hy2-in".into()));
                 }
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
@@ -651,8 +676,22 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
                 }
             };
             let before = links.len();
+            // B-C22: present is per-core; a tag in the other
+            // core does not keep this core's main link. Hy2 is
+            // its own core. Unknown spec core falls back to any.
+            let spec_core = match spec.core {
+                core::CoreKind::Xray => "xray",
+                core::CoreKind::SingBox => "sing-box",
+                core::CoreKind::Hysteria => "hysteria",
+                core::CoreKind::Shadowsocks => "shadowsocks",
+            };
             links.retain(|l| match want_tag(&core::subscription::identity(l)) {
-                Some(tag) => present.iter().any(|t| t == tag),
+                Some("hy2-in") => present
+                    .iter()
+                    .any(|(c, t)| c == "hysteria" && t == "hy2-in"),
+                Some(tag) => present
+                    .iter()
+                    .any(|(c, t)| c == spec_core && t == tag),
                 None => true,
             });
             if links.len() != before {
@@ -666,8 +705,12 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
     // must carry main:<password>, not the bare password.
     let registries = users::list_registries(root)?;
     let hy2_users = registries.iter().any(|reg| {
-        let proto = reg.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
-        (proto.contains("hysteria") || proto.contains("hy2"))
+        let proto = reg
+            .get("protocol")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        matches!(proto.as_str(), "hysteria" | "hysteria2" | "hy2")
             && reg
                 .get("users")
                 .and_then(|v| v.as_array())
@@ -697,16 +740,13 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
         let c = reg.get("core").and_then(|v| v.as_str()).unwrap_or("");
         let t = reg.get("tag").and_then(|v| v.as_str()).unwrap_or("");
         let protocol = reg.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
-        let port = if protocol.contains("hysteria") || protocol.contains("hy2") {
-            spec.hy2_port
-        } else if protocol.contains("shadowsocks") || protocol == "ss" {
-            spec.ss_port
-        } else if protocol.contains("trojan") {
-            get_port("TROJAN_PORT", spec.vless_port)
-        } else if protocol.contains("socks") || protocol.contains("mixed") {
-            get_port("SOCKS_PORT", 1080)
-        } else {
-            spec.vless_port
+        // B-C22: exact protocol enum, no substring hits.
+        let port = match protocol.to_ascii_lowercase().as_str() {
+            "hysteria" | "hysteria2" | "hy2" => spec.hy2_port,
+            "shadowsocks" | "ss" | "ss2022" => spec.ss_port,
+            "trojan" => get_port("TROJAN_PORT", spec.vless_port),
+            "socks" | "socks5" | "mixed" => get_port("SOCKS_PORT", 1080),
+            _ => spec.vless_port,
         };
         match users::user_links(
             root,
@@ -915,6 +955,17 @@ pub fn ssh_key_only(root: &Path, force: bool) -> io::Result<Vec<String>> {
     // the old name is its deprecated alias since then). This
     // path has no sshd probe, so it writes the compatible name;
     // the trial path probes and writes the native spelling.
+    // B-C04: never overwrite a foreign same-name drop-in.
+    if let Ok(existing) = crate::safe_open::read_capped_string_nofollow(
+        root.join(rel),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        if existing.lines().next() != Some("# Managed by A-Box") {
+            return Err(invalid(format!(
+                "{rel} exists without the A-Box marker (foreign drop-in); refusing to overwrite"
+            )));
+        }
+    }
     let content = "# Managed by A-Box\nPasswordAuthentication no\nChallengeResponseAuthentication no\nPubkeyAuthentication yes\n";
     tx::atomic_write(&root.join(rel), content.as_bytes(), 0o644)?;
     Ok(vec![format!(
@@ -929,6 +980,22 @@ pub fn ssh_key_only(root: &Path, force: bool) -> io::Result<Vec<String>> {
 
 pub fn ssh_key_only_remove(root: &Path) -> io::Result<Vec<String>> {
     let rel = "etc/ssh/sshd_config.d/60-abox-key-only.conf";
+    // B-C04: only our marker drop-in is removed.
+    match crate::safe_open::read_capped_string_nofollow(
+        root.join(rel),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) if t.lines().next() != Some("# Managed by A-Box") => {
+            return Err(invalid(format!(
+                "{rel} has no A-Box marker (foreign drop-in); refusing to remove"
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(vec!["key-only drop-in absent".into()]);
+        }
+        Err(e) => return Err(e),
+    }
     match fs::remove_file(root.join(rel)) {
         Ok(()) => Ok(vec![format!("{rel} removed; reload sshd to apply")]),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec!["key-only drop-in absent".into()]),
@@ -1249,7 +1316,7 @@ fn run_controlled_inner(
     loop {
         {
             poll_tick += 1;
-            if poll_tick % 5 == 1 {
+            if poll_tick % 25 == 1 && seen_descendants.len() < 10_000 {
                 for (pid, start) in snapshot_descendants(child_pid) {
                     seen_descendants.insert(pid, start);
                 }
@@ -1645,6 +1712,9 @@ const TEST_TOOLS_ENTRIES: [&str; 7] = [
 /// Raising either floor requires republishing the mirror first.
 const TEST_TOOLS_MIN_RETRIEVED: &str = "2026-10-15T22:59:00Z";
 const TEST_TOOLS_MIN_ACHECK: (u64, u64, u64) = (4, 17, 1);
+/// B-C23: max age for a signed test-tools generation (90d;
+/// mirror republishes on A-Check bumps) + 1d future skew.
+const TEST_TOOLS_MAX_AGE_SECS: i64 = 90 * 86_400;
 
 /// Verify a hash-checked test-tools manifest names a generation
 /// at/above the anti-replay floors; returns the A-Check version.
@@ -1672,6 +1742,16 @@ fn verify_test_tools_manifest(manifest: &[u8]) -> io::Result<String> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "test-tools manifest predates the signing floor; refusing replay",
+        ));
+    }
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    if now > 0 && (retrieved > now + 86_400 || now - retrieved > TEST_TOOLS_MAX_AGE_SECS) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "test-tools manifest stale/out-of-window (>90d old or >1d future); refusing replay of old signed generation",
         ));
     }
     let version = field("acheck.version").ok_or_else(|| {
@@ -3633,5 +3713,26 @@ mod m19_timezone_tests {
         );
         assert_eq!(current_timezone(&root), "Asia/OnlyPosix");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_toolbox {
+    #[test]
+    fn stale_test_tools_manifest_refused() {
+        let m = b"retrieved_at_utc=2026-10-16T00:00:00Z\nacheck.version=v4.17.9\n";
+        // Only assert refusal when now is >90d past fixture;
+        // in-window it must pass the age gate.
+        let r = super::verify_test_tools_manifest(m);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let fixture = super::geo_manifest_epoch("2026-10-16T00:00:00Z").unwrap();
+        if now - fixture > super::TEST_TOOLS_MAX_AGE_SECS {
+            assert!(r.is_err());
+        } else {
+            assert!(r.is_ok(), "{r:?}");
+        }
     }
 }

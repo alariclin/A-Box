@@ -39,19 +39,36 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 
 fn b64_decode(s: &str) -> Option<Vec<u8>> {
+    // B-C40: strict padding -- '=' only as final 1-2 chars,
+    // total length multiple of 4, no garbage after padding.
+    let clean: Vec<u8> = s
+        .bytes()
+        .filter(|c| !matches!(c, b'\n' | b'\r' | b' ' | b'\t'))
+        .collect();
+    if clean.is_empty() || !clean.len().is_multiple_of(4) {
+        return None;
+    }
+    let pad = clean.iter().rev().take_while(|&&c| c == b'=').count();
+    if pad > 2 || clean[..clean.len() - pad].contains(&b'=') {
+        return None;
+    }
     let mut vals = Vec::new();
-    for c in s.bytes() {
+    for c in &clean[..clean.len() - pad] {
         let v = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
             b'0'..=b'9' => c - b'0' + 52,
             b'+' => 62,
             b'/' => 63,
-            b'=' => break,
-            b'\n' | b'\r' | b' ' | b'\t' => continue,
             _ => return None,
         };
         vals.push(v);
+    }
+    // Canonical pad bits.
+    if let Some(&last) = vals.last() {
+        if (pad == 1 && last & 0x03 != 0) || (pad == 2 && last & 0x0f != 0) {
+            return None;
+        }
     }
     let mut out = Vec::new();
     for chunk in vals.chunks(4) {
@@ -167,7 +184,7 @@ fn parse_time(tag: u8, s: &str) -> Option<i64> {
         2 => 28,
         _ => return None,
     };
-    if da == 0 || da > dim || hh > 23 || mi > 59 || ss > 60 {
+    if da == 0 || da > dim || hh > 23 || mi > 59 || ss > 59 {
         return None;
     }
     Some(days_from_civil(year, mo, da) * 86400 + hh * 3600 + mi * 60 + ss)

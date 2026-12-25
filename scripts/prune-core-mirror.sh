@@ -160,6 +160,10 @@ fetch_assets() {
     echo "ERROR: cannot list assets of Release $TAG" >&2; return 1; }
   jq -e 'type == "array"' "$WORK/assets.json" >/dev/null || {
     echo "ERROR: asset list is not a JSON array" >&2; return 1; }
+  # B-C32: duplicate asset names are an error, never "absent".
+  dup="$(jq -r '[group_by(.name)[] | select(length > 1) | .[0].name] | .[0] // empty' \
+    <(jq 'sort_by(.name)' "$WORK/assets.json"))"
+  [[ -z "$dup" ]] || { echo "ERROR: duplicate Release asset name: $dup" >&2; return 1; }
 }
 asset_field() { # $1 = name, $2 = jq field (id|digest)
   jq -r --arg n "$1" --arg f "$2" \
@@ -313,7 +317,11 @@ verify_final() {
 # NOT cover a concurrent local direct run on another machine -- the
 # pointer re-check above is the guard for that case.
 LOCK_FILE="${PRUNE_LOCK_FILE:-${RUNNER_TEMP:-/tmp}/core-mirror-publish.lock}"
-exec 9>"$LOCK_FILE" || { echo "ERROR: cannot open lock file: $LOCK_FILE" >&2; exit 1; }
+# B-C32: never follow a pre-planted symlink at the lock path.
+[[ ! -L "$LOCK_FILE" ]] || { echo "ERROR: lock file is a symlink: $LOCK_FILE" >&2; exit 1; }
+( set -C; : > "$LOCK_FILE" ) 2>/dev/null || true
+[[ -f "$LOCK_FILE" && ! -L "$LOCK_FILE" ]] || { echo "ERROR: cannot create lock file: $LOCK_FILE" >&2; exit 1; }
+exec 9>>"$LOCK_FILE" || { echo "ERROR: cannot open lock file: $LOCK_FILE" >&2; exit 1; }
 if ! flock -w 120 9; then
   echo "ERROR: cannot acquire publish lock within 120s (another publish in progress?)" >&2
   exit 1
@@ -348,6 +356,8 @@ fi
 # a re-run continues from the current list. Never roll the manifest back.
 _failed=0; _deleted=0
 for _n in "${DELETE_NAMES[@]}"; do
+  # B-C32: pointer re-check immediately before each DELETE.
+  check_pointer || exit 1
   _id="$(asset_field "$_n" id)"
   if [[ -z "$_id" ]]; then
     echo "NOTE: asset already gone (concurrent cleanup?): $_n" >&2

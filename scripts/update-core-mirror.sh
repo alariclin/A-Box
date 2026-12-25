@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 set -Eeuo pipefail
 command -v file >/dev/null 2>&1 || { echo "::error::The file utility is required for architecture validation."; exit 1; }
+# B-C34: RUNNER_TEMP required (never rm -rf /core-mirror).
+[[ -n "${RUNNER_TEMP:-}" && "$RUNNER_TEMP" == /* ]] || { echo "::error::RUNNER_TEMP must be set to an absolute path"; exit 1; }
 root="$RUNNER_TEMP/core-mirror"
 out="$root/new"
 existing="$root/existing"
@@ -24,7 +26,7 @@ test -s "$existing/CORE-VERSIONS"
 # still validate normally,
 # so an interrupted publish self-heals on re-run.
 EXISTING_UNTRUSTED=0
-( cd "$existing" && sha256sum -c --status --ignore-missing <(grep "CORE-VERSIONS" SHA256SUMS) ) || {
+( cd "$existing" && sha256sum -c --status --ignore-missing <(awk '$2 == "CORE-VERSIONS"' SHA256SUMS) ) || {
   echo "::warning::CORE-VERSIONS hash mismatch against SHA256SUMS; existing mirror metadata will not be trusted for fallback"
   EXISTING_UNTRUSTED=1
 }
@@ -159,14 +161,22 @@ assert_elf_arch() {
   machine="$(od -An -tx1 -j 18 -N 2 -- "$path" 2>/dev/null | tr -d ' \n')"
   [[ "$machine" == "$want" ]] || { echo "::error::ELF machine $machine != $want: $path"; return 1; }
 }
+# B-C05: full paginated asset list for a release id.
+fetch_release_assets() { # $1=repo $2=release_id -> stdout JSON array
+  gh api "repos/$1/releases/$2/assets?per_page=100" --paginate --slurp \
+    --jq '[.[][]]'
+}
 download_verified_asset() {
   local repo="$1" release_file="$2" upstream_name="$3" mirror_name="$4" kind="$5"
   local tag asset_json url digest expected actual path bin member version_output arch_kind file_description expected_version libc_kind
   tag="$(jq -er '.tag_name' "$release_file")"
+  local rel_id assets_json
+  rel_id="$(jq -er '.id | select(type == "number")' "$release_file")"
+  assets_json="$(fetch_release_assets "$repo" "$rel_id")"
   asset_json="$(jq -cer --arg name "$upstream_name" '
-    [.assets[]? | select(.name == $name)]
+    [.[] | select(.name == $name)]
     | if length == 1 then .[0] else empty end
-  ' "$release_file")"
+  ' <<< "$assets_json")"
   url="$(jq -er '.browser_download_url | select(type == "string" and length > 0)' <<< "$asset_json")"
   digest="$(jq -er '.digest | select(type == "string")' <<< "$asset_json")"
   # GitHub may return the tag slash percent-encoded (app%2Fv... for
@@ -187,7 +197,7 @@ download_verified_asset() {
   path="$out/$mirror_name"
   if [[ "$upstream_name" == *arm64* || "$mirror_name" == *arm64* || "$upstream_name" == *aarch64* || "$mirror_name" == *aarch64* ]]; then arch_kind="arm64"; else arch_kind="amd64"; fi
   if [[ "$mirror_name" == *-musl.tar.gz || "$mirror_name" == *-musl.tar.xz ]]; then libc_kind="musl"; else libc_kind="glibc"; fi
-  curl -fL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors --connect-timeout 15 --max-time 300 "$url" -o "$path"
+  curl -fL --proto '=https' --proto-redir '=https' --retry 3 --retry-all-errors --connect-timeout 15 --max-time 300 --max-filesize 536870912 "$url" -o "$path"
   actual="$(sha256sum "$path" | awk '{print $1}')"
   [[ "${actual,,}" == "${expected,,}" ]] || {
     echo "::error::SHA-256 mismatch for $repo:$tag/$upstream_name"
@@ -548,6 +558,7 @@ manifest_row_superseded() {
 # The new manifest is built trimmed below (superseded rows dropped);
 # versioned filenames are immutable, never overwritten with other bytes.
 release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/core-binaries")"
+release_assets="$(fetch_release_assets "$GITHUB_REPOSITORY" "$(jq -er '.id' <<< "$release_json")")"
 awk 'NF { if (NF != 2 || $1 !~ /^[A-Fa-f0-9]{64}$/ || $2 !~ /^[A-Za-z0-9._-]+$/ || seen[$2]++) exit 1 }' "$existing/SHA256SUMS"
 while read -r old_sum old_name extra || [[ -n "${old_sum:-}" ]]; do
   [[ -n "${old_sum:-}" ]] || continue
@@ -559,9 +570,9 @@ while read -r old_sum old_name extra || [[ -n "${old_sum:-}" ]]; do
   [[ "$old_name" == "CORE-VERSIONS" ]] && continue
   [[ -z "${extra:-}" ]] || { echo "::error::Malformed existing SHA256SUMS line"; exit 1; }
   actual_digest="$(jq -er --arg name "$old_name" '
-    [.assets[]? | select(.name == $name)]
+    [.[] | select(.name == $name)]
     | if length == 1 then .[0].digest // empty else empty end
-  ' <<< "$release_json")"
+  ' <<< "$release_assets")"
   [[ "${actual_digest,,}" == "sha256:${old_sum,,}" ]] || {
     echo "::error::Existing manifest digest does not match GitHub asset metadata: $old_name"
     exit 1
@@ -585,9 +596,9 @@ done < "$existing/SHA256SUMS"
 
 release_asset_digest() {
   jq -r --arg name "$1" '
-    [.assets[]? | select(.name == $name)]
+    [.[] | select(.name == $name)]
     | if length == 1 then .[0].digest // "" else "" end
-  ' <<< "$release_json"
+  ' <<< "$release_assets"
 }
 
 for i in "${!mirror_names[@]}"; do
@@ -614,6 +625,21 @@ for i in "${!mirror_names[@]}"; do
   fi
 done
 
+# B-C34: script-level monotonicity (direct publish path).
+if [[ "${EXISTING_UNTRUSTED:-0}" != 1 ]]; then
+  for _k in Xray sing-box Hysteria Shadowsocks cloudflared wgcf; do
+    _old="$(awk -F= -v k="$_k" '$1 == k {print $2; exit}' "$existing/CORE-VERSIONS")"
+    _new="$(awk -F= -v k="$_k" '$1 == k {print $2; exit}' "$out/CORE-VERSIONS")"
+    python3 - "$_old" "$_new" <<'PYEOF' || { echo "::error::downgrade refused: $_k $_old -> $_new"; exit 1; }
+import re, sys
+def v(s):
+    s = s.removeprefix("app/").removeprefix("v")
+    return tuple(int(x) for x in s.split(".")) if re.fullmatch(r"\d+\.\d+\.\d+", s) else None
+old, new = v(sys.argv[1]), v(sys.argv[2])
+sys.exit(0 if old is None or (new is not None and new >= old) else 1)
+PYEOF
+  done
+fi
 versions_digest="$(sha256sum "$out/CORE-VERSIONS" | awk '{print $1}')"
 printf '%s  CORE-VERSIONS\n' "$versions_digest" >> "$out/SHA256SUMS"
 sort -k2,2 "$out/SHA256SUMS" -o "$out/SHA256SUMS"
@@ -664,7 +690,7 @@ fi
 # Release still carries .sig assets, uploading new unsigned
 # manifests would leave stale signatures mismatching the new
 # manifests. Refuse; use the signed workflow publish path.
-if jq -e '[.assets[]? | select(.name == "CORE-VERSIONS.sig" or .name == "SHA256SUMS.sig")] | length > 0' <<< "$release_json" >/dev/null; then
+if jq -e '[.[] | select(.name == "CORE-VERSIONS.sig" or .name == "SHA256SUMS.sig")] | length > 0' <<< "$release_assets" >/dev/null; then
   echo "::error::Release still carries manifest signatures; direct publish would leave stale .sig files. Use the signed workflow publish path."
   exit 1
 fi
@@ -675,6 +701,7 @@ done
 # switching metadata pointers.
 release_json="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/core-binaries")" || {
   echo "::error::could not re-fetch release assets before metadata publish"; exit 1; }
+release_assets="$(fetch_release_assets "$GITHUB_REPOSITORY" "$(jq -er '.id' <<< "$release_json")")"
 for i in "${!mirror_names[@]}"; do
   _rd="$(release_asset_digest "${mirror_names[$i]}")"
   _rd="${_rd#sha256:}"; [[ "${_rd,,}" == "${mirror_digests[$i],,}" ]] || {
@@ -716,7 +743,7 @@ if ! cmp -s "$verify_dir/CORE-VERSIONS" "$out/CORE-VERSIONS" \
   echo "::error::post-publish verification failed: published metadata differs from this run's files"
   exit 1
 fi
-( cd "$verify_dir" && sha256sum -c --status --ignore-missing <(grep "CORE-VERSIONS" SHA256SUMS) ) || {
+( cd "$verify_dir" && sha256sum -c --status --ignore-missing <(awk '$2 == "CORE-VERSIONS"' SHA256SUMS) ) || {
   echo "::error::post-publish verification failed: published CORE-VERSIONS does not match published SHA256SUMS"
   exit 1
 }

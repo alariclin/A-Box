@@ -209,6 +209,9 @@ try:
     floor_dt = datetime.strptime(floor, "%Y%m%d%H%M%S").replace(tzinfo=timezone.utc)
 except ValueError:
     print(f"[FAIL] metadata: updated_at_utc not a real UTC date/time: {ts}", file=sys.stderr); sys.exit(1)
+from datetime import datetime as _dt, timezone as _tz, timedelta as _td
+if parsed > _dt.now(_tz.utc) + _td(days=1):
+    print(f"[FAIL] metadata: updated_at_utc {ts} is in the future", file=sys.stderr); sys.exit(1)
 if parsed < floor_dt:
     print(f"[FAIL] metadata: updated_at_utc {ts} is older than trust floor {floor}", file=sys.stderr); sys.exit(1)
 print(f"[PASS] metadata: CORE-VERSIONS 24 keys, schema 1, updated_at_utc {ts} >= floor")
@@ -274,7 +277,12 @@ case "$BASE_URL" in
   *) fail source "base URL $BASE_URL does not match repo $REPO tag $TAG; set ABOX_MIRROR_REPO/ABOX_MIRROR_TAG to match" ;;
 esac
 api_auth=()
-if [[ -n "${ABOX_GITHUB_TOKEN:-}" ]]; then api_auth=(-H "Authorization: Bearer $ABOX_GITHUB_TOKEN"); fi
+# B-S13: token only to the default API host; pagination next
+# URLs must stay under API_BASE.
+if [[ -n "${ABOX_GITHUB_TOKEN:-}" ]]; then
+  [[ "$API_BASE" == "$DEFAULT_API_BASE" ]] || fail api 'ABOX_GITHUB_TOKEN refused with custom API base'
+  api_auth=(-H "Authorization: Bearer $ABOX_GITHUB_TOKEN")
+fi
 api_url="$API_BASE/repos/$REPO/releases/tags/$TAG"
 page=1
 : > "$WORK/api-assets.tsv"
@@ -318,6 +326,9 @@ for line in open(sys.argv[1], errors="replace"):
                 print(m.group(1)); sys.exit(0)
 PYEOF
 )"
+  if [[ -n "$next" && "$next" != "$API_BASE"/* ]]; then
+    fail api "pagination next URL leaves API base: $next"
+  fi
   api_url="$next"
   page=$((page + 1))
 done

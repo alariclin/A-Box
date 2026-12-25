@@ -28,6 +28,37 @@ pub struct UninstallReport {
     pub notes: Vec<String>,
 }
 
+/// Managed marker must be on the first line (or second, after a
+/// shebang): a foreign file merely mentioning the marker in a
+/// comment is not ours (B-C03).
+fn managed_marker(text: &str) -> bool {
+    let is_marker = |l: &str| {
+        let l = l.trim_end();
+        l == "# Managed by A-Box"
+            || l.starts_with("# Managed by A-Box ")
+            || l.starts_with("# Managed by A-Box (")
+    };
+    let mut lines = text.lines();
+    match lines.next() {
+        Some(first) if is_marker(first) => true,
+        Some(first) if first.starts_with("#!") => {
+            lines.next().is_some_and(is_marker)
+        }
+        _ => false,
+    }
+}
+
+fn file_has_marker(root: &Path, rel: &str) -> bool {
+    !ancestor_unsafe(root, rel)
+        && is_regular_nofollow(&root.join(rel))
+        && crate::safe_open::read_capped_string_nofollow(
+            root.join(rel),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .map(|t| managed_marker(&t))
+        .unwrap_or(false)
+}
+
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
@@ -703,11 +734,32 @@ pub fn prune_families_except(
                 let bytes = name.as_bytes();
                 let registry_shaped =
                     bytes.ends_with(b".json") || bytes.ends_with(b".json.sync-pending");
+                // B-C03: filename prefix alone is not ownership;
+                // content core must match the pruned family.
+                let content_ours = is_regular_nofollow(&e.path())
+                    && crate::safe_open::read_capped_string_nofollow(
+                        e.path(),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    )
+                    .ok()
+                    .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+                    .is_some_and(|v| {
+                        // Legacy empty registry object.
+                        if v.as_object().is_some_and(|o| o.is_empty()) {
+                            return true;
+                        }
+                        let core = v.get("core").and_then(|c| c.as_str()).unwrap_or("");
+                        prefixes.contains(&core)
+                            && v.get("tag")
+                                .and_then(|c| c.as_str())
+                                .is_some_and(|t| !t.is_empty())
+                            && v.get("users").map(|u| u.is_array()).unwrap_or(false)
+                    });
                 if registry_shaped
                     && prefixes
                         .iter()
                         .any(|p| bytes.starts_with(format!("{p}__").as_bytes()))
-                    && is_regular_nofollow(&e.path())
+                    && content_ours
                 {
                     let dir = open_rel_dir(root, "etc/ddr/users.d")?;
                     unlink_at(dir.as_raw_fd(), &name, 0)?;
@@ -736,14 +788,24 @@ pub fn prune_families_except(
                 } else {
                     ""
                 };
-                let owned = match srv {
-                    "hysteria" => matches!(stem, "hy2" | "hysteria"),
-                    "sing-box" => {
-                        matches!(stem, "argo" | "tuic" | "anytls" | "shadowtls" | "snell")
-                            || stem.starts_with("trojan-sb")
-                            || stem.starts_with("socks5-sb")
+                // Exact stems (+ optional -<digits> instance
+                // suffix): trojan-sb-mine is foreign (B-C03).
+                let stem_base = match stem.rsplit_once('-') {
+                    Some((base, n))
+                        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) =>
+                    {
+                        base
                     }
-                    "xray" => stem.starts_with("trojan-xray") || stem.starts_with("socks5-xray"),
+                    _ => stem,
+                };
+                let owned = match srv {
+                    "hysteria" => matches!(stem_base, "hy2" | "hysteria"),
+                    "sing-box" => matches!(
+                        stem_base,
+                        "argo" | "tuic" | "anytls" | "shadowtls" | "snell" | "trojan-sb"
+                            | "socks5-sb"
+                    ),
+                    "xray" => matches!(stem_base, "trojan-xray" | "socks5-xray"),
                     _ => false,
                 };
                 if owned && is_regular_nofollow(&e.path()) {
@@ -774,7 +836,7 @@ pub fn prune_families_except(
                     &p,
                     crate::safe_open::CAP_CONFIG_BYTES,
                 )
-                .map(|t| t.contains("# Managed by A-Box"))
+                .map(|t| managed_marker(&t))
                 .unwrap_or(false);
                 if !ours {
                     notes.push(format!(
@@ -1085,6 +1147,7 @@ fn ssh_trial_active(root: &Path) -> bool {
 }
 
 const SSH_KEY_ONLY_REL: &str = "etc/ssh/sshd_config.d/00-a-box-key-only.conf";
+const SSH_KEY_ONLY_TOOLBOX_REL: &str = "etc/ssh/sshd_config.d/60-abox-key-only.conf";
 const TRIAL_TIMER_MARKER: &str = "# Managed by A-Box (trial rollback timer)";
 
 fn trial_timer_ours(root: &Path) -> bool {
@@ -1095,7 +1158,7 @@ fn trial_timer_ours(root: &Path) -> bool {
             root.join(rel),
             crate::safe_open::CAP_CONFIG_BYTES,
         )
-        .map(|t| t.contains(TRIAL_TIMER_MARKER))
+        .map(|t| t.lines().take(2).any(|l| l.trim_end() == TRIAL_TIMER_MARKER))
         .unwrap_or(false)
 }
 
@@ -1157,6 +1220,12 @@ pub fn uninstall_full(
     if fs::symlink_metadata(root.join(SSH_KEY_ONLY_REL)).is_ok() {
         total.notes.push(format!(
             "kept /{SSH_KEY_ONLY_REL}: confirmed SSH key-only setting (no active trial); remove manually to restore password auth"
+        ));
+    }
+    // B-C04: toolbox key-only drop-in (60-) likewise kept+named.
+    if fs::symlink_metadata(root.join(SSH_KEY_ONLY_TOOLBOX_REL)).is_ok() {
+        total.notes.push(format!(
+            "kept /{SSH_KEY_ONLY_TOOLBOX_REL}: SSH key-only setting (toolbox); remove manually (toolbox ssh-key-only-remove) to restore password auth"
         ));
     }
     for srv in [
@@ -1239,7 +1308,13 @@ pub fn uninstall_full(
                 &abs,
                 crate::safe_open::CAP_CONFIG_BYTES,
             )
-            .map(|t| sigs.iter().any(|s| t.contains(s)))
+            .map(|t| {
+                managed_marker(&t)
+                    || sigs.iter().any(|sig| {
+                        *sig != "# Managed by A-Box"
+                            && t.lines().any(|l| l.trim() == format!("Description={sig}"))
+                    })
+            })
             .unwrap_or(false);
             if !ours {
                 total
@@ -1273,7 +1348,7 @@ pub fn uninstall_full(
                     &abs,
                     crate::safe_open::CAP_CONFIG_BYTES,
                 )
-                .map(|t| t.contains("# Managed by A-Box"))
+                .map(|t| managed_marker(&t))
                 .unwrap_or(false);
                 if !ours {
                     total
@@ -1346,7 +1421,7 @@ pub fn uninstall_full(
                 &cron_abs,
                 crate::safe_open::CAP_CONFIG_BYTES,
             )
-            .map(|t| t.contains("# A-Box ") || t.contains("# Managed by A-Box"))
+            .map(|t| managed_marker(&t) || t.lines().take(2).any(|l| l.starts_with("# A-Box ")))
             .unwrap_or(false);
             if ours && tx::unlink_rel(root, cron_rel).is_ok() {
                 total.removed.push(format!("/{cron_rel}"));
@@ -1392,7 +1467,10 @@ pub fn uninstall_full(
             }
         }
     }
-    // Shortcut + logs are A-Box-owned regardless of keep_state.
+    // Shortcut + logs: ours when marker/managed state proves
+    // it; a foreign same-name file on a box with no A-Box state
+    // is kept and named (B-C03).
+    let managed_state = root.join("etc/ddr").is_dir();
     for rel in [
         "usr/local/bin/A-Box",
         "var/log/A-Box-xray.log",
@@ -1407,6 +1485,17 @@ pub fn uninstall_full(
                     .notes
                     .push(format!("kept /{rel}: symlinked/non-regular (not followed)"));
             }
+        } else if rel == "usr/local/bin/A-Box"
+            && !managed_state
+            && !file_has_marker(root, rel)
+        {
+            total.notes.push(format!(
+                "kept /{rel}: no A-Box marker or managed state (foreign file)"
+            ));
+        } else if rel != "usr/local/bin/A-Box" && !managed_state {
+            total.notes.push(format!(
+                "kept /{rel}: no A-Box managed state (foreign log)"
+            ));
         } else if tx::unlink_rel(root, rel).is_ok() {
             total.removed.push(format!("/{rel}"));
         }
@@ -1735,6 +1824,35 @@ pub fn uninstall_plan(
             lines.push(format!(
                 "full: would keep /{SSH_KEY_ONLY_REL} (confirmed SSH key-only setting)"
             ));
+        }
+        if fs::symlink_metadata(root.join(SSH_KEY_ONLY_TOOLBOX_REL)).is_ok() {
+            lines.push(format!(
+                "full: would keep /{SSH_KEY_ONLY_TOOLBOX_REL} (toolbox SSH key-only setting)"
+            ));
+        }
+        // B-S07: plan names shortcut/logs/cron/aux fate too.
+        for rel in [
+            "usr/local/bin/A-Box",
+            "var/log/A-Box-xray.log",
+            "var/log/A-Box-sing-box.log",
+            "var/log/A-Box-hysteria.log",
+            "var/log/A-Box-shadowsocks.log",
+            "etc/cron.d/abox",
+            "etc/systemd/system/argo.service",
+            "etc/systemd/system/argo-vmess.service",
+            "etc/systemd/system/argo-vless.service",
+            "etc/systemd/system/abox-acme-renew.timer",
+            "etc/systemd/system/abox-acme-renew.service",
+            "etc/periodic/daily/abox-acme-renew",
+        ] {
+            if fs::symlink_metadata(root.join(rel)).is_ok() {
+                let ours = file_has_marker(root, rel) || root.join("etc/ddr").is_dir();
+                lines.push(if ours {
+                    format!("full: would remove /{rel} (A-Box owned)")
+                } else {
+                    format!("full: KEPT /{rel} (no A-Box marker/state, foreign)")
+                });
+            }
         }
         for (rel, owned) in [
             ("usr/local/bin/wgcf", wgcf_owned(root)),
@@ -2580,5 +2698,17 @@ mod ds113_tests {
             "{rep:?}"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_uninstall {
+    use super::*;
+    #[test]
+    fn marker_must_be_first_lines() {
+        assert!(managed_marker("# Managed by A-Box\n[Unit]\n"));
+        assert!(managed_marker("#!/bin/sh\n# Managed by A-Box\nexec x\n"));
+        assert!(!managed_marker("[Unit]\n# Managed by A-Box\n"));
+        assert!(!managed_marker("# see # Managed by A-Box docs\n"));
     }
 }

@@ -93,19 +93,33 @@ download() {
                 ;;
         esac
     elif have wget; then
+        # B-C10: wget has no --max-filesize; stream through
+        # head -c cap+1 and reject oversize, with timeouts.
+        _wget_opts="--timeout=30 --tries=2"
         case "$_url" in
             https://*)
                 # G7: no https->http redirect downgrade when the
                 # wget build supports --https-only.
                 if wget --help 2>&1 | grep -q -- '--https-only'; then
-                    wget -q --https-only -O "$_dest" "$_url"
+                    _wget_opts="$_wget_opts --https-only"
                 else
                     log "WARNING: wget lacks --https-only; redirect downgrade possible (signature+sha256 still gate)"
-                    wget -q -O "$_dest" "$_url"
                 fi
                 ;;
-            *) wget -q -O "$_dest" "$_url" ;;
         esac
+        if [ -n "$_max" ]; then
+            # shellcheck disable=SC2086
+            wget -q $_wget_opts -O - "$_url" | head -c $((_max + 1)) > "$_dest" || return 1
+            _got=$(file_size "$_dest")
+            case "$_got" in ''|*[!0-9]*) return 1 ;; esac
+            if [ "$_got" -gt "$_max" ]; then
+                log "ERROR: download exceeds $_max bytes: $_url"
+                return 1
+            fi
+        else
+            # shellcheck disable=SC2086
+            wget -q $_wget_opts -O "$_dest" "$_url"
+        fi
     else
         log "ERROR: neither curl nor wget found"
         return 1
@@ -426,8 +440,12 @@ attempt_install() {
     # G7: unpredictable staged name, created O_EXCL by mktemp --
     # a pre-planted symlink at a guessed name is never followed.
     _staged=$(mktemp "$_dir/.abox-rs.tmp.XXXXXX" 2>/dev/null) || return 1
+    # B-C11: verify the staged file (mode/owner/stat) BEFORE
+    # rename, so a verify failure never replaces the installed
+    # binary; post-rename verify is a re-check only.
     if cp "$PKG" "$_staged" 2>/dev/null \
         && chmod 755 "$_staged" 2>/dev/null \
+        && verify_installed "$_staged" \
         && mv -f "$_staged" "$_dir/abox-rs" 2>/dev/null \
         && verify_installed "$_dir/abox-rs"; then
         return 0

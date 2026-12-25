@@ -191,7 +191,23 @@ fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
             // in every owned-set match. (users-vs-revoked same
             // name is the legitimate re-add supersede path and is
             // gated in add_user instead.)
+            // uuid is identity only for xray/vless registries;
+            // hy2/ss rows carry a placeholder uuid.
+            let proto = obj
+                .get("protocol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let core = obj.get("core").and_then(|v| v.as_str()).unwrap_or("");
+            let uuid_identity = proto.contains("vless");
             for f in ["name", "secret", "uuid", "login"] {
+                if f == "uuid" && !uuid_identity {
+                    continue;
+                }
+                // Secret is the credential only for password-auth
+                // protocols; vless rows may share a placeholder.
+                if f == "secret" && uuid_identity {
+                    continue;
+                }
                 if let Some(v) = r.get(f).and_then(|x| x.as_str()) {
                     if v.is_empty() {
                         continue;
@@ -2198,7 +2214,7 @@ mod ds115_users {
 
     fn row(name: &str, secret: &str) -> Value {
         json!({"name": name, "login": name, "secret": secret,
-               "uuid": "11111111-1111-4111-8111-111111111111",
+               "uuid": format!("11111111-1111-4111-8111-{:012x}", name.bytes().fold(0u64, |a, b| a * 31 + b as u64)),
                "flow": "", "email": format!("t/{name}"),
                "disabled": false, "blocked": ""})
     }

@@ -41,6 +41,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
+# B-C31: expires range + OUT symlink refusal at script layer.
+[[ "$EXPIRES_DAYS" =~ ^[0-9]+$ ]] && (( EXPIRES_DAYS >= 1 && EXPIRES_DAYS <= 366 )) || {
+  echo "ota-release: --expires-days must be 1..366" >&2; exit 2; }
+[[ ! -L "$OUT" ]] || { echo "ota-release: --out is a symlink; refusing" >&2; exit 1; }
 if [[ "$DRILL" == 1 ]]; then
   python3 scripts/ota-meta.py drill
   exit 0
@@ -67,6 +71,7 @@ else:
 PY
 }
 VERSION="$(read_meta version)"
+[[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "ota-release: bad version $VERSION" >&2; exit 1; }
 BUILD="$(read_meta build)"
 BUILD_EPOCH="$(read_meta build_epoch)"
 echo "ota-release: version=$VERSION build=$BUILD epoch=$BUILD_EPOCH"
@@ -106,7 +111,7 @@ for t in "${TARGETS[@]}"; do
   esac
   # Embedded build string must match Cargo.toml (catches --skip-build
   # reusing a stale binary under a new version label).
-  grep -a -q -F "$BUILD" "$bin" || { echo "ota-release: $bin does not embed build $BUILD (stale binary?)" >&2; exit 1; }
+  grep -a -q -x -F "$BUILD" "$bin" || grep -a -q -F "build=$BUILD" "$bin" || { echo "ota-release: $bin does not embed build $BUILD (stale binary?)" >&2; exit 1; }
   pkg="$OUT/abox-rs-$VERSION-$arch"
   cp "$bin" "$pkg"
   chmod 755 "$pkg"
@@ -138,6 +143,7 @@ for t in "${TARGETS[@]}"; do
     --pkg "$OUT/abox-rs-$VERSION-$arch" \
     --pubkey-b64 "$PROD_PUBKEY_B64"
 done
+rm -f "$OUT"/ota-meta-*.unsigned.json
 ( cd "$OUT" && sha256sum "abox-rs-$VERSION-x86_64" "abox-rs-$VERSION-aarch64" ota-meta-x86_64.json ota-meta-aarch64.json > SHA256SUMS )
 echo "ota-release: OK -> $OUT"
 ls -lh "$OUT"

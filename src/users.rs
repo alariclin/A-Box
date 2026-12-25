@@ -32,16 +32,22 @@ struct RegistryLock {
     _file: Option<fs::File>,
 }
 thread_local! {
-    static REGISTRY_LOCK_DEPTH: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    // B-S06: re-entrancy keyed by root; nested different root
+    // must take its own lock, not ride the outer one.
+    static REGISTRY_LOCK_STACK: std::cell::RefCell<Vec<std::path::PathBuf>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 impl Drop for RegistryLock {
     fn drop(&mut self) {
-        REGISTRY_LOCK_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+        REGISTRY_LOCK_STACK.with(|d| {
+            d.borrow_mut().pop();
+        });
     }
 }
 fn registry_lock(root: &Path) -> io::Result<RegistryLock> {
-    if REGISTRY_LOCK_DEPTH.with(|d| d.get()) > 0 {
-        REGISTRY_LOCK_DEPTH.with(|d| d.set(d.get() + 1));
+    let key = root.to_path_buf();
+    if REGISTRY_LOCK_STACK.with(|d| d.borrow().contains(&key)) {
+        REGISTRY_LOCK_STACK.with(|d| d.borrow_mut().push(key));
         return Ok(RegistryLock {
             _mutex: None,
             _file: None,
@@ -65,7 +71,7 @@ fn registry_lock(root: &Path) -> io::Result<RegistryLock> {
     if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    REGISTRY_LOCK_DEPTH.with(|d| d.set(1));
+    REGISTRY_LOCK_STACK.with(|d| d.borrow_mut().push(key));
     Ok(RegistryLock {
         _mutex: Some(guard),
         _file: Some(file),

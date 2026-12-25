@@ -67,7 +67,12 @@ pub fn valid_domain(domain: &str) -> bool {
 /// plan struct in this module except the rendered ACME YAML the
 /// caller explicitly asked for.
 pub fn valid_single_line_secret(value: &str, max_len: usize) -> bool {
-    !value.is_empty() && value.chars().count() <= max_len && !value.chars().any(|c| c.is_control())
+    !value.is_empty()
+        && value == value.trim()
+        && value.chars().count() <= max_len
+        && !value
+            .chars()
+            .any(|c| c.is_control() || c == '\u{7f}' || c.is_whitespace())
 }
 
 /// `x.y.z` with digit components (Bash `^[0-9]+\.[0-9]+\.[0-9]+$`).
@@ -759,6 +764,9 @@ pub fn wallos_backup_rotation_delete(
                     .unwrap_or(false)
         })
         .collect();
+    // B-S08: duplicate paths count once.
+    cands.sort_by(|a, b| a.path.cmp(&b.path));
+    cands.dedup_by(|a, b| a.path == b.path);
     cands.sort_by(|a, b| {
         b.mtime_epoch
             .cmp(&a.mtime_epoch)
@@ -846,7 +854,7 @@ pub fn acme_order(
             AcmeChallenge::Http01
         }
         "dns" => {
-            if dns_provider != "cloudflare" {
+            if dns_provider.trim().to_ascii_lowercase() != "cloudflare" {
                 return invalid("only Cloudflare DNS-01 ACME is built in");
             }
             if !valid_single_line_secret(cf_token, 512) {

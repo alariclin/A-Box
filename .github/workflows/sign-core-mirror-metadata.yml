@@ -71,8 +71,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -Eeuo pipefail
-          gh api "repos/${{ github.repository }}/releases/tags/core-binaries" \
-            --jq '.assets[] | .name' | sort > /tmp/s1-assets-before.txt
+          rel_id="$(gh api "repos/${{ github.repository }}/releases/tags/core-binaries" --jq '.id')"
+          gh api "repos/${{ github.repository }}/releases/$rel_id/assets?per_page=100" --paginate --slurp \
+            --jq '.[][] | .name' | sort > /tmp/s1-assets-before.txt
           echo "Pre-sign assets: $(wc -l < /tmp/s1-assets-before.txt)"
           # Existing .sig assets are not refused here: the publish
           # step compares each against the newly signed bytes --
@@ -135,8 +136,9 @@ jobs:
           # GitHub computed at upload time; every non-metadata asset must
           # have exactly one record (CORE-VERSIONS is the only record whose
           # bytes are verified locally below).
-          gh api "repos/${{ github.repository }}/releases/tags/core-binaries" \
-            --jq '.assets[] | [.name, (.digest // "")] | @tsv' > /tmp/s1-release-digests.tsv
+          rel_id="$(gh api "repos/${{ github.repository }}/releases/tags/core-binaries" --jq '.id')"
+          gh api "repos/${{ github.repository }}/releases/$rel_id/assets?per_page=100" --paginate --slurp \
+            --jq '.[][] | [.name, (.digest // "")] | @tsv' > /tmp/s1-release-digests.tsv
           while read -r sum name extra || [[ -n "$sum" ]]; do
             [[ -n "${sum:-}" ]] || continue
             [[ -z "${extra:-}" ]] || { echo "::error::malformed SHA256SUMS line: $sum $name $extra"; exit 1; }
@@ -238,8 +240,9 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -Eeuo pipefail
-          gh api "repos/${{ github.repository }}/releases/tags/core-binaries" \
-            --jq '.assets[] | .name' | sort > /tmp/s1-assets-after.txt
+          rel_id="$(gh api "repos/${{ github.repository }}/releases/tags/core-binaries" --jq '.id')"
+          gh api "repos/${{ github.repository }}/releases/$rel_id/assets?per_page=100" --paginate --slurp \
+            --jq '.[][] | .name' | sort > /tmp/s1-assets-after.txt
           # Non-.sig asset set must be unchanged by this run (on a
           # resume the pre-sign set may already hold one or both
           # .sig files, so exclude them on both sides).

@@ -470,3 +470,24 @@ mod arena_d_tests {
         assert_eq!(normalize_lang("en-GB"), Some("en"));
     }
 }
+
+#[cfg(test)]
+mod sweep_v210_b_i18n_data {
+    use super::*;
+    #[test]
+    fn all_keys_decode_all_languages() {
+        // B-S16: full-table decode fixture.
+        let keys = keys_table().expect("key table decodes");
+        assert_eq!(KEYS_PER_LANG, 2193);
+        let mut prev = "";
+        for i in 0..KEYS_PER_LANG {
+            let k = keys.at(i);
+            assert!(!k.is_empty() && k > prev, "key {i} sorted/unique");
+            prev = k;
+            for lang in TR_LANGS {
+                let v = lookup(lang, k).unwrap_or_else(|| panic!("{lang}/{k}"));
+                assert!(!v.is_empty(), "{lang}/{k} empty");
+            }
+        }
+    }
+}

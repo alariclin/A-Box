@@ -76,6 +76,8 @@ def hosts_from_plain_rs(path):
     check(offsets_end >= 0, "offsets array not closed with ];")
     offsets = [int(x) for x in re.findall(r"\d+", offsets_part[:offsets_end])]
     blob = "".join(hosts).encode()
+    check(hosts and offsets, "plain input has no hosts/offsets")
+    check(hosts == sorted(set(hosts)), "plain hosts must be sorted and unique")
     check(len(offsets) == len(hosts) + 1,
           f"offsets {len(offsets)} != hosts+1 {len(hosts) + 1}")
     check(offsets[0] == 0 and offsets[-1] == len(blob),

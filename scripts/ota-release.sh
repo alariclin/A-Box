@@ -42,8 +42,9 @@ while [[ $# -gt 0 ]]; do
 done
 
 # B-C31: expires range + OUT symlink refusal at script layer.
-[[ "$EXPIRES_DAYS" =~ ^[0-9]+$ ]] && (( EXPIRES_DAYS >= 1 && EXPIRES_DAYS <= 366 )) || {
-  echo "ota-release: --expires-days must be 1..366" >&2; exit 2; }
+if ! [[ "$EXPIRES_DAYS" =~ ^[0-9]+$ ]] || (( EXPIRES_DAYS < 1 || EXPIRES_DAYS > 366 )); then
+  echo "ota-release: --expires-days must be 1..366" >&2; exit 2
+fi
 [[ ! -L "$OUT" ]] || { echo "ota-release: --out is a symlink; refusing" >&2; exit 1; }
 if [[ "$DRILL" == 1 ]]; then
   python3 scripts/ota-meta.py drill

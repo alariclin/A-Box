@@ -142,7 +142,7 @@ fn backend_switch_installs_new_before_removing_old() {
     let nft = log.iter().position(|l| l.starts_with("nft -f")).unwrap();
     let del = log
         .iter()
-        .position(|l| l.contains("-D INPUT -j ABOX"))
+        .position(|l| l.contains("-S INPUT"))
         .unwrap();
     assert!(nft < del, "old chain removed before new table: {log:?}");
     let _ = fs::remove_dir_all(&r);

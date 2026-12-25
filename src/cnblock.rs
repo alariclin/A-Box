@@ -11,10 +11,13 @@
 //! direct(suffix:shared table) before reject(geosite:cn) and
 //! reject(geoip:cn), same .dat files.
 //! - shadowsocks-rust: ss-cn.acl exported from the .dat pair with
-//!   generation-time subtraction of whitelist/exempt domain rules
-//!   (SS ACL has no domain-before-IP order, so the CIDR layer can
-//!   still block an exempt name resolving to a CN address: one
-//!   tier weaker, stated not hidden)
+//!   generation-time subtraction of whitelist/exempt domain rules,
+//!   plus an outbound_allow_list for the .cn exempt families and
+//!   complement regexes replacing the bare `cn` suffix (SS ACL
+//!   checks block before allow and has no domain-before-IP order,
+//!   so the CIDR layer can still block most exempt names
+//!   resolving to a CN address: one tier weaker, stated not
+//!   hidden)
 //!
 //! Inject/strip are idempotent: disabling restores the pre-inject
 //! rule list exactly (segment shapes match Bash cn_seg/is_wl_rule).
@@ -196,6 +199,24 @@ fn whitelist_universe() -> BTreeSet<&'static str> {
 /// depot CDN cache nodes assigned by Valve); steamcontent.com
 /// as a whole and steamstatic.com have no geosite:cn mis-kill
 /// evidence and are NOT exempted.
+/// .cn families (2026-12-25 mis-kill audit): geosite:cn ships
+/// the bare suffix `cn`, so EVERY .cn name is domain-blocked
+/// and the 198 exact whitelist entries contain no .cn name at
+/// all. Only the functional families are exempted, narrowly:
+/// googleapis.cn / gstatic.cn are the .cn mirrors of the
+/// admitted googleapis.com / gstatic.com families (fonts,
+/// services, oauth2, www live under googleapis.cn; www, fonts,
+/// ssl, csi, connectivitycheck under gstatic.cn, DNS-checked
+/// 2026-12-25); idmsa.apple.com.cn is Apple ID authentication
+/// (the .cn twin of exact-whitelisted idmsa.apple.com);
+/// smoot.apple.com.cn and smoot.apple.cn are the Siri/search
+/// api.smoot endpoints. NOT exempted: apple.com.cn / apple.cn
+/// as a whole (mainland store, developer, find and Private
+/// Relay gateway bodies, some on mainland addresses),
+/// icloud.com.cn and apple-dns.cn (mainland iCloud operated
+/// in China, resolving to mainland addresses -- kept blocked),
+/// google.cn (mainland service body), ggpht.cn (user content),
+/// doubleclick.cn (ads).
 pub const EXEMPT_SUFFIXES: &[&str] = &[
     "googleapis.com",
     "gstatic.com",
@@ -215,6 +236,11 @@ pub const EXEMPT_SUFFIXES: &[&str] = &[
     "globalsign.com",
     "crashlytics.com",
     "steampipe.steamcontent.com",
+    "googleapis.cn",
+    "gstatic.cn",
+    "idmsa.apple.com.cn",
+    "smoot.apple.com.cn",
+    "smoot.apple.cn",
 ];
 
 /// Suffix exemptions under policy: tier=off exempts nothing on
@@ -1109,12 +1135,114 @@ pub fn ss_acl_text(
     ss_acl_text_exempt(sets, extra_cidrs, extra_suffixes, &[], &[]).0
 }
 
+/// Regex matching one DNS label that is none of `words`
+/// (ss-rust's regex has no lookahead, so word exclusion is a
+/// trie of diverge-at-position alternatives; the caller
+/// anchors the label with `\.` after it, which is what makes
+/// the proper-prefix alternatives exact). The empty
+/// alternative matches an empty label: a malformed host is
+/// blocked, never passed, by the patterns built on this.
+fn label_ne_regex(words: &[&str]) -> String {
+    fn inner(suffixes: &[String]) -> String {
+        if suffixes.is_empty() {
+            return "[^.]*".to_string();
+        }
+        let mut alts: Vec<String> = Vec::new();
+        if !suffixes.iter().any(|s| s.is_empty()) {
+            alts.push(String::new());
+        }
+        let mut firsts: std::collections::BTreeMap<char, Vec<String>> =
+            std::collections::BTreeMap::new();
+        for s in suffixes {
+            let mut chars = s.chars();
+            if let Some(c) = chars.next() {
+                firsts.entry(c).or_default().push(chars.collect());
+            }
+        }
+        if firsts.is_empty() {
+            alts.push("[^.]+".to_string());
+        } else {
+            let class: String = firsts
+                .keys()
+                .map(|c| {
+                    if matches!(c, '-' | ']' | '^' | '\\') {
+                        format!("\\{c}")
+                    } else {
+                        c.to_string()
+                    }
+                })
+                .collect();
+            alts.push(format!("[^.{class}][^.]*"));
+            for (c, subs) in &firsts {
+                let sub = inner(subs);
+                if sub.contains('|') {
+                    alts.push(format!("{c}(?:{sub})"));
+                } else {
+                    alts.push(format!("{c}{sub}"));
+                }
+            }
+        }
+        alts.join("|")
+    }
+    let words: Vec<String> = words.iter().map(|s| s.to_string()).collect();
+    format!("(?:{})", inner(&words))
+}
+
+/// Block patterns for a bare-TLD suffix (`cn`) that contains
+/// exempt families: the exact complement of "under an exempt
+/// suffix" within the TLD, as regex lines. For every
+/// non-terminal node of the exempt label trie, hosts ending
+/// at that node whose next label is none of the node's
+/// children are blocked, plus the node's own apex; terminal
+/// nodes (the exempt suffixes themselves) pass with their
+/// whole subtree. Union of the patterns blocks every .cn
+/// name except the exempt families -- verified against a
+/// pass/block host matrix and real ssserver binaries
+/// (1.23.0 and 1.25.0, 2026-12-25).
+fn tld_complement_patterns(tld: &str, exempt_under: &[&str]) -> Vec<String> {
+    #[derive(Default)]
+    struct Node {
+        children: std::collections::BTreeMap<String, Node>,
+        terminal: bool,
+    }
+    let mut root = Node::default();
+    for e in exempt_under {
+        let labels: Vec<&str> = e.split('.').collect();
+        // labels last is the TLD itself; insert the rest
+        // right-to-left (com, then apple, then idmsa).
+        let mut node = &mut root;
+        for label in labels[..labels.len() - 1].iter().rev() {
+            node = node.children.entry(label.to_string()).or_default();
+        }
+        node.terminal = true;
+    }
+    fn walk(node: &Node, path_rev: &[String], out: &mut Vec<String>) {
+        if node.terminal {
+            return;
+        }
+        let domain = path_rev.iter().rev().cloned().collect::<Vec<_>>().join(".");
+        let escaped = domain.replace('.', "\\.");
+        let children: Vec<&str> = node.children.keys().map(|s| s.as_str()).collect();
+        out.push(format!(
+            "^(.+\\.)?{}\\.{escaped}$",
+            label_ne_regex(&children)
+        ));
+        out.push(format!("^{escaped}$"));
+        for (label, child) in &node.children {
+            let mut path = path_rev.to_vec();
+            path.push(label.clone());
+            walk(child, &path, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(&root, &[tld.to_string()], &mut out);
+    out
+}
+
 /// SS ACL with generation-time subtraction. SS ACL is a flat
-/// block list with no domain-before-IP ordering and (in the
-/// versions we can rely on) no allow-list priority we have
-/// verified, so exemption cannot be an allow section: exempt
-/// domain rules are subtracted from the derived block list
-/// itself, independently of the other cores' rule ordering.
+/// block list with no domain-before-IP ordering, so exemption
+/// is mostly subtraction from the derived block list itself,
+/// independently of the other cores' rule ordering.
 /// Returns (text, (full_subtracted, suffix_subtracted)).
 ///
 /// Subtraction, evaluated per rule kind:
@@ -1125,10 +1253,28 @@ pub fn ss_acl_text(
 ///   ||d would otherwise block the whitelisted host itself and
 ///   SS has no exact carve-out; dropping it also passes d's
 ///   subdomains, bounded to that whitelisted host's family).
-///   A suffix that merely CONTAINS a whitelist host
+///   A vendor suffix that merely CONTAINS a whitelist host
 ///   (||microsoft.com over download.microsoft.com) is kept --
 ///   dropping it would open the whole parent; that host stays
 ///   blocked on SS unless an exempt suffix covers it.
+/// - bare-TLD suffix (geosite:cn ships `cn` itself) containing
+///   exempt families: ||cn would nullify the .cn exemptions
+///   and ss-rust checks the block list BEFORE the allow list
+///   (verified in source and on ssserver 1.25.0, 2026-12-25:
+///   ||cn plus an allow entry still blocks), so ||cn is
+///   replaced by the exact complement regexes of
+///   tld_complement_patterns, and the exempt families are
+///   also emitted as an [outbound_allow_list] BEFORE the
+///   block section. On ss-rust >= 1.23.5 the allow entry then
+///   also wins over the geoip:cn CIDR stage (domain allow is
+///   checked before IP resolution); on the 1.23.0 floor the
+///   section is unknown and its entries fall into the default
+///   bypass/client list, where domain rules never match a
+///   client address -- the complement regexes alone carry the
+///   exemption there (both verified on real binaries). The
+///   allow-before-block order is load-bearing for that floor:
+///   after the block section, 1.23.0 would read the allow
+///   entries as block entries and re-block the exempt names.
 /// - keyword/regex: kept unconditionally. A keyword matches by
 ///   substring and a regex by pattern; neither can be carved
 ///   around an exempt name (ss-rust's regex has no lookahead),
@@ -1138,8 +1284,9 @@ pub fn ss_acl_text(
 ///   costs nothing today; a future keyword/regex matching an
 ///   exempt name is an SS residual, not a silent widening.
 /// - CIDRs (private + geoip:cn): never subtracted. An exempt
-///   name resolving to a CN address is still blocked on SS;
-///   that is the stated one-tier-weaker residual.
+///   name resolving to a CN address is still blocked on SS
+///   (except .cn exempt names on >= 1.23.5, via the allow
+///   list above); that is the stated one-tier-weaker residual.
 pub fn ss_acl_text_exempt(
     sets: &GeoSets,
     extra_cidrs: &BTreeSet<String>,
@@ -1149,12 +1296,38 @@ pub fn ss_acl_text_exempt(
 ) -> (String, (usize, usize)) {
     let wl: BTreeSet<&str> = whitelist.iter().map(|s| s.as_str()).collect();
     let under_exempt = |d: &str| exempt_suffixes.iter().any(|s| under_suffix(d, s));
+    // Bare-TLD suffixes in the derived set that contain exempt
+    // families (geosite:cn's `cn` over the .cn exemptions).
+    let tld_parents: Vec<&str> = sets
+        .suffix
+        .iter()
+        .map(|s| s.as_str())
+        .filter(|d| {
+            !d.contains('.')
+                && exempt_suffixes
+                    .iter()
+                    .any(|e| *e != *d && under_suffix(e, d))
+        })
+        .collect();
     let mut sub_full = 0usize;
     let mut sub_suffix = 0usize;
     let mut out = String::from(
         "# Managed by A-Box: mainland block, derived from Loyalsoldier geoip/geosite.dat\n\
-         [accept_all]\n[outbound_block_list]\n",
+         [accept_all]\n",
     );
+    if !tld_parents.is_empty() {
+        // Allow BEFORE block: load-bearing on ss-rust 1.23.0,
+        // which has no outbound_allow_list section (see the
+        // function doc). Only the exempt families under the
+        // TLD go here, never the whole exempt table.
+        out.push_str("[outbound_allow_list]\n");
+        for e in exempt_suffixes {
+            if tld_parents.iter().any(|t| under_suffix(e, t)) {
+                out.push_str(&format!("||{e}\n"));
+            }
+        }
+    }
+    out.push_str("[outbound_block_list]\n");
     for c in PRIVATE_CIDRS {
         out.push_str(c);
         out.push('\n');
@@ -1170,6 +1343,22 @@ pub fn ss_acl_text_exempt(
     for d in &sets.suffix {
         if wl.contains(d.as_str()) || under_exempt(d) {
             sub_suffix += 1;
+            continue;
+        }
+        if tld_parents.contains(&d.as_str()) {
+            // ||cn replaced by its exact complement over the
+            // exempt families; every other .cn name stays
+            // blocked. Not counted as subtracted: the TLD is
+            // transformed, not dropped.
+            let exempt_under: Vec<&str> = exempt_suffixes
+                .iter()
+                .copied()
+                .filter(|e| *e != d.as_str() && under_suffix(e, d))
+                .collect();
+            for pattern in tld_complement_patterns(d, &exempt_under) {
+                out.push_str(&pattern);
+                out.push('\n');
+            }
             continue;
         }
         out.push_str(&format!("||{d}\n"));
@@ -2745,6 +2934,9 @@ mod exempt_suffix_tests {
             "globalsign.com",
             "steampipe.steamcontent.com",
             "mzstatic.com",
+            // geosite:cn ships the bare TLD suffix: every .cn
+            // name hits it, exempt families included.
+            "cn",
         ];
         FULL.contains(&host) || SUFFIX.iter().any(|s| under_suffix(host, s))
     }
@@ -2758,6 +2950,17 @@ mod exempt_suffix_tests {
         "cacerts.globalsign.com",
         "alibaba.cdn.steampipe.steamcontent.com",
         "is6-ssl.mzstatic.com",
+        // .cn exempt families (2026-12-25): the known
+        // mis-killed names plus apex/deep-subdomain shapes.
+        "services.googleapis.cn",
+        "fonts.googleapis.cn",
+        "googleapis.cn",
+        "www.gstatic.cn",
+        "fonts.gstatic.cn",
+        "idmsa.apple.com.cn",
+        "api.smoot.apple.com.cn",
+        "api.smoot.apple.cn",
+        "api-cygni.smoot.apple.cn",
     ];
     const BLOCK: &[&str] = &[
         "www.baidu.com",
@@ -2768,6 +2971,24 @@ mod exempt_suffix_tests {
         "googleapis.com.evil.example",
         "www.microsoft.com",
         "store.steampowered.com",
+        // .cn names that stay blocked: mainland Apple/iCloud
+        // bodies, apple-dns.cn, google.cn, ads/user-content,
+        // and suffix lookalikes.
+        "www.apple.com.cn",
+        "store.apple.com.cn",
+        "developer.apple.com.cn",
+        "www.icloud.com.cn",
+        "setup.icloud.com.cn",
+        "apple-dns.cn",
+        "setup.fe.apple-dns.cn",
+        "www.google.cn",
+        "doubleclick.cn",
+        "lh3.ggpht.cn",
+        "evilgoogleapis.cn",
+        "googleapisx.cn",
+        "evilsmoot.apple.cn",
+        "ma-idmsa-prod.apple.com.cn",
+        "www.baidu.com.cn",
     ];
 
     #[test]
@@ -2791,7 +3012,7 @@ mod exempt_suffix_tests {
             assert!(PRIVATE_CIDRS.contains(&cidr), "missing {cidr}");
         }
         assert_eq!(PRIVATE_CIDRS.len(), 26); // F6/v207 expansion
-        assert_eq!(EXEMPT_SUFFIXES.len(), 18);
+        assert_eq!(EXEMPT_SUFFIXES.len(), 23);
     }
 
     #[test]
@@ -2971,6 +3192,7 @@ mod exempt_suffix_tests {
         let mut sets = GeoSets::default();
         for s in [
             "baidu.com",
+            "cn",
             "dl.delivery.mp.microsoft.com",
             "googleapis.com",
             "microsoft.com",
@@ -3028,7 +3250,57 @@ mod exempt_suffix_tests {
             acl.find("224.0.0.0/4").unwrap() < acl.find("||baidu.com").unwrap(),
             "private not first:\n{acl}"
         );
-        // Tier off subtracts nothing.
+        // .cn exempt families: allow section BEFORE the block
+        // section (load-bearing on ss-rust 1.23.0), carrying
+        // only the five .cn suffixes; ||cn itself replaced by
+        // the complement regexes, never kept (block is checked
+        // before allow, so a kept ||cn would nullify them).
+        let allow_at = acl.find("[outbound_allow_list]").expect("allow section");
+        let block_at = acl.find("[outbound_block_list]").expect("block section");
+        assert!(allow_at < block_at, "allow after block:\n{acl}");
+        for e in [
+            "googleapis.cn",
+            "gstatic.cn",
+            "idmsa.apple.com.cn",
+            "smoot.apple.com.cn",
+            "smoot.apple.cn",
+        ] {
+            let at = acl.find(&format!("||{e}\n")).expect(e);
+            assert!(allow_at < at && at < block_at, "{e} not in allow:\n{acl}");
+        }
+        assert!(!acl.contains("||googleapis.com\n"), "{acl}");
+        assert!(!acl.contains("\n||cn\n"), "bare ||cn kept:\n{acl}");
+        let patterns = tld_complement_patterns(
+            "cn",
+            &[
+                "googleapis.cn",
+                "gstatic.cn",
+                "idmsa.apple.com.cn",
+                "smoot.apple.com.cn",
+                "smoot.apple.cn",
+            ],
+        );
+        assert_eq!(patterns.len(), 8, "{patterns:?}");
+        for p in &patterns {
+            assert!(
+                acl.contains(&format!("{p}\n")),
+                "pattern {p} missing:\n{acl}"
+            );
+        }
+        // Apex lines pin the complement shape: non-terminal
+        // nodes blocked at apex, exempt apexes never emitted.
+        for apex in [
+            "^cn$\n",
+            "^apple\\.cn$\n",
+            "^com\\.cn$\n",
+            "^apple\\.com\\.cn$\n",
+        ] {
+            assert!(acl.contains(apex), "apex {apex:?} missing:\n{acl}");
+        }
+        assert!(!acl.contains("^googleapis\\.cn$"), "{acl}");
+        assert!(!acl.contains("^smoot\\.apple\\.cn$"), "{acl}");
+        // Tier off subtracts nothing and emits no allow section:
+        // ||cn stays as the plain TLD block.
         let (acl_off, sub_off) = ss_acl_text_exempt(
             &sets,
             &BTreeSet::new(),
@@ -3038,6 +3310,38 @@ mod exempt_suffix_tests {
         );
         assert_eq!(sub_off, (0, 0));
         assert!(acl_off.contains("|fonts.googleapis.com\n"), "{acl_off}");
+        assert!(acl_off.contains("\n||cn\n"), "{acl_off}");
+        assert!(!acl_off.contains("[outbound_allow_list]"), "{acl_off}");
+    }
+
+    #[test]
+    fn ss_cn_complement_patterns_exact() {
+        // Pin the generated complement: any drift here changes
+        // which .cn names SS blocks, so it must be reviewed
+        // against the pass/block matrix, not just re-blessed.
+        let patterns = tld_complement_patterns(
+            "cn",
+            &[
+                "googleapis.cn",
+                "gstatic.cn",
+                "idmsa.apple.com.cn",
+                "smoot.apple.com.cn",
+                "smoot.apple.cn",
+            ],
+        );
+        assert_eq!(
+            patterns,
+            vec![
+                r"^(.+\.)?(?:|[^.acg][^.]*|a(?:|[^.p][^.]*|p(?:|[^.p][^.]*|p(?:|[^.l][^.]*|l(?:|[^.e][^.]*|e[^.]+))))|c(?:|[^.o][^.]*|o(?:|[^.m][^.]*|m[^.]+))|g(?:|[^.os][^.]*|o(?:|[^.o][^.]*|o(?:|[^.g][^.]*|g(?:|[^.l][^.]*|l(?:|[^.e][^.]*|e(?:|[^.a][^.]*|a(?:|[^.p][^.]*|p(?:|[^.i][^.]*|i(?:|[^.s][^.]*|s[^.]+))))))))|s(?:|[^.t][^.]*|t(?:|[^.a][^.]*|a(?:|[^.t][^.]*|t(?:|[^.i][^.]*|i(?:|[^.c][^.]*|c[^.]+)))))))\.cn$",
+                r"^cn$",
+                r"^(.+\.)?(?:|[^.s][^.]*|s(?:|[^.m][^.]*|m(?:|[^.o][^.]*|o(?:|[^.o][^.]*|o(?:|[^.t][^.]*|t[^.]+)))))\.apple\.cn$",
+                r"^apple\.cn$",
+                r"^(.+\.)?(?:|[^.a][^.]*|a(?:|[^.p][^.]*|p(?:|[^.p][^.]*|p(?:|[^.l][^.]*|l(?:|[^.e][^.]*|e[^.]+)))))\.com\.cn$",
+                r"^com\.cn$",
+                r"^(.+\.)?(?:|[^.is][^.]*|i(?:|[^.d][^.]*|d(?:|[^.m][^.]*|m(?:|[^.s][^.]*|s(?:|[^.a][^.]*|a[^.]+))))|s(?:|[^.m][^.]*|m(?:|[^.o][^.]*|o(?:|[^.o][^.]*|o(?:|[^.t][^.]*|t[^.]+)))))\.apple\.com\.cn$",
+                r"^apple\.com\.cn$",
+            ]
+        );
     }
 
     #[test]

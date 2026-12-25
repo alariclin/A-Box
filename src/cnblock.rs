@@ -167,6 +167,54 @@ const SB_PRIVATE_CIDRS_LEGACY: &[&str] = &[
     "fe80::/10",
 ];
 
+/// Local stub-resolver exception (v213): clients whose
+/// resolv.conf points at systemd-resolved's 127.0.0.53 stub
+/// send DNS to that address through the tunnel; the private
+/// reject blackholes it and every lookup pays the resolver
+/// timeout (~+8s). 127.0.0.53:53 direct, before the private
+/// reject, on every core. Port-scoped where the core can
+/// (xray/sing-box); Hy2 ACL and ss-rust ACL have no port
+/// match (verified on hysteria acl test + ssserver 1.25.0
+/// 2026-12-25: direct(127.0.0.53:53) never matches, SS
+/// outbound_allow_list IP does not beat the block CIDR), so
+/// those two exempt the /32 itself -- the stub binds only
+/// :53, and SS does it by splitting 127.0.0.0/8 around the
+/// /32 in the block list.
+pub fn xray_local_dns_rule() -> Value {
+    json!({"type":"field","ip":["127.0.0.53/32"],"port":"53",
+           "network":"tcp,udp","outboundTag":"direct"})
+}
+pub fn sb_local_dns_rule() -> Value {
+    json!({"ip_cidr":["127.0.0.53/32"],"port":[53],"outbound":"direct"})
+}
+/// 127.0.0.0/8 minus 127.0.0.53/32, for SS block list.
+const LOOPBACK_SPLIT_CIDRS: &[&str] = &[
+    "127.128.0.0/9",
+    "127.64.0.0/10",
+    "127.32.0.0/11",
+    "127.16.0.0/12",
+    "127.8.0.0/13",
+    "127.4.0.0/14",
+    "127.2.0.0/15",
+    "127.1.0.0/16",
+    "127.0.128.0/17",
+    "127.0.64.0/18",
+    "127.0.32.0/19",
+    "127.0.16.0/20",
+    "127.0.8.0/21",
+    "127.0.4.0/22",
+    "127.0.2.0/23",
+    "127.0.1.0/24",
+    "127.0.0.128/25",
+    "127.0.0.64/26",
+    "127.0.0.0/27",
+    "127.0.0.32/28",
+    "127.0.0.56/29",
+    "127.0.0.48/30",
+    "127.0.0.54/31",
+    "127.0.0.52/32",
+];
+
 fn invalid(msg: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, msg.into())
 }
@@ -364,7 +412,8 @@ fn is_xray_wl_rule(r: &Value, universe: &BTreeSet<&str>) -> bool {
 }
 
 fn is_xray_head(r: &Value) -> bool {
-    *r == json!({"type":"field","ip":["127.0.0.0/8","::1/128"],"outboundTag":"block"})
+    *r == xray_local_dns_rule()
+        || *r == json!({"type":"field","ip":["127.0.0.0/8","::1/128"],"outboundTag":"block"})
         || *r == json!({"type":"field","ip":XRAY_PRIVATE_CIDRS,"outboundTag":"block"})
         || *r == json!({"type":"field","ip":PRIVATE_CIDRS,"outboundTag":"block"})
         || (r.get("inboundTag").is_some() && r.get("outboundTag") == r.pointer("/inboundTag/0"))
@@ -418,9 +467,14 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         .cloned()
         .unwrap_or_default();
     let had_seg = rules.iter().any(is_xray_segment_rule);
+    let had_dns = rules.iter().any(|r| *r == xray_local_dns_rule());
     let rest: Vec<Value> = rules
         .into_iter()
-        .filter(|r| !is_xray_segment_rule(r) && !is_xray_wl_rule(r, &universe))
+        .filter(|r| {
+            !is_xray_segment_rule(r)
+                && !is_xray_wl_rule(r, &universe)
+                && *r != xray_local_dns_rule()
+        })
         .collect();
     if !on {
         // Private-space depth (v211): stripping cn-block leaves
@@ -432,6 +486,20 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
                 .position(|r| !is_xray_head(r))
                 .unwrap_or(rest.len());
             rest.insert(at, seg[0].clone());
+        }
+        // v213: stub-resolver exception rides with the private
+        // reject (re-added when the segment was present, kept
+        // when the generator head already carried it).
+        if had_seg || had_dns {
+            if let Some(at) = rest.iter().position(|r| *r == seg[0]) {
+                rest.insert(at, xray_local_dns_rule());
+            } else if had_dns {
+                let at = rest
+                    .iter()
+                    .position(|r| !is_xray_head(r))
+                    .unwrap_or(rest.len());
+                rest.insert(at, xray_local_dns_rule());
+            }
         }
         cfg["routing"]["rules"] = json!(rest);
         // Inject forced IPOnDemand; strip restores the Xray
@@ -474,6 +542,19 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         .position(|r| !is_xray_bittorrent_head(r))
         .unwrap_or(rest.len() - priv_at);
     let mut out: Vec<Value> = rest[..priv_at].to_vec();
+    // v213: 127.0.0.53:53 direct before the private reject.
+    // (rest[..priv_at] may hold a generator private head rule;
+    // the dns rule must precede it, so insert before the
+    // first private-shaped head, else append.)
+    let dns_at = out
+        .iter()
+        .position(|r| {
+            *r == seg[0]
+                || *r
+                    == json!({"type":"field","ip":["127.0.0.0/8","::1/128"],"outboundTag":"block"})
+        })
+        .unwrap_or(out.len());
+    out.insert(dns_at, xray_local_dns_rule());
     if !out.contains(&seg[0]) {
         out.push(seg[0].clone());
     }
@@ -518,8 +599,19 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
             if o.get("tag").and_then(|v| v.as_str()) == Some("direct")
                 && o.get("protocol").and_then(|v| v.as_str()) == Some("freedom")
             {
-                if o.get("settings").is_none() {
-                    o["settings"] = json!({});
+                // R2-2: settings present but not an object used
+                // to panic on index-assign (rc101, policy already
+                // persisted, rollback bypassed). Refuse cleanly.
+                match o.get("settings") {
+                    None => {
+                        o["settings"] = json!({});
+                    }
+                    Some(v) if v.is_object() => {}
+                    Some(_) => {
+                        return Err(invalid(
+                            "xray direct outbound settings is not an object; refusing cn-block inject",
+                        ));
+                    }
                 }
                 o["settings"]["domainStrategy"] = json!("UseIPv4v6");
             }
@@ -659,9 +751,12 @@ pub fn inject_singbox(
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
+    let had_dns = rules.iter().any(|r| *r == sb_local_dns_rule());
     let rest: Vec<Value> = rules
         .into_iter()
-        .filter(|r| !is_sb_segment_rule(r) && !is_sb_wl_rule(r, &universe))
+        .filter(|r| {
+            !is_sb_segment_rule(r) && !is_sb_wl_rule(r, &universe) && *r != sb_local_dns_rule()
+        })
         .collect();
     let rs_rest: Vec<Value> = cfg
         .pointer("/route/rule_set")
@@ -696,6 +791,13 @@ pub fn inject_singbox(
             let at = rest.iter().position(|r| !is_head(r)).unwrap_or(rest.len());
             rest.insert(at, seg[0].clone());
         }
+        // v213: stub-resolver exception rides with the private
+        // reject, after sniff/resolve heads.
+        if had_seg || had_dns {
+            if let Some(at) = rest.iter().position(|r| *r == seg[0]) {
+                rest.insert(at, sb_local_dns_rule());
+            }
+        }
         cfg["route"]["rules"] = json!(rest);
         if rs_rest.is_empty() {
             if let Some(route) = cfg["route"].as_object_mut() {
@@ -720,6 +822,15 @@ pub fn inject_singbox(
         .position(|r| *r != json!({"protocol":"bittorrent","action":"reject"}))
         .unwrap_or(rest.len() - priv_at);
     let mut out: Vec<Value> = rest[..priv_at].to_vec();
+    // v213: 127.0.0.53:53 direct before the private reject
+    // (after sniff/resolve heads).
+    let dns_at = out
+        .iter()
+        .position(|r| {
+            *r == seg[0] || *r == json!({"ip_cidr":["127.0.0.0/8","::1/128"],"action":"reject"})
+        })
+        .unwrap_or(out.len());
+    out.insert(dns_at, sb_local_dns_rule());
     if !out.contains(&seg[0]) {
         out.push(seg[0].clone());
     }
@@ -762,7 +873,9 @@ pub const HY2_BASE_ACL_END: &str = "# A-Box base ACL end\n";
 /// only -- private-space rejection is depth that must not depend
 /// on the cn toggle (v211).
 pub fn hy2_base_acl_yaml() -> String {
-    let mut out = String::from("# A-Box base ACL begin (managed)\nacl:\n  inline:\n");
+    let mut out = String::from(
+        "# A-Box base ACL begin (managed)\nacl:\n  inline:\n    - direct(127.0.0.53)\n",
+    );
     for cidr in PRIVATE_CIDRS {
         out.push_str(&format!("    - reject({cidr})\n"));
     }
@@ -799,6 +912,9 @@ pub fn hy2_acl_yaml(policy: &Value) -> String {
         "acl:\n  geoip: /usr/local/share/xray/geoip.dat\n  \
          geosite: /usr/local/share/xray/geosite.dat\n  inline:\n",
     );
+    // v213: stub-resolver exception first (Hy2 ACL has no
+    // port match; the stub binds only :53).
+    out.push_str("    - direct(127.0.0.53)\n");
     // Private/loopback/link-local reject FIRST (N-04): a Hy2
     // client must never reach loopback, LAN, or cloud metadata
     // (169.254.169.254) through the proxy, whitelist or not.
@@ -830,23 +946,62 @@ pub fn hy2_acl_yaml(policy: &Value) -> String {
 /// Inject/strip the managed acl block in a hysteria config.yaml text.
 /// A pre-existing unmanaged `acl:` section is never touched: inject
 /// refuses (caller must resolve), strip only removes our block.
+// R2-6: only a top-level acl:/outbounds: counts. A nested
+// key (masquerade.proxy.acl, foo.outbounds) is not the
+// hysteria top-level section; matching it refused cn-block
+// on, or silently skipped the mode-46 outbounds. An indented
+// acl: with no mapping ancestor (odd shape under a scalar
+// key) still counts -- fail closed, never duplicate.
+// Flow-mapping forms on a column-0 line still count.
+fn has_top_level_key(text: &str, key: &str) -> bool {
+    // Ancestor mapping keys (indent) currently open.
+    let mut stack: Vec<usize> = Vec::new();
+    for line in text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if !line.starts_with([' ', '\t'])
+            && (line.starts_with(&format!("{{{key}:")) || line.contains(&format!(", {key}:")))
+        {
+            return true;
+        }
+        let indent = line.len() - trimmed.len();
+        let body = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+        let body_indent = indent + (trimmed.len() - body.len());
+        let Some((raw_key, value)) = body.split_once(':') else {
+            continue;
+        };
+        let k = raw_key.trim().trim_matches(['"', '\'']);
+        if k.is_empty()
+            || !k
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
+            continue;
+        }
+        while stack.last().is_some_and(|i| *i >= body_indent) {
+            stack.pop();
+        }
+        if k == key && stack.is_empty() {
+            return true;
+        }
+        // Only a key with an empty (or comment-only) value can
+        // be a mapping ancestor for deeper keys.
+        let v = value.trim();
+        if v.is_empty() || v.starts_with('#') {
+            stack.push(body_indent);
+        }
+    }
+    false
+}
+
 fn has_acl_key(text: &str) -> bool {
-    text.lines().any(|l| {
-        let t = l.trim_start();
-        !t.starts_with('#')
-            && (t.starts_with("acl:")
-                || t.starts_with("\"acl\":")
-                || t.starts_with("'acl':")
-                || t.starts_with("{acl:")
-                || t.contains(", acl:"))
-    })
+    has_top_level_key(text, "acl")
 }
 
 fn has_outbounds_key(text: &str) -> bool {
-    text.lines().any(|l| {
-        let t = l.trim_start();
-        !t.starts_with('#') && (t.starts_with("outbounds:") || t.contains(", outbounds:"))
-    })
+    has_top_level_key(text, "outbounds")
 }
 
 /// Append the managed mode-46 direct outbound unless the config
@@ -928,6 +1083,7 @@ pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<Strin
 /// table). Anything else is foreign and stays unmanaged.
 fn hy2_entry_managed(entry: &str, universe: &BTreeSet<&str>) -> bool {
     if entry == "direct(all)"
+        || entry == "direct(127.0.0.53)"
         || PRIVATE_CIDRS
             .iter()
             .any(|c| entry == format!("reject({c})"))
@@ -972,6 +1128,13 @@ fn acl_block_is_managed(block: &str) -> bool {
     let universe = whitelist_universe();
     let mut saw_cn_reject = false;
     let mut saw_entry = false;
+    // R2-5: base ACL shape (private rejects + direct(all), no
+    // cn reject) is also ours -- a truncated base block that
+    // lost its end marker must strip, not brick cn-block on.
+    // A foreign block of exactly this shape is semantically
+    // identical to the base block we re-add.
+    let mut saw_private_reject = false;
+    let mut saw_direct_all = false;
     for line in block.lines() {
         let t = line.trim();
         let Some(entry) = t.strip_prefix("- ") else {
@@ -982,11 +1145,20 @@ fn acl_block_is_managed(block: &str) -> bool {
         if entry.contains(":cn)") && hy2_entry_managed(entry, &universe) {
             saw_cn_reject = true;
         }
+        if PRIVATE_CIDRS
+            .iter()
+            .any(|c| entry == format!("reject({c})"))
+        {
+            saw_private_reject = true;
+        }
+        if entry == "direct(all)" {
+            saw_direct_all = true;
+        }
         if !hy2_entry_managed(entry, &universe) {
             return false;
         }
     }
-    saw_entry && saw_cn_reject
+    saw_entry && (saw_cn_reject || (saw_private_reject && saw_direct_all))
 }
 
 /// Remove every managed acl block (marked, truncated-marked,
@@ -1573,8 +1745,18 @@ pub fn ss_acl_text_exempt(
     }
     out.push_str("[outbound_block_list]\n");
     for c in PRIVATE_CIDRS {
-        out.push_str(c);
-        out.push('\n');
+        // v213: split 127.0.0.0/8 around the stub resolver
+        // (allow-list IP does not beat the block CIDR on
+        // ss-rust, verified 1.25.0).
+        if *c == "127.0.0.0/8" {
+            for split in LOOPBACK_SPLIT_CIDRS {
+                out.push_str(split);
+                out.push('\n');
+            }
+        } else {
+            out.push_str(c);
+            out.push('\n');
+        }
     }
     for c in &sets.cidrs {
         out.push_str(c);
@@ -2640,16 +2822,17 @@ mod shard29_cnblock {
         // Strip removes the cn segment; v211 private depth stays.
         inject_singbox(&mut cfg, false, &policy, "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 1, "{cfg}");
-        assert_eq!(rules[0]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules.len(), 2, "{cfg}");
+        assert_eq!(rules[0], sb_local_dns_rule());
+        assert_eq!(rules[1]["ip_cidr"], json!(PRIVATE_CIDRS));
         let mut legacy = json!({"route":{"rules":[
             {"ip_cidr":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16",
                         "169.254.0.0/16","100.64.0.0/10","fc00::/7","fe80::/10"],
              "action":"reject"}]},"outbounds":[]});
         inject_singbox(&mut legacy, false, &policy, "/etc/ddr/cn-block").unwrap();
         let rules = legacy["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 1, "legacy upgraded to depth: {legacy}");
-        assert_eq!(rules[0]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules.len(), 2, "legacy upgraded to depth: {legacy}");
+        assert_eq!(rules[1]["ip_cidr"], json!(PRIVATE_CIDRS));
     }
 
     #[test]
@@ -3050,9 +3233,10 @@ mod route_b_hy2_acl {
                 .unwrap_or_else(|| panic!("missing {rule:?}: {yaml}"));
             assert!(at < geosite_at, "{rule:?} not before geosite:cn: {yaml}");
         }
-        // Private reject still precedes every direct; whitelist
-        // exact rules precede the geosite reject; direct(all) last.
-        let first_direct = yaml.find("direct(").unwrap();
+        // Private reject precedes every whitelist direct (the
+        // v213 stub direct(127.0.0.53) is the one exception);
+        // whitelist exact rules precede geosite; direct(all) last.
+        let first_direct = yaml.find("direct(fonts").unwrap();
         for cidr in PRIVATE_CIDRS {
             assert!(
                 yaml.find(&format!("reject({cidr})")).unwrap() < first_direct,
@@ -3347,9 +3531,11 @@ mod exempt_suffix_tests {
         let mut cfg = json!({"routing":{"rules":[]},"outbounds":[]});
         inject_xray(&mut cfg, true, &full()).unwrap();
         let rules = cfg["routing"]["rules"].as_array().unwrap();
-        // Private rule first, complete, before any direct.
-        assert_eq!(rules[0]["ip"], json!(XRAY_PRIVATE_CIDRS));
-        assert_eq!(rules[0]["outboundTag"], json!("block"));
+        // Stub exception first, private rule complete next,
+        // before any whitelist direct.
+        assert_eq!(rules[0], xray_local_dns_rule());
+        assert_eq!(rules[1]["ip"], json!(XRAY_PRIVATE_CIDRS));
+        assert_eq!(rules[1]["outboundTag"], json!("block"));
         let verdict = |host: &str| -> &'static str {
             for r in rules {
                 let Some(domains) = r.get("domain").and_then(|v| v.as_array()) else {
@@ -3402,8 +3588,9 @@ mod exempt_suffix_tests {
         let mut cfg = json!({"route":{"rules":[]},"outbounds":[]});
         inject_singbox(&mut cfg, true, &full(), "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[0]["ip_cidr"], json!(PRIVATE_CIDRS));
-        assert_eq!(rules[0]["action"], json!("reject"));
+        assert_eq!(rules[0], sb_local_dns_rule());
+        assert_eq!(rules[1]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules[1]["action"], json!("reject"));
         let wl_at = rules
             .iter()
             .position(|r| r.get("domain_suffix").is_some())
@@ -3462,10 +3649,12 @@ mod exempt_suffix_tests {
             .lines()
             .filter_map(|l| l.trim().strip_prefix("- "))
             .collect();
-        // Private rejects complete and before the first direct.
+        // Private rejects complete and before the first
+        // whitelist direct (stub exception is entry 0).
+        assert_eq!(entries[0], "direct(127.0.0.53)");
         let first_direct = entries
             .iter()
-            .position(|e| e.starts_with("direct("))
+            .position(|e| e.starts_with("direct(") && *e != "direct(127.0.0.53)")
             .unwrap();
         for cidr in PRIVATE_CIDRS {
             let rule = format!("reject({cidr})");
@@ -3571,7 +3760,13 @@ mod exempt_suffix_tests {
             assert!(acl.contains(kept), "{kept:?} missing:\n{acl}");
         }
         for cidr in PRIVATE_CIDRS {
-            assert!(acl.contains(&format!("{cidr}\n")), "private {cidr}:\n{acl}");
+            if *cidr == "127.0.0.0/8" {
+                // v213 split around the stub resolver.
+                assert!(!acl.lines().any(|l| l == *cidr), "{acl}");
+                assert!(acl.contains("127.0.0.52/32\n"), "{acl}");
+            } else {
+                assert!(acl.contains(&format!("{cidr}\n")), "private {cidr}:\n{acl}");
+            }
         }
         assert!(
             acl.find("224.0.0.0/4").unwrap() < acl.find("||baidu.com").unwrap(),
@@ -3751,8 +3946,9 @@ mod exempt_suffix_tests {
         ]},"outbounds":[]});
         inject_xray(&mut cfg, true, &full()).unwrap();
         let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0], xray_local_dns_rule());
         assert_eq!(
-            rules[0]["ip"],
+            rules[1]["ip"],
             json!(XRAY_PRIVATE_CIDRS),
             "legacy private upgraded"
         );
@@ -3760,8 +3956,8 @@ mod exempt_suffix_tests {
             .iter()
             .filter(|r| r["outboundTag"] == json!("direct"))
             .collect();
-        // Managed exemption + the foreign example.org rule.
-        assert_eq!(wl_rules.len(), 2, "{rules:?}");
+        // Stub exception + managed exemption + foreign rule.
+        assert_eq!(wl_rules.len(), 3, "{rules:?}");
         let geosite_at = rules
             .iter()
             .position(|r| r.to_string().contains("geosite:cn"))
@@ -3776,11 +3972,12 @@ mod exempt_suffix_tests {
         );
         inject_xray(&mut cfg, false, &full()).unwrap();
         let rules = cfg["routing"]["rules"].as_array().unwrap();
-        // v211: private depth stays; only the foreign rule and
-        // the private reject remain.
-        assert_eq!(rules.len(), 2, "strip left managed residue: {rules:?}");
-        assert_eq!(rules[0]["ip"], json!(XRAY_PRIVATE_CIDRS));
-        assert!(rules[1].to_string().contains("example.org"));
+        // v211: private depth stays; stub exception, private
+        // reject and the foreign rule remain.
+        assert_eq!(rules.len(), 3, "strip left managed residue: {rules:?}");
+        assert_eq!(rules[0], xray_local_dns_rule());
+        assert_eq!(rules[1]["ip"], json!(XRAY_PRIVATE_CIDRS));
+        assert!(rules.iter().any(|r| r.to_string().contains("example.org")));
     }
 
     #[test]
@@ -3792,7 +3989,8 @@ mod exempt_suffix_tests {
         ]},"outbounds":[]});
         inject_singbox(&mut cfg, true, &full(), "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[0]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules[0], sb_local_dns_rule());
+        assert_eq!(rules[1]["ip_cidr"], json!(PRIVATE_CIDRS));
         assert_eq!(
             rules
                 .iter()
@@ -3803,8 +4001,8 @@ mod exempt_suffix_tests {
         );
         inject_singbox(&mut cfg, false, &full(), "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 1, "v211 private depth stays: {cfg}");
-        assert_eq!(rules[0]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules.len(), 2, "v211 private depth stays: {cfg}");
+        assert_eq!(rules[1]["ip_cidr"], json!(PRIVATE_CIDRS));
     }
 
     #[test]
@@ -3916,5 +4114,108 @@ mod sweep_v210_b_cnblock {
         let mut data = vec![0x0a, entry.len() as u8];
         data.extend(entry);
         assert!(parse_geoip(&data, "CN").unwrap().contains("1.2.3.0/24"));
+    }
+}
+
+#[cfg(test)]
+mod round2_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r2_2_xray_direct_settings_nonobject_err_not_panic() {
+        let mut cfg = json!({"routing":{"rules":[]},
+            "outbounds":[{"protocol":"freedom","tag":"direct","settings":"x"}]});
+        assert!(inject_xray(&mut cfg, true, &pol()).is_err());
+        let mut cfg = json!({"routing":{"rules":[]},
+            "outbounds":[{"protocol":"freedom","tag":"direct","settings":[]}]});
+        assert!(inject_xray(&mut cfg, true, &pol()).is_err());
+    }
+    #[test]
+    fn r2_5_truncated_base_acl_strips_and_reinjects() {
+        let base = hy2_base_acl_yaml().replace(HY2_BASE_ACL_END, "");
+        let text = format!("listen: :443\n{base}");
+        let on = inject_hy2_yaml(&text, true, &pol()).unwrap();
+        assert!(on.contains("reject(geosite:cn)"), "{on}");
+        assert_eq!(on.matches("\nacl:").count(), 1, "{on}");
+        let off = inject_hy2_yaml(&text, false, &pol()).unwrap();
+        assert!(off.contains(HY2_BASE_ACL_END), "{off}");
+    }
+    #[test]
+    fn r2_6_nested_acl_outbounds_keys_ignored() {
+        let text = "listen: :443\nmasquerade:\n  proxy:\n    acl: x\nfoo:\n  outbounds: bar\n";
+        let on = inject_hy2_yaml(text, true, &pol()).unwrap();
+        assert!(on.contains("reject(geosite:cn)"), "{on}");
+        assert!(on.contains("mode: 46"), "{on}");
+        // Top-level foreign acl still refuses.
+        let foreign = "listen: :443\nacl:\n  inline:\n    - direct(example.com)\n";
+        assert!(inject_hy2_yaml(foreign, true, &pol()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod local_dns_tests {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn local_dns_exception_all_cores() {
+        // Xray on: dns rule before private, port-scoped, idempotent.
+        let mut cfg = json!({"routing":{"rules":[]},"outbounds":[]});
+        inject_xray(&mut cfg, true, &pol()).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let dns = rules
+            .iter()
+            .position(|r| *r == xray_local_dns_rule())
+            .unwrap();
+        let priv_at = rules
+            .iter()
+            .position(|r| {
+                r.get("ip")
+                    .is_some_and(|v| v.to_string().contains("127.0.0.0/8"))
+            })
+            .unwrap();
+        assert!(dns < priv_at, "{rules:?}");
+        assert_eq!(xray_local_dns_rule()["port"], json!("53"));
+        let once = cfg.clone();
+        inject_xray(&mut cfg, true, &pol()).unwrap();
+        assert_eq!(cfg, once);
+        // Off: exception stays with private reject.
+        inject_xray(&mut cfg, false, &pol()).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert!(rules.contains(&xray_local_dns_rule()), "{rules:?}");
+        // Sing-box on/off.
+        let mut cfg = json!({"route":{"rules":[]},"outbounds":[]});
+        inject_singbox(&mut cfg, true, &pol(), "/etc/ddr/cn-block").unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        let dns = rules
+            .iter()
+            .position(|r| *r == sb_local_dns_rule())
+            .unwrap();
+        let priv_at = rules
+            .iter()
+            .position(|r| r.get("action").and_then(|v| v.as_str()) == Some("reject"))
+            .unwrap();
+        assert!(dns < priv_at, "{rules:?}");
+        inject_singbox(&mut cfg, false, &pol(), "/etc/ddr/cn-block").unwrap();
+        assert!(cfg["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .contains(&sb_local_dns_rule()));
+        // Hy2 base + cn: direct(127.0.0.53) before reject(127/8).
+        for yaml in [hy2_base_acl_yaml(), hy2_acl_yaml(&pol())] {
+            let d = yaml.find("direct(127.0.0.53)").unwrap();
+            let r = yaml.find("reject(127.0.0.0/8)").unwrap();
+            assert!(d < r, "{yaml}");
+        }
+        // SS: split, no bare 127.0.0.0/8, .52/.54 blocked.
+        let sets = GeoSets::default();
+        let (text, _) = ss_acl_text_exempt(&sets, &BTreeSet::new(), &[], &[], &[]);
+        assert!(!text.lines().any(|l| l == "127.0.0.0/8"), "{text}");
+        assert!(text.lines().any(|l| l == "127.0.0.52/32"));
+        assert!(text.lines().any(|l| l == "127.0.0.54/31"));
+        assert!(!text.lines().any(|l| l == "127.0.0.53/32"));
     }
 }

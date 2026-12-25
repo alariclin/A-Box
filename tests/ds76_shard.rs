@@ -138,7 +138,13 @@ fn ds76_stale_renew_unreadable_is_partial_rc5() {
 fn ds76_registry_rebuild_failure_is_partial_rc5() {
     let r = root("registry");
     fs::create_dir_all(r.join("etc/systemd/system")).unwrap();
-    write(&r, "etc/ddr/users.d/ok.json", "{}");
+    // R2-1: registry must be the canonical file for its
+    // content identity; an ok.json/{} twin is refused pre-commit.
+    write(
+        &r,
+        "etc/ddr/users.d/xray__vless-in.json",
+        r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[]}"#,
+    );
     write(
         &r,
         "etc/ddr/.env",

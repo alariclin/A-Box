@@ -38,9 +38,9 @@
 set -u
 
 # shellcheck disable=SC2034  # compat surface: read by old client OTA + CI gates
-ABOX_BUILD='2026-12-25-rust-v212'
+ABOX_BUILD='2026-12-25-rust-v213'
 # shellcheck disable=SC2034  # compat surface: version-direction check
-ABOX_BUILD_EPOCH=20261225212
+ABOX_BUILD_EPOCH=20261225213
 # Verified fallback floor for cloudflared (read by
 # scripts/update-core-mirror.sh via sed; keep this exact format).
 # shellcheck disable=SC2034  # compat surface: sed-read by update-core-mirror.sh
@@ -109,7 +109,13 @@ download() {
         esac
         if [ -n "$_max" ]; then
             # shellcheck disable=SC2086
-            wget -q $_wget_opts -O - "$_url" | head -c $((_max + 1)) > "$_dest" || return 1
+            # R2-7: pipeline rc is head's; check PIPESTATUS so
+            # a failed wget cannot pass as an empty success.
+            wget -q $_wget_opts -O - "$_url" | head -c $((_max + 1)) > "$_dest"
+            _ps=("${PIPESTATUS[@]}")
+            if [ "${_ps[0]}" -ne 0 ] || [ "${_ps[1]}" -ne 0 ]; then
+                return 1
+            fi
             _got=$(file_size "$_dest")
             case "$_got" in ''|*[!0-9]*) return 1 ;; esac
             if [ "$_got" -gt "$_max" ]; then

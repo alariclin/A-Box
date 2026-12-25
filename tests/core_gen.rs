@@ -420,12 +420,13 @@ fn xray_config_fields_and_cn_block_whitelist_first() {
     // Phase5: cn-block segment is injected by cnblock (Bash shape);
     // generator emits the api head rule first, then the loopback
     // block rule it inserts after.
-    assert_eq!(rules.len(), 4); // api/loopback/BT/ads (Bash head)
+    assert_eq!(rules.len(), 5); // api/stub-dns/private/BT/ads
     assert_eq!(rules[0]["inboundTag"][0], "api");
     assert_eq!(rules[0]["outboundTag"], "api");
+    assert_eq!(rules[1], cnblock::xray_local_dns_rule());
     // v211 private depth: full private set in base head.
     assert_eq!(
-        rules[1]["ip"],
+        rules[2]["ip"],
         serde_json::json!(cnblock::XRAY_PRIVATE_CIDRS)
     );
     assert_eq!(parsed["log"]["loglevel"], "none");
@@ -433,7 +434,7 @@ fn xray_config_fields_and_cn_block_whitelist_first() {
         parsed["outbounds"][0]["settings"]["domainStrategy"],
         "UseIPv4v6"
     );
-    assert_eq!(rules[1]["outboundTag"], "block");
+    assert_eq!(rules[2]["outboundTag"], "block");
 
     // cn_block off: no cn rules.
     let mut spec = spec_all();
@@ -470,8 +471,9 @@ fn singbox_config_fields_and_cn_rulesets() {
     assert_eq!(parsed["inbounds"][1]["method"], "2022-blake3-aes-256-gcm");
     assert_eq!(parsed["inbounds"][2]["listen_port"], 8444);
     let rules = parsed["route"]["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 4); // sniff/resolve/loopback/BT (Bash head)
+    assert_eq!(rules.len(), 5); // sniff/resolve/stub-dns/private/BT
     assert_eq!(rules[0]["action"], "sniff");
+    assert_eq!(rules[2], cnblock::sb_local_dns_rule());
     assert!(parsed["route"].get("rule_set").is_none());
 }
 

@@ -430,8 +430,14 @@ fn n04_hy2_acl_private_geo_direct_all_and_fail_closed() {
         assert!(cfg.contains(needle), "missing {needle}: {cfg}");
     }
     // Private reject precedes any whitelist direct -- ALL five
-    // private ranges, not just 127.0.0.0/8 (ds125).
-    let first_direct = cfg.find("direct(").unwrap();
+    // private ranges, not just 127.0.0.0/8 (ds125). The v213
+    // stub direct(127.0.0.53) is the one exception, first.
+    assert!(cfg.contains("direct(127.0.0.53)"), "{cfg}");
+    let first_direct = cfg
+        .match_indices("direct(")
+        .map(|(i, _)| i)
+        .find(|i| !cfg[*i..].starts_with("direct(127.0.0.53)"))
+        .unwrap();
     for needle in [
         "reject(127.0.0.0/8)",
         "reject(10.0.0.0/8)",

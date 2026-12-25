@@ -1207,3 +1207,30 @@ mod sign_tests {
         assert!(!verify(&pk, b"abox cert tbs!", &sig2));
     }
 }
+
+#[cfg(test)]
+mod sweep_v210_b_ed25519 {
+    use super::*;
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
+    #[test]
+    fn rfc8032_test_vector_1() {
+        // B-S18: RFC 8032 TEST 1 (empty message).
+        let pk: [u8; 32] = hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a")
+            .try_into()
+            .unwrap();
+        let sig: [u8; 64] = hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e06522490155\
+                                  5fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+            .try_into()
+            .unwrap();
+        assert!(verify(&pk, b"", &sig));
+        assert!(!verify(&pk, b"x", &sig));
+        let mut bad = sig;
+        bad[63] ^= 1;
+        assert!(!verify(&pk, b"", &bad));
+    }
+}

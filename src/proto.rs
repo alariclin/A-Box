@@ -345,7 +345,9 @@ fn skeleton(core: CoreKind) -> Value {
         CoreKind::SingBox => json!({
             "log": {"level": "warn", "timestamp": true},
             "inbounds": [],
-            "outbounds": [{"type": "direct", "tag": "direct"}, {"type": "block", "tag": "block"}],
+            // S2: sing-box block outbound is deprecated/removed
+            // upstream and unreferenced (reject action instead).
+            "outbounds": [{"type": "direct", "tag": "direct"}],
             "route": {"final": "direct", "auto_detect_interface": true, "rules": []}
         }),
         _ => json!({

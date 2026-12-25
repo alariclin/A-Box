@@ -68,6 +68,13 @@ fn normalize_final(path: &Path) -> io::Result<std::path::PathBuf> {
         }
         break;
     }
+    // L1 edge: "/." (or "/./") strips down to end == 0; that is
+    // the root directory, not an empty path (the empty path
+    // failed with a misleading ENOENT). Fail-closed either way,
+    // but "/" is the honest normalization.
+    if end == 0 {
+        return Ok(std::path::PathBuf::from("/"));
+    }
     let trimmed = &bytes[..end];
     if trimmed == b".." || trimmed.ends_with(b"/..") {
         return Err(io::Error::new(
@@ -1649,6 +1656,9 @@ mod deepseek105_safe_open {
             "real/ must open"
         );
         assert!(open_root(Path::new("/")).is_ok());
+        // L1 edge: "/." and "/./" normalize to "/", not "".
+        assert!(open_root(Path::new("/.")).is_ok(), "/. must open root");
+        assert!(open_root(Path::new("/./")).is_ok(), "/./ must open root");
         let uid = unsafe { libc::getuid() };
         let gid = unsafe { libc::getgid() };
         let r = chown_nofollow(

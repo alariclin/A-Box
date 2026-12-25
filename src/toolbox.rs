@@ -910,7 +910,12 @@ pub fn ssh_key_only(root: &Path, force: bool) -> io::Result<Vec<String>> {
         ));
     }
     let rel = "etc/ssh/sshd_config.d/60-abox-key-only.conf";
-    let content = "# Managed by A-Box\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n";
+    // S5: ChallengeResponseAuthentication is the spelling every
+    // OpenSSH accepts (KbdInteractiveAuthentication needs >=8.7;
+    // the old name is its deprecated alias since then). This
+    // path has no sshd probe, so it writes the compatible name;
+    // the trial path probes and writes the native spelling.
+    let content = "# Managed by A-Box\nPasswordAuthentication no\nChallengeResponseAuthentication no\nPubkeyAuthentication yes\n";
     tx::atomic_write(&root.join(rel), content.as_bytes(), 0o644)?;
     Ok(vec![format!(
         "{rel} written (valid key users: {}); reload sshd to apply (systemctl reload ssh/sshd)",

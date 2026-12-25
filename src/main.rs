@@ -2913,7 +2913,8 @@ fn wcfg(root: &std::path::Path, rel: &str, singbox: bool) -> std::io::Result<Val
         }
         Err(_) if singbox => Ok(
             json!({"log":{"level":"warn","timestamp":true},"inbounds":[],
-            "outbounds":[{"type":"direct","tag":"direct"},{"type":"block","tag":"block"}],
+            // S2: no deprecated sing-box block outbound (unreferenced).
+            "outbounds":[{"type":"direct","tag":"direct"}],
             "route":{"final":"direct","auto_detect_interface":true,"rules":[]}}),
         ),
         Err(_) => Ok(json!({"log":{"loglevel":"warning"},"inbounds":[],

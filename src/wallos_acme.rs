@@ -396,6 +396,11 @@ pub fn wallos_state_text(spec: &WallosSpec) -> PResult<String> {
         "IMAGE={}\nPORT={}\nTZ={}\nBIND={}\n",
         spec.image, spec.port, spec.tz, spec.bind
     );
+    // B-C19: bind6 must round-trip or repair silently drops
+    // the IPv6 publication.
+    if let Some(b6) = &spec.bind6 {
+        out.push_str(&format!("BIND6={b6}\n"));
+    }
     if let Some(mode) = spec.mode {
         out.push_str(&format!("MODE={}\n", mode.as_str()));
         if mode == WallosMode::CfTunnel {
@@ -471,6 +476,7 @@ pub fn wallos_spec_from_state(state: &BTreeMap<String, String>) -> PResult<Wallo
             .ok_or_else(|| Invalid("state PORT missing/invalid".into()))?,
         tz: get("TZ").unwrap_or("UTC").to_string(),
         bind: get("BIND").unwrap_or("127.0.0.1").to_string(),
+        bind6: get("BIND6").map(|s| s.to_string()),
         mode,
         pubport,
         cfhost: get("CFHOST").map(|s| s.to_string()),
@@ -1764,5 +1770,19 @@ mod tests {
         assert!(units[0]
             .1
             .contains("ExecStart=/usr/local/bin/abox-rs acme renew --root / --live\n"));
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_wallos {
+    use super::*;
+    #[test]
+    fn bind6_round_trips() {
+        let spec = WallosSpec { bind6: Some("::1".into()), ..WallosSpec::default() };
+        let text = wallos_state_text(&spec).unwrap();
+        assert!(text.contains("BIND6=::1\n"), "{text}");
+        let back = wallos_spec_from_state(&wallos_parse_state(&text)).unwrap();
+        assert_eq!(back.bind6.as_deref(), Some("::1"));
+        assert_eq!(back.port_specs().len(), 2);
     }
 }

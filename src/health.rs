@@ -293,7 +293,13 @@ pub fn sni_org_cdn_penalty(domain: &str, org: &str) -> i64 {
 /// (awk `int` truncates toward zero). `None` on non-finite input --
 /// Bash only ever feeds it regex-validated decimal timings.
 pub fn sni_raw_score(app_s: f64, start_s: f64, total_s: f64, penalty: i64) -> Option<i64> {
-    if !app_s.is_finite() || !start_s.is_finite() || !total_s.is_finite() {
+    if !app_s.is_finite()
+        || !start_s.is_finite()
+        || !total_s.is_finite()
+        || app_s < 0.0
+        || start_s < 0.0
+        || total_s < 0.0
+    {
         return None;
     }
     Some((app_s * 1000.0 + start_s * 220.0 + total_s * 60.0 + penalty as f64) as i64)
@@ -2130,9 +2136,9 @@ pub fn valid_public_ip(s: &str) -> bool {
             // 2001:20::/28. (NAT64 64:ff9b::/96 is outside
             // 2000::/3 and already refused above -- N-66 dead code
             // removed.)
-            seg[0] != 0x3fff
+            !(seg[0] == 0x3fff && seg[1] & 0xf000 == 0)
                 && !(seg[0] == 0x2001 && seg[1] == 0x0db8)
-                && !(seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] & 0xff00 == 0)
+                && !(seg[0] == 0x2001 && seg[1] == 0x0002 && seg[2] == 0)
                 && !(seg[0] == 0x2001 && seg[1] == 0x0000)
                 && !(seg[0] == 0x2001 && seg[1] == 0x0003)
                 && !(seg[0] == 0x2001 && seg[1] & 0xfff0 == 0x0010)

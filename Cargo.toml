@@ -46,7 +46,7 @@ libc = "0.2"
 # No Tokio: host/network actions go through the Executor argv seam
 # (system curl/openssl), so no HTTP client dependency is needed.
 [profile.release]
-opt-level = "s"
+opt-level = "z"  # v209: x86_64 musl 5003816 exceeded 5000000 size gate under opt=s; z for size
 lto = "fat"
 codegen-units = 1
 strip = "symbols"

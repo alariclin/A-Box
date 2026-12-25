@@ -86,21 +86,21 @@ mkdir -p "$WORK/home"
 out="$(run_install "$WORK/path-openssl" "$WORK/release" "$WORK/inst1" 0)"; rc=$?
 [[ $rc == 0 && "$out" == *"meta signature verified via openssl (no python3"* \
    && "$out" == *"neon-ch-fixture-ran"* && -x "$WORK/inst1/abox-rs" ]]
-check "H01 no-python openssl verify installs" $?
+cond=$?; check "H01 no-python openssl verify installs" $cond
 
 out="$(run_install "$WORK/path-openssl" "$WORK/release-tampered" "$WORK/inst2" 0)"; rc=$?
 [[ $rc != 0 && "$out" == *"signature verification FAILED"* && ! -e "$WORK/inst2/abox-rs" ]]
-check "H01 tampered meta refused without python" $?
+cond=$?; check "H01 tampered meta refused without python" $cond
 
 out="$(run_install "$WORK/path-bare" "$WORK/release" "$WORK/inst3" 0)"; rc=$?
 [[ $rc != 0 && "$out" == *"refusing unverified meta"* \
    && "$out" == *"ABOX_ALLOW_UNVERIFIED_META=1"* && ! -e "$WORK/inst3/abox-rs" ]]
-check "H01 unverifiable meta fail-closed by default" $?
+cond=$?; check "H01 unverifiable meta fail-closed by default" $cond
 
 out="$(run_install "$WORK/path-bare" "$WORK/release" "$WORK/inst4" 1)"; rc=$?
 [[ $rc == 0 && "$out" == *"explicit compatibility opt-in"* \
    && "$out" == *"neon-ch-fixture-ran"* && -x "$WORK/inst4/abox-rs" ]]
-check "H01 explicit opt-in compatibility path" $?
+cond=$?; check "H01 explicit opt-in compatibility path" $cond
 
 # --- H-15: paginated asset lists merge every page --------------
 # Page 1 carries SHA256SUMS; page 2 does not. The old

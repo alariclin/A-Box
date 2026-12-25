@@ -343,8 +343,8 @@ fn cnblock_inject_strip_idempotent() {
     let rules = cfg["routing"]["rules"].as_array().unwrap();
     // private, bittorrent head, whitelist, geosite:cn, geoip:cn, google
     assert_eq!(rules.len(), 6);
-    // 60 exact full: + 18 shared suffix domain: exemptions.
-    assert_eq!(rules[2]["domain"].as_array().unwrap().len(), 60 + 18);
+    // 60 exact full: + 23 shared suffix domain: exemptions.
+    assert_eq!(rules[2]["domain"].as_array().unwrap().len(), 60 + 23);
     assert!(rules[2]["domain"][0].as_str().unwrap().starts_with("full:"));
     assert_eq!(
         rules[2]["domain"]
@@ -353,7 +353,7 @@ fn cnblock_inject_strip_idempotent() {
             .iter()
             .filter(|d| d.as_str().unwrap().starts_with("domain:"))
             .count(),
-        18
+        23
     );
     assert_eq!(cfg["routing"]["domainStrategy"], json!("IPOnDemand"));
     cnblock::inject_xray(&mut cfg, false, &policy).unwrap();

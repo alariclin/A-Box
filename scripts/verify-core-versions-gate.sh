@@ -38,6 +38,18 @@ for key in required:
         fail(f"CORE-VERSIONS missing or empty record: {key}")
 if seen["schema"] != "1":
     fail(f"CORE-VERSIONS schema is {seen['schema']}, expected 1")
+import datetime
+try:
+    ts = datetime.datetime.strptime(seen["updated_at_utc"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=datetime.timezone.utc)
+except ValueError:
+    fail("updated_at_utc malformed")
+now = datetime.datetime.now(datetime.timezone.utc)
+if ts > now + datetime.timedelta(days=1) or ts < now - datetime.timedelta(days=366):
+    fail("updated_at_utc out of window")
+for core in ("Xray", "sing-box", "Hysteria", "Shadowsocks", "cloudflared", "wgcf"):
+    ver = seen[core].removeprefix("app/").removeprefix("v")
+    if not re.fullmatch(r"\d+\.\d+\.\d+", ver):
+        fail(f"{core} version malformed: {seen[core]}")
 referenced = set()
 for key in assets:
     val = seen[key]
@@ -48,9 +60,16 @@ for key in assets:
     path = os.path.join(d, val)
     if os.path.islink(path) or not os.path.isfile(path):
         fail(f"CORE-VERSIONS record {key}={val} has no regular file in {d}/")
+    if val in referenced:
+        fail(f"asset file {val} referenced by multiple slots")
     referenced.add(val)
 for base in sorted(os.listdir(d)):
-    if not os.path.isfile(os.path.join(d, base)):
+    path = os.path.join(d, base)
+    if os.path.islink(path):
+        fail(f"symlink in verified dir: {base}")
+    if os.path.isdir(path):
+        fail(f"subdirectory in verified dir: {base}")
+    if not os.path.isfile(path):
         continue
     if base in ("CORE-VERSIONS", "SHA256SUMS", "SHA256SUMS.incoming") or base.endswith(".sig"):
         continue

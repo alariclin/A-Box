@@ -1392,37 +1392,75 @@ impl DiagReport {
     }
 
     fn clean(s: &str) -> String {
-        // One line per check: strip control chars so a hostile or
-        // broken detail string cannot forge extra report lines.
-        // L7 defence in depth: also mask secret-shaped
-        // KEY=value / KEY: value and URI userinfo, so a caller
-        // that forgot to pre-redact cannot leak through detail.
+        // One line per check: strip control + bidi/format chars
+        // so a hostile detail cannot forge lines or spoof text.
+        // Mask secret-shaped KEY=value, KEY: value (cross-token),
+        // "Bearer <tok>" and URI userinfo (B-C15).
         let flat: String = s
             .chars()
-            .map(|c| if c.is_control() { ' ' } else { c })
-            .collect();
-        flat.split(' ')
-            .map(|tok| {
-                if let Some((k, _v)) = tok.split_once('=') {
-                    let ku = k.to_ascii_uppercase();
-                    if [
-                        "PASS", "SECRET", "PRIVATE", "TOKEN", "OBFS", "UUID", "SHORT_ID", "PSK",
-                    ]
-                    .iter()
-                    .any(|m| ku.contains(m))
-                    {
-                        return format!("{k}=***");
-                    }
+            .map(|c| {
+                if c.is_control()
+                    || matches!(c, '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                        | '\u{200e}' | '\u{200f}' | '\u{feff}')
+                {
+                    ' '
+                } else {
+                    c
                 }
-                if let Some((scheme, rest)) = tok.split_once("://") {
-                    if let Some((_, host)) = rest.rsplit_once('@') {
-                        return format!("{scheme}://***@{host}");
-                    }
-                }
-                tok.to_string()
             })
-            .collect::<Vec<_>>()
-            .join(" ")
+            .collect();
+        let secretish = |k: &str| {
+            let ku = k
+                .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .to_ascii_uppercase();
+            [
+                "PASS", "SECRET", "PRIVATE", "TOKEN", "OBFS", "UUID", "SHORT_ID", "PSK",
+                "CREDENTIAL", "APIKEY", "API_KEY", "AUTH",
+            ]
+            .iter()
+            .any(|m| ku.contains(m))
+        };
+        let toks: Vec<&str> = flat.split(' ').collect();
+        let mut out: Vec<String> = Vec::new();
+        let mut mask_next = false;
+        for tok in toks {
+            if mask_next {
+                out.push("***".to_string());
+                mask_next = false;
+                continue;
+            }
+            if tok.eq_ignore_ascii_case("bearer") {
+                out.push(tok.to_string());
+                mask_next = true;
+                continue;
+            }
+            if let Some((k, _v)) = tok.split_once('=') {
+                if secretish(k) {
+                    out.push(format!("{k}=***"));
+                    continue;
+                }
+            }
+            // KEY: value / KEY:value forms
+            if let Some((k, v)) = tok.split_once(':') {
+                if secretish(k) && !k.contains('/') {
+                    if v.is_empty() {
+                        out.push(format!("{k}:"));
+                        mask_next = true;
+                    } else {
+                        out.push(format!("{k}:***"));
+                    }
+                    continue;
+                }
+            }
+            if let Some((scheme, rest)) = tok.split_once("://") {
+                if let Some((_, host)) = rest.rsplit_once('@') {
+                    out.push(format!("{scheme}://***@{host}"));
+                    continue;
+                }
+            }
+            out.push(tok.to_string());
+        }
+        out.join(" ")
     }
 
     pub fn render_text(&self) -> String {
@@ -1511,35 +1549,35 @@ impl DiagReport {
         let (p, w, f, u) = self.counts();
         json!({
             "overall": self.overall().as_str(),
-            "conclusion": self.conclusion(),
+            "conclusion": Self::clean(&self.conclusion()),
             "exit_code": self.exit_code(),
             "findings": self.findings().iter().map(|x| json!({
-                "code": x.code, "status": x.status.as_str(),
+                "code": Self::clean(&x.code), "status": x.status.as_str(),
                 "subject": Self::clean(&x.subject), "detail": Self::clean(&x.detail),
-                "next_action": x.next_action,
+                "next_action": Self::clean(&x.next_action),
             })).collect::<Vec<_>>(),
             "counts": {"pass": p, "warn": w, "fail": f, "unknown": u},
             "ports": self.ports.iter().map(|x| json!({
                 "port": x.port, "proto": x.proto.as_str(),
-                "listening": x.listening, "owner": x.owner,
+                "listening": x.listening, "owner": x.owner.as_deref().map(Self::clean),
                 "status": x.status().as_str(),
             })).collect::<Vec<_>>(),
             "services": self.services.iter().map(|x| json!({
-                "name": x.name, "active": x.active, "enabled": x.enabled,
+                "name": Self::clean(&x.name), "active": x.active, "enabled": x.enabled,
                 "status": x.status().as_str(),
             })).collect::<Vec<_>>(),
             "certs": self.certs.iter().map(|x| json!({
-                "path": x.path, "days_left": x.days_left, "san": x.san,
+                "path": Self::clean(&x.path), "days_left": x.days_left, "san": x.san.as_deref().map(Self::clean),
                 "status": x.status().as_str(),
             })).collect::<Vec<_>>(),
             "disks": self.disks.iter().map(|x| json!({
-                "mount": x.mount, "total_bytes": x.total_bytes,
+                "mount": Self::clean(&x.mount), "total_bytes": x.total_bytes,
                 "free_bytes": x.free_bytes,
                 "used_percent_x100": x.used_percent_x100().map(|v| v as u64),
                 "status": x.status().as_str(),
             })).collect::<Vec<_>>(),
             "items": self.items.iter().map(|x| json!({
-                "section": x.section, "name": x.name,
+                "section": Self::clean(&x.section), "name": Self::clean(&x.name),
                 "status": x.status.as_str(), "detail": Self::clean(&x.detail),
             })).collect::<Vec<_>>(),
         })
@@ -3333,5 +3371,20 @@ mod arena_d_tests {
           {"name":"eth0","traffic":{"month":[{"date":{"year":2026,"month":12},"rx":100,"tx":200}]}}
         ]}"#;
         assert!(parse_vnstat_month(doc, Some("eth0"), 2026, 12).is_err());
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_health {
+    use super::*;
+    #[test]
+    fn clean_masks_colon_and_bearer() {
+        assert_eq!(DiagReport::clean("password: hunter2 ok"), "password: *** ok");
+        assert_eq!(DiagReport::clean("token:abc"), "token:***");
+        assert_eq!(DiagReport::clean("Authorization Bearer xyz end"), "Authorization Bearer *** end");
+        assert_eq!(DiagReport::clean("PASS=x"), "PASS=***");
+        assert!(!DiagReport::clean("a\u{202e}b").contains('\u{202e}'));
+        assert_eq!(DiagReport::clean("see https://u:p@h.example/x"),
+                   "see https://***@h.example/x");
     }
 }

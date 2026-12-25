@@ -915,6 +915,17 @@ pub fn ssh_key_only(root: &Path, force: bool) -> io::Result<Vec<String>> {
     // the old name is its deprecated alias since then). This
     // path has no sshd probe, so it writes the compatible name;
     // the trial path probes and writes the native spelling.
+    // B-C04: never overwrite a foreign same-name drop-in.
+    if let Ok(existing) = crate::safe_open::read_capped_string_nofollow(
+        root.join(rel),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        if existing.lines().next() != Some("# Managed by A-Box") {
+            return Err(invalid(format!(
+                "{rel} exists without the A-Box marker (foreign drop-in); refusing to overwrite"
+            )));
+        }
+    }
     let content = "# Managed by A-Box\nPasswordAuthentication no\nChallengeResponseAuthentication no\nPubkeyAuthentication yes\n";
     tx::atomic_write(&root.join(rel), content.as_bytes(), 0o644)?;
     Ok(vec![format!(
@@ -929,6 +940,22 @@ pub fn ssh_key_only(root: &Path, force: bool) -> io::Result<Vec<String>> {
 
 pub fn ssh_key_only_remove(root: &Path) -> io::Result<Vec<String>> {
     let rel = "etc/ssh/sshd_config.d/60-abox-key-only.conf";
+    // B-C04: only our marker drop-in is removed.
+    match crate::safe_open::read_capped_string_nofollow(
+        root.join(rel),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        Ok(t) if t.lines().next() != Some("# Managed by A-Box") => {
+            return Err(invalid(format!(
+                "{rel} has no A-Box marker (foreign drop-in); refusing to remove"
+            )));
+        }
+        Ok(_) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Ok(vec!["key-only drop-in absent".into()]);
+        }
+        Err(e) => return Err(e),
+    }
     match fs::remove_file(root.join(rel)) {
         Ok(()) => Ok(vec![format!("{rel} removed; reload sshd to apply")]),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(vec!["key-only drop-in absent".into()]),

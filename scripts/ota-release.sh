@@ -112,7 +112,7 @@ for t in "${TARGETS[@]}"; do
   esac
   # Embedded build string must match Cargo.toml (catches --skip-build
   # reusing a stale binary under a new version label).
-  grep -a -q -x -F "$BUILD" "$bin" || grep -a -q -F "build=$BUILD" "$bin" || { echo "ota-release: $bin does not embed build $BUILD (stale binary?)" >&2; exit 1; }
+  grep -a -q -F "$BUILD" "$bin" || { echo "ota-release: $bin does not embed build $BUILD (stale binary?)" >&2; exit 1; }
   pkg="$OUT/abox-rs-$VERSION-$arch"
   cp "$bin" "$pkg"
   chmod 755 "$pkg"

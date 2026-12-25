@@ -87,6 +87,13 @@ pub struct Page {
 
 impl Page {
     pub fn new(title: Text, options: Vec<(u32, Text)>) -> Self {
+        // B-C37: drop duplicate option numbers and option 0
+        // (back), first occurrence wins.
+        let mut seen = std::collections::HashSet::new();
+        let options: Vec<(u32, Text)> = options
+            .into_iter()
+            .filter(|(n, _)| *n != 0 && seen.insert(*n))
+            .collect();
         Page {
             title,
             title_red: false,
@@ -179,6 +186,18 @@ pub fn render(lang: &str, theme: Theme, page: &Page) -> String {
     // domains, numbers) so the terminal bidi algorithm keeps
     // them in place; other languages render byte-identical.
     let iso = |s: String| {
+        // B-C37: raw note/label/title sanitization.
+        let s: String = s
+            .chars()
+            .filter(|c| {
+                (*c == '\t' || *c == '\n' || !c.is_control())
+                    && !matches!(
+                        c,
+                        '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}'
+                            | '\u{200f}' | '\u{61c}'
+                    )
+            })
+            .collect();
         if lang == "fa" {
             crate::menu::bidi_isolate_ltr(&s)
         } else {

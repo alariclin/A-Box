@@ -430,9 +430,12 @@ impl DnsSpec {
     /// wrote, so off/switch only restores over byte-identical
     /// managed files, never over operator edits. Extra fields are
     /// ignored by Bash/menu parsers (split on ';', key lookup).
-    fn state_line(&self, rsha: Option<&str>, dsha: Option<&str>) -> String {
+    fn state_line(&self, backend: DnsBackend, rsha: Option<&str>, dsha: Option<&str>) -> String {
+        // L7: record the detected backend, not a hardcoded
+        // "resolved" (generic/NetworkManager hosts were lied to).
         let mut out = format!(
-            "backend=resolved;mode={};v4={};v6={}",
+            "backend={};mode={};v4={};v6={}",
+            backend.as_str(),
             self.mode(),
             self.v4.join(","),
             self.v6.join(",")
@@ -509,6 +512,30 @@ impl DnsSpec {
 /// systemd-resolved backend; DoT additionally a valid TLS auth
 /// hostname and systemd >= 245, DoH systemd >= 247. An unknown
 /// systemd major (`None`) fails closed for both, as in Bash.
+/// Root-marker backend detection for the state record (L7):
+/// resolved stub symlink / runtime dir, else NetworkManager
+/// config, else generic. Never guesses resolved.
+pub fn detect_dns_backend(root: &Path) -> DnsBackend {
+    let resolv = root.join("etc/resolv.conf");
+    if let Ok(target) = fs::read_link(&resolv) {
+        let t = target.display().to_string();
+        if t.contains("systemd/resolve") {
+            return DnsBackend::Resolved;
+        }
+        if t.contains("NetworkManager") {
+            return DnsBackend::NetworkManager;
+        }
+    }
+    if root.join("run/systemd/resolve").is_dir() || root.join("etc/systemd/resolved.conf").exists()
+    {
+        return DnsBackend::Resolved;
+    }
+    if root.join("etc/NetworkManager/NetworkManager.conf").exists() {
+        return DnsBackend::NetworkManager;
+    }
+    DnsBackend::Generic
+}
+
 pub fn dns_live_gate(
     mode: DnsMode,
     backend: DnsBackend,
@@ -1686,7 +1713,8 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
         }
         tx.write(
             STATE_REL,
-            spec.state_line(rsha.as_deref(), dsha.as_deref()).as_bytes(),
+            spec.state_line(detect_dns_backend(root), rsha.as_deref(), dsha.as_deref())
+                .as_bytes(),
             0o600,
         )?;
         notes.push(format!(

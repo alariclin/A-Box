@@ -2329,6 +2329,50 @@ pub fn apply_service_units_init(
 /// .ota-version too; atomic swap via Tx.
 pub const OTA_TARGET_REL: &str = "usr/local/bin/abox-rs";
 
+/// Debian /usr/local is 2775 root:staff by default: any staff
+/// member can rename-replace a 0755 root-owned binary in a
+/// group-writable directory (dir write, not file write, governs
+/// replacement). Refusing would break every stock Debian
+/// install and chmod-ing the dir would fight the distro
+/// convention/other software, so: verify the installed file is
+/// 0755 (+root-owned when we are root) and warn loudly when the
+/// directory is group/world-writable.
+pub fn ota_target_dir_warning(root: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = root.join("usr/local/bin");
+    let mode = fs::metadata(&dir).ok()?.mode() & 0o7777;
+    if mode & 0o022 != 0 {
+        Some(format!(
+            "WARNING: usr/local/bin is mode {mode:04o} (group/world-writable, e.g. Debian staff 2775):              a group member can replace abox-rs despite its 0755 root ownership;              consider chmod 0755 /usr/local/bin if staff is not trusted"
+        ))
+    } else {
+        None
+    }
+}
+
+fn ota_verify_installed(root: &Path, changed: &mut Vec<String>) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    let p = root.join(OTA_TARGET_REL);
+    let m = fs::metadata(&p)?;
+    if m.mode() & 0o777 != 0o755 {
+        return Err(ota_invalid(format!(
+            "installed {OTA_TARGET_REL} mode {:04o} != 0755",
+            m.mode() & 0o7777
+        )));
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { libc::geteuid() } == 0 && m.uid() != 0 {
+        return Err(ota_invalid(format!(
+            "installed {OTA_TARGET_REL} owner uid {} != root",
+            m.uid()
+        )));
+    }
+    if let Some(w) = ota_target_dir_warning(root) {
+        changed.push(w);
+    }
+    Ok(())
+}
+
 fn parse_version_tuple(v: &str) -> Option<Vec<u64>> {
     let v = v.strip_prefix('v').unwrap_or(v);
     if v.is_empty() {
@@ -2840,6 +2884,7 @@ pub fn apply_ota_with_keys(
     match r {
         Ok(()) => {
             tx.commit()?;
+            ota_verify_installed(root, &mut changed)?;
             Ok(changed)
         }
         Err(e) => Err(err_with_rollback(e, tx.rollback())),
@@ -2992,7 +3037,9 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
     match r {
         Ok(()) => {
             tx.commit()?;
-            Ok(vec![OTA_TARGET_REL.into()])
+            let mut changed = vec![OTA_TARGET_REL.into()];
+            ota_verify_installed(root, &mut changed)?;
+            Ok(changed)
         }
         Err(e) => Err(err_with_rollback(e, tx.rollback())),
     }
@@ -4072,5 +4119,26 @@ mod ds15_tests {
             Some("abox-singbox")
         );
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod neon_v209_ota_dir_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+    #[test]
+    fn debian_2775_dir_warns_755_does_not() {
+        let d = std::env::temp_dir().join(format!("abox-v209-ota-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("usr/local/bin")).unwrap();
+        fs::set_permissions(d.join("usr/local/bin"), fs::Permissions::from_mode(0o2775)).unwrap();
+        let w = ota_target_dir_warning(&d).expect("2775 must warn");
+        assert!(
+            w.contains("2775") || w.contains("group/world-writable"),
+            "{w}"
+        );
+        fs::set_permissions(d.join("usr/local/bin"), fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(ota_target_dir_warning(&d).is_none());
+        let _ = fs::remove_dir_all(&d);
     }
 }

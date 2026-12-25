@@ -38,9 +38,9 @@
 set -u
 
 # shellcheck disable=SC2034  # compat surface: read by old client OTA + CI gates
-ABOX_BUILD='2026-12-24-rust-v208'
+ABOX_BUILD='2026-12-25-rust-v209'
 # shellcheck disable=SC2034  # compat surface: version-direction check
-ABOX_BUILD_EPOCH=20261224208
+ABOX_BUILD_EPOCH=20261225209
 # Verified fallback floor for cloudflared (read by
 # scripts/update-core-mirror.sh via sed; keep this exact format).
 # shellcheck disable=SC2034  # compat surface: sed-read by update-core-mirror.sh
@@ -399,6 +399,27 @@ PY
 # attempt_install DIR -- create DIR, stage $PKG inside it, then
 # rename onto DIR/abox-rs. Any failure removes the staged file
 # and returns nonzero; the caller decides fallback vs die.
+# Debian /usr/local/bin is 2775 root:staff: a staff member can
+# rename-replace even a 0755 root-owned binary (directory write
+# governs replacement). Refusing/chmod-ing the dir would break
+# stock Debian / fight the distro convention, so warn loudly and
+# verify the installed file mode/owner instead.
+warn_writable_install_dir() {
+    _mode=$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || printf '')
+    case "$_mode" in ''|*[!0-9]*) return 0 ;; esac
+    if [ $((0$_mode & 022)) -ne 0 ]; then
+        log "WARNING: $1 is mode $_mode (group/world-writable, e.g. Debian staff 2775): a group member can replace abox-rs despite 0755 root ownership; consider chmod 0755 $1 if the group is not trusted"
+    fi
+}
+verify_installed() {
+    _mode=$(stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1" 2>/dev/null || printf '')
+    [ "$_mode" = '755' ] || { log "installed $1 mode $_mode != 755; refusing"; return 1; }
+    if [ "$(id -u 2>/dev/null || printf '1000')" = '0' ]; then
+        _uid=$(stat -c %u "$1" 2>/dev/null || stat -f %u "$1" 2>/dev/null || printf '')
+        [ "$_uid" = '0' ] || { log "installed $1 owner uid $_uid != root; refusing"; return 1; }
+    fi
+    warn_writable_install_dir "$(dirname "$1")"
+}
 attempt_install() {
     _dir="$1"
     mkdir -p "$_dir" 2>/dev/null || return 1
@@ -407,7 +428,8 @@ attempt_install() {
     _staged=$(mktemp "$_dir/.abox-rs.tmp.XXXXXX" 2>/dev/null) || return 1
     if cp "$PKG" "$_staged" 2>/dev/null \
         && chmod 755 "$_staged" 2>/dev/null \
-        && mv -f "$_staged" "$_dir/abox-rs" 2>/dev/null; then
+        && mv -f "$_staged" "$_dir/abox-rs" 2>/dev/null \
+        && verify_installed "$_dir/abox-rs"; then
         return 0
     fi
     rm -f "$_staged" 2>/dev/null
@@ -534,6 +556,7 @@ main() {
 
     # Already-current fast path: installed binary matches meta sha.
     if [ -x "$DEST" ] && [ "$(sha256_of "$DEST")" = "$META_SHA256" ]; then
+        verify_installed "$DEST" || die "existing $DEST failed mode/owner verification"
         log "abox-rs $META_VERSION already installed at $DEST"
         trap - EXIT INT TERM
         rm -rf "$WORKDIR"

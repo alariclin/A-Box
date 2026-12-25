@@ -266,6 +266,9 @@ fn n65_acme_apply_openrc_periodic_systemd_unchanged() {
             "etc/hysteria/config.yaml",
             "listen: :443\nauth:\n  type: password\n  password: 'x'\ntls:\n  cert: /etc/hysteria/server.crt\n  key: /etc/hysteria/server.key\n",
         );
+        // M08: acme apply refuses an empty Hy2 password (broken
+        // main link); the fixture carries it in .env like prod.
+        write(&r, "etc/ddr/.env", "HY2_PASS=x\nHY2_BASE_PORT=443\n");
         if openrc {
             fs::create_dir_all(r.join("etc/init.d")).unwrap();
         } else {

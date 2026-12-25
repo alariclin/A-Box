@@ -109,11 +109,17 @@ jobs:
           git checkout -b "$branch"
           git add data/sni-candidates.txt src/sni_library.rs
           git commit -m update
-          # Token only in the push URL for this step; checkout
-          # above ran with persist-credentials: false.
+          # Token via extraheader in git's ENVIRONMENT, never in
+          # argv or the remote URL (ps / .git/config exposure);
+          # checkout above ran with persist-credentials: false.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0='http.https://github.com/.extraheader'
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
           git push --force-with-lease \
-            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "https://github.com/${GITHUB_REPOSITORY}.git" \
             "$branch"
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           counts="$(python3 - <<'PY'
           import json, os
           r = json.load(open(os.environ["RUNNER_TEMP"] + "/sni-refresh-report.json"))

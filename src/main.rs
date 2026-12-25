@@ -11749,11 +11749,40 @@ fn wired_cmd(
                         }
                     }
                 }
-                let state = crate::safe_open::read_capped_string(
+                // L6: a present-but-unreadable/corrupt state is
+                // an error, not version=null ok. Only NotFound
+                // (no install yet) verifies version-less, and
+                // then the bundle's own .abox-state (when beside
+                // the manifest) supplies the version cross-check.
+                let state = match crate::safe_open::read_capped_string(
                     root.join("opt/wallos").join(wallos_acme::WALLOS_STATE_FILE),
                     crate::safe_open::CAP_CONFIG_BYTES,
-                )
-                .ok();
+                ) {
+                    Ok(t) => Some(t),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => {
+                        return Err(werr(format!(
+                            "wallos state unreadable ({e}); backup-verify cannot cross-check version (L6)"
+                        )))
+                    }
+                };
+                let bundle_state = manifest_path.parent().and_then(|b| {
+                    crate::safe_open::read_capped_string(
+                        b.join(".abox-state"),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    )
+                    .ok()
+                });
+                if let (Some(cur), Some(bun)) = (&state, &bundle_state) {
+                    let cv = wallos_acme::wallos_parse_state(cur).get("VERSION").cloned();
+                    let bv = wallos_acme::wallos_parse_state(bun).get("VERSION").cloned();
+                    if bv.is_some() && cv != bv {
+                        return Err(werr(format!(
+                            "backup .abox-state VERSION {bv:?} != current state VERSION {cv:?}; refusing verify (L6)"
+                        )));
+                    }
+                }
+                let state = state.or(bundle_state);
                 match wallos_acme::wallos_validate_backup_manifest(&members, state.as_deref()) {
                     Ok(s) => Ok(vec![format!(
                         "backup manifest ok members={} total_bytes={} db_bytes={} version={:?}",

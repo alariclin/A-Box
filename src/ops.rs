@@ -1908,7 +1908,11 @@ fn mta_invocation(kind: MtaKind, to: &str, subject: &str, body: &str) -> (Vec<St
             vec!["-t".into(), "-i".into()],
             render_email_message(to, subject, body),
         ),
-        MtaKind::Msmtp => (vec!["-t".into()], render_email_message(to, subject, body)),
+        // L7: msmtp -i too, else a lone "." body line truncates.
+        MtaKind::Msmtp => (
+            vec!["-t".into(), "-i".into()],
+            render_email_message(to, subject, body),
+        ),
         MtaKind::Mailx => {
             let mut payload = body.to_string();
             if !payload.ends_with('\n') {

@@ -528,7 +528,20 @@ pub fn uninstall_family(
         match rmdir_rel(root, &row.path) {
             Ok(()) => report.removed.push(row.path.clone()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => report.kept_nonempty_dirs.push(row.path.clone()),
+            // L5: only ENOTEMPTY/EEXIST is "kept non-empty";
+            // permission/IO errors keep the dir too but must
+            // say why, not masquerade as non-empty.
+            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY) | Some(libc::EEXIST)) => {
+                report.kept_nonempty_dirs.push(row.path.clone())
+            }
+            Err(e) => {
+                report.kept_nonempty_dirs.push(row.path.clone());
+                report.notes.push(format!(
+                    "kept dir {}: rmdir failed ({e}, kind {:?}) -- not a non-empty dir",
+                    row.path,
+                    e.kind()
+                ));
+            }
         }
     }
     // Forget rows only for what is actually gone; drifted and
@@ -1079,7 +1092,7 @@ fn trial_timer_ours(root: &Path) -> bool {
     !ancestor_unsafe(root, rel)
         && is_regular_nofollow(&root.join(rel))
         && crate::safe_open::read_capped_string_nofollow(
-            &root.join(rel),
+            root.join(rel),
             crate::safe_open::CAP_CONFIG_BYTES,
         )
         .map(|t| t.contains(TRIAL_TIMER_MARKER))
@@ -1095,7 +1108,7 @@ fn wgcf_owned(root: &Path) -> bool {
             return None;
         }
         crate::safe_open::read_capped_string_nofollow(
-            &root.join(rel),
+            root.join(rel),
             crate::safe_open::CAP_CONFIG_BYTES,
         )
         .ok()
@@ -1751,7 +1764,7 @@ pub fn uninstall_plan(
         ] {
             if is_regular_nofollow(&root.join(rel)) && !ancestor_unsafe(root, rel) {
                 let ours = crate::safe_open::read_capped_string_nofollow(
-                    &root.join(rel),
+                    root.join(rel),
                     crate::safe_open::CAP_CONFIG_BYTES,
                 )
                 .map(|t| {
@@ -1772,7 +1785,7 @@ pub fn uninstall_plan(
             let rel = "etc/crontabs/root";
             if is_regular_nofollow(&root.join(rel))
                 && crate::safe_open::read_capped_string_nofollow(
-                    &root.join(rel),
+                    root.join(rel),
                     crate::safe_open::CAP_CONFIG_BYTES,
                 )
                 .map(|t| t.contains(TRIAL_TIMER_MARKER))

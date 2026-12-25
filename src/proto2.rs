@@ -254,6 +254,21 @@ impl TuicSpec {
                 return Err(invalid("tuic spki_pin is not a base64 SHA256 (44 chars)"));
             }
         }
+        // L7: server (link/outbound host) and cert!=key, spki pin
+        // must really decode to 32 bytes (shape alone let a
+        // non-canonical pin through).
+        if !self.server.is_empty() {
+            uri_host(&self.server)?;
+        }
+        if self.certificate_path == self.key_path {
+            return Err(invalid("tuic certificate_path == key_path"));
+        }
+        if let Some(pin) = &self.spki_pin {
+            let p = pin.trim();
+            if !p.is_empty() && crate::core::base64_decode(p).map(|b| b.len()) != Some(32) {
+                return Err(invalid("tuic spki_pin does not decode to 32 bytes"));
+            }
+        }
         check_listen(&self.listen)
     }
 

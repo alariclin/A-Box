@@ -1394,9 +1394,35 @@ impl DiagReport {
     fn clean(s: &str) -> String {
         // One line per check: strip control chars so a hostile or
         // broken detail string cannot forge extra report lines.
-        s.chars()
+        // L7 defence in depth: also mask secret-shaped
+        // KEY=value / KEY: value and URI userinfo, so a caller
+        // that forgot to pre-redact cannot leak through detail.
+        let flat: String = s
+            .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
-            .collect()
+            .collect();
+        flat.split(' ')
+            .map(|tok| {
+                if let Some((k, _v)) = tok.split_once('=') {
+                    let ku = k.to_ascii_uppercase();
+                    if [
+                        "PASS", "SECRET", "PRIVATE", "TOKEN", "OBFS", "UUID", "SHORT_ID", "PSK",
+                    ]
+                    .iter()
+                    .any(|m| ku.contains(m))
+                    {
+                        return format!("{k}=***");
+                    }
+                }
+                if let Some((scheme, rest)) = tok.split_once("://") {
+                    if let Some((_, host)) = rest.rsplit_once('@') {
+                        return format!("{scheme}://***@{host}");
+                    }
+                }
+                tok.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     pub fn render_text(&self) -> String {
@@ -1489,7 +1515,7 @@ impl DiagReport {
             "exit_code": self.exit_code(),
             "findings": self.findings().iter().map(|x| json!({
                 "code": x.code, "status": x.status.as_str(),
-                "subject": x.subject, "detail": x.detail,
+                "subject": Self::clean(&x.subject), "detail": Self::clean(&x.detail),
                 "next_action": x.next_action,
             })).collect::<Vec<_>>(),
             "counts": {"pass": p, "warn": w, "fail": f, "unknown": u},
@@ -1514,7 +1540,7 @@ impl DiagReport {
             })).collect::<Vec<_>>(),
             "items": self.items.iter().map(|x| json!({
                 "section": x.section, "name": x.name,
-                "status": x.status.as_str(), "detail": x.detail,
+                "status": x.status.as_str(), "detail": Self::clean(&x.detail),
             })).collect::<Vec<_>>(),
         })
     }

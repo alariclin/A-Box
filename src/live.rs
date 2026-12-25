@@ -2871,7 +2871,13 @@ fn gate_ip6_steps(root: &Path, spec: &FwSpec, steps: Vec<FwStep>) -> Vec<FwStep>
     }
     steps
         .into_iter()
-        .filter(|st| !st.argv.iter().any(|a| a.contains("ip6tables")))
+        .filter(|st| {
+            // L6: bin position only -- a comment/argument merely
+            // containing the string must not drop a v4 step.
+            !st.argv
+                .first()
+                .is_some_and(|a| a.contains("ip6tables") || a == "ip6tables-restore")
+        })
         .collect()
 }
 
@@ -3003,6 +3009,22 @@ fn valid_pending_argv(argv: &[String]) -> bool {
         }
         _ => false,
     }
+}
+
+/// M14: pending rows that do not parse as a valid generated
+/// step are retained verbatim (never silently cleared by a
+/// registry rewrite) so the obligation stays visible.
+fn invalid_pending_rows(rows: &[String]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| {
+            is_pending_row(r) && {
+                let rest = r.split_once('|').map(|(_, v)| v).unwrap_or("");
+                let argv: Vec<String> = rest.split('|').map(str::to_string).collect();
+                !valid_pending_argv(&argv)
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 fn pending_steps(rows: &[String], phase: &str) -> Vec<FwStep> {
@@ -3159,12 +3181,13 @@ pub fn apply_firewall_live(
         .into_iter()
         .filter(|st| !pending_family_matches_backend(st, backend))
         .collect();
-    let kept_other: Vec<String> = old
+    let mut kept_other: Vec<String> = old
         .other_rows
         .iter()
         .filter(|r| !is_pending_row(r))
         .cloned()
         .collect();
+    kept_other.extend(invalid_pending_rows(&old.other_rows));
     // old.port_sources were owned by the OLD backend only:
     // same-backend reconciliation may delete matching rules, a
     // switch must not delete pre-existing user rules in the
@@ -3370,15 +3393,33 @@ pub fn apply_firewall_live(
     steps.extend(pending_pre_old);
     steps.extend(pending_post_old);
     steps.extend(post_steps);
-    let steps = gate_ip6_steps(root, &merged, rooted_steps(root, &steps));
+    let rooted = rooted_steps(root, &steps);
+    let steps = gate_ip6_steps(root, &merged, rooted.clone());
+    // M14: journal obligations the ip6 gate dropped were NOT
+    // discharged; their rows survive the clear below.
+    let gated_out: Vec<Vec<String>> = rooted
+        .iter()
+        .filter(|st| !steps.iter().any(|s| s.argv == st.argv))
+        .map(|st| st.argv.clone())
+        .collect();
     run_steps(exec, &steps, "firewall apply")?;
     if !journal_rows.is_empty() {
+        let mut final_other = kept_other.clone();
+        for row in &journal_rows {
+            let argv: Vec<String> = row
+                .split_once('|')
+                .map(|(_, v)| v.split('|').map(str::to_string).collect())
+                .unwrap_or_default();
+            if gated_out.contains(&argv) && !final_other.contains(row) {
+                final_other.push(row.clone());
+            }
+        }
         // All cleanup landed: clear the journal. A failure here
         // leaves the rows for an idempotent replay on retry.
         let mut tx = Tx::begin(root)?;
         let r = tx.write(
             REGISTRY_REL,
-            registry_text_rows(plan.backend, &merged, &old.allow_rows, &kept_other).as_bytes(),
+            registry_text_rows(plan.backend, &merged, &old.allow_rows, &final_other).as_bytes(),
             0o600,
         );
         match r {
@@ -3446,12 +3487,13 @@ pub fn remove_firewall_live(
     // not re-asserted below (prepend duplicates), so replaying
     // a retained deny delete silently opened the port behind
     // a restricted registry.
-    let kept_other: Vec<String> = reg
+    let mut kept_other: Vec<String> = reg
         .other_rows
         .iter()
         .filter(|r| !is_pending_row(r))
         .cloned()
         .collect();
+    kept_other.extend(invalid_pending_rows(&reg.other_rows));
     let pending_replay: Vec<FwStep> = pending_steps(&reg.other_rows, "post")
         .into_iter()
         .chain(pending_steps(&reg.other_rows, "pre"))
@@ -3478,13 +3520,19 @@ pub fn remove_firewall_live(
     } else {
         None
     };
-    steps.extend(pending_replay);
+    steps.extend(pending_replay.clone());
     let gate_spec = if retained.restricted() {
         &retained
     } else {
         &removed
     };
-    let steps = gate_ip6_steps(root, gate_spec, rooted_steps(root, &steps));
+    let rooted = rooted_steps(root, &steps);
+    let steps = gate_ip6_steps(root, gate_spec, rooted.clone());
+    let gated_out: Vec<Vec<String>> = rooted
+        .iter()
+        .filter(|st| !steps.iter().any(|s| s.argv == st.argv))
+        .map(|st| st.argv.clone())
+        .collect();
     // C-02: retained plan files must land BEFORE the live steps
     // that read them (iptables-restore --noflush <file>,
     // nft -f <file>): writing them after run_steps replayed the
@@ -3509,6 +3557,16 @@ pub fn remove_firewall_live(
         }
     }
     run_steps(exec, &steps, "firewall remove")?;
+    // M14: pending rows gated out above stay journalled.
+    for st in &pending_replay {
+        if gated_out.contains(&st.argv) {
+            if let Some(row) = pending_row("post", st) {
+                if !kept_other.contains(&row) {
+                    kept_other.push(row);
+                }
+            }
+        }
+    }
 
     let mut tx = Tx::begin(root)?;
     let mut changed = Vec::new();
@@ -3557,6 +3615,86 @@ pub fn remove_firewall_live(
     }
 }
 
+/// M14 probe reconciliation: iptables/nft rules do not survive
+/// reboot (ufw/firewalld persist themselves). The per-minute
+/// probe calls this; a missing ABOX chain/table or INPUT jump
+/// replays the persisted rules file. Present = no-op. Returns
+/// notes; errors are notes too (probe must not die on fw).
+pub fn fw_reconcile(root: &Path, exec: &mut dyn Executor) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Ok(Some(text)) = read_registry_text(root) else {
+        return notes;
+    };
+    let reg = parse_registry(&text);
+    if reg.port_sources.is_empty() {
+        return notes;
+    }
+    let rooted = |rel: &str| -> String {
+        if root == Path::new("/") {
+            format!("/{rel}")
+        } else {
+            root.join(rel).display().to_string()
+        }
+    };
+    match reg.backend {
+        Some(FwBackend::Nftables) => {
+            let present = exec
+                .run_status(&["nft", "list", "table", "inet", "abox"], b"")
+                .map(|(ok, _)| ok)
+                .unwrap_or(false);
+            if !present {
+                let f = rooted("etc/ddr/fw/abox.nft");
+                match exec.run(&["nft", "-f", &f]) {
+                    Ok(()) => notes.push(
+                        "probe: nft table inet abox missing (reboot?); replayed etc/ddr/fw/abox.nft (M14)"
+                            .into(),
+                    ),
+                    Err(e) => notes.push(format!(
+                        "probe: nft table missing and replay FAILED ({e}); specified-IP restriction NOT in force (M14)"
+                    )),
+                }
+            }
+        }
+        Some(b @ FwBackend::Iptables(_)) => {
+            let (v4, v6, v4r, v6r) = b.iptables_bins();
+            for (bin, restore, rel) in [
+                (v4, v4r, "etc/ddr/iptables.v4"),
+                (v6, v6r, "etc/ddr/iptables.v6"),
+            ] {
+                if bin == v6 && !ipv6_enabled(root) {
+                    continue;
+                }
+                let chain = exec
+                    .run_status(&[bin, "-S", "ABOX"], b"")
+                    .map(|(ok, _)| ok)
+                    .unwrap_or(false);
+                let jump = exec
+                    .run_status(&[bin, "-C", "INPUT", "-j", "ABOX"], b"")
+                    .map(|(ok, _)| ok)
+                    .unwrap_or(false);
+                if chain && jump {
+                    continue;
+                }
+                let f = rooted(rel);
+                let replay = exec.run(&[restore, "--noflush", &f]).and_then(|()| {
+                    let steps = rooted_steps(root, &abox_jump_steps(bin));
+                    run_steps(exec, &steps, "fw reconcile")
+                });
+                match replay {
+                    Ok(()) => notes.push(format!(
+                        "probe: {bin} ABOX chain/jump missing (reboot?); replayed {rel} (M14)"
+                    )),
+                    Err(e) => notes.push(format!(
+                        "probe: {bin} ABOX missing and replay FAILED ({e}); specified-IP restriction NOT in force (M14)"
+                    )),
+                }
+            }
+        }
+        _ => {}
+    }
+    notes
+}
+
 /// Full-uninstall firewall cleanup (live OpenRC verification
 /// 2026-12-16): remove every registry-owned rule -- specified-IP
 /// restrictions via remove_firewall_live, plus the allowPort
@@ -3576,7 +3714,11 @@ pub fn remove_all_firewall_live(root: &Path, exec: &mut dyn Executor) -> io::Res
     // every allow row (ds73).
     let mut notes = Vec::new();
     let mut failures: Vec<String> = Vec::new();
-    if !reg.port_sources.is_empty() {
+    // M14: pending journal is processed even with no
+    // port_sources (previously skipped, then uninstall deleted
+    // the registry and stale rules became untrackable).
+    let has_pending = reg.other_rows.iter().any(|r| is_pending_row(r));
+    if !reg.port_sources.is_empty() || has_pending {
         if let Some(backend) = reg.backend {
             let spec = FwSpec::new(&[], &[])?;
             notes.extend(remove_firewall_live(root, backend, &spec, exec)?);
@@ -5984,5 +6126,77 @@ mod neon_ch_tests {
         let r = openrc(&dir, &mut exec, "start", "xray").unwrap();
         assert!(matches!(r.outcome, SvcOutcome::Skipped(_)), "{r:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod neon_v209_fw_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    struct FakeExec {
+        present: bool,
+        calls: Vec<String>,
+    }
+    impl Executor for FakeExec {
+        fn log(&self) -> Vec<String> {
+            self.calls.clone()
+        }
+        fn run(&mut self, argv: &[&str]) -> io::Result<()> {
+            self.calls.push(argv.join(" "));
+            Ok(())
+        }
+        fn run_status(&mut self, argv: &[&str], _stdin: &[u8]) -> io::Result<(bool, String)> {
+            self.calls.push(argv.join(" "));
+            // jump prune reads -S INPUT; give it a first jump.
+            if argv.contains(&"-S") && argv.contains(&"INPUT") {
+                return Ok((true, "-P INPUT ACCEPT\n-A INPUT -j ABOX\n".into()));
+            }
+            Ok((self.present, String::new()))
+        }
+    }
+    fn root(tag: &str, registry: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-v209-fw-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("etc/ddr/fw")).unwrap();
+        fs::write(d.join(REGISTRY_REL), registry).unwrap();
+        d
+    }
+    #[test]
+    fn m14_fw_reconcile_replays_missing_nft_table_only() {
+        let r = root(
+            "nft",
+            "# backend=nftables\nspecified-ip|nftables|443|tcp|203.0.113.7/32\n",
+        );
+        let mut ex = FakeExec {
+            present: false,
+            calls: vec![],
+        };
+        let notes = fw_reconcile(&r, &mut ex);
+        assert!(notes.iter().any(|n| n.contains("replayed")), "{notes:?}");
+        assert!(
+            ex.calls.iter().any(|c| c.starts_with("nft -f")),
+            "{:?}",
+            ex.calls
+        );
+        let mut ex2 = FakeExec {
+            present: true,
+            calls: vec![],
+        };
+        assert!(fw_reconcile(&r, &mut ex2).is_empty());
+        assert!(!ex2.calls.iter().any(|c| c.starts_with("nft -f")));
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn m14_invalid_pending_rows_retained() {
+        let rows = vec![
+            "pending-post|rm|-rf|/".to_string(),
+            "pending-post|nft|delete|table|inet|abox".to_string(),
+            "other".to_string(),
+        ];
+        assert_eq!(
+            invalid_pending_rows(&rows),
+            vec!["pending-post|rm|-rf|/".to_string()]
+        );
     }
 }

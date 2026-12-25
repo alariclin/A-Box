@@ -350,6 +350,13 @@ impl DnsSpec {
         if self.v4.is_empty() && self.v6.is_empty() {
             return Err(invalid("no valid DNS to apply; aborted"));
         }
+        // glibc resolv.conf honours only the first 3 nameservers;
+        // more would silently not take effect (B-C29).
+        if self.v4.len() + self.v6.len() > 3 {
+            return Err(invalid(
+                "at most 3 DNS servers (resolv.conf honours only the first 3)",
+            ));
+        }
         if self.dot && self.is_doh() {
             return Err(invalid("DoT and DoH are mutually exclusive"));
         }
@@ -526,8 +533,10 @@ pub fn detect_dns_backend(root: &Path) -> DnsBackend {
             return DnsBackend::NetworkManager;
         }
     }
-    if root.join("run/systemd/resolve").is_dir() || root.join("etc/systemd/resolved.conf").exists()
-    {
+    // resolved.conf merely existing (package installed, service
+    // masked) does not mean resolved manages DNS (B-C29); the
+    // runtime dir is the live evidence.
+    if root.join("run/systemd/resolve").is_dir() {
         return DnsBackend::Resolved;
     }
     if root.join("etc/NetworkManager/NetworkManager.conf").exists() {
@@ -1280,7 +1289,11 @@ fn write_snapshot_entries(
         // with current managed state would corrupt rollback.
         return Ok(());
     }
-    tx.write("etc/ddr/.dns-backup/backend", b"resolved\n", 0o600)?;
+    tx.write(
+        "etc/ddr/.dns-backup/backend",
+        format!("{}\n", detect_dns_backend(root).as_str()).as_bytes(),
+        0o600,
+    )?;
     match crate::safe_open::read_capped(root.join(STATE_REL), crate::safe_open::CAP_LARGE_BYTES) {
         Ok(bytes) => {
             tx.write("etc/ddr/.dns-backup/dns-state", &bytes, 0o600)?;
@@ -1755,19 +1768,54 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
 /// nameservers and a DoH-merged dnscrypt config are restored
 /// from the snapshot, so `off` does not leave managed DNS
 /// behind. The snapshot itself is kept for rollback.
+fn dropin_is_ours(root: &Path, rel: &str) -> bool {
+    !is_symlink(root, rel)
+        && crate::safe_open::read_capped_string(
+            root.join(rel),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .map(|t| t.lines().next() == Some(MANAGED_MARKER))
+        .unwrap_or(false)
+}
+
 pub fn dns_off(root: &Path) -> io::Result<Vec<String>> {
     let ours = socket_dropin_is_ours(root);
-    let state = crate::safe_open::read_capped_string(
+    let state_text = crate::safe_open::read_capped_string(
         root.join(STATE_REL),
         crate::safe_open::CAP_CONFIG_BYTES,
     )
-    .ok()
-    .and_then(|t| parse_dns_state(&t));
+    .ok();
+    let state_corrupt = state_text
+        .as_deref()
+        .is_some_and(|t| parse_dns_state(t).is_none());
+    let state = state_text.as_deref().and_then(parse_dns_state);
+    // B-C29: foreign same-name drop-ins are not deleted; ours
+    // carry the managed marker, or a managed state exists.
+    let dropin_ours = dropin_is_ours(root, DROPIN_REL) || state.is_some();
+    let legacy_ours = dropin_is_ours(root, LEGACY_DROPIN_REL) || state.is_some();
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<Vec<String>> {
         let mut notes = Vec::new();
-        tx.delete(DROPIN_REL)?;
-        tx.delete(LEGACY_DROPIN_REL)?;
+        if dropin_ours {
+            tx.delete(DROPIN_REL)?;
+        } else if root.join(DROPIN_REL).exists() {
+            notes.push(format!(
+                "{DROPIN_REL} has no A-Box marker and no managed state; left in place"
+            ));
+        }
+        if legacy_ours {
+            tx.delete(LEGACY_DROPIN_REL)?;
+        } else if root.join(LEGACY_DROPIN_REL).exists() {
+            notes.push(format!(
+                "{LEGACY_DROPIN_REL} has no A-Box marker and no managed state; left in place"
+            ));
+        }
+        if state_corrupt {
+            notes.push(
+                "dns state is corrupt: resolv.conf/dnscrypt ownership unproven,                  managed DNS may remain; check manually"
+                    .into(),
+            );
+        }
         if ours {
             tx.delete(DNSCRYPT_SOCKET_DROPIN_REL)?;
         }
@@ -1817,13 +1865,27 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
     // Legacy Rust JSON snapshot, only when no Bash-layout dir.
     let legacy: Option<Value> = if root.join(SNAPSHOT_REL).join("COMPLETE").is_file() {
         None
-    } else {
-        crate::safe_open::read_capped_string(
+    } else if root.join(LEGACY_SNAPSHOT_REL).is_file() {
+        // B-C14: a present-but-corrupt legacy snapshot must not
+        // fall through to the destructive Bash-layout branch.
+        let text = crate::safe_open::read_capped_string(
             root.join(LEGACY_SNAPSHOT_REL),
             crate::safe_open::CAP_CONFIG_BYTES,
         )
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
+        .map_err(|e| invalid(format!("legacy dns snapshot unreadable: {e}; rollback aborted")))?;
+        let v: Value = serde_json::from_str(&text).map_err(|e| {
+            invalid(format!(
+                "legacy dns snapshot corrupt ({e}); rollback aborted, nothing changed"
+            ))
+        })?;
+        if !v.is_object() {
+            return Err(invalid(
+                "legacy dns snapshot is not an object; rollback aborted, nothing changed",
+            ));
+        }
+        Some(v)
+    } else {
+        None
     };
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<Vec<String>> {
@@ -1915,6 +1977,31 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
                     skipped.push(format!("{rel} (live symlink kept)"));
                     continue;
                 } else {
+                    // B-C14: a state file claiming "present" with
+                    // no snapshot copy is corrupt; deleting the
+                    // live file would destroy current DNS.
+                    let state_rel = match rel {
+                        DNSCRYPT_REL => Some("etc/ddr/.dns-backup/dnscrypt-config-state"),
+                        DNSCRYPT_SOCKET_DROPIN_REL => {
+                            Some("etc/ddr/.dns-backup/dnscrypt-socket-state")
+                        }
+                        LEGACY_DROPIN_REL => {
+                            Some("etc/ddr/.dns-backup/legacy-dropin-state")
+                        }
+                        _ => None,
+                    };
+                    if let Some(sr) = state_rel {
+                        let claimed = crate::safe_open::read_capped_string(
+                            root.join(sr),
+                            4096,
+                        )
+                        .unwrap_or_default();
+                        if claimed.trim() == "present" {
+                            return Err(invalid(format!(
+                                "dns snapshot state claims {rel} present but its copy is missing; rollback aborted, nothing committed"
+                            )));
+                        }
+                    }
                     tx.delete(rel)?;
                 }
             }
@@ -3098,5 +3185,30 @@ mod arena_d_tests {
         let _ = std::fs::remove_dir_all(&root);
         assert!(r.is_err(), "{r:?}");
         assert_eq!(after, orig);
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_dns {
+    use super::*;
+    #[test]
+    fn backend_and_rollback_gates() {
+        let root = std::env::temp_dir().join(format!("abox-sweepb-dns-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/systemd")).unwrap();
+        fs::create_dir_all(root.join("etc/ddr")).unwrap();
+        fs::write(root.join("etc/systemd/resolved.conf"), "[Resolve]\n").unwrap();
+        assert_eq!(detect_dns_backend(&root), DnsBackend::Generic);
+        // corrupt legacy snapshot: rollback refuses, live kept
+        fs::create_dir_all(root.join("etc/systemd/resolved.conf.d")).unwrap();
+        fs::write(root.join(LEGACY_DROPIN_REL), "foreign\n").unwrap();
+        fs::write(root.join(LEGACY_SNAPSHOT_REL), "{corrupt").unwrap();
+        assert!(dns_rollback(&root).is_err());
+        assert!(root.join(LEGACY_DROPIN_REL).exists());
+        // foreign drop-in survives dns_off
+        let notes = dns_off(&root).unwrap();
+        assert!(root.join(LEGACY_DROPIN_REL).exists(), "{notes:?}");
+        assert!(DnsSpec::manual("1.1.1.1,8.8.8.8,9.9.9.9,94.140.14.14", "", false, "").is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 }

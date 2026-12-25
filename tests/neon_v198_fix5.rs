@@ -118,7 +118,7 @@ fn n35_sync_pending_retried_next_tick() {
     write(
         &r,
         "etc/ddr/users.d/xray__vless-in.json",
-        r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"main","email":"main","blocked":"","period":"2026-12"},{"name":"guest","email":"guest","blocked":"quota","quota_gb":1,"used_up":2147483648,"used_down":0,"period":"2026-12"}]}"#,
+        r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"main","email":"main","uuid":"11111111-1111-4111-8111-111111111111","blocked":"","period":"2026-12"},{"name":"guest","email":"guest","uuid":"22222222-2222-4222-8222-222222222222","blocked":"quota","quota_gb":1,"used_up":2147483648,"used_down":0,"period":"2026-12"}]}"#,
     );
     write(&r, "etc/ddr/users.d/xray__vless-in.json.sync-pending", "");
     let o = run(

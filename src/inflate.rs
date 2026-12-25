@@ -99,12 +99,9 @@ impl Huffman {
                 return None;
             }
         }
-        // B-C40: incomplete code rejected (single-code table
-        // is the DEFLATE exception).
-        let total_codes: u32 = counts[1..].iter().map(|&c| c as u32).sum();
-        if left > 0 && total_codes > 1 {
-            return None;
-        }
+        // Incomplete codes are legal DEFLATE output (zlib
+        // routinely emits an incomplete distance table);
+        // rejecting them broke real zip members (v211 CI).
         let mut offs = [0u16; 16];
         for len in 1..15 {
             offs[len + 1] = offs[len] + counts[len];

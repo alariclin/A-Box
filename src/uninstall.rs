@@ -37,6 +37,7 @@ fn managed_marker(text: &str) -> bool {
         l == "# Managed by A-Box"
             || l.starts_with("# Managed by A-Box ")
             || l.starts_with("# Managed by A-Box (")
+            || l.starts_with("# Managed by A-Box:")
     };
     let mut lines = text.lines();
     match lines.next() {

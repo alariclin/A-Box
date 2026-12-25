@@ -207,9 +207,13 @@ fn try_flock(path: &Path) -> io::Result<Option<fs::File>> {
             )));
         }
     }
+    // O_NOFOLLOW: the symlink check above is a TOCTOU window;
+    // a swapped-in link must not redirect the flock target.
+    use std::os::unix::fs::OpenOptionsExt;
     let file = fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
         .open(path)?;
     let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
     if rc != 0 {
@@ -464,7 +468,10 @@ fn install_binary_atomic(staged: &Path, dest: &Path) -> io::Result<()> {
             )));
         }
     }
-    tx::atomic_write(dest, &bytes, 0o755)
+    // DS2-01 class: a root-installed binary must not inherit
+    // a non-root owner from the file it replaces.
+    let owner = (unsafe { libc::geteuid() } == 0).then_some((0, 0));
+    tx::atomic_write_owned(dest, &bytes, 0o755, owner)
 }
 
 // =====================================================================

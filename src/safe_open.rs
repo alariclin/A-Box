@@ -123,7 +123,16 @@ pub fn check_rel(rel: &str) -> io::Result<Vec<String>> {
     let mut parts = Vec::new();
     for c in Path::new(rel).components() {
         match c {
-            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::Normal(s) => parts.push(
+                s.to_str()
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("non-UTF8 component in state path: {rel}"),
+                        )
+                    })?
+                    .to_string(),
+            ),
             _ => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
@@ -761,6 +770,32 @@ fn trusted_executable(path: &Path) -> bool {
     if !file_ok {
         return false;
     }
+    // sweep-v210 A6: a final symlink's TARGET ancestors were
+    // never checked -- /usr/bin/curl -> /tmp/evil/curl with a
+    // root-owned binary in an attacker-owned dir passed, and
+    // the dir owner could swap it before spawn. Canonicalize
+    // and hold every target ancestor to the same rule below
+    // by checking the canonical path's chain as well.
+    if std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        let Ok(canon) = std::fs::canonicalize(path) else {
+            return false;
+        };
+        let mut dir = canon.parent();
+        while let Some(d) = dir {
+            let ok = std::fs::symlink_metadata(d)
+                .map(|m| {
+                    m.file_type().is_dir()
+                        && !m.file_type().is_symlink()
+                        && m.uid() == 0
+                        && !untrusted_writable(m.permissions().mode(), m.gid())
+                })
+                .unwrap_or(false);
+            if !ok {
+                return false;
+            }
+            dir = d.parent();
+        }
+    }
     // v207: every ancestor must be root-owned and not writable by
     // group(other than root)/other, else the binary can be swapped
     // between resolution and spawn. A symlink ancestor (usrmerge
@@ -834,7 +869,30 @@ pub fn create_download_tmp(dest: &Path) -> io::Result<std::path::PathBuf> {
         // Parent dirs are ensured by callers (private stage /
         // .core-download / system bin dirs); the tmp itself is
         // O_EXCL 0600 and the rename never follows a dest symlink.
+        // sweep-v210 A6: create_dir_all happily accepts a
+        // planted symlink as the final parent component and
+        // the download then lands in the link target.
+        if std::fs::symlink_metadata(parent).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "download parent {} is a symlink; refusing",
+                    parent.display()
+                ),
+            ));
+        }
         std::fs::create_dir_all(parent)?;
+        if std::fs::symlink_metadata(parent)
+            .is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!(
+                    "download parent {} is not a real directory; refusing",
+                    parent.display()
+                ),
+            ));
+        }
     }
     let leaf = dest
         .file_name()
@@ -945,10 +1003,12 @@ pub fn finish_download_tmp(tmp: &Path, dest: &Path) -> io::Result<()> {
     match installed {
         Ok(md) if md.is_file() && md.dev() == checked.dev() && md.ino() == checked.ino() => {}
         _ => {
-            let _ = std::fs::remove_file(dest);
+            // sweep-v210 A6: dest is not the inode we checked,
+            // so it is not ours to delete -- removing it could
+            // destroy a foreign file swapped in after rename.
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "download tmp was swapped before install; refusing dest",
+                "download tmp was swapped before install; refusing dest (left in place)",
             ));
         }
     }

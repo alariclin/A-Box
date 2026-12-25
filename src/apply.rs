@@ -2350,11 +2350,31 @@ pub fn ota_target_dir_warning(root: &Path) -> Option<String> {
     }
 }
 
+/// DS2-01: OTA target owner. tx.write preserves the old
+/// binary's owner, so a non-root-owned abox-rs stayed
+/// non-root-owned (replaceable by that user) and the
+/// post-commit verify then failed with the journal already
+/// gone. As root, install explicitly root-owned; sandbox
+/// non-root runs keep preserve semantics.
+fn ota_owner() -> Option<(u32, u32)> {
+    // SAFETY: geteuid has no preconditions.
+    (unsafe { libc::geteuid() } == 0).then_some((0, 0))
+}
+
 fn ota_verify_installed(root: &Path, changed: &mut Vec<String>) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt;
     let p = root.join(OTA_TARGET_REL);
-    let m = fs::metadata(&p)?;
-    if m.mode() & 0o777 != 0o755 {
+    // DS2-02: fs::metadata followed a swapped-in symlink (to
+    // any root-owned 0755 file) and accepted a directory.
+    // The installed target must be a regular non-symlink
+    // file, exactly 0755 including special bits.
+    let m = fs::symlink_metadata(&p)?;
+    if !m.file_type().is_file() || m.file_type().is_symlink() {
+        return Err(ota_invalid(format!(
+            "installed {OTA_TARGET_REL} is not a regular file (symlink/dir refused)"
+        )));
+    }
+    if m.mode() & 0o7777 != 0o755 {
         return Err(ota_invalid(format!(
             "installed {OTA_TARGET_REL} mode {:04o} != 0755",
             m.mode() & 0o7777
@@ -2868,7 +2888,7 @@ pub fn apply_ota_with_keys(
                 }
             }
         }
-        tx.write(OTA_TARGET_REL, &data, 0o755)?;
+        tx.write_owned(OTA_TARGET_REL, &data, 0o755, ota_owner())?;
         changed.push(OTA_TARGET_REL.into());
         tx.write("etc/ddr/.ota-seq", format!("{seq}\n").as_bytes(), 0o600)?;
         tx.write(
@@ -2879,12 +2899,14 @@ pub fn apply_ota_with_keys(
         // A fresh OTA resets the rollback cursor: the next rollback
         // starts from the newest retained generation again.
         tx.delete("etc/ddr/.ota-rollback-gen")?;
+        // DS2-01: verify BEFORE commit, while rollback can
+        // still restore the old binary/seq/version.
+        ota_verify_installed(root, &mut changed)?;
         Ok(())
     })();
     match r {
         Ok(()) => {
             tx.commit()?;
-            ota_verify_installed(root, &mut changed)?;
             Ok(changed)
         }
         Err(e) => Err(err_with_rollback(e, tx.rollback())),
@@ -3014,8 +3036,9 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
         format!("{}\n", blocked_list.join("\n"))
     };
     let mut tx = Tx::begin(root)?;
+    let mut changed = vec![OTA_TARGET_REL.into()];
     let r = (|| -> io::Result<()> {
-        tx.write(OTA_TARGET_REL, &data, 0o755)?;
+        tx.write_owned(OTA_TARGET_REL, &data, 0o755, ota_owner())?;
         // Keep the high-water seq: lowering it re-admits the bad OTA.
         if cur_seq > 0 {
             tx.write("etc/ddr/.ota-seq", format!("{cur_seq}\n").as_bytes(), 0o600)?;
@@ -3032,13 +3055,12 @@ pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
         if !blocked.is_empty() {
             tx.write("etc/ddr/.ota-blocked", blocked.as_bytes(), 0o600)?;
         }
+        ota_verify_installed(root, &mut changed)?;
         Ok(())
     })();
     match r {
         Ok(()) => {
             tx.commit()?;
-            let mut changed = vec![OTA_TARGET_REL.into()];
-            ota_verify_installed(root, &mut changed)?;
             Ok(changed)
         }
         Err(e) => Err(err_with_rollback(e, tx.rollback())),
@@ -3090,6 +3112,37 @@ mod leg_b_tests {
         let p = root.join(rel);
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         fs::write(p, data).unwrap();
+    }
+
+    #[test]
+    fn ds2_02_ota_verify_refuses_symlink_and_dir() {
+        let root = std::env::temp_dir().join(format!("abox-ds202-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("usr/local/bin")).unwrap();
+        let target = root.join(OTA_TARGET_REL);
+        // Symlink to a root-owned-style 0755 file: refused.
+        let real = root.join("real-bin");
+        std::fs::write(&real, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o755)).unwrap();
+            std::os::unix::fs::symlink(&real, &target).unwrap();
+        }
+        let mut changed = Vec::new();
+        assert!(ota_verify_installed(&root, &mut changed).is_err());
+        std::fs::remove_file(&target).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        assert!(ota_verify_installed(&root, &mut changed).is_err());
+        std::fs::remove_dir(&target).unwrap();
+        std::fs::write(&target, b"x").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        assert!(ota_verify_installed(&root, &mut changed).is_ok());
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]

@@ -2901,6 +2901,63 @@ fn restore_or_remove(backup: Option<&Path>, target: &Path) -> io::Result<()> {
     }
 }
 
+/// DS2-03: crash journal for the pair install. Two renames
+/// cannot be atomic for non-cooperating readers, and a
+/// SIGKILL/power loss between them left a mismatched pair
+/// with backups only in a temp dir. The journal lives in the
+/// cert dir: backups + READY are fsynced before the first
+/// rename, COMMITTED after the second; recovery (next
+/// generate / existing_pair_pin, under the dir flock)
+/// restores the old pair when READY without COMMITTED, and
+/// just cleans up otherwise. Readers between the renames can
+/// still observe the transient mismatch -- only the service
+/// reloading after A-Box returns is protected.
+const PAIR_JOURNAL: &str = ".abox-pair-journal";
+
+fn pair_journal_recover(dir: &Path, key: &Path, cert: &Path) -> io::Result<()> {
+    let journal = dir.join(PAIR_JOURNAL);
+    match fs::symlink_metadata(&journal) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e),
+        Ok(m) if m.is_dir() && !m.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(invalid(format!(
+                "cert pair journal {} is not a real directory; refusing",
+                journal.display()
+            )))
+        }
+    }
+    let ready = journal.join("READY").exists();
+    let committed = journal.join("COMMITTED").exists();
+    if ready && !committed {
+        for (bak, target) in [
+            (journal.join("key.old"), key),
+            (journal.join("cert.old"), cert),
+        ] {
+            let slot = if bak.exists() {
+                Some(bak.as_path())
+            } else {
+                None
+            };
+            restore_or_remove(slot, target)?;
+        }
+        fsync_dir(dir)?;
+    }
+    fs::remove_dir_all(&journal)?;
+    fsync_dir(dir)
+}
+
+fn pair_journal_marker(journal: &Path, name: &str) -> io::Result<()> {
+    let mut f = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(journal.join(name))?;
+    f.write_all(b"ok\n")?;
+    f.sync_all()?;
+    fsync_dir(journal)
+}
+
 /// Bash `generate_self_signed_cert_atomically <key> <cert> <cn>
 /// [extra_host]`, returning the new cert's pinSHA256 colon-hex.
 ///
@@ -2965,6 +3022,9 @@ pub fn generate_self_signed_cert_atomically(
         }
         f
     };
+    // DS2-03: a previous crashed install is rolled back
+    // before anything reads the pair as current.
+    pair_journal_recover(&dir, key, cert)?;
     let key_owner = check_target(key)?;
     let cert_owner = check_target(cert)?;
     if key_owner.is_some() && cert_owner.is_some() {
@@ -3000,20 +3060,31 @@ pub fn generate_self_signed_cert_atomically(
         }
     }
 
-    // Back up the old pair inside the temp dir (Bash key.old/cert.old).
+    // Back up the old pair into the crash journal (DS2-03),
+    // READY fsynced before the first rename.
+    let journal = dir.join(PAIR_JOURNAL);
+    fs::DirBuilder::new().mode(0o700).create(&journal)?;
     let mut key_bak = None;
     let mut cert_bak = None;
     // Backups are read through O_NOFOLLOW handles: fs::copy would
     // follow a key/cert swapped for a symlink after check_target.
-    for (src, owner, name, slot) in [
-        (key, key_owner, "key.old", &mut key_bak),
-        (cert, cert_owner, "cert.old", &mut cert_bak),
-    ] {
-        if owner.is_some() {
-            let bak = tmp.0.join(name);
-            backup_file(src, &bak)?;
-            *slot = Some(bak);
+    let backup_res = (|| -> io::Result<()> {
+        for (src, owner, name, slot) in [
+            (key, key_owner, "key.old", &mut key_bak),
+            (cert, cert_owner, "cert.old", &mut cert_bak),
+        ] {
+            if owner.is_some() {
+                let bak = journal.join(name);
+                backup_file(src, &bak)?;
+                *slot = Some(bak);
+            }
         }
+        pair_journal_marker(&journal, "READY")?;
+        fsync_dir(&dir)
+    })();
+    if let Err(e) = backup_res {
+        let _ = fs::remove_dir_all(&journal);
+        return Err(e);
     }
 
     // Key is always 0600; the cert keeps its previous mode (N-25:
@@ -3026,6 +3097,13 @@ pub fn generate_self_signed_cert_atomically(
     // failure over a half-trusted new pair with the backups
     // dropped by the temp-dir destructor.
     let commit = (|| -> io::Result<String> {
+        // Exact modes on the tmp files BEFORE the renames: the
+        // landed pair never sits at a wider tmp mode.
+        for (p, mode) in [(&key_tmp, 0o600), (&cert_tmp, cert_mode)] {
+            let f = open_regular_nofollow(p)?;
+            f.set_permissions(fs::Permissions::from_mode(mode))?;
+            f.sync_all()?;
+        }
         fs::rename(&key_tmp, key)?;
         fs::rename(&cert_tmp, cert)?;
         // chmod through O_NOFOLLOW handles: path chmod would
@@ -3046,6 +3124,9 @@ pub fn generate_self_signed_cert_atomically(
             )
         })?;
         fsync_dir(&dir)?;
+        // DS2-03: pair landed durably; journal recovery must
+        // not restore the old pair over it.
+        pair_journal_marker(&journal, "COMMITTED")?;
         Ok(landed)
     })();
     if let Err(e) = commit {
@@ -3065,23 +3146,25 @@ pub fn generate_self_signed_cert_atomically(
             }
         }
         return match rb {
-            Ok(()) => Err(e),
-            Err(rb_e) => {
-                // Keep the backups for manual restore (Bash parity):
-                // leak the temp dir instead of dropping it.
-                let kept = tmp.0.clone();
-                std::mem::forget(tmp);
-                Err(io::Error::new(
-                    e.kind(),
-                    format!(
-                        "cert install failed ({e}); rollback incomplete ({rb_e}); \
-                         old key/cert backups kept in {} (key.old/cert.old)",
-                        kept.display()
-                    ),
-                ))
+            Ok(()) => {
+                let _ = fs::remove_dir_all(&journal);
+                let _ = fsync_dir(&dir);
+                Err(e)
             }
+            Err(rb_e) => Err(io::Error::new(
+                e.kind(),
+                format!(
+                    "cert install failed ({e}); rollback incomplete ({rb_e}); \
+                     old key/cert backups kept in {} (key.old/cert.old)",
+                    journal.display()
+                ),
+            )),
         };
     }
+    // Committed: drop the journal (a crash here leaves
+    // COMMITTED behind and recovery only cleans up).
+    let _ = fs::remove_dir_all(&journal);
+    let _ = fsync_dir(&dir);
     commit
 }
 
@@ -3089,6 +3172,34 @@ pub fn generate_self_signed_cert_atomically(
 /// files, cert currently valid (notBefore <= now < notAfter), and
 /// key/cert public halves match. `None` means regenerate.
 pub fn existing_pair_pin(key: &Path, cert: &Path, now_epoch: i64) -> Option<String> {
+    // DS2 suspicion 2: take the same dir flock the generator
+    // holds and run crash recovery first, so the pin never
+    // describes a pair mid-install or left mismatched by a
+    // crashed one. Failure = regenerate (which surfaces it).
+    if let (Some(kdir), Some(cdir)) = (key.parent(), cert.parent()) {
+        if kdir == cdir && !kdir.as_os_str().is_empty() {
+            use std::os::unix::io::AsRawFd;
+            let f = fs::File::open(kdir).ok()?;
+            if !f.metadata().ok()?.is_dir() {
+                return None;
+            }
+            if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
+                return None;
+            }
+            pair_journal_recover(kdir, key, cert).ok()?;
+            // _lock held to end of scope via f.
+            return existing_pair_pin_locked(key, cert, now_epoch, &f);
+        }
+    }
+    existing_pair_pin_locked(key, cert, now_epoch, &())
+}
+
+fn existing_pair_pin_locked(
+    key: &Path,
+    cert: &Path,
+    now_epoch: i64,
+    _lock: &dyn std::any::Any,
+) -> Option<String> {
     // One snapshot per file: validity, key match and the returned
     // pin all describe the same cert bytes. Re-reading the cert
     // by path for the match check would let a concurrently
@@ -3589,6 +3700,37 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    #[test]
+    fn ds2_03_pair_journal_recovers_crashed_install() {
+        let dir = tempdir("ds203");
+        let key = dir.join("key.pem");
+        let cert = dir.join("cert.pem");
+        let pin = generate_self_signed_cert_atomically(&key, &cert, "example.com", "").unwrap();
+        let old_key = fs::read(&key).unwrap();
+        let old_cert = fs::read(&cert).unwrap();
+        assert!(
+            !dir.join(PAIR_JOURNAL).exists(),
+            "journal cleaned after commit"
+        );
+        // Simulate crash between renames: journal READY with
+        // old backups, key already replaced by garbage.
+        let journal = dir.join(PAIR_JOURNAL);
+        fs::create_dir(&journal).unwrap();
+        fs::write(journal.join("key.old"), &old_key).unwrap();
+        fs::write(journal.join("cert.old"), &old_cert).unwrap();
+        fs::write(journal.join("READY"), b"ok\n").unwrap();
+        fs::write(&key, b"garbage-new-key").unwrap();
+        // existing_pair_pin recovers first, then pins the old pair.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        assert_eq!(existing_pair_pin(&key, &cert, now).unwrap(), pin);
+        assert_eq!(fs::read(&key).unwrap(), old_key);
+        assert!(!journal.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
     #[test]
     fn key_match_and_pair_pin_use_one_snapshot() {
         // DeepSeek shard-27: match/validity/pin must describe the

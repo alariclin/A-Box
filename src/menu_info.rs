@@ -808,7 +808,7 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     // not currently blocked, Stop = blocked this period,
     // Off = no limit configured.
     let traffic_limit_gb: f64 = env.get("TRAFFIC_LIMIT_GB").parse().unwrap_or(0.0);
-    d.cells[12] = if traffic_limit_gb <= 0.0 {
+    d.cells[12] = if !traffic_limit_gb.is_finite() || traffic_limit_gb <= 0.0 {
         Off
     } else if nonempty_state(root, "etc/ddr/.traffic-block-state") {
         Stop

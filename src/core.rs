@@ -2763,6 +2763,8 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
     let rules = vec![
         json!({"type": "field", "inboundTag": [XRAY_API_TAG],
                "outboundTag": XRAY_API_TAG}),
+        // v213: stub-resolver 127.0.0.53:53 direct exception.
+        crate::cnblock::xray_local_dns_rule(),
         // Private-space depth (v211): full private reject in
         // the base head, cn-block on or off.
         json!({"type": "field", "ip": crate::cnblock::XRAY_PRIVATE_CIDRS,
@@ -2910,6 +2912,7 @@ pub fn singbox_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value>
     let route = json!({"final": "direct", "auto_detect_interface": true,
         "rules": [{"network": ["tcp"], "action": "sniff"},
                   {"action": "resolve"},
+                  crate::cnblock::sb_local_dns_rule(),
                   {"ip_cidr": crate::cnblock::PRIVATE_CIDRS, "action": "reject"},
                   {"protocol": "bittorrent", "action": "reject"}]});
     Ok(json!({

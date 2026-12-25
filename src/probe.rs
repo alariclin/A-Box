@@ -1956,7 +1956,13 @@ mod tests {
         assert_eq!(&pkt[..4], &[0x12, 0x34, 0x01, 0x00]);
         assert!(pkt.ends_with(&[0, 0, 1, 0, 1]));
         assert!(dns_query_packet("bad..name", 1).is_err());
+        // Header + question (example.com A IN) + answer RR
+        // (pointer to question, A IN, ttl, 1.2.3.4).
         let mut resp = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
+        resp.extend_from_slice(&pkt[12..]);
+        resp.extend_from_slice(&[
+            0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4,
+        ]);
         assert!(dns_response_ok(&resp, 0x1234));
         resp[7] = 0; // an=0
         assert!(!dns_response_ok(&resp, 0x1234));
@@ -1975,6 +1981,9 @@ mod tests {
             resp[3] = 0x80;
             resp[6] = 0;
             resp[7] = 1;
+            resp.extend_from_slice(&[
+                0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4,
+            ]);
             server.send_to(&resp, from).unwrap();
         });
         // This sandbox blocks UDP send entirely (EPERM even on

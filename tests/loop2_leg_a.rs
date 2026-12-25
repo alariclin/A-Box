@@ -168,7 +168,7 @@ fn user_guard_hot_removes_newly_blocked_from_disk() {
     );
     write(
         &r.join("etc/ddr/users.d/xray__vision.json"),
-        r#"{"core":"xray","tag":"vision","protocol":"vless","users":[{"name":"main","email":"main","blocked":"","period":"2026-12"},{"name":"guest","email":"guest","blocked":"","expire_at":1000,"period":"2026-12"}]}"#,
+        r#"{"core":"xray","tag":"vision","protocol":"vless","users":[{"name":"main","email":"main","uuid":"11111111-1111-4111-8111-111111111111","blocked":"","period":"2026-12"},{"name":"guest","email":"guest","uuid":"22222222-2222-4222-8222-222222222222","blocked":"","expire_at":1000,"period":"2026-12"}]}"#,
     );
     let o = run(
         &r,

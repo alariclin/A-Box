@@ -4861,9 +4861,13 @@ pub fn hot_remove_user(
         )];
     };
     // Protocol from the registry (users.d/<core>__<tag>.json).
-    let reg_path = root
-        .join("etc/ddr/users.d")
-        .join(format!("{core}__{tag}.json"));
+    // R3-2: canonical filename is %-encoded (users::registry_rel);
+    // the raw form read/wrote a phantom file for tags with % or /.
+    let reg_path = root.join("etc/ddr/users.d").join(format!(
+        "{}__{}.json",
+        crate::users::encode_component(core),
+        crate::users::encode_component(tag)
+    ));
     let mut reg: Value =
         crate::safe_open::read_capped_string(&reg_path, crate::safe_open::CAP_CONFIG_BYTES)
             .ok()
@@ -5216,13 +5220,53 @@ fn user_guard_eval(
         // a mismatch syncs the wrong registry or none).
         // shadowsocks/hysteria spellings are refused here with a
         // named failure instead of retrying sync forever.
-        let stem_ok = name
-            .strip_suffix(".json")
-            .is_some_and(|s| s == format!("{core}__{tag}") || s == format!("{core}-{tag}"));
-        if !matches!(core.as_str(), "xray" | "sing-box" | "hy2") || tag.is_empty() || !stem_ok {
+        // R3-2/R3-3: only the canonical %-encoded
+        // <core>__<tag>.json name sync_users/list_registries
+        // accept. The raw form rejected encoded tags (a/b) and
+        // the legacy single-dash form was committed here then
+        // failed sync forever (phantom registry, blocked user
+        // stayed live, marker never cleared).
+        let canonical = format!(
+            "{}__{}.json",
+            crate::users::encode_component(&core),
+            crate::users::encode_component(&tag)
+        );
+        if !matches!(core.as_str(), "xray" | "sing-box" | "hy2")
+            || tag.is_empty()
+            || name != canonical
+        {
             failures.push(format!(
-                "{name} (core={core:?} tag={tag:?}: unsupported core or filename mismatch)"
+                "{name} (core={core:?} tag={tag:?}: unsupported core or filename mismatch; canonical name is {canonical})"
             ));
+            continue;
+        }
+        // R3-1: row shape gate before any index assignment --
+        // a non-object row ("x", 1, []) panicked the tick at
+        // u["used_up"]= (rc101, no enforcement for any registry
+        // sorted after it). Wrong-typed counters likewise read
+        // as 0 and silently reset usage. Malformed = named
+        // failure, other registries still enforce (DS23).
+        let row_shape_ok = reg
+            .get("users")
+            .and_then(|v| v.as_array())
+            .is_some_and(|rows| {
+                rows.iter().all(|u| {
+                    u.is_object()
+                        && ["used_up", "used_down", "last_up", "last_down", "expire_at"]
+                            .iter()
+                            .all(|k| u.get(k).is_none_or(|v| v.as_i64().is_some_and(|n| n >= 0)))
+                        && ["email", "period", "blocked", "window"]
+                            .iter()
+                            .all(|k| u.get(k).is_none_or(|v| v.is_string()))
+                        && ["disabled", "baseline_stale"]
+                            .iter()
+                            .all(|k| u.get(k).is_none_or(|v| v.is_boolean()))
+                        && u.get("quota_gb")
+                            .is_none_or(|v| v.as_f64().is_some_and(|q| q.is_finite() && q >= 0.0))
+                })
+            });
+        if !row_shape_ok {
+            failures.push(format!("{name} (malformed user row shape)"));
             continue;
         }
         let users_arr = match reg.get_mut("users").and_then(|v| v.as_array_mut()) {
@@ -5278,16 +5322,19 @@ fn user_guard_eval(
                 new_last = (raw_up, raw_down);
                 baseline_stale = false;
             } else if have {
-                used_up += if raw_up >= last_up {
+                // R3-4: persisted counters near i64::MAX
+                // overflowed += (panic in debug, wrap to
+                // negative = quota bypass in release).
+                used_up = used_up.saturating_add(if raw_up >= last_up {
                     raw_up - last_up
                 } else {
                     raw_up
-                };
-                used_down += if raw_down >= last_down {
+                });
+                used_down = used_down.saturating_add(if raw_down >= last_down {
                     raw_down - last_down
                 } else {
                     raw_down
-                };
+                });
                 new_last = (raw_up, raw_down);
                 baseline_stale = false;
             }
@@ -5308,7 +5355,9 @@ fn user_guard_eval(
                 old_blocked.clone()
             } else if expire_at > 0 && now >= expire_at {
                 "expired".to_string()
-            } else if quota_gb > 0.0 && (used_up + used_down) as f64 >= quota_gb * 1073741824.0 {
+            } else if quota_gb > 0.0
+                && used_up.saturating_add(used_down) as f64 >= quota_gb * 1073741824.0
+            {
                 // shard-23: no unconditional no-stats retention
                 // branch. Persisted used_* is unchanged when stats
                 // are absent, so a genuinely over-quota user stays
@@ -5552,7 +5601,15 @@ fn pending_sync_markers(root: &Path) -> PendingSyncMarkers {
             .and_then(|reg| {
                 let core = reg.get("core").and_then(|v| v.as_str())?.to_string();
                 let tag = reg.get("tag").and_then(|v| v.as_str())?.to_string();
-                if core.is_empty() || tag.is_empty() {
+                // R3-3: a marker on a non-canonical (legacy)
+                // registry can never sync; surface as orphan
+                // instead of retrying a phantom pair forever.
+                let canonical = format!(
+                    "{}__{}.json",
+                    crate::users::encode_component(&core),
+                    crate::users::encode_component(&tag)
+                );
+                if core.is_empty() || tag.is_empty() || reg_name != canonical {
                     None
                 } else {
                     Some((core, tag))
@@ -7265,13 +7322,13 @@ mod leg_g_tests {
         let root = tempdir("sync-pending");
         write(
             &root,
-            "etc/ddr/users.d/xray-vless-in.json",
+            "etc/ddr/users.d/xray__vless-in.json",
             r#"{"core":"xray","tag":"vless-in","users":[{"email":"a@example.com","expire_at":1,"period":"2026-12"}]}"#,
         );
         // Plant a symlink where the marker must be written:
         // write_state refuses it, and that must surface in notes
         // while the registry commit still happens.
-        let marker = root.join("etc/ddr/users.d/xray-vless-in.json.sync-pending");
+        let marker = root.join("etc/ddr/users.d/xray__vless-in.json.sync-pending");
         std::os::unix::fs::symlink("/etc/hostname", &marker).unwrap();
         let mut exec = crate::apply::RecordExecutor::new();
         let (notes, _changed, _newly, _markers, _failure) = user_guard_eval(
@@ -7291,7 +7348,7 @@ mod leg_g_tests {
             "{notes:?}"
         );
         let reg = crate::safe_open::read_capped_string(
-            root.join("etc/ddr/users.d/xray-vless-in.json"),
+            root.join("etc/ddr/users.d/xray__vless-in.json"),
             crate::safe_open::CAP_CONFIG_BYTES,
         )
         .unwrap();
@@ -9446,5 +9503,90 @@ mod neon_v209_tests {
             wgcf_release_digest(&rel(""), "amd64", None, Some(&format!("{hex}  {asset}\n")))
                 .is_ok()
         );
+    }
+}
+
+#[cfg(test)]
+mod round3_guard {
+    use super::*;
+    fn root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-r3-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|x| x.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(d.join("etc/ddr/users.d")).unwrap();
+        d
+    }
+    fn eval(r: &Path) -> UserGuardEval {
+        let mut exec = crate::apply::RecordExecutor::new();
+        user_guard_eval(
+            r,
+            &mut exec,
+            false,
+            1_700_000_000,
+            Some("2026-12"),
+            Some("12:00"),
+            None,
+        )
+        .unwrap()
+    }
+    #[test]
+    fn r3_1_non_object_row_no_panic_named_failure() {
+        let r = root("row");
+        fs::write(
+            r.join("etc/ddr/users.d/xray__vless-in.json"),
+            r#"{"core":"xray","tag":"vless-in","users":["x"]}"#,
+        )
+        .unwrap();
+        let (_, _, _, _, failure) = eval(&r);
+        assert!(failure.unwrap().contains("malformed user row"),);
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn r3_2_encoded_tag_canonical_accepted() {
+        let r = root("enc");
+        fs::write(
+            r.join("etc/ddr/users.d/xray__a%2Fb.json"),
+            r#"{"core":"xray","tag":"a/b","users":[{"email":"a/b/alice","expire_at":1,"period":"2026-12"}]}"#,
+        )
+        .unwrap();
+        let (_, changed, newly, _, failure) = eval(&r);
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(changed, vec![("xray".into(), "a/b".into())]);
+        assert_eq!(newly.len(), 1);
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn r3_3_legacy_dash_name_rejected_not_committed() {
+        let r = root("legacy");
+        let p = r.join("etc/ddr/users.d/xray-vless-in.json");
+        let body = r#"{"core":"xray","tag":"vless-in","users":[{"email":"vless-in/alice","expire_at":1,"period":"2026-12"}]}"#;
+        fs::write(&p, body).unwrap();
+        let (_, changed, _, markers, failure) = eval(&r);
+        assert!(failure.unwrap().contains("xray__vless-in.json"));
+        assert!(changed.is_empty() && markers.is_empty());
+        assert_eq!(fs::read_to_string(&p).unwrap(), body);
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn r3_4_i64_max_counters_saturate_quota_blocks() {
+        let r = root("overflow");
+        fs::write(
+            r.join("etc/ddr/users.d/xray__vless-in.json"),
+            format!(
+                r#"{{"core":"xray","tag":"vless-in","users":[{{"email":"vless-in/alice","period":"2026-12","used_up":{},"used_down":1,"quota_gb":1}}]}}"#,
+                i64::MAX
+            ),
+        )
+        .unwrap();
+        let (_, changed, newly, _, failure) = eval(&r);
+        assert!(failure.is_none(), "{failure:?}");
+        assert_eq!(changed.len(), 1);
+        assert_eq!(newly.len(), 1);
+        let _ = fs::remove_dir_all(&r);
     }
 }

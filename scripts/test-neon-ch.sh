@@ -67,7 +67,7 @@ make_path() { # $1=dir $2=with-openssl(0/1)
   mkdir -p "$1"
   local tool src
   for tool in uname mktemp curl sed grep head awk wc tr cat sha256sum \
-              mkdir chmod mv cp rm date id dirname basename tail; do
+              mkdir chmod mv cp rm date id dirname basename tail stat; do
     src="$(command -v "$tool")" && ln -s "$src" "$1/$tool"
   done
   if [[ "$2" == 1 ]]; then ln -s "$(command -v openssl)" "$1/openssl"; fi
@@ -84,23 +84,35 @@ run_install() { # $1=pathdir $2=release $3=installdir $4=opt-in(0/1)
 mkdir -p "$WORK/home"
 
 out="$(run_install "$WORK/path-openssl" "$WORK/release" "$WORK/inst1" 0)"; rc=$?
-[[ $rc == 0 && "$out" == *"meta signature verified via openssl (no python3"* \
-   && "$out" == *"neon-ch-fixture-ran"* && -x "$WORK/inst1/abox-rs" ]]
-cond=$?; check "H01 no-python openssl verify installs" $cond
+if [[ $rc == 0 && "$out" == *"meta signature verified via openssl (no python3"* \
+   && "$out" == *"neon-ch-fixture-ran"* && -x "$WORK/inst1/abox-rs" ]]; then
+  check "H01 no-python openssl verify installs" 0
+else
+  check "H01 no-python openssl verify installs" 1
+fi
 
 out="$(run_install "$WORK/path-openssl" "$WORK/release-tampered" "$WORK/inst2" 0)"; rc=$?
-[[ $rc != 0 && "$out" == *"signature verification FAILED"* && ! -e "$WORK/inst2/abox-rs" ]]
-cond=$?; check "H01 tampered meta refused without python" $cond
+if [[ $rc != 0 && "$out" == *"signature verification FAILED"* && ! -e "$WORK/inst2/abox-rs" ]]; then
+  check "H01 tampered meta refused without python" 0
+else
+  check "H01 tampered meta refused without python" 1
+fi
 
 out="$(run_install "$WORK/path-bare" "$WORK/release" "$WORK/inst3" 0)"; rc=$?
-[[ $rc != 0 && "$out" == *"refusing unverified meta"* \
-   && "$out" == *"ABOX_ALLOW_UNVERIFIED_META=1"* && ! -e "$WORK/inst3/abox-rs" ]]
-cond=$?; check "H01 unverifiable meta fail-closed by default" $cond
+if [[ $rc != 0 && "$out" == *"refusing unverified meta"* \
+   && "$out" == *"ABOX_ALLOW_UNVERIFIED_META=1"* && ! -e "$WORK/inst3/abox-rs" ]]; then
+  check "H01 unverifiable meta fail-closed by default" 0
+else
+  check "H01 unverifiable meta fail-closed by default" 1
+fi
 
 out="$(run_install "$WORK/path-bare" "$WORK/release" "$WORK/inst4" 1)"; rc=$?
-[[ $rc == 0 && "$out" == *"explicit compatibility opt-in"* \
-   && "$out" == *"neon-ch-fixture-ran"* && -x "$WORK/inst4/abox-rs" ]]
-cond=$?; check "H01 explicit opt-in compatibility path" $cond
+if [[ $rc == 0 && "$out" == *"explicit compatibility opt-in"* \
+   && "$out" == *"neon-ch-fixture-ran"* && -x "$WORK/inst4/abox-rs" ]]; then
+  check "H01 explicit opt-in compatibility path" 0
+else
+  check "H01 explicit opt-in compatibility path" 1
+fi
 
 # --- H-15: paginated asset lists merge every page --------------
 # Page 1 carries SHA256SUMS; page 2 does not. The old

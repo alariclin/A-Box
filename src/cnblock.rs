@@ -184,9 +184,45 @@ pub fn xray_local_dns_rule() -> Value {
     json!({"type":"field","ip":["127.0.0.53/32"],"port":"53",
            "network":"tcp,udp","outboundTag":"direct"})
 }
+/// Xray freedom finalRules stub allow: xray 26.x blackholes
+/// private destinations in the freedom outbound itself
+/// ("target blocked by a finalrule", S1 2026-12-25), so the
+/// routing exception alone never reaches the stub.
+pub fn xray_local_dns_final_rule() -> Value {
+    json!({"action":"allow","ip":["127.0.0.53/32"],"port":"53"})
+}
 pub fn sb_local_dns_rule() -> Value {
     json!({"ip_cidr":["127.0.0.53/32"],"port":[53],"outbound":"direct"})
 }
+/// ::ffff:7f00:0/104 minus ::ffff:127.0.0.53, for SS block
+/// list (ss-rust matches v4 destinations against the mapped
+/// range too -- S1 bisect 2026-12-25).
+const LOOPBACK_MAPPED_SPLIT_CIDRS: &[&str] = &[
+    "::ffff:7f80:0/105",
+    "::ffff:7f40:0/106",
+    "::ffff:7f20:0/107",
+    "::ffff:7f10:0/108",
+    "::ffff:7f08:0/109",
+    "::ffff:7f04:0/110",
+    "::ffff:7f02:0/111",
+    "::ffff:7f01:0/112",
+    "::ffff:7f00:8000/113",
+    "::ffff:7f00:4000/114",
+    "::ffff:7f00:2000/115",
+    "::ffff:7f00:1000/116",
+    "::ffff:7f00:800/117",
+    "::ffff:7f00:400/118",
+    "::ffff:7f00:200/119",
+    "::ffff:7f00:100/120",
+    "::ffff:7f00:80/121",
+    "::ffff:7f00:40/122",
+    "::ffff:7f00:0/123",
+    "::ffff:7f00:20/124",
+    "::ffff:7f00:38/125",
+    "::ffff:7f00:30/126",
+    "::ffff:7f00:36/127",
+    "::ffff:7f00:34/128",
+];
 /// 127.0.0.0/8 minus 127.0.0.53/32, for SS block list.
 const LOOPBACK_SPLIT_CIDRS: &[&str] = &[
     "127.128.0.0/9",
@@ -449,6 +485,57 @@ fn shape_gate(cfg: &Value, path: &[&str], want_array: bool, what: &str) -> io::R
 
 /// Inject (on=true) or strip (on=false) the CN segment in an Xray
 /// config value. Pure function; caller persists.
+/// Patch the managed direct freedom outbound: UseIPv4v6 plus
+/// the stub finalRules allow (foreign keys/rules preserved).
+fn patch_direct_outbound(cfg: &mut Value) -> io::Result<()> {
+    // Existing direct freedom: IPv4-preferred dual-stack egress
+    // (UseIPv4v6, v211; mirrors Hy2 mode 46). Only the managed
+    // direct tag is patched; foreign settings keys survive.
+    if let Some(outs) = cfg.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
+        for o in outs.iter_mut() {
+            if o.get("tag").and_then(|v| v.as_str()) == Some("direct")
+                && o.get("protocol").and_then(|v| v.as_str()) == Some("freedom")
+            {
+                // R2-2: settings present but not an object used
+                // to panic on index-assign (rc101, policy already
+                // persisted, rollback bypassed). Refuse cleanly.
+                match o.get("settings") {
+                    None => {
+                        o["settings"] = json!({});
+                    }
+                    Some(v) if v.is_object() => {}
+                    Some(_) => {
+                        return Err(invalid(
+                        "xray direct outbound settings is not an object; refusing cn-block inject",
+                    ));
+                    }
+                }
+                o["settings"]["domainStrategy"] = json!("UseIPv4v6");
+                // v214: stub allow in freedom finalRules,
+                // foreign finalRules preserved after it.
+                match o["settings"].get("finalRules") {
+                    None => {
+                        o["settings"]["finalRules"] = json!([xray_local_dns_final_rule()]);
+                    }
+                    Some(Value::Array(rules)) => {
+                        if !rules.contains(&xray_local_dns_final_rule()) {
+                            let mut merged = vec![xray_local_dns_final_rule()];
+                            merged.extend(rules.iter().cloned());
+                            o["settings"]["finalRules"] = json!(merged);
+                        }
+                    }
+                    Some(_) => {
+                        return Err(invalid(
+                        "xray direct outbound settings.finalRules is not an array; refusing cn-block inject",
+                    ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> {
     if !cfg.is_object() {
         return Err(invalid("xray config must be an object"));
@@ -522,6 +609,9 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         if had_seg && !loopback_head && cfg["routing"]["domainStrategy"] == json!("IPOnDemand") {
             cfg["routing"]["domainStrategy"] = json!("AsIs");
         }
+        if had_seg || had_dns {
+            patch_direct_outbound(cfg)?;
+        }
         return Ok(());
     }
     let wl = effective_whitelist(policy);
@@ -588,35 +678,11 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         cfg,
         "direct",
         json!({"protocol":"freedom","tag":"direct",
-               "settings":{"domainStrategy":"UseIPv4v6"}}),
+               "settings":{"domainStrategy":"UseIPv4v6",
+                           "finalRules":[xray_local_dns_final_rule()]}}),
         true,
     )?;
-    // Existing direct freedom: IPv4-preferred dual-stack egress
-    // (UseIPv4v6, v211; mirrors Hy2 mode 46). Only the managed
-    // direct tag is patched; foreign settings keys survive.
-    if let Some(outs) = cfg.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
-        for o in outs.iter_mut() {
-            if o.get("tag").and_then(|v| v.as_str()) == Some("direct")
-                && o.get("protocol").and_then(|v| v.as_str()) == Some("freedom")
-            {
-                // R2-2: settings present but not an object used
-                // to panic on index-assign (rc101, policy already
-                // persisted, rollback bypassed). Refuse cleanly.
-                match o.get("settings") {
-                    None => {
-                        o["settings"] = json!({});
-                    }
-                    Some(v) if v.is_object() => {}
-                    Some(_) => {
-                        return Err(invalid(
-                            "xray direct outbound settings is not an object; refusing cn-block inject",
-                        ));
-                    }
-                }
-                o["settings"]["domainStrategy"] = json!("UseIPv4v6");
-            }
-        }
-    }
+    patch_direct_outbound(cfg)?;
     ensure_outbound(
         cfg,
         "block",
@@ -1748,8 +1814,13 @@ pub fn ss_acl_text_exempt(
         // v213: split 127.0.0.0/8 around the stub resolver
         // (allow-list IP does not beat the block CIDR on
         // ss-rust, verified 1.25.0).
-        if *c == "127.0.0.0/8" {
-            for split in LOOPBACK_SPLIT_CIDRS {
+        if *c == "127.0.0.0/8" || *c == "::ffff:7f00:0/104" {
+            let splits = if *c == "127.0.0.0/8" {
+                LOOPBACK_SPLIT_CIDRS
+            } else {
+                LOOPBACK_MAPPED_SPLIT_CIDRS
+            };
+            for split in splits {
                 out.push_str(split);
                 out.push('\n');
             }
@@ -3764,6 +3835,10 @@ mod exempt_suffix_tests {
                 // v213 split around the stub resolver.
                 assert!(!acl.lines().any(|l| l == *cidr), "{acl}");
                 assert!(acl.contains("127.0.0.52/32\n"), "{acl}");
+            } else if *cidr == "::ffff:7f00:0/104" {
+                // v214 mapped split around the stub resolver.
+                assert!(!acl.lines().any(|l| l == *cidr), "{acl}");
+                assert!(acl.contains("::ffff:7f00:34/128\n"), "{acl}");
             } else {
                 assert!(acl.contains(&format!("{cidr}\n")), "private {cidr}:\n{acl}");
             }
@@ -4186,6 +4261,17 @@ mod local_dns_tests {
         inject_xray(&mut cfg, false, &pol()).unwrap();
         let rules = cfg["routing"]["rules"].as_array().unwrap();
         assert!(rules.contains(&xray_local_dns_rule()), "{rules:?}");
+        // Xray freedom finalRules stub allow after inject.
+        let direct = cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "direct")
+            .unwrap();
+        assert_eq!(
+            direct["settings"]["finalRules"][0],
+            xray_local_dns_final_rule()
+        );
         // Sing-box on/off.
         let mut cfg = json!({"route":{"rules":[]},"outbounds":[]});
         inject_singbox(&mut cfg, true, &pol(), "/etc/ddr/cn-block").unwrap();
@@ -4217,5 +4303,9 @@ mod local_dns_tests {
         assert!(text.lines().any(|l| l == "127.0.0.52/32"));
         assert!(text.lines().any(|l| l == "127.0.0.54/31"));
         assert!(!text.lines().any(|l| l == "127.0.0.53/32"));
+        // Mapped range split too (ss-rust v4 match).
+        assert!(!text.lines().any(|l| l == "::ffff:7f00:0/104"), "{text}");
+        assert!(text.lines().any(|l| l == "::ffff:7f00:34/128"));
+        assert!(text.lines().any(|l| l == "::ffff:7f00:36/127"));
     }
 }

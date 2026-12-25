@@ -256,9 +256,46 @@ impl ClashNode {
             return Err(format!("node name {} is reserved", self.name()));
         }
         match self {
-            ClashNode::Vision { uuid, .. } | ClashNode::Xhttp { uuid, .. } => {
+            ClashNode::Vision {
+                uuid,
+                sni,
+                public_key,
+                short_id,
+                ..
+            }
+            | ClashNode::Xhttp {
+                uuid,
+                sni,
+                public_key,
+                short_id,
+                ..
+            } => {
                 if uuid.is_empty() {
                     return Err(format!("node {}: empty uuid", self.name()));
+                }
+                // B-C17: a Reality node without SNI/public-key/
+                // short-id renders but can never connect.
+                if sni.trim().is_empty()
+                    || sni.chars().any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err(format!("node {}: bad sni", self.name()));
+                }
+                let pk = public_key.trim_end_matches('=');
+                if pk.len() != 43
+                    || !pk
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                {
+                    return Err(format!(
+                        "node {}: public-key is not 43-char base64url",
+                        self.name()
+                    ));
+                }
+                if short_id.len() > 16
+                    || short_id.len() % 2 != 0
+                    || !short_id.bytes().all(|b| b.is_ascii_hexdigit())
+                {
+                    return Err(format!("node {}: bad short-id", self.name()));
                 }
             }
             ClashNode::Hy2 {
@@ -310,9 +347,19 @@ impl ClashNode {
                 uuid,
                 password,
                 sni,
+                congestion_control,
                 fingerprint,
                 ..
             } => {
+                if !matches!(
+                    congestion_control.as_str(),
+                    "bbr" | "cubic" | "new_reno"
+                ) {
+                    return Err(format!(
+                        "node {}: unknown congestion-control {congestion_control:?}",
+                        self.name()
+                    ));
+                }
                 if uuid.is_empty() || password.is_empty() {
                     return Err(format!("node {}: empty uuid/password", self.name()));
                 }
@@ -335,8 +382,19 @@ impl ClashNode {
             ClashNode::Ss {
                 cipher, password, ..
             } => {
-                if cipher.is_empty() || password.is_empty() {
-                    return Err(format!("node {}: empty cipher/password", self.name()));
+                if password.is_empty() {
+                    return Err(format!("node {}: empty password", self.name()));
+                }
+                const CIPHERS: &[&str] = &[
+                    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
+                    "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
+                    "2022-blake3-chacha20-poly1305", "aes-128-cfb", "aes-256-cfb",
+                    "chacha20-ietf", "xchacha20-ietf-poly1305", "rc4-md5",
+                    "aes-128-ctr", "aes-256-ctr", "camellia-128-cfb",
+                    "camellia-256-cfb", "salsa20", "chacha20", "none",
+                ];
+                if !CIPHERS.contains(&cipher.as_str()) {
+                    return Err(format!("node {}: unknown ss cipher {cipher:?}", self.name()));
                 }
             }
         }
@@ -408,6 +466,14 @@ impl ClashNode {
                 ));
                 if let Some(sni) = sni {
                     out.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
+                    if let Some(fp) = fingerprint {
+                        if !fp.trim().is_empty() {
+                            out.push_str(&format!(
+                                "    fingerprint: {}\n",
+                                yaml_quote(fp)
+                            ));
+                        }
+                    }
                 } else {
                     out.push_str("    skip-cert-verify: true\n");
                     if let Some(fp) = fingerprint {
@@ -1091,7 +1157,13 @@ pub enum SwapfileState {
     Absent,
     Symlink,
     NotRegular,
-    Present { uid: u32, gid: u32, mode: u32 },
+    Present {
+        uid: u32,
+        gid: u32,
+        mode: u32,
+        size: u64,
+        signature_ok: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1135,6 +1207,25 @@ pub enum SwapPlan {
     Refuse(&'static str),
 }
 
+/// mkswap signature: "SWAPSPACE2" in the last 10 bytes of the
+/// first page (4K/8K/16K/64K pages). Read-only probe.
+pub fn swapfile_signature_ok(path: &std::path::Path) -> bool {
+    use std::io::{Read, Seek, SeekFrom};
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    for page in [4096u64, 8192, 16384, 65536] {
+        let mut buf = [0u8; 10];
+        if f.seek(SeekFrom::Start(page - 10)).is_ok()
+            && f.read_exact(&mut buf).is_ok()
+            && &buf == b"SWAPSPACE2"
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// Mirror of Bash setup_swap_2g decision order. Pure: the caller
 /// executes the plan with its own transactional file handling.
 pub fn plan_swap(f: &SwapFacts) -> SwapPlan {
@@ -1144,12 +1235,25 @@ pub fn plan_swap(f: &SwapFacts) -> SwapPlan {
     let created = match f.swapfile {
         SwapfileState::Symlink => return SwapPlan::Refuse("swapfile_symlink"),
         SwapfileState::NotRegular => return SwapPlan::Refuse("swapfile_not_regular"),
-        SwapfileState::Present { uid, gid, mode } => {
+        SwapfileState::Present {
+            uid,
+            gid,
+            mode,
+            size,
+            signature_ok,
+        } => {
             if uid != 0 || gid != 0 {
                 return SwapPlan::Refuse("swapfile_not_root_owned");
             }
             if mode & 0o7777 != 0o600 {
                 return SwapPlan::Refuse("swapfile_perm_not_0600");
+            }
+            // B-C17: a 0-byte / unformatted file cannot swapon.
+            if size < 1024 * 1024 {
+                return SwapPlan::Refuse("swapfile_too_small");
+            }
+            if !signature_ok && f.active == ActiveState::Inactive {
+                return SwapPlan::Refuse("swapfile_no_mkswap_signature");
             }
             false
         }
@@ -1278,15 +1382,18 @@ pub fn plan_zram(f: &ZramFacts) -> ZramPlan {
 
 /// Render /etc/ddr/zram.conf (0600) exactly as Bash writes it.
 pub fn render_zram_conf(size_mb: u64, algo: &str) -> String {
-    format!("SIZE_MB={size_mb}\nALGO={algo}\n")
+    let algo = if ZRAM_ALGOS.contains(&algo) { algo } else { "zstd" };
+    format!("SIZE_MB={}\nALGO={algo}\n", size_mb.clamp(16, 65536))
 }
 
 /// Render /etc/systemd/zram-generator.conf in zram-generator's
 /// own INI format (N-24: the menu wrote the ddr SIZE_MB/ALGO
 /// format there, which zram-generator silently ignores).
 pub fn render_zram_generator_conf(size_mb: u64, algo: &str) -> String {
+    let algo = if ZRAM_ALGOS.contains(&algo) { algo } else { "zstd" };
     format!(
-        "# Managed by A-Box\n[zram0]\nzram-size = {size_mb}\ncompression-algorithm = {algo}\nswap-priority = {}\n",
+        "# Managed by A-Box\n[zram0]\nzram-size = {}\ncompression-algorithm = {algo}\nswap-priority = {}\n",
+        size_mb.clamp(16, 65536),
         ZRAM_PRIORITY
     )
 }
@@ -1309,6 +1416,9 @@ pub fn parse_zram_conf(text: &str) -> Result<(u64, String), String> {
             size_mb = v
                 .parse()
                 .map_err(|_| format!("bad zram.conf line: {line}"))?;
+            if !(16..=65536).contains(&size_mb) {
+                return Err(format!("bad zram.conf line: {line}"));
+            }
         } else if let Some(v) = line.strip_prefix("ALGO=") {
             if !ZRAM_ALGOS.contains(&v) {
                 return Err(format!("bad zram.conf line: {line}"));
@@ -1407,11 +1517,27 @@ pub fn valid_telegram_token(t: &str) -> bool {
 /// backslash, or control character, so the value can ride a curl
 /// --config stdin line without breaking out of the quoted string.
 pub fn valid_secret_url(u: &str) -> bool {
-    u.starts_with("https://")
-        && u.len() > "https://".len()
-        && !u
+    let Some(rest) = u.strip_prefix("https://") else {
+        return false;
+    };
+    if u.chars()
+        .any(|c| c == '"' || c == '\\' || c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+    // Host required: https://?x and https://#x are not URLs
+    // with a destination (B-C17).
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    let host = if let Some(end) = hostport.find(']') {
+        &hostport[..=end]
+    } else {
+        hostport.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+        && host
             .chars()
-            .any(|c| c == '"' || c == '\\' || c.is_control() || c.is_whitespace())
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '[' | ']' | ':'))
 }
 
 /// curl --config stdin line carrying a secret URL off argv
@@ -1566,12 +1692,23 @@ pub fn sanitize_header_value(s: &str) -> String {
 
 /// Telegram sendMessage text cap is 4096 chars; truncate on a char
 /// boundary with an ellipsis marker instead of failing the send.
+/// Telegram's 4096 limit counts UTF-16 code units, not chars:
+/// emoji-heavy text truncated by chars still overflowed (B-C17).
 pub fn truncate_chars(s: &str, max: usize) -> String {
-    if s.chars().count() <= max {
+    if s.encode_utf16().count() <= max {
         return s.to_string();
     }
     let keep = max.saturating_sub(1);
-    let mut out: String = s.chars().take(keep).collect();
+    let mut out = String::new();
+    let mut units = 0usize;
+    for c in s.chars() {
+        let w = c.len_utf16();
+        if units + w > keep {
+            break;
+        }
+        units += w;
+        out.push(c);
+    }
     out.push('\u{2026}');
     out
 }
@@ -3446,24 +3583,12 @@ mod tests {
         f = swap_facts();
         f.swapfile = SwapfileState::Symlink;
         assert_eq!(plan_swap(&f), SwapPlan::Refuse("swapfile_symlink"));
-        f.swapfile = SwapfileState::Present {
-            uid: 0,
-            gid: 0,
-            mode: 0o644,
-        };
+        f.swapfile = SwapfileState::Present { uid: 0, gid: 0, mode: 0o644, size: 2 << 30, signature_ok: true };
         assert_eq!(plan_swap(&f), SwapPlan::Refuse("swapfile_perm_not_0600"));
-        f.swapfile = SwapfileState::Present {
-            uid: 1000,
-            gid: 0,
-            mode: 0o600,
-        };
+        f.swapfile = SwapfileState::Present { uid: 1000, gid: 0, mode: 0o600, size: 2 << 30, signature_ok: true };
         assert_eq!(plan_swap(&f), SwapPlan::Refuse("swapfile_not_root_owned"));
         // Foreign existing file: activate but do not persist/adopt.
-        f.swapfile = SwapfileState::Present {
-            uid: 0,
-            gid: 0,
-            mode: 0o600,
-        };
+        f.swapfile = SwapfileState::Present { uid: 0, gid: 0, mode: 0o600, size: 2 << 30, signature_ok: true };
         assert_eq!(plan_swap(&f), SwapPlan::ActivateExisting { persist: false });
         f.fstab_has_abox_block = true;
         assert_eq!(plan_swap(&f), SwapPlan::ActivateExisting { persist: true });
@@ -4496,5 +4621,34 @@ mod v199_batch1_tests {
                 algo: "lz4"
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_ops {
+    use super::*;
+    #[test]
+    fn gates() {
+        assert!(!valid_secret_url("https://?x"));
+        assert!(!valid_secret_url("https://#x"));
+        assert!(valid_secret_url("https://ntfy.example/topic"));
+        assert!(parse_zram_conf("SIZE_MB=0\n").is_err());
+        assert!(parse_zram_conf("SIZE_MB=999999999\n").is_err());
+        assert!(parse_zram_conf("ALGO=bogus\n").is_err());
+        assert_eq!(render_zram_conf(0, "bogus"), "SIZE_MB=16\nALGO=zstd\n");
+        let emoji = "\u{1f600}".repeat(3000);
+        let t = truncate_chars(&emoji, 4096);
+        assert!(t.encode_utf16().count() <= 4096);
+        let bad = ClashNode::Vision {
+            name: "n".into(), server: "203.0.113.7".into(), port: 443,
+            uuid: "u".into(), sni: "".into(), public_key: "".into(),
+            short_id: "".into(), mlkem: false,
+        };
+        assert!(render_clash_yaml(&[bad], None).is_err());
+        let bad_ss = ClashNode::Ss {
+            name: "n".into(), server: "203.0.113.7".into(), port: 443,
+            cipher: "bogus".into(), password: "p".into(),
+        };
+        assert!(render_clash_yaml(&[bad_ss], None).is_err());
     }
 }

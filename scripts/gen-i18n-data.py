@@ -124,7 +124,17 @@ def emit_block(out, name, plain):
 
 
 def main():
-    lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+    if len(sys.argv) != 2:
+        raise SystemExit("usage: gen-i18n-data.py PLAIN_I18N_DATA_RS")
+    try:
+        lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+    except OSError as e:
+        raise SystemExit(f"gen-i18n-data: cannot read {sys.argv[1]}: {e}")
+    for marker in ("pub static TR_LANGS", "TR_KEYS_PER_LANG: usize",
+                   "TR_KEY_BLOB", "TR_VALUE_BLOB",
+                   "TR_KEY_OFFSETS", "TR_VALUE_OFFSETS"):
+        if not any(marker in l for l in lines):
+            raise SystemExit(f"gen-i18n-data: plain input missing {marker}")
     langs_line = next(l for l in lines if l.startswith("pub static TR_LANGS"))
     langs = re.findall(r'"([^"]+)"', langs_line)
     keys_per_lang = int(re.search(

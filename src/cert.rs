@@ -1404,7 +1404,7 @@ fn big_inv_mod_prime(a: &Big, p: &Big) -> Big {
     big_powmod(a, &exp, p)
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HashAlg {
     Sha256,
     Sha384,
@@ -1598,7 +1598,16 @@ fn pss_params(d: &[u8], params: Option<Tlv>) -> Option<(HashAlg, HashAlg, usize)
         return None;
     }
     let (mut hash, mut mgf_hash, mut salt_len) = (None, None, None);
+    // L7: DER SEQUENCE fields appear once, in tag order
+    // ([0] hash, [1] mgf, [2] salt, [3] trailer). A repeated
+    // field previously overwrote the earlier value (last-wins)
+    // instead of being refused as malformed DER.
+    let mut last_tag = 0u8;
     for field in der_children(d, t.2, t.3)? {
+        if field.0 <= last_tag {
+            return None;
+        }
+        last_tag = field.0;
         let inner = der_children(d, field.2, field.3)?;
         if inner.len() != 1 {
             return None;
@@ -1628,10 +1637,18 @@ fn pss_params(d: &[u8], params: Option<Tlv>) -> Option<(HashAlg, HashAlg, usize)
                     return None;
                 }
                 let v = der_uint(&d[v.2..v.3])?;
+                // Big is little-endian u32 limbs: one limb holds
+                // any plausible salt_len (incl. >255, legal for
+                // large RSA keys). Cap it sanely; the verify leg
+                // still bounds it against em_len.
                 if v.len() > 1 {
                     return None;
                 }
-                salt_len = Some(v.first().copied().unwrap_or(0) as usize);
+                let n = v.first().copied().unwrap_or(0) as usize;
+                if n > 4096 {
+                    return None;
+                }
+                salt_len = Some(n);
             }
             0xa3 => {
                 // trailerField must be 1 (0xbc).
@@ -1971,11 +1988,23 @@ fn cert_signature_self_signed(der: &[u8]) -> Option<bool> {
     }
     if sig_oid == "1.2.840.113549.1.1.10" {
         // RSASSA-PSS. SPKI may be rsaEncryption or the restricted
-        // RSASSA-PSS key type (its parameters, if present, must
-        // not contradict; the signature parameters govern here).
+        // RSASSA-PSS key type. L7: a restricted key's parameters,
+        // when present, must not contradict the signature
+        // parameters (previously claimed in this comment but
+        // never checked); unparseable restricted parameters
+        // fail closed via pss_params returning None.
         let (hash, mgf_hash, salt_len) = pss_params(der, sig_params)?;
         if spki_oid != "1.2.840.113549.1.1.1" && spki_oid != "1.2.840.113549.1.1.10" {
             return Some(false);
+        }
+        if spki_oid == "1.2.840.113549.1.1.10" && spki_params.is_some() {
+            let restricted = pss_params(der, spki_params)?;
+            if restricted != (hash, mgf_hash, salt_len) {
+                return Some(false);
+            }
+        }
+        if spki_oid == "1.2.840.113549.1.1.1" && !params_absent_or_null(der, spki_params) {
+            return None;
         }
         let (n, e) = rsa_public_key(spki_bits)?;
         return rsa_pss_verify(&n, &e, hash, mgf_hash, salt_len, tbs_bytes, sig);
@@ -4434,5 +4463,45 @@ mod arena_c_tests {
             "concurrent installs interleaved key/cert from different pairs"
         );
         let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod neon_c_pss_tests {
+    use super::*;
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len() / 2)
+            .map(|i| u8::from_str_radix(&s[2 * i..2 * i + 2], 16).unwrap())
+            .collect()
+    }
+    fn parse(hex: &str) -> Option<(HashAlg, HashAlg, usize)> {
+        let d = unhex(hex);
+        let t = tlv_full(&d, 0)?;
+        assert_eq!(t.3, d.len());
+        pss_params(&d, Some(t))
+    }
+    #[test]
+    fn neon_c_pss_params_dup_salt_and_cap() {
+        // SHA-256 / MGF1-SHA-256, salt 32.
+        assert_eq!(
+            parse("3030a00d300b0609608648016503040201a11a301806092a864886f70d010108300b0609608648016503040201a203020120"),
+            Some((HashAlg::Sha256, HashAlg::Sha256, 32))
+        );
+        // Salt 300 (multi-byte DER integer) is legal.
+        assert_eq!(
+            parse("3031a00d300b0609608648016503040201a11a301806092a864886f70d010108300b0609608648016503040201a2040202012c")
+                .map(|p| p.2),
+            Some(300)
+        );
+        // L7: a repeated [0] field is malformed DER, not last-wins.
+        assert_eq!(
+            parse("303fa00d300b0609608648016503040201a00d300b0609608648016503040201a11a301806092a864886f70d010108300b0609608648016503040201a203020120"),
+            None
+        );
+        // Absurd salt_len is capped.
+        assert_eq!(
+            parse("3031a00d300b0609608648016503040201a11a301806092a864886f70d010108300b0609608648016503040201a20402021388"),
+            None
+        );
     }
 }

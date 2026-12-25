@@ -108,6 +108,29 @@ pub const ABOX_SERVICE_USERS: &[&str] = &[
     "abox-argo",
 ];
 
+/// H-05: a curl URL value (--url value / --url=value) may only
+/// carry http/https. A scheme is `name:` where the char after
+/// ':' is not a digit (host:port stays a host, file:/path and
+/// file://path are schemes and are refused).
+fn curl_url_value_ok(v: &str) -> bool {
+    match v.split_once(':') {
+        Some((scheme, rest))
+            if !scheme.is_empty()
+                && scheme
+                    .bytes()
+                    .next()
+                    .is_some_and(|b| b.is_ascii_alphabetic())
+                && scheme
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'-' | b'.'))
+                && !rest.bytes().next().is_some_and(|b| b.is_ascii_digit()) =>
+        {
+            matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https")
+        }
+        _ => true,
+    }
+}
+
 pub fn validate_argv(argv: &[&str]) -> io::Result<()> {
     validate_argv_inner(argv, false)
 }
@@ -470,6 +493,7 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
         // b19: a token consumed as the previous option's value
         // is data, not options -- never cluster-scan it.
         let mut prev_takes_value = false;
+        let mut prev_is_url = false;
         while let Some(a) = it.next() {
             let long = a.split('=').next().unwrap_or(a);
             // This token is the previous option's value: curl
@@ -477,15 +501,37 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
             // check may fire on it (and it cannot make the NEXT
             // token a value either).
             let was_value = prev_takes_value;
+            // H-05: --url's value is a URL, not opaque data: it
+            // gets the same scheme gate as a bare URL token
+            // (file:///etc/passwd must not ride --url).
+            if prev_is_url && !curl_url_value_ok(a) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("curl --url {a} refused: non-http(s) scheme (H-05)"),
+                ));
+            }
+            if !was_value && long == "--url" {
+                if let Some((_, v)) = a.split_once('=') {
+                    if !curl_url_value_ok(v) {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("curl {a} refused: non-http(s) scheme (H-05)"),
+                        ));
+                    }
+                }
+            }
+            prev_is_url = !was_value && long == "--url" && !a.contains('=');
             // curl accepts unambiguous long-option abbreviations
             // (--confi, --upload-fil, --netrc-fil), which would
             // bypass every exact-name refusal above. Refuse any
             // proper prefix of a refused/config/data option;
             // exact legitimate names that prefix a refused one
-            // (--output, --data, --config) stay legal.
+            // (--output, --data, --config, and --url before
+            // --url-query; --url's value is scheme-gated above)
+            // stay legal.
             if !was_value
                 && long.starts_with("--")
-                && !matches!(long, "--output" | "--data" | "--config")
+                && !matches!(long, "--output" | "--data" | "--config" | "--url")
                 && CURL_REFUSED
                     .iter()
                     .chain(
@@ -532,7 +578,7 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
             } else {
                 None
             };
-            if write_out_value.is_some_and(|v| v.contains("%output{")) {
+            if write_out_value.is_some_and(|v| v.contains("%output{") || v.starts_with('@')) {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "curl write-out %output{...} refused",
@@ -566,7 +612,7 @@ fn validate_argv_inner(argv: &[&str], require_managed_exists: bool) -> io::Resul
                             break;
                         }
                         'w' => {
-                            if value.is_some_and(|v| v.contains("%output{")) {
+                            if value.is_some_and(|v| v.contains("%output{") || v.starts_with('@')) {
                                 return Err(io::Error::new(
                                     io::ErrorKind::InvalidInput,
                                     "curl write-out %output{...} refused",
@@ -976,8 +1022,24 @@ fn validate_guard_argv(base: &str, argv: &[&str]) -> io::Result<()> {
                     && args[7] == "-verify_hostname"
                     && args[8] == args[4]
                     && args[9] == "-verify_return_error"
-                    && args[2].ends_with(":443")
-                    && !args[2].starts_with('-')
+                    // H-07: dest may be host:8443 (patrol_targets
+                    // parses non-443 ports); host must equal the
+                    // -servername/-verify_hostname value and the
+                    // port a canonical 1-65535 decimal.
+                    && args[2].rsplit_once(':').is_some_and(|(host, port)| {
+                        host == args[4]
+                            && port.parse::<u16>().is_ok_and(|n| {
+                                n >= 1 && port == n.to_string()
+                            })
+                            && !host.is_empty()
+                            && host.contains('.')
+                            && host.bytes().all(|b| {
+                                b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.')
+                            })
+                            && !host.starts_with(['-', '.'])
+                            && !host.ends_with(['-', '.'])
+                            && !host.contains("..")
+                    })
                     && !args[4].starts_with('-'))
                 || (args.first().copied() == Some("x509")
                     && args.get(1).copied() == Some("-noout")
@@ -2809,7 +2871,13 @@ fn gate_ip6_steps(root: &Path, spec: &FwSpec, steps: Vec<FwStep>) -> Vec<FwStep>
     }
     steps
         .into_iter()
-        .filter(|st| !st.argv.iter().any(|a| a.contains("ip6tables")))
+        .filter(|st| {
+            // L6: bin position only -- a comment/argument merely
+            // containing the string must not drop a v4 step.
+            !st.argv
+                .first()
+                .is_some_and(|a| a.contains("ip6tables") || a == "ip6tables-restore")
+        })
         .collect()
 }
 
@@ -2941,6 +3009,22 @@ fn valid_pending_argv(argv: &[String]) -> bool {
         }
         _ => false,
     }
+}
+
+/// M14: pending rows that do not parse as a valid generated
+/// step are retained verbatim (never silently cleared by a
+/// registry rewrite) so the obligation stays visible.
+fn invalid_pending_rows(rows: &[String]) -> Vec<String> {
+    rows.iter()
+        .filter(|r| {
+            is_pending_row(r) && {
+                let rest = r.split_once('|').map(|(_, v)| v).unwrap_or("");
+                let argv: Vec<String> = rest.split('|').map(str::to_string).collect();
+                !valid_pending_argv(&argv)
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 fn pending_steps(rows: &[String], phase: &str) -> Vec<FwStep> {
@@ -3097,12 +3181,13 @@ pub fn apply_firewall_live(
         .into_iter()
         .filter(|st| !pending_family_matches_backend(st, backend))
         .collect();
-    let kept_other: Vec<String> = old
+    let mut kept_other: Vec<String> = old
         .other_rows
         .iter()
         .filter(|r| !is_pending_row(r))
         .cloned()
         .collect();
+    kept_other.extend(invalid_pending_rows(&old.other_rows));
     // old.port_sources were owned by the OLD backend only:
     // same-backend reconciliation may delete matching rules, a
     // switch must not delete pre-existing user rules in the
@@ -3308,15 +3393,33 @@ pub fn apply_firewall_live(
     steps.extend(pending_pre_old);
     steps.extend(pending_post_old);
     steps.extend(post_steps);
-    let steps = gate_ip6_steps(root, &merged, rooted_steps(root, &steps));
+    let rooted = rooted_steps(root, &steps);
+    let steps = gate_ip6_steps(root, &merged, rooted.clone());
+    // M14: journal obligations the ip6 gate dropped were NOT
+    // discharged; their rows survive the clear below.
+    let gated_out: Vec<Vec<String>> = rooted
+        .iter()
+        .filter(|st| !steps.iter().any(|s| s.argv == st.argv))
+        .map(|st| st.argv.clone())
+        .collect();
     run_steps(exec, &steps, "firewall apply")?;
     if !journal_rows.is_empty() {
+        let mut final_other = kept_other.clone();
+        for row in &journal_rows {
+            let argv: Vec<String> = row
+                .split_once('|')
+                .map(|(_, v)| v.split('|').map(str::to_string).collect())
+                .unwrap_or_default();
+            if gated_out.contains(&argv) && !final_other.contains(row) {
+                final_other.push(row.clone());
+            }
+        }
         // All cleanup landed: clear the journal. A failure here
         // leaves the rows for an idempotent replay on retry.
         let mut tx = Tx::begin(root)?;
         let r = tx.write(
             REGISTRY_REL,
-            registry_text_rows(plan.backend, &merged, &old.allow_rows, &kept_other).as_bytes(),
+            registry_text_rows(plan.backend, &merged, &old.allow_rows, &final_other).as_bytes(),
             0o600,
         );
         match r {
@@ -3384,12 +3487,13 @@ pub fn remove_firewall_live(
     // not re-asserted below (prepend duplicates), so replaying
     // a retained deny delete silently opened the port behind
     // a restricted registry.
-    let kept_other: Vec<String> = reg
+    let mut kept_other: Vec<String> = reg
         .other_rows
         .iter()
         .filter(|r| !is_pending_row(r))
         .cloned()
         .collect();
+    kept_other.extend(invalid_pending_rows(&reg.other_rows));
     let pending_replay: Vec<FwStep> = pending_steps(&reg.other_rows, "post")
         .into_iter()
         .chain(pending_steps(&reg.other_rows, "pre"))
@@ -3416,14 +3520,53 @@ pub fn remove_firewall_live(
     } else {
         None
     };
-    steps.extend(pending_replay);
+    steps.extend(pending_replay.clone());
     let gate_spec = if retained.restricted() {
         &retained
     } else {
         &removed
     };
-    let steps = gate_ip6_steps(root, gate_spec, rooted_steps(root, &steps));
+    let rooted = rooted_steps(root, &steps);
+    let steps = gate_ip6_steps(root, gate_spec, rooted.clone());
+    let gated_out: Vec<Vec<String>> = rooted
+        .iter()
+        .filter(|st| !steps.iter().any(|s| s.argv == st.argv))
+        .map(|st| st.argv.clone())
+        .collect();
+    // C-02: retained plan files must land BEFORE the live steps
+    // that read them (iptables-restore --noflush <file>,
+    // nft -f <file>): writing them after run_steps replayed the
+    // pre-removal full set live while the registry recorded the
+    // retained set. Registry still persists after live success,
+    // so a live failure retries from the old registry (the plan
+    // files alone do not claim the removal happened).
+    if let Some(plan) = &retained_plan {
+        let mut tx = Tx::begin(root)?;
+        let r = (|| -> io::Result<()> {
+            for (rel, content) in &plan.files {
+                tx.write(rel, content.as_bytes(), 0o600)?;
+            }
+            Ok(())
+        })();
+        match r {
+            Ok(()) => tx.commit()?,
+            Err(e) => {
+                let _ = tx.rollback();
+                return Err(e);
+            }
+        }
+    }
     run_steps(exec, &steps, "firewall remove")?;
+    // M14: pending rows gated out above stay journalled.
+    for st in &pending_replay {
+        if gated_out.contains(&st.argv) {
+            if let Some(row) = pending_row("post", st) {
+                if !kept_other.contains(&row) {
+                    kept_other.push(row);
+                }
+            }
+        }
+    }
 
     let mut tx = Tx::begin(root)?;
     let mut changed = Vec::new();
@@ -3472,6 +3615,86 @@ pub fn remove_firewall_live(
     }
 }
 
+/// M14 probe reconciliation: iptables/nft rules do not survive
+/// reboot (ufw/firewalld persist themselves). The per-minute
+/// probe calls this; a missing ABOX chain/table or INPUT jump
+/// replays the persisted rules file. Present = no-op. Returns
+/// notes; errors are notes too (probe must not die on fw).
+pub fn fw_reconcile(root: &Path, exec: &mut dyn Executor) -> Vec<String> {
+    let mut notes = Vec::new();
+    let Ok(Some(text)) = read_registry_text(root) else {
+        return notes;
+    };
+    let reg = parse_registry(&text);
+    if reg.port_sources.is_empty() {
+        return notes;
+    }
+    let rooted = |rel: &str| -> String {
+        if root == Path::new("/") {
+            format!("/{rel}")
+        } else {
+            root.join(rel).display().to_string()
+        }
+    };
+    match reg.backend {
+        Some(FwBackend::Nftables) => {
+            let present = exec
+                .run_status(&["nft", "list", "table", "inet", "abox"], b"")
+                .map(|(ok, _)| ok)
+                .unwrap_or(false);
+            if !present {
+                let f = rooted("etc/ddr/fw/abox.nft");
+                match exec.run(&["nft", "-f", &f]) {
+                    Ok(()) => notes.push(
+                        "probe: nft table inet abox missing (reboot?); replayed etc/ddr/fw/abox.nft (M14)"
+                            .into(),
+                    ),
+                    Err(e) => notes.push(format!(
+                        "probe: nft table missing and replay FAILED ({e}); specified-IP restriction NOT in force (M14)"
+                    )),
+                }
+            }
+        }
+        Some(b @ FwBackend::Iptables(_)) => {
+            let (v4, v6, v4r, v6r) = b.iptables_bins();
+            for (bin, restore, rel) in [
+                (v4, v4r, "etc/ddr/iptables.v4"),
+                (v6, v6r, "etc/ddr/iptables.v6"),
+            ] {
+                if bin == v6 && !ipv6_enabled(root) {
+                    continue;
+                }
+                let chain = exec
+                    .run_status(&[bin, "-S", "ABOX"], b"")
+                    .map(|(ok, _)| ok)
+                    .unwrap_or(false);
+                let jump = exec
+                    .run_status(&[bin, "-C", "INPUT", "-j", "ABOX"], b"")
+                    .map(|(ok, _)| ok)
+                    .unwrap_or(false);
+                if chain && jump {
+                    continue;
+                }
+                let f = rooted(rel);
+                let replay = exec.run(&[restore, "--noflush", &f]).and_then(|()| {
+                    let steps = rooted_steps(root, &abox_jump_steps(bin));
+                    run_steps(exec, &steps, "fw reconcile")
+                });
+                match replay {
+                    Ok(()) => notes.push(format!(
+                        "probe: {bin} ABOX chain/jump missing (reboot?); replayed {rel} (M14)"
+                    )),
+                    Err(e) => notes.push(format!(
+                        "probe: {bin} ABOX missing and replay FAILED ({e}); specified-IP restriction NOT in force (M14)"
+                    )),
+                }
+            }
+        }
+        _ => {}
+    }
+    notes
+}
+
 /// Full-uninstall firewall cleanup (live OpenRC verification
 /// 2026-12-16): remove every registry-owned rule -- specified-IP
 /// restrictions via remove_firewall_live, plus the allowPort
@@ -3491,7 +3714,11 @@ pub fn remove_all_firewall_live(root: &Path, exec: &mut dyn Executor) -> io::Res
     // every allow row (ds73).
     let mut notes = Vec::new();
     let mut failures: Vec<String> = Vec::new();
-    if !reg.port_sources.is_empty() {
+    // M14: pending journal is processed even with no
+    // port_sources (previously skipped, then uninstall deleted
+    // the registry and stale rules became untrackable).
+    let has_pending = reg.other_rows.iter().any(|r| is_pending_row(r));
+    if !reg.port_sources.is_empty() || has_pending {
         if let Some(backend) = reg.backend {
             let spec = FwSpec::new(&[], &[])?;
             notes.extend(remove_firewall_live(root, backend, &spec, exec)?);
@@ -4181,10 +4408,14 @@ fn unit_binary(root: &Path, unit: &str) -> Option<String> {
     // N31: nofollow read. A linked unit (symlink) yields None
     // here, which only skips the ExecStart binary pre-check --
     // systemctl itself still runs and judges the unit.
-    let text =
-        read_text_under_root_nofollow(root, &format!("etc/systemd/system/{unit}.service"), 1 << 20)
-            .ok()
-            .flatten()?;
+    let file = if unit.ends_with(".service") {
+        unit.to_string()
+    } else {
+        format!("{unit}.service")
+    };
+    let text = read_text_under_root_nofollow(root, &format!("etc/systemd/system/{file}"), 1 << 20)
+        .ok()
+        .flatten()?;
     let mut found: Option<String> = None;
     for line in text.lines() {
         if let Some(rest) = line.trim().strip_prefix("ExecStart=") {
@@ -4287,22 +4518,38 @@ pub fn systemctl(
             format!("bad unit name {unit}"),
         ));
     }
-    let unit_file = root.join(format!("etc/systemd/system/{unit}.service"));
-    if !unit_file.exists() {
-        return Ok(report(
-            unit,
-            SvcOutcome::Skipped(format!("unit not installed: {}", unit_file.display())),
-        ));
-    }
-    if let Some(bin) = unit_binary(root, unit) {
-        if binary_missing(root, &bin) {
+    // H-06: keep an explicit .timer/.service suffix (a timer is
+    // not <name>.timer.service, and has no ExecStart to check);
+    // a bare name means the .service unit as before.
+    let svc = if unit.ends_with(".timer") || unit.ends_with(".service") {
+        unit.to_string()
+    } else {
+        format!("{unit}.service")
+    };
+    // H-06: missing unit/binary only gates actions that would
+    // start something. stop/disable/is-* must still reach
+    // systemctl: a deleted binary must not strand a running
+    // process that can no longer be stopped.
+    let gates_on_missing = matches!(action, "start" | "restart" | "enable");
+    if gates_on_missing {
+        let unit_file = root.join(format!("etc/systemd/system/{svc}"));
+        if !unit_file.exists() {
             return Ok(report(
                 unit,
-                SvcOutcome::Skipped(format!("binary not installed: {bin}")),
+                SvcOutcome::Skipped(format!("unit not installed: {}", unit_file.display())),
             ));
         }
+        if svc.ends_with(".service") {
+            if let Some(bin) = unit_binary(root, unit) {
+                if binary_missing(root, &bin) {
+                    return Ok(report(
+                        unit,
+                        SvcOutcome::Skipped(format!("binary not installed: {bin}")),
+                    ));
+                }
+            }
+        }
     }
-    let svc = format!("{unit}.service");
     match action {
         "is-active" | "is-enabled" => match exec.run_status(&["systemctl", action, &svc], b"") {
             Ok((_, out)) => {
@@ -4361,24 +4608,34 @@ pub fn openrc(
             format!("bad openrc action/service {action} {service}"),
         ));
     }
+    // H-06 (OpenRC twin): missing init script / binary only
+    // gates start/restart/enable; stop/disable/status still go
+    // to rc-service/rc-update so a deleted binary cannot strand
+    // a running service.
+    let gates_on_missing = matches!(action, "start" | "restart" | "enable");
     let init_file = root.join(format!("etc/init.d/{service}"));
-    let Ok(text) =
-        crate::safe_open::read_capped_string(&init_file, crate::safe_open::CAP_CONFIG_BYTES)
-    else {
-        return Ok(report(SvcOutcome::Skipped(format!(
-            "init script not installed: {}",
-            init_file.display()
-        ))));
-    };
-    for line in text.lines() {
-        if let Some(rest) = line.trim().strip_prefix("command=") {
-            let bin = rest.trim().trim_matches('"');
-            if binary_missing(root, bin) {
-                return Ok(report(SvcOutcome::Skipped(format!(
-                    "binary not installed: {bin}"
-                ))));
+    match crate::safe_open::read_capped_string(&init_file, crate::safe_open::CAP_CONFIG_BYTES) {
+        Ok(text) => {
+            if gates_on_missing {
+                for line in text.lines() {
+                    if let Some(rest) = line.trim().strip_prefix("command=") {
+                        let bin = rest.trim().trim_matches('"');
+                        if binary_missing(root, bin) {
+                            return Ok(report(SvcOutcome::Skipped(format!(
+                                "binary not installed: {bin}"
+                            ))));
+                        }
+                    }
+                }
             }
         }
+        Err(_) if gates_on_missing => {
+            return Ok(report(SvcOutcome::Skipped(format!(
+                "init script not installed: {}",
+                init_file.display()
+            ))));
+        }
+        Err(_) => {}
     }
     if action == "is-enabled" {
         // Runlevel membership IS a symlink; exists() follows it
@@ -5656,5 +5913,290 @@ mod arena_d_tests {
         ] {
             assert!(validate_argv(&ok).is_ok(), "{ok:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod neon_ch_tests {
+    use super::*;
+
+    fn tmp(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("abox-neon-ch-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("etc/ddr")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn h05_curl_write_out_atfile_and_url_scheme_refused() {
+        for bad in [
+            vec!["curl", "-w", "@/tmp/fmt", "https://example.com/"],
+            vec!["curl", "-w@/tmp/fmt", "https://example.com/"],
+            vec!["curl", "-sw", "@/tmp/fmt", "https://example.com/"],
+            vec!["curl", "-sw@/tmp/fmt", "https://example.com/"],
+            vec!["curl", "--write-out", "@/tmp/fmt", "https://example.com/"],
+            vec!["curl", "--write-out=@/tmp/fmt", "https://example.com/"],
+            vec!["curl", "--url", "file:///etc/passwd"],
+            vec!["curl", "--url=file:///etc/passwd"],
+            vec!["curl", "--url", "file:/etc/passwd"],
+            vec!["curl", "--url", "dict://127.0.0.1/"],
+        ] {
+            assert!(validate_argv(&bad).is_err(), "{bad:?} must refuse");
+        }
+        for ok in [
+            vec!["curl", "-w", "%{http_code}", "https://example.com/"],
+            vec!["curl", "--url", "https://example.com/"],
+            vec!["curl", "--url=https://example.com/"],
+            vec!["curl", "--url", "example.com:8080/path"],
+        ] {
+            assert!(validate_argv(&ok).is_ok(), "{ok:?} must stay allowed");
+        }
+    }
+
+    #[test]
+    fn h07_openssl_sni_probe_non443_allowed() {
+        let ok = [
+            "openssl",
+            "s_client",
+            "-connect",
+            "good.example.com:8443",
+            "-servername",
+            "good.example.com",
+            "-alpn",
+            "h2",
+            "-verify_hostname",
+            "good.example.com",
+            "-verify_return_error",
+        ];
+        assert!(validate_argv(&ok).is_ok());
+        for bad_connect in [
+            "good.example.com:0",
+            "good.example.com:65536",
+            "good.example.com:08443",
+            "evil.example.com:8443",
+            "good.example.com:https",
+            "-good.example.com:8443",
+        ] {
+            let mut bad = ok;
+            bad[3] = bad_connect;
+            assert!(validate_argv(&bad).is_err(), "{bad_connect} must refuse");
+        }
+    }
+
+    #[test]
+    fn c01_bootstrap_curl_config_shape_allowed_proxy_user_refused() {
+        // The exact shape bootstrap_guard now builds (C-01).
+        let ok = [
+            "curl",
+            "-s",
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{http_code}",
+            "--max-time",
+            "8",
+            "--socks5-hostname",
+            "127.0.0.1:1080",
+            "--config",
+            "-",
+            "https://www.gstatic.com/generate_204",
+        ];
+        assert!(validate_argv(&ok).is_ok());
+        let bad = [
+            "curl",
+            "--socks5-hostname",
+            "127.0.0.1:1080",
+            "--proxy-user",
+            "u:p",
+            "https://example.com/",
+        ];
+        assert!(validate_argv(&bad).is_err());
+    }
+
+    struct RestoreReader {
+        seen: Vec<String>,
+        log: Vec<String>,
+    }
+    impl Executor for RestoreReader {
+        fn run_stdin(&mut self, argv: &[&str], _stdin: &[u8]) -> io::Result<String> {
+            self.log.push(argv.join(" "));
+            if argv.iter().any(|a| a.contains("-restore")) {
+                let file = argv.last().unwrap();
+                self.seen
+                    .push(std::fs::read_to_string(file).unwrap_or_default());
+            }
+            Ok(String::new())
+        }
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+    }
+
+    #[test]
+    fn c02_remove_partial_restore_reads_retained_plan() {
+        let dir = tmp("c02");
+        std::fs::write(
+            dir.join(REGISTRY_REL),
+            "# backend=iptables-nft\nspecified-ip|iptables-nft|443|tcp|203.0.113.7/32\nspecified-ip|iptables-nft|8443|tcp|203.0.113.7/32\n",
+        )
+        .unwrap();
+        // Pre-removal plan on disk names BOTH ports.
+        std::fs::write(
+            dir.join("etc/ddr/iptables.v4"),
+            "*filter\n-A ABOX -p tcp --dport 443 -j DROP\n-A ABOX -p tcp --dport 8443 -j DROP\nCOMMIT\n",
+        )
+        .unwrap();
+        let spec = FwSpec::new(&[443], &["203.0.113.7/32".to_string()]).unwrap();
+        let mut exec = RestoreReader {
+            seen: Vec::new(),
+            log: Vec::new(),
+        };
+        remove_firewall_live(
+            &dir,
+            FwBackend::Iptables(IptablesVariant::Nft),
+            &spec,
+            &mut exec,
+        )
+        .unwrap();
+        assert!(!exec.seen.is_empty(), "restore never ran: {:?}", exec.log);
+        for content in &exec.seen {
+            assert!(
+                content.contains("8443"),
+                "retained missing at restore time: {content}"
+            );
+            assert!(
+                !content.contains("--dport 443"),
+                "C-02: restore read pre-removal plan: {content}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h06_systemctl_timer_and_missing_binary_stop() {
+        let dir = tmp("h06");
+        std::fs::create_dir_all(dir.join("etc/systemd/system")).unwrap();
+        std::fs::write(
+            dir.join("etc/systemd/system/abox-acme-renew.timer"),
+            "[Timer]\nOnCalendar=daily\n",
+        )
+        .unwrap();
+        let mut exec = RecordExecutor::new();
+        let r = systemctl(&dir, &mut exec, "enable", Some("abox-acme-renew.timer")).unwrap();
+        assert_eq!(r.outcome, SvcOutcome::Done, "{r:?}");
+        assert!(
+            exec.log()
+                .iter()
+                .any(|l| l == "systemctl enable abox-acme-renew.timer"),
+            "{:?}",
+            exec.log()
+        );
+        // Missing unit/binary: stop/is-active still reach systemctl.
+        std::fs::write(
+            dir.join("etc/systemd/system/xray.service"),
+            "[Service]\nExecStart=/usr/local/bin/xray run\n",
+        )
+        .unwrap();
+        let mut exec = RecordExecutor::new();
+        let r = systemctl(&dir, &mut exec, "stop", Some("xray")).unwrap();
+        assert_eq!(r.outcome, SvcOutcome::Done, "stop stranded: {r:?}");
+        assert!(exec
+            .log()
+            .iter()
+            .any(|l| l == "systemctl stop xray.service"));
+        let mut exec = RecordExecutor::new();
+        let r = systemctl(&dir, &mut exec, "start", Some("xray")).unwrap();
+        assert!(
+            matches!(r.outcome, SvcOutcome::Skipped(_)),
+            "start must gate: {r:?}"
+        );
+        let mut exec = RecordExecutor::new();
+        let r = systemctl(&dir, &mut exec, "stop", Some("gone")).unwrap();
+        assert_eq!(r.outcome, SvcOutcome::Done, "{r:?}");
+        // OpenRC twin: missing init script, stop still execs.
+        let mut exec = RecordExecutor::new();
+        let r = openrc(&dir, &mut exec, "stop", "xray").unwrap();
+        assert_eq!(r.outcome, SvcOutcome::Done, "{r:?}");
+        assert!(
+            exec.log().iter().any(|l| l == "rc-service xray stop"),
+            "{:?}",
+            exec.log()
+        );
+        let mut exec = RecordExecutor::new();
+        let r = openrc(&dir, &mut exec, "start", "xray").unwrap();
+        assert!(matches!(r.outcome, SvcOutcome::Skipped(_)), "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod neon_v209_fw_tests {
+    use super::*;
+    use std::fs;
+    use std::path::PathBuf;
+    struct FakeExec {
+        present: bool,
+        calls: Vec<String>,
+    }
+    impl Executor for FakeExec {
+        fn log(&self) -> Vec<String> {
+            self.calls.clone()
+        }
+        fn run(&mut self, argv: &[&str]) -> io::Result<()> {
+            self.calls.push(argv.join(" "));
+            Ok(())
+        }
+        fn run_status(&mut self, argv: &[&str], _stdin: &[u8]) -> io::Result<(bool, String)> {
+            self.calls.push(argv.join(" "));
+            // jump prune reads -S INPUT; give it a first jump.
+            if argv.contains(&"-S") && argv.contains(&"INPUT") {
+                return Ok((true, "-P INPUT ACCEPT\n-A INPUT -j ABOX\n".into()));
+            }
+            Ok((self.present, String::new()))
+        }
+    }
+    fn root(tag: &str, registry: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-v209-fw-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("etc/ddr/fw")).unwrap();
+        fs::write(d.join(REGISTRY_REL), registry).unwrap();
+        d
+    }
+    #[test]
+    fn m14_fw_reconcile_replays_missing_nft_table_only() {
+        let r = root(
+            "nft",
+            "# backend=nftables\nspecified-ip|nftables|443|tcp|203.0.113.7/32\n",
+        );
+        let mut ex = FakeExec {
+            present: false,
+            calls: vec![],
+        };
+        let notes = fw_reconcile(&r, &mut ex);
+        assert!(notes.iter().any(|n| n.contains("replayed")), "{notes:?}");
+        assert!(
+            ex.calls.iter().any(|c| c.starts_with("nft -f")),
+            "{:?}",
+            ex.calls
+        );
+        let mut ex2 = FakeExec {
+            present: true,
+            calls: vec![],
+        };
+        assert!(fw_reconcile(&r, &mut ex2).is_empty());
+        assert!(!ex2.calls.iter().any(|c| c.starts_with("nft -f")));
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn m14_invalid_pending_rows_retained() {
+        let rows = vec![
+            "pending-post|rm|-rf|/".to_string(),
+            "pending-post|nft|delete|table|inet|abox".to_string(),
+            "other".to_string(),
+        ];
+        assert_eq!(
+            invalid_pending_rows(&rows),
+            vec!["pending-post|rm|-rf|/".to_string()]
+        );
     }
 }

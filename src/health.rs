@@ -1394,9 +1394,35 @@ impl DiagReport {
     fn clean(s: &str) -> String {
         // One line per check: strip control chars so a hostile or
         // broken detail string cannot forge extra report lines.
-        s.chars()
+        // L7 defence in depth: also mask secret-shaped
+        // KEY=value / KEY: value and URI userinfo, so a caller
+        // that forgot to pre-redact cannot leak through detail.
+        let flat: String = s
+            .chars()
             .map(|c| if c.is_control() { ' ' } else { c })
-            .collect()
+            .collect();
+        flat.split(' ')
+            .map(|tok| {
+                if let Some((k, _v)) = tok.split_once('=') {
+                    let ku = k.to_ascii_uppercase();
+                    if [
+                        "PASS", "SECRET", "PRIVATE", "TOKEN", "OBFS", "UUID", "SHORT_ID", "PSK",
+                    ]
+                    .iter()
+                    .any(|m| ku.contains(m))
+                    {
+                        return format!("{k}=***");
+                    }
+                }
+                if let Some((scheme, rest)) = tok.split_once("://") {
+                    if let Some((_, host)) = rest.rsplit_once('@') {
+                        return format!("{scheme}://***@{host}");
+                    }
+                }
+                tok.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 
     pub fn render_text(&self) -> String {
@@ -1489,7 +1515,7 @@ impl DiagReport {
             "exit_code": self.exit_code(),
             "findings": self.findings().iter().map(|x| json!({
                 "code": x.code, "status": x.status.as_str(),
-                "subject": x.subject, "detail": x.detail,
+                "subject": Self::clean(&x.subject), "detail": Self::clean(&x.detail),
                 "next_action": x.next_action,
             })).collect::<Vec<_>>(),
             "counts": {"pass": p, "warn": w, "fail": f, "unknown": u},
@@ -1514,7 +1540,7 @@ impl DiagReport {
             })).collect::<Vec<_>>(),
             "items": self.items.iter().map(|x| json!({
                 "section": x.section, "name": x.name,
-                "status": x.status.as_str(), "detail": x.detail,
+                "status": x.status.as_str(), "detail": Self::clean(&x.detail),
             })).collect::<Vec<_>>(),
         })
     }
@@ -1732,10 +1758,24 @@ pub fn ss_local_addrs(text: &str) -> Vec<(Option<std::net::IpAddr>, u16)> {
             if let Some((addr, port)) = local.rsplit_once(':') {
                 if let Ok(port) = port.trim_end_matches(']').parse::<u16>() {
                     if port > 0 {
+                        // M18: strip %scope (127.0.0.1%lo,
+                        // [fe80::1%eth0]) before parsing; a scoped
+                        // loopback previously parsed as None and
+                        // counted as evidence for any address.
                         let ip = addr
                             .trim_matches(['[', ']'])
+                            .split('%')
+                            .next()
+                            .unwrap_or("")
                             .parse::<std::net::IpAddr>()
-                            .ok();
+                            .ok()
+                            .map(|ip| match ip {
+                                std::net::IpAddr::V6(v6) => v6
+                                    .to_ipv4_mapped()
+                                    .map(std::net::IpAddr::V4)
+                                    .unwrap_or(std::net::IpAddr::V6(v6)),
+                                v4 => v4,
+                            });
                         let e = (ip, port);
                         if !out.contains(&e) {
                             out.push(e);
@@ -1772,8 +1812,20 @@ pub fn udp_socket_listening(
         *p == port
             && match (listen, ip) {
                 (None, _) => true,
-                (Some(want), Some(got)) => *got == want || got.is_unspecified(),
-                (Some(_), None) => true,
+                // M18: wildcard proves only its own family
+                // (0.0.0.0 never covers IPv6; :: may be v6-only),
+                // unknown address proves nothing specific.
+                (Some(want), Some(got)) => {
+                    let want = match want {
+                        std::net::IpAddr::V6(v6) => v6
+                            .to_ipv4_mapped()
+                            .map(std::net::IpAddr::V4)
+                            .unwrap_or(std::net::IpAddr::V6(v6)),
+                        v4 => v4,
+                    };
+                    *got == want || (got.is_unspecified() && got.is_ipv4() == want.is_ipv4())
+                }
+                (Some(_), None) => false,
             }
     })
 }
@@ -2548,9 +2600,23 @@ mod tests {
         assert!(udp_socket_listening(&wild, 443, Some(want)));
         let exact = ss_local_addrs("UNCONN 0 0 203.0.113.1:443 0.0.0.0:*\n");
         assert!(udp_socket_listening(&exact, 443, Some(want)));
+        // M18: wildcard proves only its own family.
         let v6wild = ss_local_addrs("udp UNCONN 0 0 [::]:443 [::]:*\n");
-        assert!(udp_socket_listening(&v6wild, 443, Some(want)));
+        assert!(!udp_socket_listening(&v6wild, 443, Some(want)));
+        let want6: std::net::IpAddr = "2001:db8::1".parse().unwrap();
+        assert!(udp_socket_listening(&v6wild, 443, Some(want6)));
+        assert!(!udp_socket_listening(&wild, 443, Some(want6)));
         assert!(!udp_socket_listening(&exact, 8443, Some(want)));
+        // Scoped loopback is loopback, not any-address evidence.
+        let scoped = ss_local_addrs("UNCONN 0 0 127.0.0.1%lo:443 0.0.0.0:*\n");
+        assert!(!udp_socket_listening(&scoped, 443, Some(want)));
+        let scoped6 = ss_local_addrs("udp UNCONN 0 0 [fe80::1%eth0]:443 [::]:*\n");
+        assert!(!udp_socket_listening(&scoped6, 443, Some(want6)));
+        // v4-mapped bind proves the v4 address.
+        let mapped = ss_local_addrs("udp UNCONN 0 0 [::ffff:203.0.113.1]:443 [::]:*\n");
+        assert!(udp_socket_listening(&mapped, 443, Some(want)));
+        // Unparseable local address proves nothing specific.
+        assert!(!udp_socket_listening(&[(None, 443)], 443, Some(want)));
     }
 
     #[test]

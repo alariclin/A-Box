@@ -254,6 +254,21 @@ impl TuicSpec {
                 return Err(invalid("tuic spki_pin is not a base64 SHA256 (44 chars)"));
             }
         }
+        // L7: server (link/outbound host) and cert!=key, spki pin
+        // must really decode to 32 bytes (shape alone let a
+        // non-canonical pin through).
+        if !self.server.is_empty() {
+            uri_host(&self.server)?;
+        }
+        if self.certificate_path == self.key_path {
+            return Err(invalid("tuic certificate_path == key_path"));
+        }
+        if let Some(pin) = &self.spki_pin {
+            let p = pin.trim();
+            if !p.is_empty() && crate::core::base64_decode(p).map(|b| b.len()) != Some(32) {
+                return Err(invalid("tuic spki_pin does not decode to 32 bytes"));
+            }
+        }
         check_listen(&self.listen)
     }
 
@@ -534,7 +549,14 @@ impl ShadowTlsSpec {
         // flow metacharacters (`,`/`}`/newline) would otherwise
         // break or inject into the flow mapping, and a bare IPv6
         // literal would parse as a flow sequence.
+        // M11: Clash server is a bare host; IPv6 must not carry
+        // the URI brackets uri_host adds for share links.
         let host = uri_host(&self.server)?;
+        let host = host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .unwrap_or(&host)
+            .to_string();
         Ok(Some(format!(
             "Clash: - {{name: \"ShadowTLS\", type: ss, server: {}, port: {}, \
              cipher: {SHADOWTLS_SS_METHOD}, password: {}, plugin: shadow-tls, \
@@ -1164,13 +1186,21 @@ pub fn merge_managed_config_rules(
         }
         let prev = count_in(prev_managed, r);
         let e = count_in(existing, r);
-        let kept_n = e.saturating_sub(prev).max(absorbed_count[i].min(e));
+        let kept_n = e.saturating_sub(prev).max(absorbed_count[i].min(e)).min(e);
+        // M10 idempotent desired count. First introduction over a
+        // hand copy (prev == 0) shares that copy with the managed
+        // slot (overlap); afterwards live = foreign surplus +
+        // new managed, never below new or the absorbed hand count
+        // still present. The old absorbed+new formula duplicated
+        // the rule on every re-apply after absorption.
         let overlap = if prev == 0 {
-            absorbed_count[i].min(new)
+            e.saturating_sub(prev).min(new)
         } else {
             0
         };
-        let desired = absorbed_count[i] + new - overlap;
+        let desired = new
+            .max(e + new - prev.min(e + new) - overlap)
+            .max(absorbed_count[i].min(e));
         for _ in kept_n..desired {
             fresh.push(r.clone());
         }
@@ -1847,6 +1877,65 @@ mod tests {
     }
 
     #[test]
+    fn m10_merge_idempotent_after_absorption() {
+        // The reported case: hand copy absorbed on first apply,
+        // re-apply with prev == new must not duplicate it.
+        let a = json!({"type":"field","domain":["geosite:netflix"],"outboundTag":"warp-out"});
+        let m = merge_managed_config_rules(
+            std::slice::from_ref(&a),
+            &[],
+            std::slice::from_ref(&a),
+            &[],
+            &[],
+            "outboundTag",
+        );
+        assert_eq!(m.rules, vec![a.clone()]);
+        assert_eq!(m.absorbed, vec![a.clone()]);
+        let m2 = merge_managed_config_rules(
+            &m.rules,
+            std::slice::from_ref(&a),
+            std::slice::from_ref(&a),
+            &m.absorbed,
+            &[],
+            "outboundTag",
+        );
+        assert_eq!(m2.rules, vec![a.clone()], "re-apply duplicated");
+        assert_eq!(m2.absorbed, m.absorbed);
+        // Exhaustive single-rule counts: second apply (prev=new,
+        // absorbed carried) is a fixed point in count + absorbed.
+        for e in 0..=4usize {
+            for prev in 0..=4usize {
+                for new in 0..=4usize {
+                    for ab in 0..=4usize {
+                        let rep = |n: usize| vec![a.clone(); n];
+                        let m = merge_managed_config_rules(
+                            &rep(e),
+                            &rep(prev),
+                            &rep(new),
+                            &rep(ab),
+                            &[],
+                            "outboundTag",
+                        );
+                        let m2 = merge_managed_config_rules(
+                            &m.rules,
+                            &rep(new),
+                            &rep(new),
+                            &m.absorbed,
+                            &[],
+                            "outboundTag",
+                        );
+                        assert_eq!(
+                            (m2.rules.len(), m2.absorbed.len()),
+                            (m.rules.len(), m.absorbed.len()),
+                            "e={e} prev={prev} new={new} absorbed={ab}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn ds103_clash_line_server_validated_and_quoted() {
         let mut s = shadowtls();
         // YAML-breaking / authority-breaking servers are rejected,
@@ -1873,11 +1962,11 @@ mod tests {
         s.server = "203.0.113.7".into();
         let line = s.clash_line().unwrap().unwrap();
         assert!(line.contains("server: '203.0.113.7',"), "{line}");
-        // Bare IPv6 is bracketed and quoted (unquoted [..] would be
-        // a YAML flow sequence).
+        // M11: bare IPv6, quoted (Clash server takes no URI
+        // brackets; quoting keeps YAML from reading a flow seq).
         s.server = "2001:db8::1".into();
         let line = s.clash_line().unwrap().unwrap();
-        assert!(line.contains("server: '[2001:db8::1]',"), "{line}");
+        assert!(line.contains("server: '2001:db8::1',"), "{line}");
         // Valid domain / localhost / trailing dot still pass.
         for good in ["example.com", "localhost", "Example.COM."] {
             s.server = good.into();

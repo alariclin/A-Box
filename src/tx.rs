@@ -299,7 +299,23 @@ pub fn acquire_lock(root: &Path) -> io::Result<Lock> {
         return Err(io::Error::last_os_error());
     }
     let file = unsafe { File::from_raw_fd(fd) };
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    // Brief WouldBlock retry: a forked child inherits the lock fd
+    // until exec (O_CLOEXEC), so a just-released lock can read as
+    // held for a few ms after the owner drops it (CI flake:
+    // n24 specip sequential commits, WouldBlock on re-acquire).
+    // A genuinely concurrent holder still fails after ~2s.
+    let mut rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    for _ in 0..100 {
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::WouldBlock {
+            return Err(err);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    }
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
@@ -772,6 +788,15 @@ impl Tx {
                 .unwrap_or(false);
             if committed {
                 self.done = true;
+                // H-13: COMMIT landed, so the xray desired
+                // publish is owed even on this error path.
+                if self
+                    .ops
+                    .iter()
+                    .any(|o| o.rel == "usr/local/etc/xray/config.json")
+                {
+                    publish_xray_desired(&self.root);
+                }
                 return Err(io::Error::new(
                     e.kind(),
                     format!(
@@ -782,10 +807,24 @@ impl Tx {
             return Err(e); // pre-rename: Drop rolls back
         }
         self.done = true;
+        // H-13 (centralised): any committed tx touching the live
+        // xray config republishes it as autorecover desired, so
+        // callers that forget the explicit publish (winbounds,
+        // SNI switch, routing sync) cannot leave a stale desired
+        // behind. A deleted config clears desired (publish
+        // handles NotFound). atomic_write inside, no recursion.
+        if self
+            .ops
+            .iter()
+            .any(|o| o.rel == "usr/local/etc/xray/config.json")
+        {
+            publish_xray_desired(&self.root);
+        }
         // Journal holds secret-bearing backups: a cleanup failure
         // is reported (state IS committed; recover() will retry
         // the removal), never silently left behind as success.
-        remove_journal_durable(&self.journal).map_err(|e| {
+        // H-02: tombstone-rename first (see remove_committed_journal).
+        remove_committed_journal(&self.journal).map_err(|e| {
             io::Error::new(
                 e.kind(),
                 format!("tx committed but journal cleanup failed: {e}"),
@@ -869,6 +908,39 @@ fn remove_journal_durable(journal: &Path) -> io::Result<()> {
         dir.sync_all()?;
     }
     Ok(())
+}
+
+/// H-02: remove a committed journal crash-safely. Plain
+/// remove_dir_all deletes entries in unspecified order: a crash
+/// after COMMIT is unlinked but before ops.tsv/backup could
+/// make recover() roll back a committed tx. Instead atomically
+/// rename the journal to `<name>.committed` (same directory)
+/// and fsync the parent, then delete the tombstone; recover()
+/// only deletes tombstones, never rolls them back. If the
+/// rename itself fails the COMMIT-bearing journal is left for
+/// recover(), which discards it by the COMMIT marker.
+fn remove_committed_journal(journal: &Path) -> io::Result<()> {
+    let name = journal
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "journal name not UTF-8"))?;
+    let tombstone = journal.with_file_name(format!("{name}.committed"));
+    fs::rename(journal, &tombstone)?;
+    if let Some(parent) = journal.parent() {
+        let c = cstr(parent.as_os_str().as_bytes())?;
+        let fd = unsafe {
+            libc::open(
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let dir = unsafe { File::from_raw_fd(fd) };
+        dir.sync_all()?;
+    }
+    remove_journal_durable(&tombstone)
 }
 
 fn rollback_journal(root: &Path, journal: &Path) -> io::Result<()> {
@@ -996,6 +1068,20 @@ pub fn recover(root: &Path) -> io::Result<usize> {
             Ok(n) => n,
             Err(_) => continue, // foreign non-UTF8 entry: not ours
         };
+        // H-02: committed tombstone (crash during post-commit
+        // cleanup): delete only, never roll back.
+        if let Some(base) = name.strip_suffix(".committed") {
+            if is_journal_name(base) {
+                let j = e.path();
+                match fs::symlink_metadata(&j) {
+                    Ok(m) if m.file_type().is_dir() && !m.file_type().is_symlink() => {
+                        remove_journal_durable(&j)?;
+                    }
+                    _ => continue,
+                }
+            }
+            continue;
+        }
         if !is_journal_name(&name) {
             continue;
         }
@@ -1511,6 +1597,62 @@ mod deepseek112_tx {
         assert_eq!(fs::read(root.join("etc/ddr/state")).unwrap(), b"new");
         recover(&root).unwrap();
         assert_eq!(fs::read(root.join("etc/ddr/state")).unwrap(), b"new");
+        let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod neon_ch_tests {
+    use super::*;
+    fn tmp(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-neon-ch-tx-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn h02_committed_tombstone_never_rolled_back() {
+        let root = tmp("h02");
+        fs::create_dir_all(root.join("etc/ddr/.tx")).unwrap();
+        fs::write(root.join("etc/ddr/state"), "new").unwrap();
+        // Crash mid-cleanup: COMMIT already deleted, ops/backup
+        // remain, journal renamed to the committed tombstone.
+        let j = root.join("etc/ddr/.tx/tx-123-456-abcdef.committed");
+        fs::create_dir_all(j.join("backup/etc/ddr")).unwrap();
+        fs::write(j.join("ops.tsv"), "etc/ddr/state\t1\t600\t0\t0\n").unwrap();
+        fs::write(j.join("backup/etc/ddr/state"), "old").unwrap();
+        recover(&root).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("etc/ddr/state")).unwrap(),
+            "new"
+        );
+        assert!(!j.exists(), "tombstone must be deleted");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h13_commit_publishes_xray_desired_centrally() {
+        let root = tmp("h13");
+        let mut tx = Tx::begin(&root).unwrap();
+        tx.write(
+            "usr/local/etc/xray/config.json",
+            b"{\"inbounds\":[]}\n",
+            0o600,
+        )
+        .unwrap();
+        tx.commit().unwrap();
+        let desired = root.join("etc/ddr/.xray-desired-config.json");
+        assert_eq!(
+            fs::read_to_string(&desired).unwrap(),
+            "{\"inbounds\":[]}\n",
+            "Tx::commit must publish desired (H-13)"
+        );
+        // Deleting the live config clears desired.
+        let mut tx = Tx::begin(&root).unwrap();
+        tx.delete("usr/local/etc/xray/config.json").unwrap();
+        tx.commit().unwrap();
+        assert!(!desired.exists(), "desired must clear on config delete");
         let _ = fs::remove_dir_all(&root);
     }
 }

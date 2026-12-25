@@ -60,11 +60,19 @@ jobs:
         shell: bash
         run: |
           set -Eeuo pipefail
+          # M01: SNI_DRY_RUN is the string "true"/"false"; the old
+          # ${SNI_DRY_RUN:+--dry-run} expands for BOTH (non-empty),
+          # so scheduled and dry_run=false runs never wrote the
+          # library. Compare explicitly.
+          dry_run_args=()
+          if [[ "$SNI_DRY_RUN" == "true" ]]; then
+            dry_run_args=(--dry-run)
+          fi
           python3 scripts/refresh-sni-library.py \
             --input data/sni-candidates.txt \
             --workers 16 \
             --report "$RUNNER_TEMP/sni-refresh-report.json" \
-            ${SNI_DRY_RUN:+--dry-run}
+            "${dry_run_args[@]}"
           python3 - <<'PY'
           import json, os
           report = json.load(open(os.environ["RUNNER_TEMP"] + "/sni-refresh-report.json"))
@@ -101,11 +109,17 @@ jobs:
           git checkout -b "$branch"
           git add data/sni-candidates.txt src/sni_library.rs
           git commit -m update
-          # Token only in the push URL for this step; checkout
-          # above ran with persist-credentials: false.
+          # Token via extraheader in git's ENVIRONMENT, never in
+          # argv or the remote URL (ps / .git/config exposure);
+          # checkout above ran with persist-credentials: false.
+          export GIT_CONFIG_COUNT=1
+          export GIT_CONFIG_KEY_0='http.https://github.com/.extraheader'
+          GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)"
+          export GIT_CONFIG_VALUE_0
           git push --force-with-lease \
-            "https://x-access-token:${GH_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" \
+            "https://github.com/${GITHUB_REPOSITORY}.git" \
             "$branch"
+          unset GIT_CONFIG_COUNT GIT_CONFIG_KEY_0 GIT_CONFIG_VALUE_0
           counts="$(python3 - <<'PY'
           import json, os
           r = json.load(open(os.environ["RUNNER_TEMP"] + "/sni-refresh-report.json"))

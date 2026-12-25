@@ -566,9 +566,49 @@ fn inbounds(cfg: &Option<Value>) -> Vec<&Value> {
 }
 
 fn port_of(v: &Value) -> Option<u64> {
-    v.get("port")
-        .or_else(|| v.get("listen_port"))
-        .and_then(|p| p.as_u64())
+    // M17: numeric-string ports are accepted elsewhere
+    // (parse_server_port); the panel must not drop the node.
+    match v.get("port").or_else(|| v.get("listen_port")) {
+        Some(Value::Number(n)) => n.as_u64().filter(|p| (1..=65535).contains(p)),
+        Some(Value::String(s)) => s
+            .trim()
+            .parse::<u64>()
+            .ok()
+            .filter(|p| (1..=65535).contains(p)),
+        _ => None,
+    }
+}
+
+fn json_port_value(cfg: &Value) -> Value {
+    serde_json::json!({"port": cfg.get("server_port").cloned().unwrap_or(Value::Null)})
+}
+
+/// Live Hy2 base port from the YAML top-level listen, falling
+/// back to the .env record only when the YAML proves nothing.
+fn hy2_live_base_port(root: &Path, env: &crate::envfile::EnvFile) -> String {
+    let yaml = read_state(root, "etc/hysteria/config.yaml");
+    // Top-level listen only (nested trafficStats is not an
+    // inbound); hopping/comment forms: first segment is anchor.
+    // Local copy: menu_info is also compiled standalone by
+    // tests/menu_align.rs without the health module.
+    for line in yaml.lines() {
+        let Some(rest) = line.strip_prefix("listen:") else {
+            continue;
+        };
+        let rest = rest.split('#').next().unwrap_or("").trim();
+        let rest = rest.trim_matches(|c| c == '"' || c == '\'');
+        let anchor = rest.split(',').next().unwrap_or("").trim();
+        let anchor = anchor.trim_matches(|c| c == '"' || c == '\'');
+        if let Some(p) = anchor
+            .rsplit(':')
+            .next()
+            .and_then(|v| v.trim().parse::<u16>().ok())
+            .filter(|p| *p > 0)
+        {
+            return p.to_string();
+        }
+    }
+    env.get("HY2_BASE_PORT").to_string()
 }
 
 fn geo_lang(lang: &str) -> &'static str {
@@ -791,7 +831,16 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
 
     collect_system(&mut d);
     collect_network(root, lang, &env, &mut d);
-    collect_nodes(root, lang, &xr_cfg, &sb_cfg, &env, xrun, srun, hrun, &mut d);
+    // M17: standalone shadowsocks is a node too.
+    let (_, ssrun) = core_cell(
+        root,
+        "usr/local/bin/ssserver",
+        "etc/shadowsocks/config.json",
+        "shadowsocks",
+    );
+    collect_nodes(
+        root, lang, &xr_cfg, &sb_cfg, &env, xrun, srun, hrun, ssrun, &mut d,
+    );
     collect_users(root, lang, &xr_cfg, &sb_cfg, &env, &mut d);
     d
 }
@@ -897,6 +946,23 @@ struct StaticSystem {
     disk_kind: String,
 }
 
+/// Disk size field from `df -Ph /` output: the data line must
+/// carry the full POSIX field set, else unknown ("?").
+fn df_disk_size(df: &str) -> Option<String> {
+    let line = df.lines().nth(1)?;
+    let fields: Vec<&str> = line.split_whitespace().collect();
+    if fields.len() < 6 {
+        return None;
+    }
+    let sz = fields[1];
+    // Size token shape: digits with optional fraction + unit.
+    let ok = sz.chars().next().is_some_and(|c| c.is_ascii_digit())
+        && sz
+            .chars()
+            .all(|c| c.is_ascii_digit() || c == '.' || c.is_ascii_alphabetic());
+    ok.then(|| sz.to_string())
+}
+
 fn probe_static_system() -> StaticSystem {
     let mut st = StaticSystem {
         os: "?".into(),
@@ -966,7 +1032,9 @@ fn probe_static_system() -> StaticSystem {
                 String::new()
             }
         });
-        let df = scope.spawn(|| cmd_out("df", &["-h", "/"]));
+        // M17: -P keeps one line per filesystem (long names
+        // otherwise wrap and shift the size field).
+        let df = scope.spawn(|| cmd_out("df", &["-Ph", "/"]));
         (
             virt.join().unwrap_or_default(),
             df.join().unwrap_or_default(),
@@ -976,10 +1044,8 @@ fn probe_static_system() -> StaticSystem {
     if !virt.is_empty() {
         st.virt = virt.to_string();
     }
-    if let Some(line) = df.lines().nth(1) {
-        if let Some(sz) = line.split_whitespace().nth(1) {
-            st.disk = sz.to_string();
-        }
+    if let Some(sz) = df_disk_size(&df) {
+        st.disk = sz;
     }
     st.disk_kind = disk_kind_from_rota(&rota).to_string();
     st
@@ -1351,6 +1417,7 @@ fn collect_nodes(
     xrun: bool,
     srun: bool,
     hrun: bool,
+    ssrun: bool,
     d: &mut PanelData,
 ) {
     // Bash gates node/SNI collection on the core running; a stopped
@@ -1408,8 +1475,16 @@ fn collect_nodes(
             }
         }
     }
+    if ssrun {
+        if let Some(cfg) = read_jsonc_state(root, "etc/shadowsocks/config.json") {
+            if let Some(p) = port_of(&json_port_value(&cfg)) {
+                nodes.push(format!("SS:{p}"));
+            }
+        }
+    }
     if hrun {
-        let base = env.get("HY2_BASE_PORT");
+        let base = hy2_live_base_port(root, env);
+        let base = base.as_str();
         if !base.is_empty() {
             let mut note = format!("Hy2:{base}");
             if env.get("HY2_HOP") == "true" {
@@ -1433,7 +1508,6 @@ fn collect_nodes(
     }
     seen.sort_by_key(|(cell, _)| panel_rank(cell));
     d.sni_rows = seen;
-    let _ = root;
 }
 
 fn segment_label(
@@ -1497,15 +1571,18 @@ fn segment_label(
         }
         "hy2" | "hysteria" => {
             if is_file_state(root, "etc/hysteria/config.yaml") {
-                let base = env.get("HY2_BASE_PORT");
-                Some(format!("Hy2:{}", if base.is_empty() { "?" } else { base }))
+                let base = hy2_live_base_port(root, env);
+                Some(format!(
+                    "Hy2:{}",
+                    if base.is_empty() { "?" } else { base.as_str() }
+                ))
             } else {
                 None
             }
         }
         "shadowsocks" => {
             let cfg = read_jsonc_state(root, "etc/shadowsocks/config.json")?;
-            let p = cfg.get("server_port").and_then(|p| p.as_u64())?;
+            let p = port_of(&json_port_value(&cfg))?;
             Some(format!("SS:{p}"))
         }
         _ => None,
@@ -2491,5 +2568,29 @@ mod ds92_tests {
         ];
         let lines = user_lines(&d);
         assert_eq!(lines.len(), 2, "{lines:?}");
+    }
+}
+
+#[cfg(test)]
+mod m17_panel_tests {
+    use super::*;
+    #[test]
+    fn m17_df_and_string_ports() {
+        assert_eq!(
+            df_disk_size(
+                "Filesystem Size Used Avail Use% Mounted on\n/dev/sda1 40G 10G 30G 25% /\n"
+            )
+            .as_deref(),
+            Some("40G")
+        );
+        // Wrapped long filesystem name: field set incomplete.
+        assert_eq!(
+            df_disk_size("Filesystem Size Used Avail Use% Mounted on\nvery-long-name\n"),
+            None
+        );
+        let cfg = serde_json::json!({"server_port": "8443"});
+        assert_eq!(port_of(&json_port_value(&cfg)), Some(8443));
+        let ib = serde_json::json!({"listen_port": "443"});
+        assert_eq!(port_of(&ib), Some(443));
     }
 }

@@ -199,7 +199,11 @@ jobs:
           fi
           umask 077
           SIGN_KEY_FILE="$(mktemp /tmp/abox-sign-priv.XXXXXX)"; chmod 600 "$SIGN_KEY_FILE"
-          python3 -c 'import base64,os,sys;raw=base64.b64decode(os.environ["ABOX_SIGNING_PRIVKEY_B64"],validate=True);assert len(raw)==32;der=bytes.fromhex("302e020100300506032b657004220420")+raw;sys.stdout.write("-----BEGIN PRIVATE KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PRIVATE KEY-----\n")' "$ABOX_SIGNING_PRIVKEY_B64" > "$SIGN_KEY_FILE"
+          # M03: shred the private key on ANY exit (failure/cancel),
+          # not only the success path; the key itself is read from the
+          # environment by python3, never passed in argv (/proc cmdline).
+          trap 'shred -u "$SIGN_KEY_FILE" 2>/dev/null || rm -f "$SIGN_KEY_FILE"' EXIT
+          python3 -c 'import base64,os,sys;raw=base64.b64decode(os.environ["ABOX_SIGNING_PRIVKEY_B64"],validate=True);assert len(raw)==32;der=bytes.fromhex("302e020100300506032b657004220420")+raw;sys.stdout.write("-----BEGIN PRIVATE KEY-----\n"+base64.encodebytes(der).decode().strip()+"\n-----END PRIVATE KEY-----\n")' > "$SIGN_KEY_FILE"
           openssl pkeyutl -sign -inkey "$SIGN_KEY_FILE" -rawin \
             -in SHA256SUMS | base64 > SHA256SUMS.sig
           openssl pkeyutl -verify -pubin \

@@ -452,7 +452,13 @@ fn n04_hy2_acl_private_geo_direct_all_and_fail_closed() {
     let o = run(&r, &["cn-block", "off", "--json"]);
     assert!(o.status.success(), "{}", out(&o));
     let cfg3 = fs::read_to_string(r.join("etc/hysteria/config.yaml")).unwrap();
-    assert!(!cfg3.contains("acl:"), "strip left acl: {cfg3}");
+    assert!(
+        cfg3.contains("reject(127.0.0.0/8)"),
+        "base acl missing: {cfg3}"
+    );
+    assert!(cfg3.contains("reject(::1/128)"), "base acl missing: {cfg3}");
+    assert!(!cfg3.contains("reject(geosite:cn)"), "cn acl left: {cfg3}");
+    assert_eq!(cfg3.matches("\nacl:").count(), 1, "{cfg3}");
 
     // Geo missing + hy2 present + policy on => fail closed.
     let r2 = hy2_root("n04nogeo", false);

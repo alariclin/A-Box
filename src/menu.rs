@@ -1341,6 +1341,10 @@ pub fn deploy_prompts(mode: &str) -> (bool, bool, bool, bool, bool) {
 pub fn parse_port(line: &str, default: u16) -> Result<u16, String> {
     let t = line.trim();
     if t.is_empty() {
+        // L7: a 0 default is a caller bug, not a valid port.
+        if default == 0 {
+            return Err("port default must be 1-65535".to_string());
+        }
         return Ok(default);
     }
     if !t.bytes().all(|b| b.is_ascii_digit()) {
@@ -1355,11 +1359,20 @@ pub fn parse_port(line: &str, default: u16) -> Result<u16, String> {
 /// Hostname shape for SNI / Hy2 domain: dot labels of
 /// [A-Za-z0-9-], no leading/trailing hyphen or dot, has a dot.
 pub fn valid_hostname(s: &str) -> bool {
-    let s = s.trim();
+    // M17: a trailing-dot FQDN is the same host; IP literals and
+    // numeric-TLD shapes are not hostnames/SNI names.
+    let s = s.trim().strip_suffix('.').unwrap_or(s.trim());
     if s.len() < 4 || s.len() > 253 || !s.contains('.') {
         return false;
     }
-    s.split('.').all(|label| {
+    let labels: Vec<&str> = s.split('.').collect();
+    if labels
+        .last()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    labels.into_iter().all(|label| {
         !label.is_empty()
             && label.len() <= 63
             && !label.starts_with('-')
@@ -1384,6 +1397,22 @@ fn base64_decoded_len(s: &str) -> Option<usize> {
         .iter()
         .all(|&c| c.is_ascii_alphanumeric() || c == b'+' || c == b'/')
     {
+        return None;
+    }
+    // L7: canonical tail bits -- pad=1 last char low 2 bits zero,
+    // pad=2 low 4 bits zero; non-canonical PSKs decode
+    // differently (or are refused) in the core.
+    let val = |c: u8| -> u8 {
+        match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            _ => 63,
+        }
+    };
+    let last = b[b.len() - pad - 1];
+    if (pad == 1 && val(last) & 0x03 != 0) || (pad == 2 && val(last) & 0x0f != 0) {
         return None;
     }
     Some(b.len() / 4 * 3 - pad)
@@ -1518,5 +1547,20 @@ mod legc_tests {
             "{}",
             wallos.label_for("ru")
         );
+    }
+}
+
+#[cfg(test)]
+mod m17_hostname_tests {
+    use super::valid_hostname;
+    #[test]
+    fn m17_valid_hostname_rejects_ip_and_numeric_tld() {
+        assert!(valid_hostname("example.com"));
+        assert!(valid_hostname("example.com."));
+        assert!(!valid_hostname("1.2.3.4"));
+        assert!(!valid_hostname("999.999.999.999"));
+        assert!(!valid_hostname("example.123"));
+        assert!(!valid_hostname("localhost"));
+        assert!(!valid_hostname("bad_host.example"));
     }
 }

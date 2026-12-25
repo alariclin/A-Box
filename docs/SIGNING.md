@@ -31,9 +31,9 @@ signature) are published alongside mirror metadata:
 Mirror-metadata verification inside the Rust binary is built in. The
 thin bootstrap, which runs before the binary exists on the machine,
 verifies the OTA meta with **`openssl` + `python3`** when they are
-present; when they are missing it explicitly downgrades to
-SHA-256 + HTTPS + the pinned bootstrap commit and says so — it never
-claims the signature was verified. No GPG / minisign / signify dependency —
+present; when `python3` is missing it explicitly downgrades to
+SHA-256 + HTTPS only and says so — there is no bootstrap commit
+pin check, and it never claims the signature was verified. No GPG / minisign / signify dependency —
 GPG was rejected (heavy, `~/.gnupg` state issues on Alpine/minimal), and
 minisign/signify are missing from CentOS/RHEL default repos.
 
@@ -109,7 +109,11 @@ this secret, signs with `openssl pkeyutl -sign -rawin`, and uploads
 secret is absent: a missing `ABOX_SIGNING_PRIVKEY_B64_ENV` environment
 secret makes the signing
 step exit 1 (`update-core-mirror.yml`, R6C19-02; Wallos manifests in
-`update-mirrors.yml`, R6C19-03), and the pre-publish gate refuses to upload
+`update-mirrors.yml`, R6C19-03 — that workflow signs both
+`wallos-manifest.txt` and `SHA256SUMS` itself and re-downloads and
+re-verifies them after publishing; the former one-off
+`sign-wallos-sha256sums.yml` workflow was removed), and the
+pre-publish gate refuses to upload
 manifests whose `.sig` files are missing — so unsigned metadata is never
 published over signed metadata. Forks or CI runs without the key therefore
 fail at signing instead of publishing unsigned manifests; to publish, they

@@ -177,6 +177,9 @@ fn dns_state_is_bash_one_line_and_snapshot_dir() {
     assert_eq!(dns::SNAPSHOT_REL, "etc/ddr/.dns-backup");
     let r = root("dns");
     write(&r, "etc/resolv.conf", "nameserver 192.168.1.1\n");
+    // L7: backend= records the DETECTED backend; a DoT host is
+    // a resolved host, so plant its marker.
+    write(&r, "etc/systemd/resolved.conf", "[Resolve]\n");
     let spec = dns::DnsSpec::from_provider("cloudflare", true).unwrap();
     dns::apply_dns(&r, &spec).unwrap();
     let state = fs::read_to_string(r.join(dns::STATE_REL)).unwrap();

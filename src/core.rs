@@ -2909,9 +2909,12 @@ pub fn singbox_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value>
     Ok(json!({
         "log": {"level": "warn", "timestamp": true},
         "inbounds": inbounds,
+        // S2: no sing-box "block" outbound. It is deprecated
+        // since sing-box 1.11 (removed in later releases) and
+        // nothing references it: every block rule here and in
+        // cnblock::inject_singbox uses route action "reject".
         "outbounds": [
-            {"type": "direct", "tag": "direct"},
-            {"type": "block", "tag": "block"}
+            {"type": "direct", "tag": "direct"}
         ],
         "route": route
     }))
@@ -3076,6 +3079,21 @@ pub fn hy2_traffic_stats_block(secret: &str) -> String {
 /// placeholder that somehow lands unwritten-through-preserve is
 /// unknown to everyone (stats auth fails closed), never a known
 /// or password-derived value.
+/// H-04: base Hy2 ACL every native config carries, cn-block on
+/// or off: loopback destinations are rejected before direct(all)
+/// (Xray/sing-box have a base loopback head; Hy2 had none, so
+/// cn-block off left loopback reachable). cnblock::inject_hy2_yaml
+/// strips this marked block before injecting the cn ACL and
+/// re-appends it on strip, so exactly one `acl:` key exists.
+pub const HY2_BASE_ACL_YAML: &str = concat!(
+    "# A-Box base ACL begin (managed)\n",
+    "acl:\n  inline:\n",
+    "    - reject(127.0.0.0/8)\n",
+    "    - reject(::1/128)\n",
+    "    - direct(all)\n",
+    "# A-Box base ACL end\n",
+);
+
 pub fn hysteria_yaml(spec: &DeploySpec, secrets: &Secrets) -> io::Result<String> {
     let placeholder = hex(&urandom(32)?);
     hysteria_yaml_with_stats_secret(spec, secrets, &placeholder)
@@ -3157,7 +3175,9 @@ pub fn hysteria_yaml_with_stats_secret(
         serde_json::to_string(&spec.hy2_masq_url).map_err(io::Error::other)?
     ));
     out.push_str(&hy2_traffic_stats_block(stats_secret));
-    // acl cn-block block owned by cnblock::inject_hy2_yaml.
+    // H-04: base loopback ACL always; cnblock::inject_hy2_yaml
+    // swaps it for the cn ACL when cn-block is on.
+    out.push_str(HY2_BASE_ACL_YAML);
     Ok(out)
 }
 
@@ -3567,6 +3587,14 @@ fn registry_rows(root: &Path) -> io::Result<Vec<Value>> {
     Ok(out)
 }
 
+fn ss2022_key_len(method: &str) -> Option<usize> {
+    match method {
+        "2022-blake3-aes-128-gcm" => Some(16),
+        "2022-blake3-aes-256-gcm" | "2022-blake3-chacha20-poly1305" => Some(32),
+        _ => None,
+    }
+}
+
 fn user_enabled_row(u: &Value) -> bool {
     u.get("disabled").and_then(|v| v.as_bool()) != Some(true)
         && u.get("blocked")
@@ -3670,6 +3698,35 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
             {
                 inbound["settings"]["clients"] = json!([]);
             }
+            if protocol.contains("shadowsocks") || protocol == "ss" {
+                let method = inbound
+                    .pointer("/settings/method")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| reg.get("method").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(key_len) = ss2022_key_len(&method) {
+                    let server_secret = reg
+                        .get("server_secret")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if base64_decode(server_secret).map(|b| b.len()) != Some(key_len) {
+                        return Err(invalid_data(format!(
+                            "shadowsocks {tag}: registry users present but no valid server_secret (iPSK); refusing preserve sync (M12)"
+                        )));
+                    }
+                    for u in &users {
+                        if base64_decode(&get(u, "secret")).map(|b| b.len()) != Some(key_len) {
+                            return Err(invalid_data(format!(
+                                "shadowsocks {tag}: user {:?} secret length wrong for {method}; refusing (M12)",
+                                get(u, "name")
+                            )));
+                        }
+                    }
+                    inbound["settings"]["password"] = json!(server_secret);
+                }
+            }
             let clients = inbound
                 .pointer_mut("/settings/clients")
                 .and_then(|v| v.as_array_mut());
@@ -3693,6 +3750,21 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
                             get(u, "name")
                         )));
                     }
+                    // M12: credential-key dedup plus identity
+                    // conflict: same email with a different
+                    // credential is a registry/live conflict,
+                    // never a second client.
+                    let email = entry["email"].as_str().unwrap_or("");
+                    if !email.is_empty()
+                        && clients.iter().any(|c| {
+                            c.get("email").and_then(|v| v.as_str()) == Some(email)
+                                && c.get(key).and_then(|v| v.as_str()) != entry[key].as_str()
+                        })
+                    {
+                        return Err(invalid_data(format!(
+                            "registry user {email:?} conflicts with live client credential; refusing preserve sync (M12)"
+                        )));
+                    }
                     if !clients
                         .iter()
                         .any(|c| c.get(key).and_then(|v| v.as_str()) == entry[key].as_str())
@@ -3707,6 +3779,41 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            // M12 SS users mode: once users[] exist the inbound
+            // password is the server iPSK and user links are
+            // iPSK:uPSK. Without a captured server_secret the
+            // generated main password would silently become an
+            // iPSK no link carries -- refuse. With one, pin it
+            // and validate uPSK length against the method.
+            if itype == "shadowsocks" {
+                let method = inbound
+                    .get("method")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| reg.get("method").and_then(|v| v.as_str()))
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(key_len) = ss2022_key_len(&method) {
+                    let server_secret = reg
+                        .get("server_secret")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if base64_decode(server_secret).map(|b| b.len()) != Some(key_len) {
+                        return Err(invalid_data(format!(
+                            "shadowsocks {tag}: registry users present but no valid server_secret (iPSK, base64 {key_len} bytes) captured; refusing preserve sync that would break main+user links (M12)"
+                        )));
+                    }
+                    for u in &users {
+                        if base64_decode(&get(u, "secret")).map(|b| b.len()) != Some(key_len) {
+                            return Err(invalid_data(format!(
+                                "shadowsocks {tag}: user {:?} secret is not base64({key_len} bytes) for {method}; refusing (M12)",
+                                get(u, "name")
+                            )));
+                        }
+                    }
+                    inbound["password"] = json!(server_secret);
+                }
+            }
             if inbound.get("users").and_then(|v| v.as_array()).is_none() {
                 inbound["users"] = json!([]);
             }
@@ -3738,7 +3845,35 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
                             get(u, "name")
                         )));
                     }
-                    if !list.iter().any(|e| e == &entry) {
+                    // M12: dedup by credential key(s), not whole
+                    // entry; same identity (name/username) with
+                    // different credentials is a conflict.
+                    let ident = entry
+                        .get("name")
+                        .or_else(|| entry.get("username"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    let same_cred = |e: &Value| {
+                        cred_keys
+                            .iter()
+                            .all(|k| e.get(k).and_then(|v| v.as_str()) == entry[*k].as_str())
+                    };
+                    let any_cred = |e: &Value| {
+                        cred_keys
+                            .iter()
+                            .any(|k| e.get(k).and_then(|v| v.as_str()) == entry[*k].as_str())
+                    };
+                    if list.iter().any(|e| {
+                        !ident.is_empty()
+                            && (e.get("name").and_then(|v| v.as_str()) == Some(ident)
+                                || e.get("username").and_then(|v| v.as_str()) == Some(ident))
+                            && !same_cred(e)
+                    }) {
+                        return Err(invalid_data(format!(
+                            "registry user {ident:?} conflicts with live {itype} user credential; refusing preserve sync (M12)"
+                        )));
+                    }
+                    if !list.iter().any(|e| same_cred(e) || any_cred(e)) {
                         list.push(entry);
                     }
                 }
@@ -3756,12 +3891,22 @@ fn preserve_json_config(root: &Path, rel: &str, generated: &[u8]) -> io::Result<
     if let Some(old) = existing {
         if let Some(old_inbounds) = old.get("inbounds").and_then(|v| v.as_array()) {
             if let Some(inbounds) = cfg.get_mut("inbounds").and_then(|v| v.as_array_mut()) {
+                let mut seen_addon: Vec<String> = Vec::new();
                 for ib in old_inbounds {
                     let tag = ib.get("tag").and_then(|v| v.as_str()).unwrap_or("");
                     if !tag.is_empty()
                         && !gen_tags.iter().any(|t| t == tag)
                         && !MAIN_TAGS.contains(&tag)
                     {
+                        // M12: duplicate add-on tags in the old
+                        // config would be copied verbatim and
+                        // fail core startup; refuse instead.
+                        if seen_addon.iter().any(|t| t == tag) {
+                            return Err(invalid_data(format!(
+                                "existing {rel} has duplicate add-on inbound tag {tag:?}; refusing preserve (M12)"
+                            )));
+                        }
+                        seen_addon.push(tag.to_string());
                         inbounds.push(ib.clone());
                     }
                 }
@@ -4968,6 +5113,31 @@ mod arena_c_tests {
         );
     }
     #[test]
+    fn neon_c_s2_singbox_config_has_no_block_outbound() {
+        // S2: deprecated sing-box block outbound removed; block
+        // rules use route action "reject", nothing references it.
+        let spec = DeploySpec {
+            core: CoreKind::SingBox,
+            hy2_domain: "hy2.example.com".into(),
+            ..DeploySpec::default()
+        };
+        let cfg = singbox_config(&spec, &secrets()).unwrap();
+        let outs = cfg["outbounds"].as_array().unwrap();
+        assert!(
+            outs.iter().all(|o| o["type"] != "block"),
+            "block outbound present: {outs:?}"
+        );
+        assert!(outs.iter().any(|o| o["tag"] == "direct"));
+        assert!(
+            cfg["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["action"] == "reject"),
+            "reject-action rules missing: {cfg}"
+        );
+    }
+    #[test]
     fn arena_c_hy2_self_signed_link_insecure_without_pin() {
         let spec = DeploySpec {
             core: CoreKind::SingBox,
@@ -5496,5 +5666,110 @@ mod ds32_tests {
             s.hy2_masq_url = good.into();
             assert!(s.validate().is_ok(), "{good} must pass: {:?}", s.validate());
         }
+    }
+}
+
+#[cfg(test)]
+mod neon_ch_tests {
+    use super::*;
+
+    #[test]
+    fn h04_native_hy2_yaml_carries_base_loopback_acl() {
+        // Exact bytes pinned: cnblock::HY2_BASE_ACL_YAML is the
+        // literal twin (standalone mounts cannot cross-reference).
+        assert_eq!(
+            HY2_BASE_ACL_YAML,
+            "# A-Box base ACL begin (managed)\nacl:\n  inline:\n    - reject(127.0.0.0/8)\n    - reject(::1/128)\n    - direct(all)\n# A-Box base ACL end\n"
+        );
+        let spec = DeploySpec {
+            core: CoreKind::Hysteria,
+            mode: "HY2".into(),
+            server: "203.0.113.7".into(),
+            ..Default::default()
+        };
+        let secrets = Secrets {
+            hy2_password: "hy2password123".into(),
+            ..Default::default()
+        };
+        let yaml = hysteria_yaml(&spec, &secrets).unwrap();
+        assert!(yaml.contains(HY2_BASE_ACL_YAML), "{yaml}");
+        assert_eq!(yaml.matches("\nacl:").count(), 1, "{yaml}");
+    }
+}
+
+#[cfg(test)]
+mod neon_v209_tests {
+    use super::*;
+    fn root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-v209-core-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("etc/ddr/users.d")).unwrap();
+        fs::create_dir_all(d.join("etc/sing-box")).unwrap();
+        d
+    }
+    fn reg(root: &Path, body: &str) {
+        fs::write(root.join("etc/ddr/users.d/sing-box__ss-in.json"), body).unwrap();
+    }
+    const B64_32: &str = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
+    const B64_32B: &str = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+    #[test]
+    fn m12_preserve_ss_users_pin_ipsk_and_dedup_by_credential() {
+        let r = root("ss");
+        reg(
+            &r,
+            &format!(
+                r#"{{"core":"sing-box","tag":"ss-in","protocol":"shadowsocks","method":"2022-blake3-aes-256-gcm","server_secret":"{B64_32}","users":[{{"name":"a","secret":"{B64_32B}"}},{{"name":"b","secret":"{B64_32B}"}}]}}"#
+            ),
+        );
+        let gen = format!(
+            r#"{{"inbounds":[{{"type":"shadowsocks","tag":"ss-in","method":"2022-blake3-aes-256-gcm","password":"{B64_32B}","users":[{{"name":"old","password":"{B64_32B}"}}]}}]}}"#
+        );
+        let out = preserve_json_config(&r, "etc/sing-box/config.json", gen.as_bytes()).unwrap();
+        let v: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(v["inbounds"][0]["password"], json!(B64_32), "iPSK pinned");
+        assert_eq!(
+            v["inbounds"][0]["users"].as_array().unwrap().len(),
+            1,
+            "same credential deduped: {v}"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn m12_preserve_ss_without_ipsk_and_name_conflict_refused() {
+        let r = root("ss-noipsk");
+        reg(
+            &r,
+            &format!(
+                r#"{{"core":"sing-box","tag":"ss-in","protocol":"shadowsocks","method":"2022-blake3-aes-256-gcm","server_secret":"","users":[{{"name":"a","secret":"{B64_32B}"}}]}}"#
+            ),
+        );
+        let gen = format!(
+            r#"{{"inbounds":[{{"type":"shadowsocks","tag":"ss-in","method":"2022-blake3-aes-256-gcm","password":"{B64_32}"}}]}}"#
+        );
+        assert!(preserve_json_config(&r, "etc/sing-box/config.json", gen.as_bytes()).is_err());
+        // name conflict: live user a with different password
+        reg(
+            &r,
+            &format!(
+                r#"{{"core":"sing-box","tag":"ss-in","protocol":"shadowsocks","method":"2022-blake3-aes-256-gcm","server_secret":"{B64_32}","users":[{{"name":"a","secret":"{B64_32B}"}}]}}"#
+            ),
+        );
+        let gen2 = format!(
+            r#"{{"inbounds":[{{"type":"shadowsocks","tag":"ss-in","method":"2022-blake3-aes-256-gcm","password":"{B64_32}","users":[{{"name":"a","password":"{B64_32}"}}]}}]}}"#
+        );
+        assert!(preserve_json_config(&r, "etc/sing-box/config.json", gen2.as_bytes()).is_err());
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn m12_preserve_duplicate_addon_tag_refused() {
+        let r = root("duptag");
+        fs::write(
+            r.join("etc/sing-box/config.json"),
+            r#"{"inbounds":[{"type":"trojan","tag":"t1"},{"type":"trojan","tag":"t1"}]}"#,
+        )
+        .unwrap();
+        let gen = r#"{"inbounds":[{"type":"vless","tag":"vless-in"}]}"#;
+        assert!(preserve_json_config(&r, "etc/sing-box/config.json", gen.as_bytes()).is_err());
+        let _ = fs::remove_dir_all(&r);
     }
 }

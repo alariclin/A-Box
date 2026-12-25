@@ -385,10 +385,12 @@ fn cnblock_inject_strip_idempotent() {
         cnblock::inject_hy2_yaml(&injected, true, &policy).unwrap(),
         injected
     );
-    assert_eq!(
-        cnblock::inject_hy2_yaml(&injected, false, &policy).unwrap(),
-        yaml
-    );
+    // H-04: strip leaves the base loopback ACL (never bare),
+    // with the cn reject gone.
+    let stripped = cnblock::inject_hy2_yaml(&injected, false, &policy).unwrap();
+    assert!(stripped.starts_with(yaml), "{stripped}");
+    assert!(stripped.contains("reject(127.0.0.0/8)"), "{stripped}");
+    assert!(!stripped.contains("geosite:cn"), "{stripped}");
     // Unmanaged acl refused.
     assert!(cnblock::inject_hy2_yaml("acl:\n  inline: []\n", true, &policy).is_err());
 }

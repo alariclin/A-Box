@@ -111,6 +111,13 @@ fn read_opt(
     match safe_open::read_under(root, rel, max, force_fb) {
         Ok(v) => Ok(Some(v)),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // L5: ELOOP/EXDEV are symlink / cross-mount attack
+        // signals from the nofollow opener, not ordinary I/O
+        // noise; label them so the problem report distinguishes
+        // a planted link from a plain read failure.
+        Err(e) if matches!(e.raw_os_error(), Some(libc::ELOOP) | Some(libc::EXDEV)) => Err(
+            format!("{rel}: security problem (symlink/cross-mount refused): {e}"),
+        ),
         Err(e) => Err(format!("{rel}: {e}")),
     }
 }

@@ -332,7 +332,17 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
         // config carries IPOnDemand for the loopback ip guard
         // (core.rs) with cn-block never on; stripping that
         // would silently weaken the guard.
-        if had_seg && cfg["routing"]["domainStrategy"] == json!("IPOnDemand") {
+        // H-03: never downgrade while a loopback ip head rule
+        // survives the strip: under AsIs a domain is not resolved
+        // for routing, so domain->loopback bypasses the ip rule
+        // and freedom connects to loopback (SSRF).
+        let loopback_head = rest.iter().any(|r| {
+            r.get("ip").and_then(|v| v.as_array()).is_some_and(|ips| {
+                ips.iter()
+                    .any(|ip| matches!(ip.as_str(), Some("127.0.0.0/8") | Some("::1/128")))
+            })
+        });
+        if had_seg && !loopback_head && cfg["routing"]["domainStrategy"] == json!("IPOnDemand") {
             cfg["routing"]["domainStrategy"] = json!("AsIs");
         }
         return Ok(());
@@ -571,6 +581,20 @@ pub fn inject_singbox(
 // ------------------------------------------------------------ Hysteria
 
 const HY2_ACL_BEGIN: &str = "# A-Box cn-block begin (managed)\n";
+/// H-04 base loopback ACL (literal twin of
+/// core::HY2_BASE_ACL_YAML -- cnblock is mounted standalone by
+/// some test crates without core, so no crate::core reference;
+/// unit tests on both sides pin the exact bytes).
+pub const HY2_BASE_ACL_BEGIN: &str = "# A-Box base ACL begin (managed)\n";
+pub const HY2_BASE_ACL_END: &str = "# A-Box base ACL end\n";
+pub const HY2_BASE_ACL_YAML: &str = concat!(
+    "# A-Box base ACL begin (managed)\n",
+    "acl:\n  inline:\n",
+    "    - reject(127.0.0.0/8)\n",
+    "    - reject(::1/128)\n",
+    "    - direct(all)\n",
+    "# A-Box base ACL end\n",
+);
 const HY2_ACL_END: &str = "# A-Box cn-block end\n";
 /// Suffix exemptions are the shared EXEMPT_SUFFIXES table,
 /// rendered direct(suffix:<s>) -- Hy2 never widens on its own.
@@ -621,7 +645,18 @@ pub fn hy2_acl_yaml(policy: &Value) -> String {
 pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<String> {
     let stripped = strip_hy2_block(text);
     if !on {
-        return Ok(stripped);
+        // H-04: strip leaves the base loopback ACL, never a bare
+        // config. A foreign unmanaged acl: is left exactly as
+        // found (appending ours would duplicate the acl: key).
+        if stripped.lines().any(|l| l.starts_with("acl:")) {
+            return Ok(stripped);
+        }
+        let mut out = stripped;
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(HY2_BASE_ACL_YAML);
+        return Ok(out);
     }
     if stripped.lines().any(|l| l.starts_with("acl:")) {
         // Name the foreign entries: a hand-written block that is
@@ -730,6 +765,23 @@ fn acl_block_is_managed(block: &str) -> bool {
 /// rest of the config byte-for-byte.
 fn strip_hy2_block(text: &str) -> String {
     let mut out = text.to_string();
+    // H-04: marked base ACL block (core::hysteria_yaml) strips
+    // like the cn block; inject re-adds exactly one acl:.
+    while let Some(start) = out.find(HY2_BASE_ACL_BEGIN) {
+        match out[start..].find(HY2_BASE_ACL_END) {
+            Some(end_rel) => {
+                let end = start + end_rel + HY2_BASE_ACL_END.len();
+                out = format!("{}{}", &out[..start], &out[end..]);
+            }
+            None => {
+                let line_end = out[start..]
+                    .find('\n')
+                    .map(|i| start + i + 1)
+                    .unwrap_or(out.len());
+                out = format!("{}{}", &out[..start], &out[line_end..]);
+            }
+        }
+    }
     // Complete marked blocks first.
     while let Some(start) = out.find(HY2_ACL_BEGIN) {
         match out[start..].find(HY2_ACL_END) {
@@ -2613,11 +2665,11 @@ mod route_b_hy2_acl {
         assert_eq!(inject_hy2_yaml(&out, true, &essential()).unwrap(), out);
         assert_eq!(
             inject_hy2_yaml(old, false, &essential()).unwrap(),
-            "listen: :443\n"
+            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
         );
         assert_eq!(
             inject_hy2_yaml(&out, false, &essential()).unwrap(),
-            "listen: :443\n"
+            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
         );
     }
 
@@ -2633,7 +2685,7 @@ mod route_b_hy2_acl {
         );
         assert_eq!(
             inject_hy2_yaml(&unmarked, false, &essential()).unwrap(),
-            "listen: :443\n"
+            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
         );
     }
 
@@ -3010,11 +3062,11 @@ mod exempt_suffix_tests {
         assert_eq!(inject_hy2_yaml(&out, true, &full()).unwrap(), out);
         assert_eq!(
             inject_hy2_yaml(&text, false, &full()).unwrap(),
-            "listen: :443\n"
+            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
         );
         assert_eq!(
             inject_hy2_yaml(&out, false, &full()).unwrap(),
-            "listen: :443\n"
+            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
         );
     }
 
@@ -3033,7 +3085,7 @@ mod exempt_suffix_tests {
         assert!(out.contains("direct(fonts.googleapis.com)"), "{out}");
         assert_eq!(
             inject_hy2_yaml(&text, false, &full()).unwrap(),
-            "listen: :443\n"
+            format!("listen: :443\n{HY2_BASE_ACL_YAML}")
         );
     }
 
@@ -3120,5 +3172,44 @@ mod exempt_suffix_tests {
             err.to_string().contains("direct(suffix:example.com)"),
             "{err}"
         );
+    }
+}
+
+#[cfg(test)]
+mod neon_ch_tests {
+    use super::*;
+
+    #[test]
+    fn h03_strip_keeps_ipondemand_with_loopback_head() {
+        let mut cfg = json!({"routing":{"domainStrategy":"IPOnDemand","rules":[
+            {"type":"field","ip":["127.0.0.0/8","::1/128"],"outboundTag":"block"},
+            {"type":"field","domain":["geosite:cn"],"outboundTag":"block"}
+        ]}});
+        inject_xray(&mut cfg, false, &json!({})).unwrap();
+        assert_eq!(
+            cfg["routing"]["domainStrategy"],
+            json!("IPOnDemand"),
+            "H-03: AsIs would let domain->loopback bypass the ip head"
+        );
+    }
+
+    #[test]
+    fn h04_hy2_strip_leaves_base_acl_single_key() {
+        let policy = json!({"version":1,"cn_block":true,"whitelist_tier":"essential"});
+        // Fresh native config shape (base ACL from core).
+        let native = format!("listen: :443\n{HY2_BASE_ACL_YAML}");
+        let on = inject_hy2_yaml(&native, true, &policy).unwrap();
+        assert_eq!(on.matches("\nacl:").count(), 1, "{on}");
+        assert!(on.contains("reject(geosite:cn)"), "{on}");
+        let off = inject_hy2_yaml(&on, false, &policy).unwrap();
+        assert_eq!(off, native, "strip must restore base ACL exactly");
+        assert!(off.contains("reject(127.0.0.0/8)"), "{off}");
+        // Bare config gains the base ACL on strip, idempotently.
+        let off2 = inject_hy2_yaml("listen: :443\n", false, &policy).unwrap();
+        assert_eq!(off2, native);
+        assert_eq!(inject_hy2_yaml(&off2, false, &policy).unwrap(), off2);
+        // Foreign acl untouched on strip.
+        let foreign = "listen: :443\nacl:\n  inline:\n    - direct(all)\n";
+        assert_eq!(inject_hy2_yaml(foreign, false, &policy).unwrap(), foreign);
     }
 }

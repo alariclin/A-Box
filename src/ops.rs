@@ -395,7 +395,12 @@ impl ClashNode {
                     yaml_quote(server),
                 ));
                 if let Some(p) = ports {
-                    out.push_str(&format!("    ports: {p}\n    hop-interval: 30\n"));
+                    // M11: ports is a string in Mihomo; unquoted
+                    // 443 parses as int and 0443 as octal 291.
+                    out.push_str(&format!(
+                        "    ports: {}\n    hop-interval: 30\n",
+                        yaml_quote(p)
+                    ));
                 }
                 out.push_str(&format!(
                     "    password: {}\n    alpn:\n      - h3\n",
@@ -1349,13 +1354,28 @@ pub fn swap_advice(mem_kb: u64, swap_total_kb: u64, zram_active: bool) -> SwapAd
 // 4. Notification message construction + dedupe
 // =====================================================================
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct NotifyConfig {
     pub telegram_token: String,
     pub telegram_chat_id: String,
     pub ntfy_url: String,
     pub webhook_url: String,
     pub email: String,
+}
+
+/// M08: hand-written Debug; derived Debug printed the telegram
+/// token and secret ntfy/webhook URLs verbatim.
+impl std::fmt::Debug for NotifyConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let red = |v: &str| if v.is_empty() { "" } else { "<redacted>" };
+        f.debug_struct("NotifyConfig")
+            .field("telegram_token", &red(&self.telegram_token))
+            .field("telegram_chat_id", &self.telegram_chat_id)
+            .field("ntfy_url", &red(&self.ntfy_url))
+            .field("webhook_url", &red(&self.webhook_url))
+            .field("email", &self.email)
+            .finish()
+    }
 }
 
 impl NotifyConfig {
@@ -1888,7 +1908,11 @@ fn mta_invocation(kind: MtaKind, to: &str, subject: &str, body: &str) -> (Vec<St
             vec!["-t".into(), "-i".into()],
             render_email_message(to, subject, body),
         ),
-        MtaKind::Msmtp => (vec!["-t".into()], render_email_message(to, subject, body)),
+        // L7: msmtp -i too, else a lone "." body line truncates.
+        MtaKind::Msmtp => (
+            vec!["-t".into(), "-i".into()],
+            render_email_message(to, subject, body),
+        ),
         MtaKind::Mailx => {
             let mut payload = body.to_string();
             if !payload.ends_with('\n') {
@@ -3272,7 +3296,10 @@ mod tests {
         assert!(y.contains("support-x25519mlkem768: true"));
         assert!(y.contains("cipher: 2022-blake3-aes-128-gcm"));
         assert!(y.contains("password: \"p\\\"a\\\\ss\"")); // escaped
-        assert!(y.contains("ports: 20000-30000\n    hop-interval: 30"));
+        assert!(
+            y.contains("ports: \"20000-30000\"\n    hop-interval: 30"),
+            "{y}"
+        );
         assert!(y.contains("skip-cert-verify: true\n    fingerprint: \"AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA\""));
         assert!(y.contains("obfs: salamander"));
         // group lists exactly emitted nodes + DIRECT, rules last
@@ -3507,6 +3534,37 @@ mod tests {
             swap_advice(1024 * 1024, 2 * 1024 * 1024, false),
             SwapAdvice::Sufficient
         );
+    }
+
+    #[test]
+    fn m08_m11_notify_debug_redacted_and_ports_quoted() {
+        let cfg = NotifyConfig {
+            telegram_token: "123:secret-token".into(),
+            telegram_chat_id: "42".into(),
+            ntfy_url: "https://ntfy.example.com/secret-topic".into(),
+            webhook_url: "https://hooks.example.com/secret".into(),
+            email: "a@example.com".into(),
+        };
+        let dbg = format!("{cfg:?}");
+        assert!(!dbg.contains("secret-token"), "{dbg}");
+        assert!(!dbg.contains("secret-topic"), "{dbg}");
+        assert!(!dbg.contains("hooks.example.com/secret"), "{dbg}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        // Single / leading-zero hop ports stay strings.
+        for ports in ["443", "0443"] {
+            let node = ClashNode::Hy2 {
+                name: "Hy2".into(),
+                server: "203.0.113.7".into(),
+                port: 443,
+                ports: Some(ports.into()),
+                password: "pw".into(),
+                sni: Some("example.com".into()),
+                fingerprint: None,
+                obfs_password: None,
+            };
+            let y = render_clash_yaml(&[node], None).unwrap();
+            assert!(y.contains(&format!("ports: \"{ports}\"")), "{y}");
+        }
     }
 
     #[test]

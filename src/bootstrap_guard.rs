@@ -1179,12 +1179,17 @@ pub fn wgcf_release_digest(
         )));
     }
     if let Some(digest) = matching[0].get("digest").and_then(|x| x.as_str()) {
-        if let Some(hex) = digest
+        // M16: a present-but-malformed API digest is an error,
+        // never a silent downgrade to the unsigned checksums.txt.
+        let hex = digest
             .strip_prefix("sha256:")
             .filter(|h| valid_sha256_hex(h))
-        {
-            return Ok((ver.to_string(), hex.to_ascii_lowercase()));
-        }
+            .ok_or_else(|| {
+                invalid_data(format!(
+                    "wgcf asset digest {digest:?} is not sha256:<64hex>; refusing fallback (M16)"
+                ))
+            })?;
+        return Ok((ver.to_string(), hex.to_ascii_lowercase()));
     }
     // checksums.txt fallback: exactly one line for the asset.
     let sums = checksums_text.ok_or_else(|| {
@@ -1195,11 +1200,20 @@ pub fn wgcf_release_digest(
     }
     let mut found: Vec<String> = Vec::new();
     for line in sums.lines() {
-        let mut fields = line.split_whitespace();
-        if let (Some(hex), Some(name)) = (fields.next(), fields.next()) {
-            let name = name.strip_prefix('*').unwrap_or(name);
-            if name == asset && valid_sha256_hex(hex) {
-                found.push(hex.to_ascii_lowercase());
+        let fields: Vec<&str> = line.split_whitespace().collect();
+        if fields.len() >= 2 {
+            let name = fields[1].strip_prefix('*').unwrap_or(fields[1]);
+            if name == asset {
+                // M16: extra trailing fields or a malformed hex
+                // for OUR asset poison the whole table; neither
+                // is silently ignored. (checksums.txt is unsigned
+                // and same-origin: transport integrity only.)
+                if fields.len() != 2 || !valid_sha256_hex(fields[0]) {
+                    return Err(invalid_data(
+                        "wgcf checksums.txt has a malformed/extra-field line for the asset (M16)",
+                    ));
+                }
+                found.push(fields[0].to_ascii_lowercase());
             }
         }
     }
@@ -1293,6 +1307,15 @@ fn resolve_wgcf_latest(
             let ver = tag.strip_prefix('v').filter(|s| valid_version(s));
             let Some(ver) = ver else { return Err(first) };
             if !opts.live {
+                return Err(first);
+            }
+            // M16: only fetch checksums.txt when the release
+            // actually lists it as an asset.
+            let listed = v.get("assets").and_then(|a| a.as_array()).is_some_and(|a| {
+                a.iter()
+                    .any(|x| x.get("name").and_then(|n| n.as_str()) == Some("checksums.txt"))
+            });
+            if !listed {
                 return Err(first);
             }
             let stage = wgcf_checksums_stage(root)?;
@@ -1811,7 +1834,7 @@ pub fn trial_begin(
         "deadline": now + minutes * 60,
     });
     write_state(&trial_file(root), format!("{}\n", state).as_bytes(), 0o600)?;
-    let timer_note = match install_trial_timer(root) {
+    let timer_note = match install_trial_timer(root, exec, live) {
         Ok(note) => note,
         Err(e) => {
             // No rollback timer = no trial: a lockout with no way back
@@ -2089,7 +2112,7 @@ const TRIAL_TIMER_CMD_CRON_D: &str = "* * * * * root ABOX_RS_ALLOW_LIVE=1 ABOX_R
 /// all once the operator was locked out (Neon N5). Removed on
 /// confirm and on rollback; probe_tick also runs trial_check as
 /// a second net (PROBE cron is always installed).
-fn install_trial_timer(root: &Path) -> io::Result<String> {
+fn install_trial_timer(root: &Path, exec: &mut dyn Executor, live: bool) -> io::Result<String> {
     // N-22: Alpine busybox crond never reads /etc/cron.d; its
     // per-minute table is /etc/crontabs/root (no user column).
     // Installing only cron.d there left the trial with no
@@ -2138,7 +2161,36 @@ fn install_trial_timer(root: &Path) -> io::Result<String> {
         if body != existing {
             write_state(&path, body.as_bytes(), 0o600)?;
         }
-        return Ok("trial rollback timer installed (etc/crontabs/root)".into());
+        // M16: a crontabs line under a stopped crond never
+        // fires -- the rollback net would be fictional. Live:
+        // enable+start+verify crond, roll the timer back on
+        // failure (trial_begin then aborts the trial).
+        if live {
+            let cron_ok = exec.run(&["rc-update", "add", "crond", "default"]).is_ok()
+                && (exec
+                    .run_status(&["rc-service", "crond", "status"], b"")
+                    .map(|(ok, _)| ok)
+                    .unwrap_or(false)
+                    || exec.run(&["rc-service", "crond", "start"]).is_ok())
+                && exec
+                    .run_status(&["rc-service", "crond", "status"], b"")
+                    .map(|(ok, _)| ok)
+                    .unwrap_or(false);
+            if !cron_ok {
+                let _ = remove_trial_timer(root);
+                return Err(invalid_data(
+                    "Alpine crond could not be enabled/started/verified; trial timer rolled back (M16)",
+                ));
+            }
+            return Ok(
+                "trial rollback timer installed (etc/crontabs/root); crond enabled and running"
+                    .into(),
+            );
+        }
+        return Ok(
+            "trial rollback timer installed (etc/crontabs/root); crond enable/verify skipped offline"
+                .into(),
+        );
     }
     let path = root.join(TRIAL_TIMER_REL);
     crate::safe_open::ensure_dir_mode(
@@ -2508,6 +2560,29 @@ fn ssh_trial_failure(
     }
 }
 
+/// S5: keyboard-interactive directive name for the installed
+/// OpenSSH. `KbdInteractiveAuthentication` exists only since
+/// OpenSSH 8.7; older sshd (Debian 10/11 in the support matrix)
+/// rejects it as an unknown option and `sshd -t` fails, so the
+/// trial could never apply there. `sshd -T` output names the
+/// spelling this sshd knows: new versions print
+/// `kbdinteractiveauthentication`, old ones
+/// `challengeresponseauthentication`. With no probe output
+/// (offline), fall back to `ChallengeResponseAuthentication`,
+/// which every version accepts (deprecated alias since 8.7).
+pub fn kbd_interactive_directive(sshd_t_output: &str) -> &'static str {
+    let knows_new = sshd_t_output.lines().any(|l| {
+        l.split_whitespace()
+            .next()
+            .is_some_and(|k| k.eq_ignore_ascii_case("kbdinteractiveauthentication"))
+    });
+    if knows_new {
+        "KbdInteractiveAuthentication"
+    } else {
+        "ChallengeResponseAuthentication"
+    }
+}
+
 /// SSH key-only with trial net (opt_ssh_key_only_trial): verify
 /// key material, snapshot the 00- drop-in, apply, verify effective
 /// sshd values live, reload; any failure rolls back immediately
@@ -2557,7 +2632,18 @@ pub fn ssh_key_only_trial(
         "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
         10,
     )?;
-    let body = "# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n";
+    // S5: probe which directive spelling this sshd knows
+    // before writing (live only; offline uses the alias every
+    // version accepts).
+    let kbd_directive = if live {
+        let probe = exec.run_stdin(&["sshd", "-T"], b"").unwrap_or_default();
+        kbd_interactive_directive(&probe)
+    } else {
+        kbd_interactive_directive("")
+    };
+    let body = format!(
+        "# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\n{kbd_directive} no\nPubkeyAuthentication yes\n"
+    );
     if let Err(e) = write_state(&drop, body.as_bytes(), 0o600) {
         return Err(ssh_trial_failure(
             root,
@@ -2604,9 +2690,13 @@ pub fn ssh_key_only_trial(
                 )
             }),
         };
+        // S5: old sshd reports the value under the
+        // challengeresponseauthentication key instead.
+        let kbd_disabled = get("kbdinteractiveauthentication") == Some("no")
+            || get("challengeresponseauthentication") == Some("no");
         if exec.run(&["sshd", "-t"]).is_err()
             || get("passwordauthentication") != Some("no")
-            || get("kbdinteractiveauthentication") != Some("no")
+            || !kbd_disabled
             || get("pubkeyauthentication") != Some("yes")
             || !auth_methods_ok
             || !akf_ok
@@ -3676,7 +3766,9 @@ fn reality_inbound_xhttp_path(root: &Path, core: &str, inbound_port: u16) -> Opt
 
 /// One live probe round: temporary same-core client on a loopback
 /// SOCKS port (per-round random SOCKS credentials, b10-2; curl
-/// presents them via --proxy-user), curl deterministic targets
+/// presents them via `--config -` stdin, never argv -- C-01:
+/// --proxy-user is refused by live::validate_argv and would
+/// expose the credential in ps), curl deterministic targets
 /// through it, classify. xhttp path is read from the inbound
 /// (b10-4), never defaulted.
 /// Handshake-failed is confirmed on a second fresh client before
@@ -3842,6 +3934,13 @@ pub fn reality_e2e_probe_live(
         let mut class = RealityClass::Network;
         if up {
             let socks = format!("127.0.0.1:{socks_port}");
+            // C-01: proxy credential rides the curl config stdin
+            // (hex-only by construction; escape anyway so a future
+            // charset change cannot break out of the quoted value).
+            let curl_cfg = format!(
+                "proxy-user = \"{}\"\n",
+                proxy_user.replace('\\', "\\\\").replace('"', "\\\"")
+            );
             for target in &targets {
                 let code = exec
                     .run_stdin(
@@ -3856,11 +3955,11 @@ pub fn reality_e2e_probe_live(
                             "8",
                             "--socks5-hostname",
                             &socks,
-                            "--proxy-user",
-                            &proxy_user,
+                            "--config",
+                            "-",
                             target,
                         ],
-                        b"",
+                        curl_cfg.as_bytes(),
                     )
                     .unwrap_or_default();
                 let log = crate::safe_open::read_capped_string(
@@ -5104,8 +5203,19 @@ fn user_guard_eval(
             .and_then(|v| v.as_str())
             .unwrap_or("")
             .to_string();
-        if core.is_empty() || tag.is_empty() {
-            failures.push(name.clone());
+        // M16: only cores sync_users can actually sync, and the
+        // JSON core/tag must match the <core>__<tag>.json filename
+        // (eval writes this file, sync loads by JSON core/tag --
+        // a mismatch syncs the wrong registry or none).
+        // shadowsocks/hysteria spellings are refused here with a
+        // named failure instead of retrying sync forever.
+        let stem_ok = name
+            .strip_suffix(".json")
+            .is_some_and(|s| s == format!("{core}__{tag}") || s == format!("{core}-{tag}"));
+        if !matches!(core.as_str(), "xray" | "sing-box" | "hy2") || tag.is_empty() || !stem_ok {
+            failures.push(format!(
+                "{name} (core={core:?} tag={tag:?}: unsupported core or filename mismatch)"
+            ));
             continue;
         }
         let users_arr = match reg.get_mut("users").and_then(|v| v.as_array_mut()) {
@@ -5724,12 +5834,19 @@ pub fn expected_sockets(root: &Path) -> Vec<(String, String, u16)> {
                     }
                     _ => {}
                 }
-                for p in &ports {
-                    push("xray", proto, *p);
+                // M16: SS honours settings.network tcp/udp limit;
+                // absent = tcp+udp (xray SS default, ds24).
+                let is_ss = ib.get("protocol").and_then(|v| v.as_str()) == Some("shadowsocks");
+                let ss_net = ib
+                    .pointer("/settings/network")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                if !(is_ss && ss_net == "udp") {
+                    for p in &ports {
+                        push("xray", proto, *p);
+                    }
                 }
-                // SS inbounds serve tcp+udp on the same port(s),
-                // string/range ports included (ds24).
-                if ib.get("protocol").and_then(|v| v.as_str()) == Some("shadowsocks") {
+                if is_ss && ss_net != "tcp" {
                     for p in &ports {
                         push("xray", "udp", *p);
                     }
@@ -5756,11 +5873,41 @@ pub fn expected_sockets(root: &Path) -> Vec<(String, String, u16)> {
                     continue;
                 };
                 let ty = ib.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                let udp = ib.get("network").and_then(|v| v.as_str()) == Some("udp")
-                    || matches!(ty, "tuic" | "hysteria2" | "hysteria");
-                push("sing-box", if udp { "udp" } else { "tcp" }, p);
-                if ty == "shadowsocks" {
+                let net = ib.get("network").and_then(|v| v.as_str()).unwrap_or("");
+                let udp_only = net == "udp" || matches!(ty, "tuic" | "hysteria2" | "hysteria");
+                if !udp_only {
+                    push("sing-box", "tcp", p);
+                }
+                // M16: SS/snell serve udp too unless network=tcp.
+                if udp_only || (matches!(ty, "shadowsocks" | "snell") && net != "tcp") {
                     push("sing-box", "udp", p);
+                }
+            }
+        }
+    }
+    // M16: standalone shadowsocks (etc/shadowsocks/config.json)
+    // was never in the expected set, so a dead SS listener was
+    // invisible to probe. server_port may be a numeric string;
+    // mode tcp_only/udp_only/tcp_and_udp (absent = both).
+    if let Ok(text) = crate::safe_open::read_capped_string(
+        root.join("etc/shadowsocks/config.json"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    ) {
+        if let Ok(cfg) = crate::jsonc::parse_jsonc(&text) {
+            let port = cfg
+                .get("server_port")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str().and_then(|s| s.trim().parse::<u64>().ok()))
+                })
+                .and_then(|p| u16::try_from(p).ok());
+            if let Some(p) = port {
+                let mode = cfg.get("mode").and_then(|v| v.as_str()).unwrap_or("");
+                if mode != "udp_only" {
+                    push("shadowsocks", "tcp", p);
+                }
+                if mode != "tcp_only" {
+                    push("shadowsocks", "udp", p);
                 }
             }
         }
@@ -6129,6 +6276,11 @@ pub fn probe_tick(
             "probe: desired={desired}; owned by traffic/maintenance, skipped"
         ));
         return Ok(trial_notes);
+    }
+    // M14: iptables/nft specified-IP rules vanish on reboot;
+    // reconcile every probe tick (live only).
+    if live {
+        notes.extend(crate::apply::live::fw_reconcile(root, exec));
     }
     let sockets = expected_sockets(root);
     // ss failure = UNKNOWN, never "no sockets" (N-07): the old
@@ -8914,7 +9066,9 @@ mod ds21_tests {
         fs::create_dir_all(p.parent().unwrap()).unwrap();
         let orig: &[u8] = b"0 3 * * * foreign-job \xff\xfe\n";
         fs::write(&p, orig).unwrap();
-        let err = install_trial_timer(&root).unwrap_err().to_string();
+        let err = install_trial_timer(&root, &mut crate::apply::RecordExecutor::new(), false)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("crontabs"), "{err}");
         assert_eq!(fs::read(&p).unwrap(), orig, "shared crontab overwritten");
         let _ = fs::remove_dir_all(&root);
@@ -8932,7 +9086,7 @@ mod ds21_tests {
             let root = tempdir(tag);
             write(&root, "etc/alpine-release", "3.20\n");
             write(&root, "etc/crontabs/root", existing);
-            install_trial_timer(&root).unwrap();
+            install_trial_timer(&root, &mut crate::apply::RecordExecutor::new(), false).unwrap();
             let body = fs::read_to_string(root.join("etc/crontabs/root")).unwrap();
             let canonical = "* * * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard trial-check --root / --live >/dev/null 2>&1";
             assert_eq!(
@@ -9131,6 +9285,12 @@ mod ds21_tests {
                 "passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\npermitrootlogin yes\nauthenticationmethods any\n",
                 true,
             ),
+            (
+                // S5: OpenSSH <8.7 reports/writes the old name.
+                "old-openssh",
+                "passwordauthentication no\nchallengeresponseauthentication no\npubkeyauthentication yes\npermitrootlogin yes\n",
+                true,
+            ),
         ] {
             let root = tempdir(tag);
             plant_key(&root, "root");
@@ -9141,6 +9301,19 @@ mod ds21_tests {
                 res.unwrap();
                 let body = fs::read_to_string(&drop).unwrap();
                 assert!(body.contains("PubkeyAuthentication yes"), "{body}");
+                // S5: directive spelling matches the probed sshd.
+                if tag == "old-openssh" {
+                    assert!(
+                        body.contains("ChallengeResponseAuthentication no"),
+                        "{body}"
+                    );
+                    assert!(!body.contains("KbdInteractive"), "{body}");
+                } else {
+                    assert!(
+                        body.contains("KbdInteractiveAuthentication no"),
+                        "{body}"
+                    );
+                }
             } else {
                 assert!(res.is_err(), "{tag} must refuse/roll back");
                 assert!(!drop.exists(), "{tag}: drop-in left in place");
@@ -9168,5 +9341,103 @@ mod ds21_strict_modes_tests {
         // Sandbox: ownership is the fixture runner's, mode still judged.
         assert!(strict_modes_path_ok(0o755, 1001, 1000, false));
         assert!(!strict_modes_path_ok(0o775, 1001, 1000, false));
+    }
+}
+
+#[cfg(test)]
+mod neon_v209_tests {
+    use super::*;
+    fn root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("abox-v209-bg-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+    #[test]
+    fn m16_expected_sockets_standalone_ss_and_network_limits() {
+        let r = root("socks");
+        write(
+            &r,
+            "etc/shadowsocks/config.json",
+            r#"{"server_port":"8443","mode":"tcp_only"}"#,
+        );
+        write(
+            &r,
+            "etc/sing-box/config.json",
+            r#"{"inbounds":[{"type":"shadowsocks","tag":"ss","listen_port":9000,"network":"tcp"},{"type":"snell","tag":"sn","listen_port":9001}]}"#,
+        );
+        write(
+            &r,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"ss-in","protocol":"shadowsocks","port":9002,"settings":{"network":"udp"}}]}"#,
+        );
+        let got = expected_sockets(&r);
+        assert!(
+            got.contains(&("shadowsocks".into(), "tcp".into(), 8443)),
+            "{got:?}"
+        );
+        assert!(
+            !got.contains(&("shadowsocks".into(), "udp".into(), 8443)),
+            "{got:?}"
+        );
+        assert!(
+            !got.contains(&("sing-box".into(), "udp".into(), 9000)),
+            "{got:?}"
+        );
+        assert!(
+            got.contains(&("sing-box".into(), "udp".into(), 9001)),
+            "{got:?}"
+        );
+        assert!(
+            got.contains(&("xray".into(), "udp".into(), 9002)),
+            "{got:?}"
+        );
+        assert!(
+            !got.contains(&("xray".into(), "tcp".into(), 9002)),
+            "{got:?}"
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn m16_wgcf_checksums_strict_and_digest_malformed() {
+        let asset = "wgcf_2.2.22_linux_amd64";
+        let hex = "a".repeat(64);
+        let rel = |digest: &str| {
+            format!(
+                r#"{{"draft":false,"prerelease":false,"tag_name":"v2.2.22","assets":[{{"name":"{asset}"{digest}}}]}}"#
+            )
+        };
+        // malformed API digest: error, no fallback
+        assert!(wgcf_release_digest(
+            &rel(r#","digest":"sha256:zz""#),
+            "amd64",
+            None,
+            Some(&format!("{hex}  {asset}\n"))
+        )
+        .is_err());
+        // extra field / bad hex line for asset poison table
+        assert!(wgcf_release_digest(
+            &rel(""),
+            "amd64",
+            None,
+            Some(&format!("{hex}  {asset} extra\n"))
+        )
+        .is_err());
+        assert!(wgcf_release_digest(
+            &rel(""),
+            "amd64",
+            None,
+            Some(&format!("zz  {asset}\n{hex}  {asset}\n"))
+        )
+        .is_err());
+        assert!(
+            wgcf_release_digest(&rel(""), "amd64", None, Some(&format!("{hex}  {asset}\n")))
+                .is_ok()
+        );
     }
 }

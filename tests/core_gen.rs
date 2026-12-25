@@ -476,7 +476,11 @@ fn hysteria_yaml_and_shadowsocks_config() {
     assert!(yaml.contains("altPort: 80"), "{yaml}");
     assert!(!yaml.contains("cert: /etc/hysteria/server.crt"), "{yaml}");
     assert!(yaml.contains("type: password"));
-    assert!(!yaml.contains("acl:"), "acl owned by cnblock:\n{yaml}");
+    assert!(
+        yaml.contains(core::HY2_BASE_ACL_YAML),
+        "base acl missing:\n{yaml}"
+    );
+    assert_eq!(yaml.matches("\nacl:").count(), 1, "{yaml}");
     assert!(yaml.contains("masquerade:"), "{yaml}");
     assert!(yaml.contains("https://www.samsung.com/"), "{yaml}");
     assert!(yaml.contains("obfs:"), "{yaml}");

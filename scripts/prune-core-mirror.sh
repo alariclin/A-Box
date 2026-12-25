@@ -152,8 +152,10 @@ fetch_assets() {
   rel_id="$(gh api "repos/$REPO/releases/tags/$TAG" --jq '.id' 2>/dev/null)" || {
     echo "ERROR: cannot read Release $TAG in $REPO" >&2; return 1; }
   [[ "$rel_id" =~ ^[0-9]+$ ]] || { echo "ERROR: invalid Release id for $TAG" >&2; return 1; }
-  gh api "repos/$REPO/releases/$rel_id/assets?per_page=100" --paginate \
-    --jq '[.[] | {id: .id, name: .name, digest: (.digest // "")}]' \
+  # H-15: --slurp (see verify-publish-gate.sh): one merged
+  # array across all pages, never last-page-only.
+  gh api "repos/$REPO/releases/$rel_id/assets?per_page=100" --paginate --slurp \
+    --jq '[.[][] | {id: .id, name: .name, digest: (.digest // "")}]' \
     > "$WORK/assets.json" 2>/dev/null || {
     echo "ERROR: cannot list assets of Release $TAG" >&2; return 1; }
   jq -e 'type == "array"' "$WORK/assets.json" >/dev/null || {

@@ -430,9 +430,12 @@ impl DnsSpec {
     /// wrote, so off/switch only restores over byte-identical
     /// managed files, never over operator edits. Extra fields are
     /// ignored by Bash/menu parsers (split on ';', key lookup).
-    fn state_line(&self, rsha: Option<&str>, dsha: Option<&str>) -> String {
+    fn state_line(&self, backend: DnsBackend, rsha: Option<&str>, dsha: Option<&str>) -> String {
+        // L7: record the detected backend, not a hardcoded
+        // "resolved" (generic/NetworkManager hosts were lied to).
         let mut out = format!(
-            "backend=resolved;mode={};v4={};v6={}",
+            "backend={};mode={};v4={};v6={}",
+            backend.as_str(),
             self.mode(),
             self.v4.join(","),
             self.v6.join(",")
@@ -509,6 +512,30 @@ impl DnsSpec {
 /// systemd-resolved backend; DoT additionally a valid TLS auth
 /// hostname and systemd >= 245, DoH systemd >= 247. An unknown
 /// systemd major (`None`) fails closed for both, as in Bash.
+/// Root-marker backend detection for the state record (L7):
+/// resolved stub symlink / runtime dir, else NetworkManager
+/// config, else generic. Never guesses resolved.
+pub fn detect_dns_backend(root: &Path) -> DnsBackend {
+    let resolv = root.join("etc/resolv.conf");
+    if let Ok(target) = fs::read_link(&resolv) {
+        let t = target.display().to_string();
+        if t.contains("systemd/resolve") {
+            return DnsBackend::Resolved;
+        }
+        if t.contains("NetworkManager") {
+            return DnsBackend::NetworkManager;
+        }
+    }
+    if root.join("run/systemd/resolve").is_dir() || root.join("etc/systemd/resolved.conf").exists()
+    {
+        return DnsBackend::Resolved;
+    }
+    if root.join("etc/NetworkManager/NetworkManager.conf").exists() {
+        return DnsBackend::NetworkManager;
+    }
+    DnsBackend::Generic
+}
+
 pub fn dns_live_gate(
     mode: DnsMode,
     backend: DnsBackend,
@@ -1386,7 +1413,14 @@ fn restore_snapshot_entry(tx: &mut Tx, root: &Path, rel: &str) -> io::Result<boo
     if !captured || is_symlink(root, rel) {
         return Ok(false);
     }
-    if snap_path.is_file() && !is_symlink(root, snap_rel) {
+    // M09: a symlinked snapshot entry is corrupt state; deleting
+    // the live file (the old else branch) destroyed it.
+    if is_symlink(root, snap_rel) {
+        return Err(invalid(format!(
+            "dns snapshot entry {snap_rel} is a symlink; refusing to restore/delete {rel}"
+        )));
+    }
+    if snap_path.is_file() {
         let mode = fs::metadata(&snap_path)
             .map(|m| m.permissions().mode() & 0o7777)
             .unwrap_or(0o644);
@@ -1618,10 +1652,24 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
         // its DNS= alive under the new file).
         tx.delete(LEGACY_DROPIN_REL)?;
         if spec.is_doh() {
-            notes.push(format!(
-                "{RESOLV_REL} left untouched (DoH endpoint {DOH_LOCAL_ADDR} \
-                 cannot be expressed there)"
-            ));
+            // M09: plain -> DoH must not leave our plaintext
+            // nameservers in resolv.conf for non-resolved
+            // consumers to bypass DoH with (same rule as DoT).
+            let ours = prev_state
+                .as_ref()
+                .is_some_and(|st| resolv_is_ours(root, st));
+            if ours && restore_snapshot_entry(&mut tx, root, RESOLV_REL)? {
+                rsha = None;
+                notes.push(format!(
+                    "{RESOLV_REL} restored from snapshot (DoH endpoint \
+                     {DOH_LOCAL_ADDR} cannot be expressed there)"
+                ));
+            } else {
+                notes.push(format!(
+                    "{RESOLV_REL} left untouched (DoH endpoint {DOH_LOCAL_ADDR} \
+                     cannot be expressed there)"
+                ));
+            }
         } else if spec.dot {
             // N-18: never write plaintext nameservers for DoT --
             // resolv.conf has no TLS form, so writing the DoT
@@ -1665,7 +1713,8 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
         }
         tx.write(
             STATE_REL,
-            spec.state_line(rsha.as_deref(), dsha.as_deref()).as_bytes(),
+            spec.state_line(detect_dns_backend(root), rsha.as_deref(), dsha.as_deref())
+                .as_bytes(),
             0o600,
         )?;
         notes.push(format!(
@@ -1777,12 +1826,19 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
         .and_then(|t| serde_json::from_str(&t).ok())
     };
     let mut tx = Tx::begin(root)?;
-    let r = (|| -> io::Result<()> {
+    let r = (|| -> io::Result<Vec<String>> {
+        // M09: every skipped/uncaptured entry is named; rollback
+        // never claims a clean restore it did not perform.
+        let mut skipped: Vec<String> = Vec::new();
         if let Some(snap) = &legacy {
             for rel in SNAPSHOT_RELS {
-                let Some(entry) = snap.get(rel) else { continue };
+                let Some(entry) = snap.get(rel) else {
+                    skipped.push(format!("{rel} (not captured)"));
+                    continue;
+                };
                 if let Some(content) = entry.get("content").and_then(|v| v.as_str()) {
                     if is_symlink(root, rel) {
+                        skipped.push(format!("{rel} (live symlink kept)"));
                         continue;
                     }
                     let mode = entry
@@ -1791,10 +1847,14 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
                         .map(|m| m as u32)
                         .unwrap_or(0o644);
                     tx.write(rel, content.as_bytes(), mode)?;
-                } else if entry.get("symlink").is_none() && !is_symlink(root, rel) {
+                } else if entry.get("symlink").is_some() {
+                    skipped.push(format!("{rel} (snapshot symlink not restored)"));
+                } else if is_symlink(root, rel) {
                     // Never delete/replace a live symlink (ds36:
                     // the Bash-layout branch already guards this;
                     // tx.delete would error and abort rollback).
+                    skipped.push(format!("{rel} (live symlink kept)"));
+                } else {
                     tx.delete(rel)?;
                 }
             }
@@ -1823,10 +1883,19 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
                     _ => true,
                 };
                 if !captured {
+                    skipped.push(format!("{rel} (not captured)"));
                     continue;
                 }
-                if snap_path.is_file() && !is_symlink(root, snap_rel) {
+                if is_symlink(root, snap_rel) {
+                    // M09: corrupt snapshot entry; never fall
+                    // through to deleting the live file.
+                    return Err(invalid(format!(
+                        "dns snapshot entry {snap_rel} is a symlink; rollback aborted, nothing committed"
+                    )));
+                }
+                if snap_path.is_file() {
                     if is_symlink(root, rel) {
+                        skipped.push(format!("{rel} (live symlink kept)"));
                         continue;
                     }
                     let mode = fs::metadata(&snap_path)
@@ -1843,6 +1912,7 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
                 } else if is_symlink(root, rel) {
                     // Never delete/replace a live symlink (e.g.
                     // resolv.conf -> stub-resolv.conf).
+                    skipped.push(format!("{rel} (live symlink kept)"));
                     continue;
                 } else {
                     tx.delete(rel)?;
@@ -1879,14 +1949,22 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
         if legacy.is_some() {
             tx.delete(STATE_REL)?;
         }
-        Ok(())
+        Ok(skipped)
     })();
     match r {
-        Ok(()) => {
+        Ok(skipped) => {
             tx.commit()?;
-            Ok(vec!["dns rolled back to pre-A-Box snapshot; restart \
-                 dnscrypt-proxy.socket + systemd-resolved to apply"
-                .into()])
+            if skipped.is_empty() {
+                Ok(vec!["dns rolled back to pre-A-Box snapshot; restart \
+                     dnscrypt-proxy.socket + systemd-resolved to apply"
+                    .into()])
+            } else {
+                Ok(vec![format!(
+                    "dns rollback PARTIAL: restored captured entries but skipped {}; \
+                     restart dnscrypt-proxy.socket + systemd-resolved to apply",
+                    skipped.join(", ")
+                )])
+            }
         }
         Err(e) => {
             let _ = tx.rollback();
@@ -2914,6 +2992,44 @@ mod ds36_tests {
             "socket drop-in residue"
         );
         assert!(!r.join(DNSCRYPT_REL).exists());
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn m09_plain_to_doh_restores_resolv_and_rollback_partial() {
+        // plain -> DoH: our plaintext nameservers must not stay.
+        let r = root("m09doh");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\nsearch orig.lan\n");
+        apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).unwrap();
+        assert!(read(&r, RESOLV_REL).contains("1.1.1.1"));
+        apply_dns(&r, &DnsSpec::from_provider_doh("google").unwrap()).unwrap();
+        assert_eq!(
+            read(&r, RESOLV_REL),
+            "nameserver 192.0.2.1\nsearch orig.lan\n",
+            "plain nameservers bypassing DoH"
+        );
+        let _ = fs::remove_dir_all(&r);
+        // Rollback with a live symlink: PARTIAL wording, link kept.
+        let r = root("m09partial");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\n");
+        apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).unwrap();
+        fs::remove_file(r.join(RESOLV_REL)).unwrap();
+        seed(&r, "etc/stub-resolv.conf", "nameserver 127.0.0.53\n");
+        std::os::unix::fs::symlink("stub-resolv.conf", r.join(RESOLV_REL)).unwrap();
+        let notes = dns_rollback(&r).unwrap();
+        assert!(notes.join(" ").contains("PARTIAL"), "{notes:?}");
+        assert!(is_symlink(&r, RESOLV_REL));
+        let _ = fs::remove_dir_all(&r);
+        // Symlinked snapshot entry: error, live file not deleted.
+        let r = root("m09snaplink");
+        seed(&r, RESOLV_REL, "nameserver 192.0.2.1\n");
+        apply_dns(&r, &DnsSpec::from_provider("cloudflare", false).unwrap()).unwrap();
+        let live = read(&r, RESOLV_REL);
+        fs::remove_file(r.join("etc/ddr/.dns-backup/resolv.conf")).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", r.join("etc/ddr/.dns-backup/resolv.conf"))
+            .unwrap();
+        assert!(dns_rollback(&r).is_err());
+        assert_eq!(read(&r, RESOLV_REL), live, "live file deleted");
         let _ = fs::remove_dir_all(&r);
     }
 

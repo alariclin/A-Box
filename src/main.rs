@@ -3155,8 +3155,18 @@ fn collect_zram_facts(root: &std::path::Path, mem_kb: u64) -> ops::ZramFacts {
 /// Subscription text with only the named link identities
 /// (scheme, fragment) stripped/replaced; every other protocol's
 /// and every registry user's link is preserved verbatim.
-fn wsub(root: &std::path::Path, strip: &[(&str, &str)], links: &[String]) -> String {
-    core::subscription::merge(&core::subscription::read_existing(root), strip, links)
+fn wsub(
+    root: &std::path::Path,
+    strip: &[(&str, &str)],
+    links: &[String],
+) -> std::io::Result<String> {
+    // M08: an unreadable existing subscription is an error, never
+    // an empty one the merge would overwrite wholesale.
+    Ok(core::subscription::merge(
+        &core::subscription::read_existing_checked(root)?,
+        strip,
+        links,
+    ))
 }
 fn wlive(
     g: &Global,
@@ -3331,22 +3341,32 @@ fn wsvc_live(
         }
         return Ok(());
     }
+    // H12: a unit file written/changed on disk is not the loaded
+    // definition until daemon-reload; restart/enable/disable must
+    // reload first or systemd acts on the stale ExecStart/User.
     let argvs: Vec<Vec<String>> = match (init, action) {
-        (schema::Init::Systemd, "restart") => {
-            vec![vec!["systemctl".into(), "restart".into(), unit.into()]]
-        }
-        (schema::Init::Systemd, "enable-now") => vec![vec![
-            "systemctl".into(),
-            "enable".into(),
-            "--now".into(),
-            unit.into(),
-        ]],
-        (schema::Init::Systemd, "disable-now") => vec![vec![
-            "systemctl".into(),
-            "disable".into(),
-            "--now".into(),
-            unit.into(),
-        ]],
+        (schema::Init::Systemd, "restart") => vec![
+            vec!["systemctl".into(), "daemon-reload".into()],
+            vec!["systemctl".into(), "restart".into(), unit.into()],
+        ],
+        (schema::Init::Systemd, "enable-now") => vec![
+            vec!["systemctl".into(), "daemon-reload".into()],
+            vec![
+                "systemctl".into(),
+                "enable".into(),
+                "--now".into(),
+                unit.into(),
+            ],
+        ],
+        (schema::Init::Systemd, "disable-now") => vec![
+            vec!["systemctl".into(), "daemon-reload".into()],
+            vec![
+                "systemctl".into(),
+                "disable".into(),
+                "--now".into(),
+                unit.into(),
+            ],
+        ],
         (schema::Init::OpenRc, "restart") => {
             vec![vec!["rc-service".into(), unit.into(), "restart".into()]]
         }
@@ -4291,6 +4311,25 @@ fn core_upgrade_guarded(
     core::verify_sha256(&archive_path, Some(sha256.trim()))?;
     let rep = core::install_core(root, &spec, &archive_path, Some(sha256.trim()))?;
     let unit = service::unit_name(kind.name()).unwrap_or(kind.name());
+    // C04 bare machine: first core install before any deploy has
+    // no config/unit to restart or health-gate. Restarting a
+    // nonexistent unit failed, then rollback found no retained
+    // generation and reported ROLLBACK FAILED/manual recovery
+    // for a binary that installed correctly. Mirror the CLI
+    // core leg (restart_core_after_swap): installed, deploy next.
+    if !root.join(kind.config_rel()).is_file() {
+        return Ok(vec![format!(
+            "{} {} ({}) -> {} sha256={} unchanged={} history={}; no deployed {} config yet -- binary installed, deploy next (service not restarted)",
+            rep.core.name(),
+            rep.version,
+            spec.tag,
+            rep.bin_rel,
+            rep.sha256,
+            rep.unchanged,
+            rep.history_rel.as_deref().unwrap_or("-"),
+            kind.name()
+        )]);
+    }
     let restart_argv = core_restart_argv(init, unit);
     let restart_refs: Vec<&str> = restart_argv.iter().map(|s| s.as_str()).collect();
     // Failure after the swap: roll back to the retained
@@ -4299,6 +4338,15 @@ fn core_upgrade_guarded(
         if rep.unchanged {
             return wop(format!(
                 "{why}; binary unchanged (identical to previous), nothing to roll back"
+            ));
+        }
+        if rep.history_rel.is_none() {
+            // First install over a deployed config: no previous
+            // generation exists by construction, so a restart/
+            // health failure cannot roll back. Say that plainly
+            // instead of ROLLBACK FAILED/manual recovery.
+            return wop(format!(
+                "{why}; no previous generation to roll back (first install retained); fix the unit/config, then restart {unit}"
             ));
         }
         let selector = rep
@@ -4619,76 +4667,6 @@ fn optimize_restore(
     } else {
         Ok(vec![i18n::tr(lang, "v202_tune_restored_not_live").into()])
     }
-}
-
-/// N25 (swap): delete the managed swapfile. Live, swapoff
-/// runs BEFORE the file/fstab/marker are touched and its
-/// failure aborts the delete (deleting an active swapfile
-/// and claiming removal is fake success). The managed
-/// marker (etc/ddr/.swapfile.managed) is cleared with the
-/// file; fstab rewrite errors propagate instead of being
-/// swallowed.
-fn swap_delete(
-    lang: &str,
-    root: &std::path::Path,
-    exec: &mut dyn apply::Executor,
-    live: bool,
-) -> std::io::Result<Vec<String>> {
-    let f = root.join("swapfile");
-    let existed = f.exists();
-    if live && existed {
-        exec.run(&["swapoff", "/swapfile"])
-            .map_err(|e| wop(i18n::trf(lang, "v202_swapoff_fail", &[&(e).to_string()])))?;
-    }
-    let fstab_path = root.join("etc/fstab");
-    if fstab_path.exists() {
-        let fstab =
-            crate::safe_open::read_capped_string(&fstab_path, crate::safe_open::CAP_CONFIG_BYTES)?;
-        // Exact match only: first fstab field == /swapfile
-        // (not /swapfile2 or /swapfile.backup), or our exact
-        // BEGIN/END marker lines. Unrelated lines merely
-        // mentioning A-Box swap survive; leading-whitespace
-        // entries are still recognised.
-        let kept: Vec<&str> = fstab
-            .lines()
-            .filter(|l| {
-                let t = l.trim();
-                t != "# A-Box swap BEGIN"
-                    && t != "# A-Box swap END"
-                    && !(t.split_whitespace().next() == Some("/swapfile") && !t.starts_with('#'))
-            })
-            .collect();
-        let body = if kept.is_empty() {
-            String::new()
-        } else {
-            format!("{}\n", kept.join("\n"))
-        };
-        tx::atomic_write(&fstab_path, body.as_bytes(), 0o644)?;
-    }
-    if existed {
-        std::fs::remove_file(&f)?;
-    }
-    // Clear the managed marker last; a marker left behind
-    // would keep claiming a swapfile that no longer exists.
-    match std::fs::remove_file(root.join("etc/ddr/.swapfile.managed")) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => {
-            return Err(wop(i18n::trf(
-                lang,
-                "v202_swap_marker_fail",
-                &[&(e).to_string()],
-            )))
-        }
-    }
-    if !existed {
-        return Ok(vec![i18n::tr(lang, "v202_swap_none").into()]);
-    }
-    Ok(vec![if live {
-        i18n::tr(lang, "v202_swap_deleted").into()
-    } else {
-        i18n::tr(lang, "v202_swap_deleted_offline").into()
-    }])
 }
 
 /// N29: quota GB -- finite, >= 0 (0 = unlimited). Illegal
@@ -5806,6 +5784,7 @@ fn winbounds(
             .map(|(rel, data)| (rel, data, 0o644))
             .collect();
     }
+    let sub_text = wsub(root, strip, links)?;
     let mut files = vec![
         (
             rel.to_string(),
@@ -5818,16 +5797,12 @@ fn winbounds(
         ),
         (
             core::subscription::TXT_REL.to_string(),
-            wsub(root, strip, links).into_bytes(),
+            sub_text.clone().into_bytes(),
             0o600,
         ),
         (
             core::subscription::B64_REL.to_string(),
-            format!(
-                "{}\n",
-                core::base64_encode(wsub(root, strip, links).as_bytes())
-            )
-            .into_bytes(),
+            format!("{}\n", core::base64_encode(sub_text.as_bytes())).into_bytes(),
             0o600,
         ),
     ];
@@ -10583,6 +10558,58 @@ fn wired_cmd(
                                 notes.push("live: removed etc/cron.d/abox (user crontab is the single source)".into());
                             }
                             notes.push("live: crontab merged+verified (foreign lines kept, legacy Bash lines stripped)".into());
+                            // M16: Alpine busybox crond must be
+                            // enabled+running or the merged
+                            // crontab never fires.
+                            if bootstrap_guard::detect_distro(root)
+                                == bootstrap_guard::Distro::Alpine
+                            {
+                                let cron_ok =
+                                    exec.run(&["rc-update", "add", "crond", "default"]).is_ok()
+                                        && (exec
+                                            .run_status(&["rc-service", "crond", "status"], b"")
+                                            .map(|(ok, _)| ok)
+                                            .unwrap_or(false)
+                                            || exec.run(&["rc-service", "crond", "start"]).is_ok())
+                                        && exec
+                                            .run_status(&["rc-service", "crond", "status"], b"")
+                                            .map(|(ok, _)| ok)
+                                            .unwrap_or(false);
+                                if !cron_ok {
+                                    return Err(werr(
+                                        "live: crontab merged but Alpine crond could not be enabled/started/verified; cron tasks will not fire until crond runs",
+                                    ));
+                                }
+                                notes.push("live: Alpine crond enabled and running".into());
+                            }
+                        } else if bootstrap_guard::detect_distro(root)
+                            == bootstrap_guard::Distro::Alpine
+                        {
+                            // M16 offline Alpine: busybox crond
+                            // ignores etc/cron.d; merge into
+                            // etc/crontabs/root (foreign lines
+                            // kept, mode preserved).
+                            let rel = "etc/crontabs/root";
+                            let existing = match crate::safe_open::read_capped_string(
+                                root.join(rel),
+                                crate::safe_open::CAP_CONFIG_BYTES,
+                            ) {
+                                Ok(t) => t,
+                                Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+                                Err(e) => return Err(e),
+                            };
+                            let mode = std::fs::metadata(root.join(rel))
+                                .map(|m| {
+                                    use std::os::unix::fs::PermissionsExt;
+                                    m.permissions().mode() & 0o7777
+                                })
+                                .unwrap_or(0o600);
+                            let merged = ops::merge_crontab(&existing, &install, "/etc/ddr")?;
+                            notes.extend(wwrite(root, &[(rel.into(), merged.into_bytes(), mode)])?);
+                            notes.push(
+                                "offline Alpine: merged into etc/crontabs/root (busybox crond ignores etc/cron.d); live apply also enables crond"
+                                    .into(),
+                            );
                         } else {
                             // Offline/sandbox: cron.d is the
                             // single schedule source.
@@ -10603,13 +10630,14 @@ fn wired_cmd(
                     // Bash .notify.json is the config truth; args
                     // override for a one-off test message. Secrets
                     // are never echoed.
-                    let saved: Value = crate::safe_open::read_capped_string(
-                        root.join("etc/ddr/.notify.json"),
-                        crate::safe_open::CAP_CONFIG_BYTES,
-                    )
-                    .ok()
-                    .and_then(|t| serde_json::from_str(&t).ok())
-                    .unwrap_or_else(|| json!({}));
+                    // M08: a corrupt/unreadable .notify.json is an
+                    // explicit error, not "no channel configured".
+                    let saved: Value =
+                        load_notify_cfg(&root.join("etc/ddr/.notify.json")).map_err(|e| {
+                            werr(format!(
+                                "notify: etc/ddr/.notify.json is unreadable/corrupt ({e}); fix or remove it"
+                            ))
+                        })?;
                     let pick = |flag: &str, saved_v: &str| {
                         arg(flag).unwrap_or_else(|| saved_v.to_string())
                     };
@@ -11936,7 +11964,23 @@ fn wired_cmd(
                 // Subscription main hy2 link -> trusted domain link,
                 // every other link preserved.
                 let secrets = core::load_secrets(root);
-                let hy2_port: u16 = env.get("HY2_BASE_PORT").parse().unwrap_or(443);
+                // M08: never mint a broken link -- empty password
+                // or a port not proven by the live Hy2 YAML (the
+                // .env HY2_BASE_PORT may be missing/stale) refuses
+                // before anything is written.
+                if secrets.hy2_password.is_empty() {
+                    return Err(werr(
+                        "acme apply: Hy2 password is empty; refusing to write a broken main link (nothing written)",
+                    ));
+                }
+                let hy2_port: u16 = health::hy2_listen_ports(&cur_cfg)
+                    .first()
+                    .copied()
+                    .ok_or_else(|| {
+                        werr(
+                            "acme apply: no top-level listen port in the live Hy2 config; refusing to guess the main-link port (nothing written)",
+                        )
+                    })?;
                 let obfs_q = if secrets.hy2_obfs.is_empty() {
                     String::new()
                 } else {
@@ -11953,7 +11997,7 @@ fn wired_cmd(
                     core::pct_encode(&order.domain)
                 );
                 let sub_text = core::subscription::merge(
-                    &core::subscription::read_existing(root),
+                    &core::subscription::read_existing_checked(root)?,
                     &[("hysteria2", "A-Box-Hy2")],
                     &[main_link],
                 );
@@ -12129,11 +12173,12 @@ fn dns_benchmark_lines(res: &dns::BenchResult) -> Vec<String> {
     lines
 }
 
-fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
-    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+/// Read-only phase5 subcommands: no prod gate, no write lock.
+/// Anything that writes (health diag --write, sni-run --write,
+/// dns auto --apply) is excluded explicitly (M04).
+fn phase5_read_only(cmd: &str, args: &[String]) -> bool {
     let has = |flag: &str| args.iter().any(|a| a == flag);
-    // Read-only subcommands do not need the prod gate.
-    let read_only = cmd == "tr"
+    cmd == "tr"
         || (cmd == "lang" && args.first().map(|s| s.as_str()) != Some("set"))
         || (cmd == "cn-block" && args.first().map(|s| s.as_str()) == Some("status"))
         || (cmd == "users" && matches!(args.first().map(|s| s.as_str()), Some("list" | "links")))
@@ -12150,8 +12195,11 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
         || (cmd == "health"
             && (matches!(
                 args.first().map(|s| s.as_str()),
-                Some("diag" | "gate" | "sni-rank" | "probe-sni" | "traffic" | "speed") | None
-            ) || (args.first().map(|s| s.as_str()) == Some("sni-run") && !has("--write"))))
+                Some("gate" | "sni-rank" | "probe-sni" | "traffic" | "speed")
+            ) || (matches!(
+                args.first().map(|s| s.as_str()),
+                Some("diag" | "sni-run") | None
+            ) && !has("--write"))))
         || (cmd == "ops" && matches!(args.first().map(|s| s.as_str()), Some("qr" | "audit")))
         || (cmd == "ops"
             && matches!(args.first().map(|s| s.as_str()), Some("swap" | "cron"))
@@ -12167,7 +12215,13 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
             && matches!(
                 args.first().map(|s| s.as_str()),
                 Some("plan" | "status") | None
-            ));
+            ))
+}
+
+fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
+    let arg = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone());
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let read_only = phase5_read_only(cmd, args);
     if !read_only && !prod_apply_allowed(g) {
         return emit(
             g.json,
@@ -12841,22 +12895,18 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             &g.root,
                             &[service::unit_name(&core_name).unwrap_or("xray")],
                         );
-                        let removed = users::remove_user(&g.root, &core_name, &tag, &name)?;
-                        if !removed {
-                            return Err(werr(format!(
-                                "users remove: {name} not found in {core_name}/{tag}"
-                            )));
-                        }
+                        // M07: remove_user already syncs the live
+                        // config (sync_after_change); a second sync
+                        // here double-ran and, with no live config,
+                        // failed a removal that had succeeded. On
+                        // error the registry may already be revoked,
+                        // so still refresh the subscription.
                         let mut notes = vec!["removed=true".into()];
-                        match users::sync_users(&g.root, &core_name, &tag) {
-                            Ok(n) => notes.extend(n),
+                        let removed = match users::remove_user(&g.root, &core_name, &tag, &name) {
+                            Ok(r) => r,
                             Err(e) => {
-                                // Registry already revoked the user:
-                                // still refresh the subscription so
-                                // the revoked link stops serving
-                                // there, then report both results.
                                 let msg = format!(
-                                    "user removed from registry but sync to live config failed (revoked user may still be served): {e}"
+                                    "users remove failed (registry may already be revoked; revoked user may still be served): {e}"
                                 );
                                 return Err(match refresh(&mut notes) {
                                     Ok(()) => std::io::Error::new(
@@ -12869,6 +12919,11 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                     ),
                                 });
                             }
+                        };
+                        if !removed {
+                            return Err(werr(format!(
+                                "users remove: {name} not found in {core_name}/{tag}"
+                            )));
                         }
                         // N-15: restart the core so the change
                         // (above all a revocation) reaches the
@@ -12897,24 +12952,20 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             &g.root,
                             &[service::unit_name(&core_name).unwrap_or("xray")],
                         );
-                        let done = users::set_user_disabled(
+                        // M07: set_user_disabled already syncs; see
+                        // remove above for the single-sync rule.
+                        let mut notes = vec![format!("{sub}=true")];
+                        let done = match users::set_user_disabled(
                             &g.root,
                             &core_name,
                             &tag,
                             &name,
                             sub == "disable",
-                        )?;
-                        if !done {
-                            return Err(werr(format!(
-                                "users {sub}: {name} not found in {core_name}/{tag}"
-                            )));
-                        }
-                        let mut notes = vec![format!("{sub}=true")];
-                        match users::sync_users(&g.root, &core_name, &tag) {
-                            Ok(n) => notes.extend(n),
+                        ) {
+                            Ok(d) => d,
                             Err(e) => {
                                 let msg = format!(
-                                    "user {sub} in registry but sync to live config failed: {e}"
+                                    "users {sub} failed (registry may already be changed): {e}"
                                 );
                                 return Err(match refresh(&mut notes) {
                                     Ok(()) => std::io::Error::new(
@@ -12927,6 +12978,11 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                     ),
                                 });
                             }
+                        };
+                        if !done {
+                            return Err(werr(format!(
+                                "users {sub}: {name} not found in {core_name}/{tag}"
+                            )));
                         }
                         // N-15: restart the core so the change
                         // (above all a revocation) reaches the
@@ -13357,15 +13413,11 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             g.root.join("etc/hysteria/config.yaml"),
                             crate::safe_open::CAP_CONFIG_BYTES,
                         ) {
-                            for line in y.lines() {
-                                if let Some(rest) = line.trim().strip_prefix("listen:") {
-                                    let p = rest
-                                        .rsplit(':')
-                                        .next()
-                                        .map(|s| s.trim().trim_matches('"'))
-                                        .unwrap_or("0");
-                                    lines.push(format!("hysteria hy2-in hysteria2 :{p}"));
-                                }
+                            // M06: top-level listen only (nested
+                            // trafficStats listen is not an inbound);
+                            // hopping/comment forms via shared parser.
+                            for p in health::hy2_listen_ports(&y) {
+                                lines.push(format!("hysteria hy2-in hysteria2 :{p}"));
                             }
                         }
                         if lines.is_empty() {
@@ -14276,16 +14328,13 @@ impl MenuCtx<'_> {
             self.root().join("etc/hysteria/config.yaml"),
             crate::safe_open::CAP_CONFIG_BYTES,
         ) {
-            for line in y.lines() {
-                if let Some(rest) = line.trim().strip_prefix("listen:") {
-                    if let Some(p) = rest
-                        .rsplit(':')
-                        .next()
-                        .and_then(|s| s.trim().trim_matches('"').parse::<u64>().ok())
-                    {
-                        rows.push(("hysteria".into(), "hy2-in".into(), "hysteria2".into(), p));
-                    }
-                }
+            for p in health::hy2_listen_ports(&y) {
+                rows.push((
+                    "hysteria".into(),
+                    "hy2-in".into(),
+                    "hysteria2".into(),
+                    p as u64,
+                ));
             }
         }
         rows
@@ -14578,6 +14627,11 @@ impl MenuCtx<'_> {
                 Flow::Eof => return true,
                 Flow::Back => return false,
                 Flow::Choice(5) => {
+                    // M04: clear-pins deletes files directly, so it
+                    // takes the same prod gate as Choices 1-4.
+                    if self.gate_refused() {
+                        continue;
+                    }
                     // E1/N-28: direct writes take the write lock.
                     let Some(_lock) = self.menu_write_lock() else {
                         continue;
@@ -14775,34 +14829,13 @@ impl MenuCtx<'_> {
                     menu_pages::trx(&self.lang, "cl_confirm_one")
                 )) {
                     Some(true) => {
-                        // Remove via the owning leg: proto2 remove /
-                        // trojan/socks5 remove / family uninstall.
-                        match proto.as_str() {
-                            "tuic" => self.run_phase("tuic", &["remove"], true),
-                            "anytls" => self.run_phase("anytls", &["remove"], true),
-                            "shadowtls" => self.run_phase("shadowtls", &["remove"], true),
-                            "snell" => self.run_phase("snell", &["remove"], true),
-                            "trojan" => self.run_phase("trojan", &["remove", "--core", core], true),
-                            "socks" | "mixed" => {
-                                self.run_phase("socks5", &["remove", "--core", core], true)
+                        // Remove via the owning leg (M06 dispatch).
+                        match cleanup_dispatch(core, tag, proto) {
+                            Some((cmd, argv)) => {
+                                let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+                                self.run_phase(cmd, &refs, true);
                             }
-                            _ if tag == "xhttp-cdn" => {
-                                self.run_phase("xhttp-cdn", &["remove"], true)
-                            }
-                            _ if tag.ends_with("-ws-in") => {
-                                self.run_phase("argo", &["remove"], true)
-                            }
-                            _ if tag == "api" => {
-                                self.not_impl(i18n::tr(&self.lang, "v202_api_inbound_keep"))
-                            }
-                            // Main-stack inbound: delete just this
-                            // one (config + routing refs + link +
-                            // .env/MODE), other inbounds untouched.
-                            _ => self.run_phase(
-                                "inbound",
-                                &["remove", "--core", core, "--tag", tag],
-                                true,
-                            ),
+                            None => self.not_impl(i18n::tr(&self.lang, "v202_api_inbound_keep")),
                         }
                         false
                     }
@@ -15049,6 +15082,58 @@ fn year_month(epoch: i64) -> (i64, u32) {
     let mp = (5 * doy + 2) / 153;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
     (if m <= 2 { y + 1 } else { y }, m as u32)
+}
+
+/// M05: routing-state `match` is an array of {type, value}
+/// (legacy rows may carry a plain string); display both shapes.
+fn routing_match_display(r: &Value) -> String {
+    match r.get("match") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|it| match it {
+                Value::Object(o) => {
+                    let t = o.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    let v = o.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                    if t.is_empty() {
+                        v.to_string()
+                    } else {
+                        format!("{t}:{v}")
+                    }
+                }
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(","),
+        _ => String::new(),
+    }
+}
+
+/// M06: cleanup single-delete dispatch. vless-enc legs
+/// (vision-enc/xhttp-enc, proto vless) and the ShadowTLS inner
+/// SS companion must reach their owning remove leg, not the
+/// main-stack inbound remove that refuses them.
+fn cleanup_dispatch(core: &str, tag: &str, proto: &str) -> Option<(&'static str, Vec<String>)> {
+    let owned = |cmd: &'static str, args: &[&str]| {
+        Some((cmd, args.iter().map(|a| a.to_string()).collect()))
+    };
+    match proto {
+        "tuic" => owned("tuic", &["remove"]),
+        "anytls" => owned("anytls", &["remove"]),
+        "shadowtls" => owned("shadowtls", &["remove"]),
+        "snell" => owned("snell", &["remove"]),
+        "trojan" => owned("trojan", &["remove", "--core", core]),
+        "socks" | "mixed" => owned("socks5", &["remove", "--core", core]),
+        _ if matches!(tag, "vision-enc" | "xhttp-enc") => owned("vless-enc", &["remove"]),
+        _ if tag == "shadowtls-ss" || (tag.starts_with("shadowtls-in") && tag.ends_with("-ss")) => {
+            owned("shadowtls", &["remove"])
+        }
+        _ if tag == "xhttp-cdn" => owned("xhttp-cdn", &["remove"]),
+        _ if tag.ends_with("-ws-in") => owned("argo", &["remove"]),
+        _ if tag == "api" => None,
+        _ => owned("inbound", &["remove", "--core", core, "--tag", tag]),
+    }
 }
 
 impl MenuCtx<'_> {
@@ -15658,7 +15743,7 @@ impl MenuCtx<'_> {
                     menu_pages::raw(format!(
                         "{}. {} -> {}",
                         i + 1,
-                        r.get("match").and_then(|v| v.as_str()).unwrap_or(""),
+                        routing_match_display(r),
                         r.get("outbound").and_then(|v| v.as_str()).unwrap_or("")
                     ))
                 })
@@ -15987,19 +16072,10 @@ impl MenuCtx<'_> {
                     }
                     self.pause();
                 }
-                Flow::Choice(_) => {
-                    if self.gate_refused() {
-                        continue;
-                    }
-                    let Some(_lock) = self.menu_write_lock() else {
-                        continue;
-                    };
-                    // N25: swapoff before delete, marker
-                    // cleared, fstab errors propagate.
-                    let mut exec = make_executor(self.g);
-                    let r = swap_delete(&self.lang, self.root(), &mut *exec, live_allowed(self.g));
-                    self.report(r);
-                }
+                // H08: menu swap removal goes through the CLI leg
+                // (marker/symlink/fstab/live gates); the old menu
+                // swap_delete bypassed every one of them.
+                Flow::Choice(_) => self.run_phase("ops", &["swap", "remove"], true),
             }
         }
     }
@@ -19394,6 +19470,29 @@ fn convert_legacy_backup(g: &Global, src: &str, out: Option<&str>) -> i32 {
 /// autorecover.rs): 0 restored+up, 1 fault latched stopped,
 /// 2 not applicable/inconclusive.
 fn xray_config_autorecover(g: &Global) -> i32 {
+    // C03: autorecover rewrites the live xray config and status
+    // files; it was the one legacy alias with no prod gate and
+    // no write lock. Cron/probe lines generated by ops carry
+    // ABOX_RS_ALLOW_PROD_APPLY=1 like every other write leg.
+    if !prod_apply_allowed(g) {
+        return emit(
+            g.json,
+            2,
+            "--xray-config-autorecover",
+            "writing to the live host root (/) requires ABOX_RS_ALLOW_PROD_APPLY=1 (or use --root DIR for a staging root)",
+        );
+    }
+    let _lock = match tx::acquire_lock(&g.root) {
+        Ok(l) => l,
+        Err(e) => {
+            return emit(
+                g.json,
+                4,
+                "--xray-config-autorecover",
+                &format!("lock: {e}"),
+            )
+        }
+    };
     let mut exec = make_executor(g);
     let o = autorecover::run(&g.root, &mut *exec, live_allowed(g));
     emit_lines(g.json, o.rc, "--xray-config-autorecover", &o.lines)
@@ -20309,7 +20408,9 @@ mod n22_29_tests {
         assert_eq!(
             apply::Executor::log(&exec),
             vec![
+                "systemctl daemon-reload".to_string(),
                 "systemctl restart xray".to_string(),
+                "systemctl daemon-reload".to_string(),
                 "systemctl restart sing-box".to_string()
             ],
             "live restarts must hit the executor in order, absent core skipped"
@@ -20372,7 +20473,10 @@ mod n22_29_tests {
         assert!(err.contains("disabling argo-vmess failed"), "{err}");
         assert_eq!(
             apply::Executor::log(&exec),
-            vec!["systemctl disable --now argo-vmess".to_string()],
+            vec![
+                "systemctl daemon-reload".to_string(),
+                "systemctl disable --now argo-vmess".to_string()
+            ],
             "no further service action after the failure"
         );
         assert!(r.join("etc/ddr/.argo-state").exists(), "state deleted");
@@ -20393,9 +20497,13 @@ mod n22_29_tests {
         assert_eq!(
             apply::Executor::log(&exec),
             vec![
+                "systemctl daemon-reload".to_string(),
                 "systemctl disable --now argo-vmess".to_string(),
+                "systemctl daemon-reload".to_string(),
                 "systemctl disable --now argo-vless".to_string(),
+                "systemctl daemon-reload".to_string(),
                 "systemctl disable --now argo".to_string(),
+                "systemctl daemon-reload".to_string(),
                 "systemctl restart sing-box".to_string()
             ],
             "disable all tunnels before restarting sing-box"
@@ -20642,59 +20750,180 @@ mod n22_29_tests {
         .is_err());
     }
 
+    // C03/C04: health default-diag --write is a write;
+    // autorecover alias is prod-gated; bare-machine first core
+    // install (menu guarded leg) succeeds without a unit to
+    // restart, and a first install over a config reports no
+    // previous generation instead of ROLLBACK FAILED.
     #[test]
-    fn n25_swap_delete_swapoff_first_and_marker_cleared() {
-        let setup = |name: &str| {
-            let r = root(name);
-            write(&r, "swapfile", b"swap");
-            write(&r, "etc/ddr/.swapfile.managed", b"A-Box managed swap v1\n");
-            write(
-                &r,
-                "etc/fstab",
-                b"/dev/sda1 / ext4 defaults 0 1\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n",
-            );
-            r
-        };
-        // Live: swapoff first, then file/fstab/marker gone.
-        let r = setup("n25swap");
+    fn c03_c04_gate_and_bare_core_install() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(phase5_read_only("health", &a(&[])));
+        assert!(!phase5_read_only("health", &a(&["--write"])));
+        if std::env::var("ABOX_RS_ALLOW_PROD_APPLY").ok().as_deref() != Some("1") {
+            let g = Global {
+                root: PathBuf::from("/"),
+                root_explicit: false,
+                state_dir: PathBuf::from("/etc/ddr"),
+                state_explicit: false,
+                json: false,
+                lang: "en".into(),
+                lang_explicit: false,
+                force_fallback: false,
+                allow_nonroot: false,
+                live: false,
+                suppress_output: true,
+            };
+            assert_eq!(xray_config_autorecover(&g), 2, "prod gate refuses");
+        }
+        // Bare root: no config, no unit, no prior binary.
+        let r = root("c04bare");
+        let new_bin = elf("new-hy2");
+        let archive = r.join("hysteria-linux-amd64");
+        std::fs::write(&archive, &new_bin).unwrap();
+        let sha = tx::sha256_hex(&new_bin);
         let mut exec = apply::RecordExecutor::new();
-        let notes = swap_delete("zh", &r, &mut exec, true).unwrap();
-        assert!(notes.join(" ").contains("swapoff"), "{notes:?}");
-        assert_eq!(apply::Executor::log(&exec), vec!["swapoff /swapfile"]);
-        assert!(!r.join("swapfile").exists());
+        let notes = core_upgrade_guarded(
+            &r,
+            &mut exec,
+            true,
+            schema::Init::Systemd,
+            "hysteria",
+            "2.9.2",
+            &sha,
+            Some(&archive),
+        )
+        .unwrap();
         assert!(
-            !r.join("etc/ddr/.swapfile.managed").exists(),
-            "marker cleared"
+            notes.join(" ").contains("no deployed hysteria config yet"),
+            "{notes:?}"
         );
-        let fstab = crate::safe_open::read_capped_string(
-            r.join("etc/fstab"),
+        assert_eq!(
+            crate::safe_open::read_capped(
+                r.join("usr/local/bin/hysteria"),
+                crate::safe_open::CAP_LARGE_BYTES
+            )
+            .unwrap(),
+            new_bin
+        );
+        assert!(
+            !apply::Executor::log(&exec)
+                .iter()
+                .any(|l| l.contains("restart")),
+            "no restart of a nonexistent unit"
+        );
+        // Config present, first binary, restart fails: honest
+        // no-previous-generation error, binary retained.
+        let r = root("c04cfg");
+        write(&r, "etc/hysteria/config.yaml", b"listen: :18443\n");
+        let archive = r.join("hysteria-linux-amd64");
+        std::fs::write(&archive, &new_bin).unwrap();
+        let mut exec =
+            apply::RecordExecutor::new().fail_on("systemctl restart hysteria", "no unit");
+        let err = core_upgrade_guarded(
+            &r,
+            &mut exec,
+            true,
+            schema::Init::Systemd,
+            "hysteria",
+            "2.9.2",
+            &sha,
+            Some(&archive),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no previous generation to roll back"), "{err}");
+        assert!(!err.contains("ROLLBACK FAILED"), "{err}");
+    }
+
+    // H08: menu swap removal is the CLI leg; a foreign swapfile
+    // (no managed marker) refuses and stays, and offline removal
+    // of a managed swapfile changes nothing.
+    #[test]
+    fn h08_swap_remove_cli_gates_foreign_and_offline() {
+        let g = |r: &PathBuf| Global {
+            root: r.clone(),
+            root_explicit: true,
+            state_dir: r.join("etc/ddr"),
+            state_explicit: true,
+            json: false,
+            lang: "en".into(),
+            lang_explicit: false,
+            force_fallback: false,
+            allow_nonroot: true,
+            live: false,
+            suppress_output: true,
+        };
+        let args: Vec<String> = vec!["swap".into(), "remove".into()];
+        // Foreign: no marker.
+        let r = root("h08foreign");
+        write(&r, "swapfile", b"swap");
+        assert_ne!(phase5_cmd("ops", &args, &g(&r)), 0);
+        assert!(r.join("swapfile").exists(), "foreign swapfile kept");
+        // Managed but offline: nothing changed.
+        let r = root("h08offline");
+        write(&r, "swapfile", b"swap");
+        write(&r, "etc/ddr/.swapfile.managed", b"A-Box managed swap v1\n");
+        write(
+            &r,
+            "etc/fstab",
+            b"# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n",
+        );
+        assert_eq!(phase5_cmd("ops", &args, &g(&r)), 0);
+        assert!(r.join("swapfile").exists(), "offline: file kept");
+        assert!(r.join("etc/ddr/.swapfile.managed").exists());
+        // Menu source must route through the CLI leg, no swap_delete.
+        let src = crate::safe_open::read_capped_string(
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src/main.rs"),
             crate::safe_open::CAP_CONFIG_BYTES,
         )
         .unwrap();
         assert!(
-            fstab.contains("/dev/sda1") && !fstab.contains("swapfile"),
-            "{fstab}"
+            !src.contains(concat!("fn swap", "_delete")),
+            "old menu leg deleted"
         );
-        // swapoff failure: nothing deleted.
-        let r = setup("n25swapfail");
-        let mut exec = apply::RecordExecutor::new().fail_on("swapoff", "busy");
-        assert!(swap_delete("zh", &r, &mut exec, true).is_err());
-        assert!(r.join("swapfile").exists());
-        assert!(r.join("etc/ddr/.swapfile.managed").exists());
-        assert!(crate::safe_open::read_capped_string(
-            r.join("etc/fstab"),
-            crate::safe_open::CAP_CONFIG_BYTES
-        )
-        .unwrap()
-        .contains("/swapfile"));
-        // Offline: files+marker cleared, host swap honestly not stopped.
-        let r = setup("n25swapoff");
-        let mut exec = apply::RecordExecutor::new();
-        let notes = swap_delete("zh", &r, &mut exec, false).unwrap();
-        assert!(notes.join(" ").contains("离线"), "{notes:?}");
-        assert!(apply::Executor::log(&exec).is_empty());
-        assert!(!r.join("swapfile").exists());
-        assert!(!r.join("etc/ddr/.swapfile.managed").exists());
+        assert!(src.contains("run_phase(\"ops\", &[\"swap\", \"remove\"], true)"));
+    }
+
+    // M04/M05/M06 regression: diag --write is a write, split
+    // match arrays render, cleanup dispatch reaches owning legs.
+    #[test]
+    fn m04_m05_m06_regressions() {
+        let a = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(phase5_read_only("health", &a(&["diag"])));
+        assert!(!phase5_read_only("health", &a(&["diag", "--write"])));
+        assert!(phase5_read_only("health", &a(&["sni-run"])));
+        assert!(!phase5_read_only("health", &a(&["sni-run", "--write"])));
+        let r = json!({"match": [{"type": "domain", "value": "example.com"},
+                                  {"type": "ip", "value": "203.0.113.0/24"}],
+                       "outbound": "warp-out"});
+        assert_eq!(
+            routing_match_display(&r),
+            "domain:example.com,ip:203.0.113.0/24"
+        );
+        assert_eq!(
+            routing_match_display(&json!({"match": "domain:x.example"})),
+            "domain:x.example"
+        );
+        assert_eq!(
+            cleanup_dispatch("xray", "vision-enc", "vless").unwrap().0,
+            "vless-enc"
+        );
+        assert_eq!(
+            cleanup_dispatch("xray", "xhttp-enc", "vless").unwrap().0,
+            "vless-enc"
+        );
+        assert_eq!(
+            cleanup_dispatch("sing-box", "shadowtls-ss", "shadowsocks")
+                .unwrap()
+                .0,
+            "shadowtls"
+        );
+        assert_eq!(
+            cleanup_dispatch("xray", "vless-in", "vless").unwrap().0,
+            "inbound"
+        );
+        assert!(cleanup_dispatch("xray", "api", "dokodemo-door").is_none());
     }
 
     #[test]
@@ -20943,30 +21172,23 @@ mod ds77_tests {
     }
 
     #[test]
-    fn ds77_swap_delete_fstab_exact_match_only() {
-        let r = root("swap");
-        write(&r, "swapfile", b"x");
-        write(
-            &r,
-            "etc/fstab",
-            b"/dev/sda1 / ext4 defaults 0 1\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n/swapfile2 none swap sw 0 0\n/swapfile.backup none swap sw 0 0\n  /swapfile none swap sw 0 0\n# note about A-Box swap tuning\n",
-        );
-        let mut exec = FailExec {
-            log: vec![],
-            fail_substr: "never".into(),
-        };
-        swap_delete("zh", &r, &mut exec, false).unwrap();
-        let fstab = std::fs::read_to_string(r.join("etc/fstab")).unwrap();
-        assert!(fstab.contains("/swapfile2"), "{fstab}");
-        assert!(fstab.contains("/swapfile.backup"), "{fstab}");
-        assert!(fstab.contains("# note about A-Box swap tuning"), "{fstab}");
-        assert!(!fstab.contains("BEGIN"), "{fstab}");
+    fn ds77_swap_fstab_block_exact_match_only() {
+        // Foreign /swapfile2, /swapfile.backup and comment lines
+        // survive; only the exact A-Box block is stripped. A
+        // /swapfile entry outside the block refuses outright.
+        let fstab = "/dev/sda1 / ext4 defaults 0 1\n# A-Box swap BEGIN\n/swapfile none swap sw 0 0\n# A-Box swap END\n/swapfile2 none swap sw 0 0\n/swapfile.backup none swap sw 0 0\n# note about A-Box swap tuning\n";
+        let out = strip_abox_swap_block(fstab).unwrap().unwrap();
+        assert!(out.contains("/swapfile2"), "{out}");
+        assert!(out.contains("/swapfile.backup"), "{out}");
+        assert!(out.contains("# note about A-Box swap tuning"), "{out}");
+        assert!(!out.contains("BEGIN"), "{out}");
         assert!(
-            !fstab
-                .lines()
+            !out.lines()
                 .any(|l| l.split_whitespace().next() == Some("/swapfile")),
-            "{fstab}"
+            "{out}"
         );
+        let bad = format!("{fstab}  /swapfile none swap sw 0 0\n");
+        assert!(strip_abox_swap_block(&bad).is_err());
     }
 
     #[test]

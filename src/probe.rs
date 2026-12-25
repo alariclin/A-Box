@@ -1685,7 +1685,9 @@ fn reality_probe_client_config_inner(
                 ));
             }
             let mut user = serde_json::json!({"id": uuid, "encryption": "none"});
-            if transport == "tcp" {
+            // M18: raw is the new Xray name for tcp; Vision
+            // inbounds expect the flow under either spelling.
+            if matches!(transport, "tcp" | "raw") {
                 user["flow"] = serde_json::json!("xtls-rprx-vision");
             }
             let mut ss = serde_json::json!({
@@ -2439,6 +2441,21 @@ while True:
         .unwrap()
         .config;
         assert!(cfg.contains("xtls-rprx-vision") && cfg.contains("www.example.com"));
+        // M18: xray raw (= tcp) also carries the Vision flow.
+        let cfg = reality_probe_client_config_auth(
+            "xray",
+            "raw",
+            None,
+            443,
+            1080,
+            "www.example.com",
+            "PK",
+            "abcd",
+            "11111111-1111-4111-8111-111111111111",
+        )
+        .unwrap()
+        .config;
+        assert!(cfg.contains("xtls-rprx-vision"), "{cfg}");
         // sing-box: tcp keeps Vision flow; a non-TCP transport the
         // probe cannot shape is an explicit error, never a silent
         // TCP+Vision config probing the wrong protocol.

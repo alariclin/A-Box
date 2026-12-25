@@ -1355,11 +1355,20 @@ pub fn parse_port(line: &str, default: u16) -> Result<u16, String> {
 /// Hostname shape for SNI / Hy2 domain: dot labels of
 /// [A-Za-z0-9-], no leading/trailing hyphen or dot, has a dot.
 pub fn valid_hostname(s: &str) -> bool {
-    let s = s.trim();
+    // M17: a trailing-dot FQDN is the same host; IP literals and
+    // numeric-TLD shapes are not hostnames/SNI names.
+    let s = s.trim().strip_suffix('.').unwrap_or(s.trim());
     if s.len() < 4 || s.len() > 253 || !s.contains('.') {
         return false;
     }
-    s.split('.').all(|label| {
+    let labels: Vec<&str> = s.split('.').collect();
+    if labels
+        .last()
+        .is_some_and(|tld| tld.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return false;
+    }
+    labels.into_iter().all(|label| {
         !label.is_empty()
             && label.len() <= 63
             && !label.starts_with('-')
@@ -1518,5 +1527,20 @@ mod legc_tests {
             "{}",
             wallos.label_for("ru")
         );
+    }
+}
+
+#[cfg(test)]
+mod m17_hostname_tests {
+    use super::valid_hostname;
+    #[test]
+    fn m17_valid_hostname_rejects_ip_and_numeric_tld() {
+        assert!(valid_hostname("example.com"));
+        assert!(valid_hostname("example.com."));
+        assert!(!valid_hostname("1.2.3.4"));
+        assert!(!valid_hostname("999.999.999.999"));
+        assert!(!valid_hostname("example.123"));
+        assert!(!valid_hostname("localhost"));
+        assert!(!valid_hostname("bad_host.example"));
     }
 }

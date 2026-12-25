@@ -2788,7 +2788,8 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
         "inbounds": inbounds,
         "outbounds": [
             {"tag": "direct", "protocol": "freedom",
-             "settings": {"domainStrategy": "UseIPv4v6"}},
+             "settings": {"domainStrategy": "UseIPv4v6",
+                          "finalRules": [crate::cnblock::xray_local_dns_final_rule()]}},
             {"tag": "block", "protocol": "blackhole"},
             {"tag": XRAY_API_TAG, "protocol": "freedom"}
         ],

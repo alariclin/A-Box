@@ -1063,14 +1063,89 @@ fn migrate_default_backups(root: &Path, total: &mut UninstallReport) -> bool {
     all
 }
 
+/// M15: an SSH trial is active while its state file exists.
+/// Uninstall must not destroy the rollback timer/snapshot while
+/// keeping the key-only drop-in -- that locks the operator out.
+fn ssh_trial_active(root: &Path) -> bool {
+    !ancestor_unsafe(root, "etc/ddr/optbatch/trial.json")
+        && fs::symlink_metadata(root.join("etc/ddr/optbatch/trial.json")).is_ok()
+}
+
+const SSH_KEY_ONLY_REL: &str = "etc/ssh/sshd_config.d/00-a-box-key-only.conf";
+const TRIAL_TIMER_MARKER: &str = "# Managed by A-Box (trial rollback timer)";
+
+fn trial_timer_ours(root: &Path) -> bool {
+    let rel = schema::TRIAL_TIMER_REL;
+    !ancestor_unsafe(root, rel)
+        && is_regular_nofollow(&root.join(rel))
+        && crate::safe_open::read_capped_string_nofollow(
+            &root.join(rel),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .map(|t| t.contains(TRIAL_TIMER_MARKER))
+        .unwrap_or(false)
+}
+
+/// M15: wgcf is ours only when the ownership record
+/// ("<version> <sha256>") matches the version file and the
+/// binary's actual sha256.
+fn wgcf_owned(root: &Path) -> bool {
+    let read = |rel: &str| -> Option<String> {
+        if ancestor_unsafe(root, rel) || !is_regular_nofollow(&root.join(rel)) {
+            return None;
+        }
+        crate::safe_open::read_capped_string_nofollow(
+            &root.join(rel),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        )
+        .ok()
+    };
+    let Some(record) = read("etc/ddr/.abox-wgcf-owned") else {
+        return false;
+    };
+    let mut it = record.split_whitespace();
+    let (Some(ver), Some(sha), None) = (it.next(), it.next(), it.next()) else {
+        return false;
+    };
+    if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    if read("etc/ddr/.abox-wgcf-version").map(|v| v.trim().to_string()) != Some(ver.to_string()) {
+        return false;
+    }
+    let bin = root.join("usr/local/bin/wgcf");
+    if ancestor_unsafe(root, "usr/local/bin/wgcf") || !is_regular_nofollow(&bin) {
+        return false;
+    }
+    crate::safe_open::read_capped(&bin, crate::safe_open::CAP_LARGE_BYTES)
+        .map(|b| tx::sha256_hex(&b) == sha.to_ascii_lowercase())
+        .unwrap_or(false)
+}
+
 pub fn uninstall_full(
     root: &Path,
     init: Init,
     opts: &UninstallOpts,
     exec: &mut dyn Executor,
 ) -> io::Result<UninstallReport> {
+    // M15: refuse before touching anything while an SSH trial
+    // is pending; confirm it or let it roll back first.
+    if ssh_trial_active(root) {
+        return Err(invalid(
+            "uninstall refused: an SSH key-only trial is active (etc/ddr/optbatch/trial.json); \
+             confirm it (guard trial-confirm) or roll it back (guard trial-rollback-now) first, \
+             otherwise uninstall would destroy the rollback net and keep the key-only drop-in",
+        ));
+    }
     let mut total = UninstallReport::default();
     let mut family_errors = Vec::new();
+    // Confirmed key-only drop-in (no active trial) is an operator
+    // SSH setting: kept, and named instead of silent.
+    if fs::symlink_metadata(root.join(SSH_KEY_ONLY_REL)).is_ok() {
+        total.notes.push(format!(
+            "kept /{SSH_KEY_ONLY_REL}: confirmed SSH key-only setting (no active trial); remove manually to restore password auth"
+        ));
+    }
     for srv in [
         "xray",
         "sing-box",
@@ -1226,6 +1301,30 @@ pub fn uninstall_full(
                     .push("kept /usr/local/bin/cloudflared: no A-Box ownership marker".into());
             }
         }
+        // M15: wgcf binary, ownership-verified like cloudflared.
+        let wgcf_rel = "usr/local/bin/wgcf";
+        if fs::symlink_metadata(root.join(wgcf_rel)).is_ok() {
+            if wgcf_owned(root) {
+                match tx::unlink_rel(root, wgcf_rel) {
+                    Ok(()) => {
+                        total.removed.push(format!("/{wgcf_rel}"));
+                        for rec in ["etc/ddr/.abox-wgcf-owned", "etc/ddr/.abox-wgcf-version"] {
+                            if is_regular_nofollow(&root.join(rec))
+                                && tx::unlink_rel(root, rec).is_ok()
+                            {
+                                total.removed.push(format!("/{rec}"));
+                            }
+                        }
+                    }
+                    Err(e) => total.notes.push(format!("remove /{wgcf_rel} failed: {e}")),
+                }
+            } else {
+                total.notes.push(
+                    "kept /usr/local/bin/wgcf: no matching A-Box ownership record (version/sha256)"
+                        .into(),
+                );
+            }
+        }
         // Guard cron file + Alpine trial lines in crontabs/root.
         let cron_rel = "etc/cron.d/abox";
         let cron_abs = root.join(cron_rel);
@@ -1260,10 +1359,21 @@ pub fn uninstall_full(
                     } else {
                         format!("{}\n", kept.join("\n"))
                     };
-                    if tx::atomic_write(&crontabs_abs, body.as_bytes(), 0o600).is_ok() {
-                        total
+                    // M15: preserve the original mode; report a
+                    // failed rewrite instead of silent success.
+                    let mode = fs::metadata(&crontabs_abs)
+                        .map(|m| {
+                            use std::os::unix::fs::PermissionsExt;
+                            m.permissions().mode() & 0o7777
+                        })
+                        .unwrap_or(0o600);
+                    match tx::atomic_write(&crontabs_abs, body.as_bytes(), mode) {
+                        Ok(()) => total
                             .notes
-                            .push("stripped A-Box trial lines from /etc/crontabs/root".into());
+                            .push("stripped A-Box trial lines from /etc/crontabs/root".into()),
+                        Err(e) => total.notes.push(format!(
+                            "failed to strip A-Box trial lines from /etc/crontabs/root: {e}"
+                        )),
                     }
                 }
             }
@@ -1302,6 +1412,13 @@ pub fn uninstall_full(
         if ancestor_unsafe_path(root, &rel) || !is_regular_nofollow(&abs) {
             total.notes.push(format!(
                 "kept {rel_disp}: symlinked/non-regular (not followed)"
+            ));
+            continue;
+        }
+        // M15: a foreign same-name trial timer is not ours.
+        if rel == Path::new(schema::TRIAL_TIMER_REL) && !trial_timer_ours(root) {
+            total.notes.push(format!(
+                "kept {rel_disp}: no A-Box trial marker (foreign file)"
             ));
             continue;
         }
@@ -1582,12 +1699,91 @@ pub fn uninstall_plan(
                     "full: KEPT {} (symlinked/non-regular)",
                     rel.display()
                 ));
+            } else if rel == Path::new(schema::TRIAL_TIMER_REL) && !trial_timer_ours(root) {
+                lines.push(format!(
+                    "full: KEPT {} (no A-Box trial marker, foreign file)",
+                    rel.display()
+                ));
             } else {
                 lines.push(format!("full: would remove {}", rel.display()));
             }
         }
     }
     if family == "full" || family == "all" {
+        // M15: plan names the aux binaries/cron/trial fate the
+        // real run decides, not just families + runtime files.
+        if ssh_trial_active(root) {
+            lines.push(
+                "full: REFUSED active SSH trial (etc/ddr/optbatch/trial.json); confirm or roll back first"
+                    .into(),
+            );
+        }
+        if fs::symlink_metadata(root.join(SSH_KEY_ONLY_REL)).is_ok() {
+            lines.push(format!(
+                "full: would keep /{SSH_KEY_ONLY_REL} (confirmed SSH key-only setting)"
+            ));
+        }
+        for (rel, owned) in [
+            ("usr/local/bin/wgcf", wgcf_owned(root)),
+            (
+                "usr/local/bin/cloudflared",
+                is_regular_nofollow(&root.join("etc/ddr/.abox-cloudflared-owned")),
+            ),
+        ] {
+            if fs::symlink_metadata(root.join(rel)).is_ok() {
+                lines.push(if owned {
+                    format!("full: would remove {rel} (A-Box owned)")
+                } else {
+                    format!("full: KEPT {rel} (no matching A-Box ownership record)")
+                });
+            }
+        }
+        for rel in [
+            "etc/systemd/system/argo.service",
+            "etc/systemd/system/argo-vmess.service",
+            "etc/systemd/system/argo-vless.service",
+            "etc/init.d/argo",
+            "etc/init.d/argo-vmess",
+            "etc/init.d/argo-vless",
+            "etc/systemd/system/abox-acme-renew.timer",
+            "etc/systemd/system/abox-acme-renew.service",
+            "etc/cron.d/abox",
+        ] {
+            if is_regular_nofollow(&root.join(rel)) && !ancestor_unsafe(root, rel) {
+                let ours = crate::safe_open::read_capped_string_nofollow(
+                    &root.join(rel),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map(|t| {
+                    t.contains("# Managed by A-Box")
+                        || t.contains("# A-Box ")
+                        || t.contains("Daily A-Box ACME renewal check")
+                        || t.contains("A-Box ACME certificate renewal check")
+                })
+                .unwrap_or(false);
+                lines.push(if ours {
+                    format!("full: would remove {rel} (A-Box marker)")
+                } else {
+                    format!("full: KEPT {rel} (no A-Box marker, foreign file)")
+                });
+            }
+        }
+        {
+            let rel = "etc/crontabs/root";
+            if is_regular_nofollow(&root.join(rel))
+                && crate::safe_open::read_capped_string_nofollow(
+                    &root.join(rel),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map(|t| t.contains(TRIAL_TIMER_MARKER))
+                .unwrap_or(false)
+            {
+                lines.push(
+                    "full: would strip A-Box trial lines from etc/crontabs/root (mode preserved)"
+                        .into(),
+                );
+            }
+        }
         lines.push(if opts.keep_state {
             "full: would keep etc/ddr (--keep-state)".into()
         } else {
@@ -1700,7 +1896,13 @@ mod legf_tests {
             "etc/cron.d/abox-ssh-trial",
             "etc/ddr/.env",
         ] {
-            fs::write(dir.join(rel), "x\n").unwrap();
+            // M15: trial timer carries its marker, like production.
+            let body = if rel == "etc/cron.d/abox-ssh-trial" {
+                "# Managed by A-Box (trial rollback timer)\n* * * * * root /usr/local/bin/abox-rs guard trial-check --root / --live\n"
+            } else {
+                "x\n"
+            };
+            fs::write(dir.join(rel), body).unwrap();
         }
         let opts = UninstallOpts {
             force: false,
@@ -1731,6 +1933,98 @@ mod legf_tests {
             );
         }
         assert!(dir.join("etc/ddr/.env").exists(), "keep_state config kept");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m15_wgcf_trial_and_foreign_timer() {
+        let opts = UninstallOpts {
+            force: false,
+            force_family: false,
+            keep_state: true,
+            preserve: Vec::new(),
+        };
+        // Active trial: refuse, nothing deleted.
+        let dir = n31_root("m15trial");
+        fs::create_dir_all(dir.join("etc/ddr/optbatch")).unwrap();
+        fs::create_dir_all(dir.join("etc/ssh/sshd_config.d")).unwrap();
+        fs::write(dir.join("etc/ddr/optbatch/trial.json"), "{}\n").unwrap();
+        fs::write(
+            dir.join("etc/ssh/sshd_config.d/00-a-box-key-only.conf"),
+            "PasswordAuthentication no\n",
+        )
+        .unwrap();
+        let mut exec = RecordExecutor::new();
+        assert!(uninstall_full(&dir, Init::Systemd, &opts, &mut exec).is_err());
+        assert!(dir.join("etc/ddr/optbatch/trial.json").exists());
+        let plan = uninstall_plan(&dir, "full", Init::Systemd, &opts).unwrap();
+        assert!(
+            plan.iter().any(|l| l.contains("REFUSED active SSH trial")),
+            "{plan:?}"
+        );
+        let _ = fs::remove_dir_all(&dir);
+
+        // Owned wgcf removed; foreign timer kept; crontabs mode kept.
+        let dir = n31_root("m15wgcf");
+        for d in ["usr/local/bin", "etc/ddr", "etc/cron.d", "etc/crontabs"] {
+            fs::create_dir_all(dir.join(d)).unwrap();
+        }
+        fs::write(dir.join("usr/local/bin/wgcf"), b"BIN").unwrap();
+        let sha = tx::sha256_hex(b"BIN");
+        fs::write(
+            dir.join("etc/ddr/.abox-wgcf-owned"),
+            format!("2.2.22 {sha}\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("etc/ddr/.abox-wgcf-version"), "2.2.22\n").unwrap();
+        fs::write(dir.join("etc/cron.d/abox-ssh-trial"), "foreign\n").unwrap();
+        fs::write(
+            dir.join("etc/crontabs/root"),
+            "# Managed by A-Box (trial rollback timer)\n* * * * * abox-rs guard trial-check\n0 3 * * * foreign\n",
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(
+                dir.join("etc/crontabs/root"),
+                fs::Permissions::from_mode(0o640),
+            )
+            .unwrap();
+        }
+        let mut exec = RecordExecutor::new();
+        let rep = uninstall_full(&dir, Init::Systemd, &opts, &mut exec).unwrap();
+        assert!(!dir.join("usr/local/bin/wgcf").exists(), "{rep:?}");
+        assert!(
+            dir.join("etc/cron.d/abox-ssh-trial").exists(),
+            "foreign timer kept"
+        );
+        let crontabs = fs::read_to_string(dir.join("etc/crontabs/root")).unwrap();
+        assert!(
+            crontabs.contains("foreign") && !crontabs.contains("trial-check"),
+            "{crontabs}"
+        );
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                fs::metadata(dir.join("etc/crontabs/root"))
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o777,
+                0o640
+            );
+        }
+        // Drifted wgcf (sha mismatch) is kept.
+        fs::write(dir.join("usr/local/bin/wgcf"), b"OTHER").unwrap();
+        fs::write(
+            dir.join("etc/ddr/.abox-wgcf-owned"),
+            format!("2.2.22 {sha}\n"),
+        )
+        .unwrap();
+        fs::write(dir.join("etc/ddr/.abox-wgcf-version"), "2.2.22\n").unwrap();
+        let mut exec = RecordExecutor::new();
+        uninstall_full(&dir, Init::Systemd, &opts, &mut exec).unwrap();
+        assert!(dir.join("usr/local/bin/wgcf").exists(), "drifted wgcf kept");
         let _ = fs::remove_dir_all(&dir);
     }
 

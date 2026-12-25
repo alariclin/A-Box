@@ -15,13 +15,24 @@ pub const DEPLOY_KNOWN: &[&str] = &[
     "cn_block",
     "listen",
     "whitelist_enabled",
+    // consumed by apply's deploy leg (LINK_IP / HY2_ACME_*):
+    // L4: these were missing, so a legal manifest was reported
+    // as carrying unknown keys. `acme_token` is deliberately
+    // NOT here: it is a secret and the secret-key gate below
+    // rejects it at any depth (secrets belong in secrets_file).
+    "server",
+    "acme_type",
+    "acme_provider",
     // consumed by apply's answers builder, not validated by jq:
     "hy2_acme_dns",
     "hy2_hop",
     "hy2_down",
     "hy2_up",
     "hy2_masq",
-    "ss_whitelist",
+    // S7: `ss_whitelist` was listed here but nothing consumes
+    // it (the live knob is .env SS_WHITELIST_IP), so a manifest
+    // carrying it was accepted and silently did nothing. It is
+    // now reported as unknown instead of pretending to work.
     "keepalive",
     "replace_choice",
     "impl",
@@ -67,13 +78,17 @@ fn secret_key_found(v: &Value, path: &str, out: &mut Vec<String>) {
             || lk.contains("apikey")
             || lk.contains("api_key")
             || lk.contains("uuid")
+            // L4: envfile::is_secret_key lists HY2_OBFS and
+            // SHORT_ID as secrets; the manifest gate missed both
+            // (`hy2_obfs` / `short_id` in a manifest passed).
+            || lk.contains("short_id")
         {
             return true;
         }
         lk.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| {
             matches!(
                 seg,
-                "psk" | "auth" | "pass" | "cookie" | "bearer" | "session"
+                "psk" | "auth" | "pass" | "cookie" | "bearer" | "session" | "obfs"
             )
         })
     }
@@ -610,6 +625,33 @@ mod v207_tests {
             }
         };
         assert_eq!(plan("policy", &m, &cur_off).0, 0);
+    }
+    #[test]
+    fn neon_c_l4_secret_keys_and_deploy_known() {
+        // L4: hy2_obfs / short_id are secrets (envfile list) and
+        // must be rejected in a manifest at any depth.
+        for key in ["hy2_obfs", "short_id", "obfs", "acme_token"] {
+            let m = json!({"version": 1, "deploy": {key: "x"}});
+            let (problems, _) = validate(&m);
+            assert!(
+                problems.iter().any(|p| p.contains("secret-like")),
+                "{key} not rejected: {problems:?}"
+            );
+        }
+        // L4: keys apply actually consumes are known, not unknown.
+        let m = json!({"version": 1, "deploy": {
+            "server": "203.0.113.7", "acme_type": "dns",
+            "acme_provider": "cf", "ports": {"vless": 443}}});
+        let (_, unknown) = validate(&m);
+        assert!(unknown.is_empty(), "unknown: {unknown:?}");
+        // S7: ss_whitelist is consumed by nothing; it must be
+        // reported unknown rather than silently accepted.
+        let m = json!({"version": 1, "deploy": {"ss_whitelist": "203.0.113.7"}});
+        let (_, unknown) = validate(&m);
+        assert!(
+            unknown.iter().any(|u| u.contains("ss_whitelist")),
+            "unknown: {unknown:?}"
+        );
     }
     #[test]
     fn v207_ports_null_is_unset() {

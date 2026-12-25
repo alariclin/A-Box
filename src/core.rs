@@ -2909,9 +2909,12 @@ pub fn singbox_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value>
     Ok(json!({
         "log": {"level": "warn", "timestamp": true},
         "inbounds": inbounds,
+        // S2: no sing-box "block" outbound. It is deprecated
+        // since sing-box 1.11 (removed in later releases) and
+        // nothing references it: every block rule here and in
+        // cnblock::inject_singbox uses route action "reject".
         "outbounds": [
-            {"type": "direct", "tag": "direct"},
-            {"type": "block", "tag": "block"}
+            {"type": "direct", "tag": "direct"}
         ],
         "route": route
     }))
@@ -4982,6 +4985,31 @@ mod arena_c_tests {
             acme["disable_tls_alpn_challenge"],
             json!(true),
             "TLS-ALPN would fight the 443/tcp vless inbound: {acme}"
+        );
+    }
+    #[test]
+    fn neon_c_s2_singbox_config_has_no_block_outbound() {
+        // S2: deprecated sing-box block outbound removed; block
+        // rules use route action "reject", nothing references it.
+        let spec = DeploySpec {
+            core: CoreKind::SingBox,
+            hy2_domain: "hy2.example.com".into(),
+            ..DeploySpec::default()
+        };
+        let cfg = singbox_config(&spec, &secrets()).unwrap();
+        let outs = cfg["outbounds"].as_array().unwrap();
+        assert!(
+            outs.iter().all(|o| o["type"] != "block"),
+            "block outbound present: {outs:?}"
+        );
+        assert!(outs.iter().any(|o| o["tag"] == "direct"));
+        assert!(
+            cfg["route"]["rules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|r| r["action"] == "reject"),
+            "reject-action rules missing: {cfg}"
         );
     }
     #[test]

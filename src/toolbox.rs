@@ -910,7 +910,12 @@ pub fn ssh_key_only(root: &Path, force: bool) -> io::Result<Vec<String>> {
         ));
     }
     let rel = "etc/ssh/sshd_config.d/60-abox-key-only.conf";
-    let content = "# Managed by A-Box\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n";
+    // S5: ChallengeResponseAuthentication is the spelling every
+    // OpenSSH accepts (KbdInteractiveAuthentication needs >=8.7;
+    // the old name is its deprecated alias since then). This
+    // path has no sshd probe, so it writes the compatible name;
+    // the trial path probes and writes the native spelling.
+    let content = "# Managed by A-Box\nPasswordAuthentication no\nChallengeResponseAuthentication no\nPubkeyAuthentication yes\n";
     tx::atomic_write(&root.join(rel), content.as_bytes(), 0o644)?;
     Ok(vec![format!(
         "{rel} written (valid key users: {}); reload sshd to apply (systemctl reload ssh/sshd)",
@@ -1167,18 +1172,37 @@ fn run_controlled_inner(
             libc::setpgid(child_pid as libc::pid_t, child_pid as libc::pid_t);
         }
     }
+    // M19: remember the ORIGINAL foreground group; restoring to
+    // our own pgrp is wrong when the menu was not foreground.
+    let mut orig_fg: libc::pid_t = 0;
     if inherit && unsafe { libc::isatty(0) } == 1 {
         unsafe {
+            orig_fg = libc::tcgetpgrp(0);
             let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
             fg_handed_over = libc::tcsetpgrp(0, child_pid as libc::pid_t) == 0;
             libc::signal(libc::SIGTTOU, prev);
+        }
+        if !fg_handed_over {
+            // Child would read the tty as a background group and
+            // SIGTTIN-stop; fail explicitly instead of wedging.
+            kill_tree(child_pid, true);
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(io::Error::other(format!(
+                "{prog}: cannot hand terminal foreground to child group"
+            )));
         }
     }
     let restore_fg = |handed: &mut bool| {
         if *handed {
             unsafe {
                 let prev = libc::signal(libc::SIGTTOU, libc::SIG_IGN);
-                libc::tcsetpgrp(0, libc::getpgrp());
+                let target = if orig_fg > 0 {
+                    orig_fg
+                } else {
+                    libc::getpgrp()
+                };
+                libc::tcsetpgrp(0, target);
                 libc::signal(libc::SIGTTOU, prev);
             }
             *handed = false;
@@ -1262,7 +1286,14 @@ fn run_controlled_inner(
                 let targets: Vec<(u32, u64)> =
                     seen_descendants.iter().map(|(p, st)| (*p, *st)).collect();
                 kill_checked(&targets, libc::SIGKILL);
-                let status = child.wait()?;
+                // M19: wait failure must still restore fg.
+                let status = match child.wait() {
+                    Ok(st) => st,
+                    Err(e) => {
+                        restore_fg(&mut fg_handed_over);
+                        return Err(e);
+                    }
+                };
                 restore_fg(&mut fg_handed_over);
                 let out = if inherit {
                     String::new()
@@ -2491,21 +2522,38 @@ pub fn read_cached_public_ip(root: &Path, pref: IpPref, now_epoch: i64) -> Optio
 
 // ---------------------------------------------------------- toolbox 8: timezone
 
-fn zoneinfo_file(root: &Path, tz: &str) -> Option<PathBuf> {
+/// Resolve a zone to its root-relative zoneinfo path
+/// ("usr/share/zoneinfo/<tz>" or the posix subtree). M19: the
+/// caller links etc/localtime at the path that actually hit,
+/// and a symlink escaping the zoneinfo tree is refused.
+fn zoneinfo_file(root: &Path, tz: &str) -> Option<String> {
     if !health::valid_timezone_name_shape(tz) {
         return None;
     }
+    let tree = root.join("usr/share/zoneinfo");
+    let tree_canon = fs::canonicalize(&tree).ok()?;
     for base in ["usr/share/zoneinfo", "usr/share/zoneinfo/posix"] {
         let p = root.join(base).join(tz);
-        if let Ok(mut f) = fs::File::open(&p) {
-            use std::io::Read;
-            let mut magic = [0u8; 4];
-            if f.read_exact(&mut magic).is_ok() && &magic == b"TZif" {
-                return Some(p);
-            }
+        let Ok(canon) = fs::canonicalize(&p) else {
+            continue;
+        };
+        if !canon.starts_with(&tree_canon) {
+            continue;
+        }
+        if is_tzif_file(&p) {
+            return Some(format!("{base}/{tz}"));
         }
     }
     None
+}
+
+fn is_tzif_file(p: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(p) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    f.read_exact(&mut magic).is_ok() && &magic == b"TZif"
 }
 
 /// Current zone name root-relative: /etc/localtime symlink target,
@@ -2513,8 +2561,12 @@ fn zoneinfo_file(root: &Path, tz: &str) -> Option<PathBuf> {
 /// minus the timedatectl leg, which is live-host only).
 pub fn current_timezone(root: &Path) -> String {
     if let Ok(target) = fs::read_link(root.join("etc/localtime")) {
-        let t = target.to_string_lossy();
-        if let Some((_, zone)) = t.rsplit_once("zoneinfo/") {
+        let t = target.to_string_lossy().replace('\\', "/");
+        // M19: first zoneinfo/ segment anchors the zone name
+        // (posix/ subtree stripped); rsplit misread paths with
+        // a second zoneinfo segment.
+        if let Some((_, zone)) = t.split_once("zoneinfo/") {
+            let zone = zone.strip_prefix("posix/").unwrap_or(zone);
             if health::valid_timezone_name_shape(zone) {
                 return zone.to_string();
             }
@@ -2537,7 +2589,7 @@ pub fn current_timezone(root: &Path) -> String {
 pub fn list_timezones(root: &Path) -> Vec<String> {
     let base = root.join("usr/share/zoneinfo");
     let mut out = Vec::new();
-    fn walk(base: &Path, dir: &Path, out: &mut Vec<String>) {
+    fn walk(root: &Path, base: &Path, dir: &Path, out: &mut Vec<String>) {
         let Ok(entries) = fs::read_dir(dir) else {
             return;
         };
@@ -2555,18 +2607,25 @@ pub fn list_timezones(root: &Path) -> Vec<String> {
             }
             let ft = e.file_type();
             if ft.map(|t| t.is_dir()).unwrap_or(false) {
-                walk(base, &p, out);
+                walk(root, base, &p, out);
             } else if health::valid_timezone_name_shape(&rel_s)
                 && !matches!(
                     rel_s.as_str(),
                     "zone" | "iso3166" | "tzdata" | "leap" | "localtime" | "posixrules" | "Factory"
                 )
+                // M19: only real TZif files are listed, so the
+                // list equals the applicable set.
+                && zoneinfo_file(root, &rel_s).is_some()
             {
                 out.push(rel_s);
             }
         }
     }
-    walk(&base, &base, &mut out);
+    walk(root, &base, &base, &mut out);
+    // Zones present only in the posix subtree are applicable
+    // (zoneinfo_file resolves them), so list them too.
+    let posix = base.join("posix");
+    walk(root, &posix, &posix, &mut out);
     out.sort();
     out.dedup();
     if out.is_empty() {
@@ -2578,14 +2637,14 @@ pub fn list_timezones(root: &Path) -> Vec<String> {
 /// Validate a target zone and describe exactly what applying it
 /// will do (menu shows this before confirming).
 pub fn timezone_plan(root: &Path, tz: &str) -> io::Result<Vec<String>> {
-    if zoneinfo_file(root, tz).is_none() {
+    let Some(rel) = zoneinfo_file(root, tz) else {
         return Err(invalid(format!("invalid or not-installed timezone: {tz}")));
-    }
+    };
     Ok(vec![
         format!("timezone: {} -> {tz}", current_timezone(root)),
         "snapshot: etc/ddr/.tz-rollback (restore_timezone rolls back)".into(),
         format!("live systemd host: timedatectl set-timezone {tz} (preferred when usable)"),
-        format!("fallback: etc/localtime -> /usr/share/zoneinfo/{tz} + etc/timezone"),
+        format!("fallback: etc/localtime -> /{rel} + etc/timezone"),
     ])
 }
 
@@ -2719,6 +2778,9 @@ fn snapshot_timezone(root: &Path) -> io::Result<()> {
 }
 
 fn apply_timezone_files(root: &Path, tz: &str) -> io::Result<()> {
+    // M19: link at the subtree that actually holds the zone.
+    let rel = zoneinfo_file(root, tz)
+        .ok_or_else(|| invalid(format!("invalid or not-installed timezone: {tz}")))?;
     let localtime = root.join("etc/localtime");
     if let Ok(md) = fs::symlink_metadata(&localtime) {
         if md.is_dir() && !md.file_type().is_symlink() {
@@ -2726,7 +2788,7 @@ fn apply_timezone_files(root: &Path, tz: &str) -> io::Result<()> {
         }
         fs::remove_file(&localtime)?;
     }
-    std::os::unix::fs::symlink(format!("/usr/share/zoneinfo/{tz}"), &localtime)?;
+    std::os::unix::fs::symlink(format!("/{rel}"), &localtime)?;
     // etc/timezone may be a symlink (snapshot saved the link):
     // replace the link itself, never write through it;
     // atomic_write refuses symlink targets by design.
@@ -3531,5 +3593,45 @@ mod ds110_tests {
         assert!(geo_manifest_epoch("2026-02-29T00:00:00Z").is_none()); // 2026 not leap
         assert!(geo_manifest_epoch("2028-02-29T00:00:00Z").is_some()); // 2028 leap
         assert!(geo_manifest_epoch("2026-12-31T23:59:59Z").is_some());
+    }
+}
+
+#[cfg(test)]
+mod m19_timezone_tests {
+    use super::*;
+    #[test]
+    fn m19_posix_only_zone_links_actual_subtree() {
+        let root = std::env::temp_dir().join(format!("abox-m19-tz-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        for d in [
+            "usr/share/zoneinfo/posix/Asia",
+            "usr/share/zoneinfo/Asia",
+            "etc",
+            "etc/ddr",
+        ] {
+            fs::create_dir_all(root.join(d)).unwrap();
+        }
+        fs::write(
+            root.join("usr/share/zoneinfo/posix/Asia/OnlyPosix"),
+            b"TZif2x",
+        )
+        .unwrap();
+        fs::write(root.join("usr/share/zoneinfo/Asia/NotTzif"), b"hello!").unwrap();
+        fs::write(root.join("usr/share/zoneinfo/Asia/Real"), b"TZif2x").unwrap();
+        assert_eq!(
+            zoneinfo_file(&root, "Asia/OnlyPosix").as_deref(),
+            Some("usr/share/zoneinfo/posix/Asia/OnlyPosix")
+        );
+        let listed = list_timezones(&root);
+        assert!(listed.contains(&"Asia/OnlyPosix".to_string()), "{listed:?}");
+        assert!(listed.contains(&"Asia/Real".to_string()), "{listed:?}");
+        assert!(!listed.contains(&"Asia/NotTzif".to_string()), "{listed:?}");
+        apply_timezone_files(&root, "Asia/OnlyPosix").unwrap();
+        assert_eq!(
+            fs::read_link(root.join("etc/localtime")).unwrap(),
+            PathBuf::from("/usr/share/zoneinfo/posix/Asia/OnlyPosix")
+        );
+        assert_eq!(current_timezone(&root), "Asia/OnlyPosix");
+        let _ = fs::remove_dir_all(&root);
     }
 }

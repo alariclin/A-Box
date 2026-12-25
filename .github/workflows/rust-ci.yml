@@ -77,6 +77,7 @@ jobs:
           bash scripts/test-prune-core-mirror.sh
           python3 tools/matrix/test_live_cn_args.py
           python3 scripts/test-refresh-sni-library.py
+          python3 scripts/test-workflow-gates.py
           python3 -m py_compile scripts/ota-meta.py scripts/gen-i18n-data.py scripts/refresh-sni-library.py
       - name: Lint GitHub Actions workflows
         uses: rhysd/actionlint@914e7df21a07ef503a81201c76d2b11c789d3fca # v1.7.12, pinned to commit SHA

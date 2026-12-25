@@ -1847,25 +1847,25 @@ pub fn backup_restore_with_auth(
     // account (the rest root:root 0600, unreadable by the core).
     // The active core comes from the staged .env when the bundle
     // carries one, else the live .env.
-    let core = staged
-        .files
-        .iter()
-        .find(|(rel, _)| rel == "etc/ddr/.env")
-        .and_then(|(_, d)| String::from_utf8(d.clone()).ok())
-        .or_else(|| {
-            crate::safe_open::read_capped_string(
-                root.join("etc/ddr/.env"),
-                crate::safe_open::CAP_CONFIG_BYTES,
+    // L2: strict CORE resolution, same contract as
+    // restored_core below. A staged .env that is not UTF-8, or
+    // a live .env that exists but cannot be read, must abort
+    // BEFORE the tx -- silently defaulting to core="" hands the
+    // hy2 cert pair to the native-Hysteria account and locks
+    // sing-box out of its own 0600 key. Only a genuinely absent
+    // .env (no staged copy, live NotFound) means unknown core.
+    let core = match staged.files.iter().find(|(rel, _)| rel == "etc/ddr/.env") {
+        Some((_, d)) => restored_core(String::from_utf8(d.clone()).map_err(|e| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("staged etc/ddr/.env is not valid UTF-8: {e}"),
             )
-            .ok()
-        })
-        .and_then(|t| {
-            t.lines()
-                .filter_map(|l| l.trim().strip_prefix("CORE="))
-                .next_back()
-                .map(|v| v.trim().trim_matches(|c| c == '\'' || c == '"').to_string())
-        })
-        .unwrap_or_default();
+        }))?,
+        None => restored_core(crate::safe_open::read_capped_string(
+            root.join("etc/ddr/.env"),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ))?,
+    };
     let mut tx = Tx::begin(root)?;
     let mut changed = Vec::new();
     let r = (|| -> io::Result<()> {

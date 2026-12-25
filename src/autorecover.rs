@@ -230,34 +230,50 @@ fn live_enc_leg(root: &Path, tag: &str, port: u16) -> bool {
 }
 
 /// Bash _xrc_expected_ports. Returns (ports, unparseable,
-/// env_unknown). env missing = no expectations; env
-/// symlink/unreadable = unknown.
+/// env_unknown). M13: a missing .env is unknown expectations,
+/// never vacuous full cover; symlink/unreadable likewise.
 fn expected_ports(root: &Path) -> (Vec<u16>, bool, bool) {
+    let (inbounds, unparseable, unknown) = expected_inbounds(root);
+    let mut ports: Vec<u16> = inbounds.iter().map(|(p, _)| *p).collect();
+    ports.sort_unstable();
+    ports.dedup();
+    (ports, unparseable, unknown)
+}
+
+/// Expected (port, protocol) pairs from .env.
+fn expected_inbounds(root: &Path) -> (Vec<(u16, &'static str)>, bool, bool) {
     let env = match env_map(root) {
         Ok(Some(e)) => e,
-        Ok(None) => return (Vec::new(), false, false),
+        Ok(None) => return (Vec::new(), false, true),
         Err(()) => return (Vec::new(), false, true),
     };
     let get = |k: &str| env.get(k).map(|s| s.as_str()).unwrap_or("");
     let core = get("CORE");
     let xray_core = !matches!(core, "singbox" | "hysteria" | "shadowsocks");
-    let mut ports = Vec::new();
+    let mut ports: Vec<(u16, &'static str)> = Vec::new();
     let mut unparseable = false;
-    let emit = |raw: &str, ports: &mut Vec<u16>, unparseable: &mut bool| {
+    let emit = |raw: &str,
+                proto: &'static str,
+                ports: &mut Vec<(u16, &'static str)>,
+                unparseable: &mut bool| {
         if raw.is_empty() {
             return;
         }
         match parse_port_val(raw) {
-            Some(p) => ports.push(p),
+            Some(p) => ports.push((p, proto)),
             None => *unparseable = true,
         }
     };
     if xray_core {
-        for var in ["VLESS_PORT", "XHTTP_PORT", "SS_PORT"] {
+        for (var, proto) in [
+            ("VLESS_PORT", "vless"),
+            ("XHTTP_PORT", "vless"),
+            ("SS_PORT", "shadowsocks"),
+        ] {
             if var == "SS_PORT" && get("SS_IMPL") == "native" {
                 continue;
             }
-            emit(get(var), &mut ports, &mut unparseable);
+            emit(get(var), proto, &mut ports, &mut unparseable);
         }
     }
     for (var, proto) in [("SOCKS_PORT", "socks"), ("TROJAN_PORT", "trojan")] {
@@ -276,9 +292,9 @@ fn expected_ports(root: &Path) -> (Vec<u16>, bool, bool) {
         {
             continue;
         }
-        ports.push(p);
+        ports.push((p, proto));
     }
-    emit(get("XHTTP_CDN_PORT"), &mut ports, &mut unparseable);
+    emit(get("XHTTP_CDN_PORT"), "vless", &mut ports, &mut unparseable);
     if get("VLESS_ENC") != "0" && xray_core {
         for (leg, ordinary, tag) in [
             ("VLESS_ENC_PORT", "VLESS_PORT", "vision-enc"),
@@ -294,7 +310,7 @@ fn expected_ports(root: &Path) -> (Vec<u16>, bool, bool) {
             if get(ordinary).is_empty() && !live {
                 continue;
             }
-            emit(raw, &mut ports, &mut unparseable);
+            emit(raw, "vless", &mut ports, &mut unparseable);
         }
     }
     ports.sort_unstable();
@@ -302,18 +318,33 @@ fn expected_ports(root: &Path) -> (Vec<u16>, bool, bool) {
     (ports, unparseable, false)
 }
 
-/// Bash coverage tri-state: 0 full cover (or vacuous),
-/// 1 verified missing expected port, 2 unverifiable.
+/// Bash coverage tri-state: 0 full cover, 1 verified missing
+/// expected inbound, 2 unverifiable. M13: any unparseable
+/// expected port or unknown .env is unverifiable (never full
+/// cover), and the port must be served by the expected
+/// protocol -- the same port with the wrong protocol is not
+/// cover.
 fn coverage(root: &Path, cfg: &Value) -> i32 {
-    let (expected, unparseable, env_unknown) = expected_ports(root);
-    if env_unknown {
+    let (expected, unparseable, env_unknown) = expected_inbounds(root);
+    if env_unknown || unparseable {
         return 2;
     }
     if expected.is_empty() {
-        return if unparseable { 2 } else { 0 };
+        return 0;
     }
-    let have = cfg_ports(cfg);
-    if expected.iter().all(|p| have.contains(p)) {
+    let inbounds = cfg
+        .get("inbounds")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let covered = expected.iter().all(|(port, proto)| {
+        inbounds.iter().any(|ib| {
+            ib.get("tag").and_then(|t| t.as_str()) != Some("api")
+                && ib.get("protocol").and_then(|p| p.as_str()) == Some(proto)
+                && port_value_matches(ib.get("port"), *port)
+        })
+    });
+    if covered {
         0
     } else {
         1
@@ -1051,10 +1082,12 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
                             chosen = Some(cand);
                             break;
                         }
-                        1 if fallback.is_none() => {
+                        // M13: incomplete (1) and unverifiable (2)
+                        // candidates are fallback only; using one
+                        // is PARTIAL, never clean success.
+                        _ if fallback.is_none() => {
                             fallback = Some(cand);
                         }
-                        1 => {}
                         _ => {}
                     }
                 }
@@ -1136,7 +1169,9 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
     // but with cn-block ON it is a partial failure (rc5, N-04),
     // never ordinary success: the restored config may not carry
     // the mainland block.
-    let cn_on = crate::schema::policy_enabled(&crate::schema::load_policy(root));
+    // M13: unknown policy state counts as on for the partial
+    // verdict; corrupt policy must not fail open to rc0.
+    let cn_on = crate::schema::cn_block_state(root) != "false";
     let mut sync_failed = false;
     match crate::cnblock::sync_configs(root) {
         Ok(notes) => {
@@ -1239,6 +1274,13 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
     // PARTIAL verdict lands in the status file too: compose
     // before write_status, not after.
     let mut partial = false;
+    if divergent_fallback {
+        partial = true;
+        lines.push(
+            "PARTIAL(rc5): recovered from a coverage-incomplete/unverifiable backup fallback"
+                .into(),
+        );
+    }
     if sync_failed && cn_on {
         partial = true;
         lines.push(
@@ -1331,6 +1373,30 @@ mod tests {
         .unwrap();
         fs::write(root.join(CFG_REL), "BAD").unwrap();
         assert_eq!(run(&root, &mut exec, false).rc, 2);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn m13_coverage_unparseable_env_missing_wrong_proto() {
+        let root = scratch("m13cov");
+        let cfg: Value = serde_json::from_str(&good_cfg()).unwrap();
+        assert_eq!(coverage(&root, &cfg), 0);
+        // Wrong protocol on the expected port is not cover.
+        let wrong: Value = serde_json::from_str(
+            &good_cfg().replace("\"protocol\":\"vless\"", "\"protocol\":\"trojan\""),
+        )
+        .unwrap();
+        assert_eq!(coverage(&root, &wrong), 1);
+        // Unparseable expected port: unverifiable, not full cover.
+        fs::write(
+            root.join("etc/ddr/.env"),
+            "CORE=xray\nVLESS_PORT=443\nXHTTP_PORT=abc\n",
+        )
+        .unwrap();
+        assert_eq!(coverage(&root, &cfg), 2);
+        // Missing .env: unknown, not vacuous full cover.
+        fs::remove_file(root.join("etc/ddr/.env")).unwrap();
+        assert_eq!(coverage(&root, &cfg), 2);
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -2508,6 +2508,29 @@ fn ssh_trial_failure(
     }
 }
 
+/// S5: keyboard-interactive directive name for the installed
+/// OpenSSH. `KbdInteractiveAuthentication` exists only since
+/// OpenSSH 8.7; older sshd (Debian 10/11 in the support matrix)
+/// rejects it as an unknown option and `sshd -t` fails, so the
+/// trial could never apply there. `sshd -T` output names the
+/// spelling this sshd knows: new versions print
+/// `kbdinteractiveauthentication`, old ones
+/// `challengeresponseauthentication`. With no probe output
+/// (offline), fall back to `ChallengeResponseAuthentication`,
+/// which every version accepts (deprecated alias since 8.7).
+pub fn kbd_interactive_directive(sshd_t_output: &str) -> &'static str {
+    let knows_new = sshd_t_output.lines().any(|l| {
+        l.split_whitespace()
+            .next()
+            .is_some_and(|k| k.eq_ignore_ascii_case("kbdinteractiveauthentication"))
+    });
+    if knows_new {
+        "KbdInteractiveAuthentication"
+    } else {
+        "ChallengeResponseAuthentication"
+    }
+}
+
 /// SSH key-only with trial net (opt_ssh_key_only_trial): verify
 /// key material, snapshot the 00- drop-in, apply, verify effective
 /// sshd values live, reload; any failure rolls back immediately
@@ -2557,7 +2580,18 @@ pub fn ssh_key_only_trial(
         "/etc/ssh/sshd_config.d/00-a-box-key-only.conf",
         10,
     )?;
-    let body = "# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\nKbdInteractiveAuthentication no\nPubkeyAuthentication yes\n";
+    // S5: probe which directive spelling this sshd knows
+    // before writing (live only; offline uses the alias every
+    // version accepts).
+    let kbd_directive = if live {
+        let probe = exec.run_stdin(&["sshd", "-T"], b"").unwrap_or_default();
+        kbd_interactive_directive(&probe)
+    } else {
+        kbd_interactive_directive("")
+    };
+    let body = format!(
+        "# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\n{kbd_directive} no\nPubkeyAuthentication yes\n"
+    );
     if let Err(e) = write_state(&drop, body.as_bytes(), 0o600) {
         return Err(ssh_trial_failure(
             root,
@@ -2604,9 +2638,13 @@ pub fn ssh_key_only_trial(
                 )
             }),
         };
+        // S5: old sshd reports the value under the
+        // challengeresponseauthentication key instead.
+        let kbd_disabled = get("kbdinteractiveauthentication") == Some("no")
+            || get("challengeresponseauthentication") == Some("no");
         if exec.run(&["sshd", "-t"]).is_err()
             || get("passwordauthentication") != Some("no")
-            || get("kbdinteractiveauthentication") != Some("no")
+            || !kbd_disabled
             || get("pubkeyauthentication") != Some("yes")
             || !auth_methods_ok
             || !akf_ok
@@ -9140,6 +9178,12 @@ mod ds21_tests {
                 "passwordauthentication no\nkbdinteractiveauthentication no\npubkeyauthentication yes\npermitrootlogin yes\nauthenticationmethods any\n",
                 true,
             ),
+            (
+                // S5: OpenSSH <8.7 reports/writes the old name.
+                "old-openssh",
+                "passwordauthentication no\nchallengeresponseauthentication no\npubkeyauthentication yes\npermitrootlogin yes\n",
+                true,
+            ),
         ] {
             let root = tempdir(tag);
             plant_key(&root, "root");
@@ -9150,6 +9194,19 @@ mod ds21_tests {
                 res.unwrap();
                 let body = fs::read_to_string(&drop).unwrap();
                 assert!(body.contains("PubkeyAuthentication yes"), "{body}");
+                // S5: directive spelling matches the probed sshd.
+                if tag == "old-openssh" {
+                    assert!(
+                        body.contains("ChallengeResponseAuthentication no"),
+                        "{body}"
+                    );
+                    assert!(!body.contains("KbdInteractive"), "{body}");
+                } else {
+                    assert!(
+                        body.contains("KbdInteractiveAuthentication no"),
+                        "{body}"
+                    );
+                }
             } else {
                 assert!(res.is_err(), "{tag} must refuse/roll back");
                 assert!(!drop.exists(), "{tag}: drop-in left in place");

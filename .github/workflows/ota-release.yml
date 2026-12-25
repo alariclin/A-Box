@@ -197,9 +197,24 @@ jobs:
               --notes "Fixed OTA channel for A-Box (Rust). Versioned abox-rs assets are immutable; ota-meta-<arch>.json is the current signed meta. Do not delete this tag."
           fi
 
+          # S3: list ALL release assets with pagination. The bare
+          # releases/tags/<tag> response embeds only the first
+          # page of assets (30 by default), so asset_exists,
+          # pruning and SHA256SUMS silently truncated once the
+          # immutable versioned assets grew past one page.
+          list_assets() {
+            local release_id
+            release_id="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.id')"
+            [[ "$release_id" =~ ^[0-9]+$ ]] || {
+              echo "::error::could not resolve release id for $TAG" >&2; return 1; }
+            gh api --paginate \
+              "repos/$GITHUB_REPOSITORY/releases/$release_id/assets?per_page=100" \
+              --jq '.[].name'
+          }
+
           asset_exists() {
             local names
-            names="$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name')"
+            names="$(list_assets)"
             grep -Fqx -- "$1" <<<"$names"
           }
 
@@ -248,9 +263,7 @@ jobs:
           #    + previous per arch. Fixed-name metas and
           #    versioned binaries are never pruned.
           for arch in x86_64 aarch64; do
-            if ! all_assets="$(gh api \
-                "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
-                --jq '.assets[].name')"; then
+            if ! all_assets="$(list_assets)"; then
               echo "::error::failed to list $TAG assets for pruning"
               exit 1
             fi
@@ -288,9 +301,7 @@ jobs:
           # 5. SHA256SUMS last, over the full retained remote set
           #    (old versioned binaries and previous-generation
           #    metas included), not just this run's local files.
-          if ! retained_names="$(gh api \
-              "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" \
-              --jq '.assets[].name')"; then
+          if ! retained_names="$(list_assets)"; then
             echo "::error::failed to list $TAG assets for SHA256SUMS"
             exit 1
           fi
@@ -336,5 +347,5 @@ jobs:
             exit 1
           fi
           echo "published to $TAG:"
-          gh release view "$TAG" --json assets \
-            --jq '.assets[] | "\(.name) \(.size)"'
+          list_assets | sort
+          echo "asset count: $(list_assets | grep -c .)"

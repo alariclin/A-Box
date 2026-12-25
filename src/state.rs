@@ -1152,7 +1152,10 @@ fn cert_summaries(
                 }
             };
             if names.len() > 1000 {
-                problems.push(format!("/{dir} has {} entries; only first 1000 inspected", names.len()));
+                problems.push(format!(
+                    "/{dir} has {} entries; only first 1000 inspected",
+                    names.len()
+                ));
             }
             for name in names.into_iter().take(1000) {
                 if !is_cert_name(&name) {

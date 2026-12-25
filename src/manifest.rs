@@ -98,8 +98,15 @@ fn secret_key_found(v: &Value, path: &str, out: &mut Vec<String>) {
         lk.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| {
             matches!(
                 seg,
-                "psk" | "auth" | "pass" | "passwd" | "pwd" | "cookie" | "bearer"
-                | "session" | "obfs"
+                "psk"
+                    | "auth"
+                    | "pass"
+                    | "passwd"
+                    | "pwd"
+                    | "cookie"
+                    | "bearer"
+                    | "session"
+                    | "obfs"
             )
         })
     }
@@ -723,14 +730,19 @@ mod sweep_v210_b_manifest {
     use serde_json::json;
     #[test]
     fn ports_preset_secret_gates() {
-        let (p, _) = validate(&json!({"version":1,"deploy":{"ports":{"vless":443,"xhttp":443,"bogus":123}}}));
+        let (p, _) = validate(
+            &json!({"version":1,"deploy":{"ports":{"vless":443,"xhttp":443,"bogus":123}}}),
+        );
         assert!(p.iter().any(|x| x.contains("bogus")), "{p:?}");
         assert!(p.iter().any(|x| x.contains("both use port 443")), "{p:?}");
         // hy2 UDP may share with vless TCP
         let (p, _) = validate(&json!({"version":1,"deploy":{"ports":{"vless":443,"hy2":443}}}));
         assert!(!p.iter().any(|x| x.contains("both use")), "{p:?}");
         let (p, _) = validate(&json!({"version":1,"policy":{"preset":"x"}}));
-        assert!(p.iter().any(|x| x.contains("preset must be an object")), "{p:?}");
+        assert!(
+            p.iter().any(|x| x.contains("preset must be an object")),
+            "{p:?}"
+        );
         for k in ["hy2Pass", "ssPass", "passwd", "pwd"] {
             let (p, _) = validate(&json!({"version":1,"deploy":{k:"x"}}));
             assert!(p.iter().any(|x| x.contains("secret-like")), "{k}: {p:?}");

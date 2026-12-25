@@ -3718,7 +3718,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn ds2_03_pair_journal_recovers_crashed_install() {
         let dir = tempdir("ds203");
         let key = dir.join("key.pem");

@@ -423,7 +423,13 @@ fn xray_config_fields_and_cn_block_whitelist_first() {
     assert_eq!(rules.len(), 4); // api/loopback/BT/ads (Bash head)
     assert_eq!(rules[0]["inboundTag"][0], "api");
     assert_eq!(rules[0]["outboundTag"], "api");
-    assert_eq!(rules[1]["ip"][0], "127.0.0.0/8");
+    // v211 private depth: full private set in base head.
+    assert_eq!(rules[1]["ip"], serde_json::json!(cnblock::PRIVATE_CIDRS));
+    assert_eq!(parsed["log"]["loglevel"], "none");
+    assert_eq!(
+        parsed["outbounds"][0]["settings"]["domainStrategy"],
+        "UseIPv4v6"
+    );
     assert_eq!(rules[1]["outboundTag"], "block");
 
     // cn_block off: no cn rules.
@@ -477,7 +483,7 @@ fn hysteria_yaml_and_shadowsocks_config() {
     assert!(!yaml.contains("cert: /etc/hysteria/server.crt"), "{yaml}");
     assert!(yaml.contains("type: password"));
     assert!(
-        yaml.contains(core::HY2_BASE_ACL_YAML),
+        yaml.contains(&core::hy2_base_acl_yaml()),
         "base acl missing:\n{yaml}"
     );
     assert_eq!(yaml.matches("\nacl:").count(), 1, "{yaml}");

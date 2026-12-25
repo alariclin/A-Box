@@ -41,9 +41,7 @@ fn managed_marker(text: &str) -> bool {
     let mut lines = text.lines();
     match lines.next() {
         Some(first) if is_marker(first) => true,
-        Some(first) if first.starts_with("#!") => {
-            lines.next().is_some_and(is_marker)
-        }
+        Some(first) if first.starts_with("#!") => lines.next().is_some_and(is_marker),
         _ => false,
     }
 }
@@ -791,9 +789,7 @@ pub fn prune_families_except(
                 // Exact stems (+ optional -<digits> instance
                 // suffix): trojan-sb-mine is foreign (B-C03).
                 let stem_base = match stem.rsplit_once('-') {
-                    Some((base, n))
-                        if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) =>
-                    {
+                    Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
                         base
                     }
                     _ => stem,
@@ -802,7 +798,12 @@ pub fn prune_families_except(
                     "hysteria" => matches!(stem_base, "hy2" | "hysteria"),
                     "sing-box" => matches!(
                         stem_base,
-                        "argo" | "tuic" | "anytls" | "shadowtls" | "snell" | "trojan-sb"
+                        "argo"
+                            | "tuic"
+                            | "anytls"
+                            | "shadowtls"
+                            | "snell"
+                            | "trojan-sb"
                             | "socks5-sb"
                     ),
                     "xray" => matches!(stem_base, "trojan-xray" | "socks5-xray"),
@@ -1158,7 +1159,11 @@ fn trial_timer_ours(root: &Path) -> bool {
             root.join(rel),
             crate::safe_open::CAP_CONFIG_BYTES,
         )
-        .map(|t| t.lines().take(2).any(|l| l.trim_end() == TRIAL_TIMER_MARKER))
+        .map(|t| {
+            t.lines()
+                .take(2)
+                .any(|l| l.trim_end() == TRIAL_TIMER_MARKER)
+        })
         .unwrap_or(false)
 }
 
@@ -1485,17 +1490,14 @@ pub fn uninstall_full(
                     .notes
                     .push(format!("kept /{rel}: symlinked/non-regular (not followed)"));
             }
-        } else if rel == "usr/local/bin/A-Box"
-            && !managed_state
-            && !file_has_marker(root, rel)
-        {
+        } else if rel == "usr/local/bin/A-Box" && !managed_state && !file_has_marker(root, rel) {
             total.notes.push(format!(
                 "kept /{rel}: no A-Box marker or managed state (foreign file)"
             ));
         } else if rel != "usr/local/bin/A-Box" && !managed_state {
-            total.notes.push(format!(
-                "kept /{rel}: no A-Box managed state (foreign log)"
-            ));
+            total
+                .notes
+                .push(format!("kept /{rel}: no A-Box managed state (foreign log)"));
         } else if tx::unlink_rel(root, rel).is_ok() {
             total.removed.push(format!("/{rel}"));
         }

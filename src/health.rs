@@ -1420,8 +1420,18 @@ impl DiagReport {
                 .trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
                 .to_ascii_uppercase();
             [
-                "PASS", "SECRET", "PRIVATE", "TOKEN", "OBFS", "UUID", "SHORT_ID", "PSK",
-                "CREDENTIAL", "APIKEY", "API_KEY", "AUTH",
+                "PASS",
+                "SECRET",
+                "PRIVATE",
+                "TOKEN",
+                "OBFS",
+                "UUID",
+                "SHORT_ID",
+                "PSK",
+                "CREDENTIAL",
+                "APIKEY",
+                "API_KEY",
+                "AUTH",
             ]
             .iter()
             .any(|m| ku.contains(m))
@@ -3385,12 +3395,20 @@ mod sweep_v210_b_health {
     use super::*;
     #[test]
     fn clean_masks_colon_and_bearer() {
-        assert_eq!(DiagReport::clean("password: hunter2 ok"), "password: *** ok");
+        assert_eq!(
+            DiagReport::clean("password: hunter2 ok"),
+            "password: *** ok"
+        );
         assert_eq!(DiagReport::clean("token:abc"), "token:***");
-        assert_eq!(DiagReport::clean("Authorization Bearer xyz end"), "Authorization Bearer *** end");
+        assert_eq!(
+            DiagReport::clean("Authorization Bearer xyz end"),
+            "Authorization Bearer *** end"
+        );
         assert_eq!(DiagReport::clean("PASS=x"), "PASS=***");
         assert!(!DiagReport::clean("a\u{202e}b").contains('\u{202e}'));
-        assert_eq!(DiagReport::clean("see https://u:p@h.example/x"),
-                   "see https://***@h.example/x");
+        assert_eq!(
+            DiagReport::clean("see https://u:p@h.example/x"),
+            "see https://***@h.example/x"
+        );
     }
 }

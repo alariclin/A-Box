@@ -2649,7 +2649,7 @@ pub fn ssh_key_only_trial(
         kbd_interactive_directive("")
     };
     let body = format!(
-        "# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\n{kbd_directive} no\nPubkeyAuthentication yes\n"
+        "# Managed by A-Box (trial: confirm within 10 minutes)\nPasswordAuthentication no\n{kbd_directive} no\nPubkeyAuthentication yes\nPermitRootLogin prohibit-password\n"
     );
     if let Err(e) = write_state(&drop, body.as_bytes(), 0o600) {
         return Err(ssh_trial_failure(

@@ -178,7 +178,10 @@ fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
             }
             let enabled = key == "users"
                 && r.get("disabled").and_then(|v| v.as_bool()) != Some(true)
-                && r.get("blocked").and_then(|v| v.as_str()).unwrap_or("").is_empty();
+                && r.get("blocked")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .is_empty();
             // Present-but-empty credential is corrupt; a row
             // with no credential at all is a quota-only row and
             // is refused at sync time, not load time.
@@ -197,11 +200,7 @@ fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
             // gated in add_user instead.)
             // uuid is identity only for xray/vless registries;
             // hy2/ss rows carry a placeholder uuid.
-            let proto = obj
-                .get("protocol")
-                .and_then(|v| v.as_str())
-                .unwrap_or("");
-            let core = obj.get("core").and_then(|v| v.as_str()).unwrap_or("");
+            let proto = obj.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
             let uuid_identity = proto.contains("vless");
             for f in ["name", "secret", "uuid", "login"] {
                 if f == "uuid" && !uuid_identity {
@@ -265,7 +264,9 @@ fn unique_inbound_mut<'a>(
         })
         .ok_or_else(|| invalid(format!("{core_name} inbound tag {tag} not found")))?;
     if !inbound.is_object() {
-        return Err(invalid(format!("{core_name} inbound {tag} is not an object")));
+        return Err(invalid(format!(
+            "{core_name} inbound {tag} is not an object"
+        )));
     }
     if let Some(st) = inbound.get("settings") {
         if !st.is_object() {
@@ -594,9 +595,7 @@ pub fn add_user(
         }
     }
     if secret == Some("") {
-        return Err(invalid(
-            "empty secret supplied; omit it to generate one",
-        ));
+        return Err(invalid("empty secret supplied; omit it to generate one"));
     }
     if core_name == "shadowsocks" {
         // N-19: shadowsocks-rust serves one shared password; a
@@ -2700,12 +2699,20 @@ mod sweep_v210_b_users {
         // quoted top-level auth is stripped, not duplicated
         let out = sync_hy2_yaml(
             "listen: :443\n\"auth\":\n  type: password\n  password: old\n",
-            &[], "mainpw", true).unwrap();
+            &[],
+            "mainpw",
+            true,
+        )
+        .unwrap();
         assert_eq!(out.matches("auth:").count(), 1, "{out}");
         assert!(!out.contains("old"), "{out}");
         // indented auth fails closed
         assert!(sync_hy2_yaml(
             "listen: :443\n  auth:\n    type: password\n",
-            &[], "mainpw", true).is_err());
+            &[],
+            "mainpw",
+            true
+        )
+        .is_err());
     }
 }

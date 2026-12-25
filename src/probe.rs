@@ -1413,7 +1413,10 @@ pub fn tls_smoke_probe(addr: SocketAddr, reality: bool, timeout: Duration) -> io
     // Whole exchange shares one deadline (B-C28).
     let remain = deadline.saturating_duration_since(Instant::now());
     if remain.is_zero() {
-        return Err(io::Error::new(io::ErrorKind::TimedOut, "tls probe deadline"));
+        return Err(io::Error::new(
+            io::ErrorKind::TimedOut,
+            "tls probe deadline",
+        ));
     }
     stream.set_write_timeout(Some(remain))?;
     stream.write_all(&TLS_CLIENT_HELLO)?;
@@ -1960,9 +1963,7 @@ mod tests {
         // (pointer to question, A IN, ttl, 1.2.3.4).
         let mut resp = vec![0x12, 0x34, 0x81, 0x80, 0, 1, 0, 1, 0, 0, 0, 0];
         resp.extend_from_slice(&pkt[12..]);
-        resp.extend_from_slice(&[
-            0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4,
-        ]);
+        resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
         assert!(dns_response_ok(&resp, 0x1234));
         resp[7] = 0; // an=0
         assert!(!dns_response_ok(&resp, 0x1234));
@@ -1981,9 +1982,7 @@ mod tests {
             resp[3] = 0x80;
             resp[6] = 0;
             resp[7] = 1;
-            resp.extend_from_slice(&[
-                0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4,
-            ]);
+            resp.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4, 1, 2, 3, 4]);
             server.send_to(&resp, from).unwrap();
         });
         // This sandbox blocks UDP send entirely (EPERM even on

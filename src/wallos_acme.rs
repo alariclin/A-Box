@@ -854,7 +854,7 @@ pub fn acme_order(
             AcmeChallenge::Http01
         }
         "dns" => {
-            if dns_provider.trim().to_ascii_lowercase() != "cloudflare" {
+            if !dns_provider.trim().eq_ignore_ascii_case("cloudflare") {
                 return invalid("only Cloudflare DNS-01 ACME is built in");
             }
             if !valid_single_line_secret(cf_token, 512) {
@@ -1786,7 +1786,10 @@ mod sweep_v210_b_wallos {
     use super::*;
     #[test]
     fn bind6_round_trips() {
-        let spec = WallosSpec { bind6: Some("::1".into()), ..WallosSpec::default() };
+        let spec = WallosSpec {
+            bind6: Some("::1".into()),
+            ..WallosSpec::default()
+        };
         let text = wallos_state_text(&spec).unwrap();
         assert!(text.contains("BIND6=::1\n"), "{text}");
         let back = wallos_spec_from_state(&wallos_parse_state(&text)).unwrap();

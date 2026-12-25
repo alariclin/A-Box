@@ -593,12 +593,20 @@ mod sweep_v210_b_envfile {
     #[test]
     fn full_collision_matrix() {
         let p = parse_env("CORE=xray\nMODE=ALL\nVLESS_PORT=443\nXHTTP_PORT=443\n").problems;
-        assert!(p.iter().any(|s| s.contains("VLESS_PORT collides with XHTTP_PORT")), "{p:?}");
+        assert!(
+            p.iter()
+                .any(|s| s.contains("VLESS_PORT collides with XHTTP_PORT")),
+            "{p:?}"
+        );
         // hy2 UDP shares with vless TCP: no collision
         let p = parse_env("CORE=singbox\nMODE=ALL\nVLESS_PORT=443\nHY2_BASE_PORT=443\n").problems;
         assert!(!p.iter().any(|s| s.contains("collides with HY2")), "{p:?}");
         // ss binds both: collides with hy2 UDP
         let p = parse_env("CORE=singbox\nMODE=ALL\nSS_PORT=443\nHY2_BASE_PORT=443\n").problems;
-        assert!(p.iter().any(|s| s.contains("SS_PORT collides with HY2_BASE_PORT")), "{p:?}");
+        assert!(
+            p.iter()
+                .any(|s| s.contains("SS_PORT collides with HY2_BASE_PORT")),
+            "{p:?}"
+        );
     }
 }

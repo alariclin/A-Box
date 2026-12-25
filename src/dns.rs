@@ -1756,10 +1756,7 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
             tx.commit()?;
             Ok(notes)
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(crate::tx::err_with_rollback(e, tx.rollback())),
     }
 }
 
@@ -1770,12 +1767,9 @@ pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
 /// behind. The snapshot itself is kept for rollback.
 fn dropin_is_ours(root: &Path, rel: &str) -> bool {
     !is_symlink(root, rel)
-        && crate::safe_open::read_capped_string(
-            root.join(rel),
-            crate::safe_open::CAP_CONFIG_BYTES,
-        )
-        .map(|t| t.lines().next() == Some(MANAGED_MARKER))
-        .unwrap_or(false)
+        && crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
+            .map(|t| t.lines().next() == Some(MANAGED_MARKER))
+            .unwrap_or(false)
 }
 
 pub fn dns_off(root: &Path) -> io::Result<Vec<String>> {
@@ -1844,10 +1838,7 @@ pub fn dns_off(root: &Path) -> io::Result<Vec<String>> {
             );
             Ok(notes)
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(crate::tx::err_with_rollback(e, tx.rollback())),
     }
 }
 
@@ -1872,7 +1863,11 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
             root.join(LEGACY_SNAPSHOT_REL),
             crate::safe_open::CAP_CONFIG_BYTES,
         )
-        .map_err(|e| invalid(format!("legacy dns snapshot unreadable: {e}; rollback aborted")))?;
+        .map_err(|e| {
+            invalid(format!(
+                "legacy dns snapshot unreadable: {e}; rollback aborted"
+            ))
+        })?;
         let v: Value = serde_json::from_str(&text).map_err(|e| {
             invalid(format!(
                 "legacy dns snapshot corrupt ({e}); rollback aborted, nothing changed"
@@ -1985,17 +1980,12 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
                         DNSCRYPT_SOCKET_DROPIN_REL => {
                             Some("etc/ddr/.dns-backup/dnscrypt-socket-state")
                         }
-                        LEGACY_DROPIN_REL => {
-                            Some("etc/ddr/.dns-backup/legacy-dropin-state")
-                        }
+                        LEGACY_DROPIN_REL => Some("etc/ddr/.dns-backup/legacy-dropin-state"),
                         _ => None,
                     };
                     if let Some(sr) = state_rel {
-                        let claimed = crate::safe_open::read_capped_string(
-                            root.join(sr),
-                            4096,
-                        )
-                        .unwrap_or_default();
+                        let claimed = crate::safe_open::read_capped_string(root.join(sr), 4096)
+                            .unwrap_or_default();
                         if claimed.trim() == "present" {
                             return Err(invalid(format!(
                                 "dns snapshot state claims {rel} present but its copy is missing; rollback aborted, nothing committed"
@@ -2053,10 +2043,7 @@ pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
                 )])
             }
         }
-        Err(e) => {
-            let _ = tx.rollback();
-            Err(e)
-        }
+        Err(e) => Err(crate::tx::err_with_rollback(e, tx.rollback())),
     }
 }
 

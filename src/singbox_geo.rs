@@ -582,10 +582,9 @@ fn derived_is_fresh(root: &Path, tag: &str) -> bool {
         Ok(m) if m.is_file() && !m.file_type().is_symlink() && m.len() > 0 => {}
         _ => return false,
     }
-    let Ok(bytes) = crate::safe_open::read_capped_nofollow(
-        &derived_path,
-        crate::safe_open::CAP_LARGE_BYTES,
-    ) else {
+    let Ok(bytes) =
+        crate::safe_open::read_capped_nofollow(&derived_path, crate::safe_open::CAP_LARGE_BYTES)
+    else {
         return false;
     };
     let Ok(v) = serde_json::from_slice::<Value>(&bytes) else {

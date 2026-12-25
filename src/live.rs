@@ -2210,6 +2210,11 @@ pub struct FwStep {
     /// by number (insert-first ordering means INPUT is never
     /// left without the jump). None for ordinary steps.
     pub prune_stale_jumps: Option<String>,
+    /// v211 iptables residue: argv is the `<bin> -S INPUT`
+    /// probe; running the step deletes EVERY `-j ABOX` jump
+    /// (a single `-D INPUT -j ABOX` left duplicate jumps
+    /// behind, which then kept the chain undeletable).
+    pub remove_all_jumps: Option<String>,
     /// b20 ufw: argv is the `ufw status numbered` probe; running
     /// the step deletes the numbered copies of this SSH port's
     /// allow carrying exactly this comment. Used to retire the
@@ -2234,6 +2239,7 @@ impl FwStep {
             check_argv: None,
             check_first_jump: None,
             prune_stale_jumps: None,
+            remove_all_jumps: None,
             ufw_delete_ssh_comment: None,
             journal_as: None,
         }
@@ -2504,6 +2510,29 @@ fn abox_jump_steps(bin: &str) -> Vec<FwStep> {
 /// there, and proceeding would bless an exposed INPUT. An
 /// empty/unparseable snapshot (RecordExecutor canned-empty)
 /// proves nothing and prunes nothing.
+/// Delete every `-j ABOX` jump from INPUT by number
+/// (descending). Absent chain/table reads as no jumps.
+fn remove_all_abox_jumps(exec: &mut dyn Executor, bin: &str) -> io::Result<()> {
+    let (ok, out) = exec.run_status(&[bin, "-S", "INPUT"], b"")?;
+    if !ok {
+        // No table/chain yet: nothing to remove. Other errors
+        // surface via the -F/-X steps that follow.
+        return Ok(());
+    }
+    let nums: Vec<usize> = out
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.starts_with("-A INPUT"))
+        .enumerate()
+        .filter(|(_, l)| *l == "-A INPUT -j ABOX")
+        .map(|(i, _)| i + 1)
+        .collect();
+    for num in nums.iter().rev() {
+        exec.run(&[bin, "-D", "INPUT", &num.to_string()])?;
+    }
+    Ok(())
+}
+
 fn prune_stale_abox_jumps(exec: &mut dyn Executor, bin: &str) -> io::Result<()> {
     let (ok, out) = exec.run_status(&[bin, "-S", "INPUT"], b"")?;
     if !ok {
@@ -2921,7 +2950,9 @@ pub fn generate_remove(backend: FwBackend, spec: &FwSpec) -> Vec<FwStep> {
             let (v4bin, v6bin, _, _) = backend.iptables_bins();
             let mut steps = Vec::new();
             for bin in [v4bin, v6bin] {
-                steps.push(FwStep::new(&[bin, "-D", "INPUT", "-j", "ABOX"]).tolerated_not_exist());
+                let mut del = FwStep::new(&[bin, "-S", "INPUT"]);
+                del.remove_all_jumps = Some(bin.to_string());
+                steps.push(del);
                 steps.push(FwStep::new(&[bin, "-F", "ABOX"]).tolerated_not_exist());
                 steps.push(FwStep::new(&[bin, "-X", "ABOX"]).tolerated_not_exist());
             }
@@ -3028,6 +3059,7 @@ fn rooted_steps(root: &Path, steps: &[FwStep]) -> Vec<FwStep> {
             check_argv: st.check_argv.as_ref().map(|c| c.iter().map(&map).collect()),
             check_first_jump: st.check_first_jump.clone(),
             prune_stale_jumps: st.prune_stale_jumps.clone(),
+            remove_all_jumps: st.remove_all_jumps.clone(),
             ufw_delete_ssh_comment: st.ufw_delete_ssh_comment.clone(),
             journal_as: st.journal_as.clone(),
         })
@@ -3116,7 +3148,9 @@ fn run_steps(exec: &mut dyn Executor, steps: &[FwStep], what: &str) -> io::Resul
     for (i, step) in steps.iter().enumerate() {
         // b20 runtime-numbered steps (iptables stale-jump prune,
         // ufw SSH-copy retirement): argv is the probe shape.
-        let special = if let Some(bin) = &step.prune_stale_jumps {
+        let special = if let Some(bin) = &step.remove_all_jumps {
+            Some(remove_all_abox_jumps(exec, bin))
+        } else if let Some(bin) = &step.prune_stale_jumps {
             Some(prune_stale_abox_jumps(exec, bin))
         } else if let Some((port, comment)) = &step.ufw_delete_ssh_comment {
             Some(ufw_delete_ssh_comment(exec, *port, comment))

@@ -1080,6 +1080,7 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
             .read(true)
             .write(true)
             .create(true)
+            .truncate(false)
             .open(root.join("etc/ddr/.autorecover.lock"))
         {
             Ok(f) => {
@@ -1767,7 +1768,8 @@ mod sweep_v210_b_autorecover {
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("etc/ddr")).unwrap();
         fs::write(root.join("etc/ddr/.env"), "CORE=bogus\n").unwrap();
-        let cfg = serde_json::json!({"inbounds":[{"tag":"vless-in","protocol":"vless","port":443}]});
+        let cfg =
+            serde_json::json!({"inbounds":[{"tag":"vless-in","protocol":"vless","port":443}]});
         assert_eq!(coverage(&root, &cfg), 2);
         fs::write(root.join("etc/ddr/.env"), "CORE=xray\n").unwrap();
         assert_eq!(coverage(&root, &cfg), 2);

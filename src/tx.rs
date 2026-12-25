@@ -523,6 +523,19 @@ struct Op {
     gid: u32,
 }
 
+/// Merge a primary error with a rollback result (DS2-04): a failed
+/// rollback must never be swallowed -- the journal is kept for recover
+/// and the operator has to see both failures.
+pub fn err_with_rollback(e: io::Error, rb: io::Result<()>) -> io::Error {
+    match rb {
+        Ok(()) => e,
+        Err(rb_e) => io::Error::new(
+            e.kind(),
+            format!("{e}; rollback ALSO failed (journal kept for recover): {rb_e}"),
+        ),
+    }
+}
+
 pub struct Tx {
     root: PathBuf,
     journal: PathBuf,

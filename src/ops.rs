@@ -275,8 +275,7 @@ impl ClashNode {
                 }
                 // B-C17: a Reality node without SNI/public-key/
                 // short-id renders but can never connect.
-                if sni.trim().is_empty()
-                    || sni.chars().any(|c| c.is_control() || c.is_whitespace())
+                if sni.trim().is_empty() || sni.chars().any(|c| c.is_control() || c.is_whitespace())
                 {
                     return Err(format!("node {}: bad sni", self.name()));
                 }
@@ -351,10 +350,7 @@ impl ClashNode {
                 fingerprint,
                 ..
             } => {
-                if !matches!(
-                    congestion_control.as_str(),
-                    "bbr" | "cubic" | "new_reno"
-                ) {
+                if !matches!(congestion_control.as_str(), "bbr" | "cubic" | "new_reno") {
                     return Err(format!(
                         "node {}: unknown congestion-control {congestion_control:?}",
                         self.name()
@@ -386,15 +382,30 @@ impl ClashNode {
                     return Err(format!("node {}: empty password", self.name()));
                 }
                 const CIPHERS: &[&str] = &[
-                    "aes-128-gcm", "aes-256-gcm", "chacha20-ietf-poly1305",
-                    "2022-blake3-aes-128-gcm", "2022-blake3-aes-256-gcm",
-                    "2022-blake3-chacha20-poly1305", "aes-128-cfb", "aes-256-cfb",
-                    "chacha20-ietf", "xchacha20-ietf-poly1305", "rc4-md5",
-                    "aes-128-ctr", "aes-256-ctr", "camellia-128-cfb",
-                    "camellia-256-cfb", "salsa20", "chacha20", "none",
+                    "aes-128-gcm",
+                    "aes-256-gcm",
+                    "chacha20-ietf-poly1305",
+                    "2022-blake3-aes-128-gcm",
+                    "2022-blake3-aes-256-gcm",
+                    "2022-blake3-chacha20-poly1305",
+                    "aes-128-cfb",
+                    "aes-256-cfb",
+                    "chacha20-ietf",
+                    "xchacha20-ietf-poly1305",
+                    "rc4-md5",
+                    "aes-128-ctr",
+                    "aes-256-ctr",
+                    "camellia-128-cfb",
+                    "camellia-256-cfb",
+                    "salsa20",
+                    "chacha20",
+                    "none",
                 ];
                 if !CIPHERS.contains(&cipher.as_str()) {
-                    return Err(format!("node {}: unknown ss cipher {cipher:?}", self.name()));
+                    return Err(format!(
+                        "node {}: unknown ss cipher {cipher:?}",
+                        self.name()
+                    ));
                 }
             }
         }
@@ -468,10 +479,7 @@ impl ClashNode {
                     out.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
                     if let Some(fp) = fingerprint {
                         if !fp.trim().is_empty() {
-                            out.push_str(&format!(
-                                "    fingerprint: {}\n",
-                                yaml_quote(fp)
-                            ));
+                            out.push_str(&format!("    fingerprint: {}\n", yaml_quote(fp)));
                         }
                     }
                 } else {
@@ -1382,7 +1390,11 @@ pub fn plan_zram(f: &ZramFacts) -> ZramPlan {
 
 /// Render /etc/ddr/zram.conf (0600) exactly as Bash writes it.
 pub fn render_zram_conf(size_mb: u64, algo: &str) -> String {
-    let algo = if ZRAM_ALGOS.contains(&algo) { algo } else { "zstd" };
+    let algo = if ZRAM_ALGOS.contains(&algo) {
+        algo
+    } else {
+        "zstd"
+    };
     format!("SIZE_MB={}\nALGO={algo}\n", size_mb.clamp(16, 65536))
 }
 
@@ -1390,7 +1402,11 @@ pub fn render_zram_conf(size_mb: u64, algo: &str) -> String {
 /// own INI format (N-24: the menu wrote the ddr SIZE_MB/ALGO
 /// format there, which zram-generator silently ignores).
 pub fn render_zram_generator_conf(size_mb: u64, algo: &str) -> String {
-    let algo = if ZRAM_ALGOS.contains(&algo) { algo } else { "zstd" };
+    let algo = if ZRAM_ALGOS.contains(&algo) {
+        algo
+    } else {
+        "zstd"
+    };
     format!(
         "# Managed by A-Box\n[zram0]\nzram-size = {}\ncompression-algorithm = {algo}\nswap-priority = {}\n",
         size_mb.clamp(16, 65536),
@@ -3583,12 +3599,30 @@ mod tests {
         f = swap_facts();
         f.swapfile = SwapfileState::Symlink;
         assert_eq!(plan_swap(&f), SwapPlan::Refuse("swapfile_symlink"));
-        f.swapfile = SwapfileState::Present { uid: 0, gid: 0, mode: 0o644, size: 2 << 30, signature_ok: true };
+        f.swapfile = SwapfileState::Present {
+            uid: 0,
+            gid: 0,
+            mode: 0o644,
+            size: 2 << 30,
+            signature_ok: true,
+        };
         assert_eq!(plan_swap(&f), SwapPlan::Refuse("swapfile_perm_not_0600"));
-        f.swapfile = SwapfileState::Present { uid: 1000, gid: 0, mode: 0o600, size: 2 << 30, signature_ok: true };
+        f.swapfile = SwapfileState::Present {
+            uid: 1000,
+            gid: 0,
+            mode: 0o600,
+            size: 2 << 30,
+            signature_ok: true,
+        };
         assert_eq!(plan_swap(&f), SwapPlan::Refuse("swapfile_not_root_owned"));
         // Foreign existing file: activate but do not persist/adopt.
-        f.swapfile = SwapfileState::Present { uid: 0, gid: 0, mode: 0o600, size: 2 << 30, signature_ok: true };
+        f.swapfile = SwapfileState::Present {
+            uid: 0,
+            gid: 0,
+            mode: 0o600,
+            size: 2 << 30,
+            signature_ok: true,
+        };
         assert_eq!(plan_swap(&f), SwapPlan::ActivateExisting { persist: false });
         f.fstab_has_abox_block = true;
         assert_eq!(plan_swap(&f), SwapPlan::ActivateExisting { persist: true });
@@ -4362,6 +4396,20 @@ mod tests {
     }
 
     #[test]
+    fn v211_geo_single_cron_dedupes_legacy_variants() {
+        // Daily + weekly legacy geo lines + marked block all
+        // collapse to exactly one geo cron (v211).
+        let cur = "17 3 * * * /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1\n0 3 * * 1 /usr/bin/flock -n /run/A-Box-geo-cron.lock /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1\n# A-Box GEO BEGIN\n17 3 * * * ABOX_RS_ALLOW_LIVE=1 ABOX_RS_ALLOW_PROD_APPLY=1 /usr/local/bin/abox-rs guard geo --root / --live >/dev/null 2>&1\n# A-Box GEO END\n";
+        let merged = merge_crontab(cur, &[CronBlock::Geo], "/etc/ddr").unwrap();
+        assert_eq!(merged.matches("guard geo").count(), 1, "{merged}");
+        assert!(!merged.contains("geo_update.sh"), "{merged}");
+        assert_eq!(
+            merge_crontab(&merged, &[CronBlock::Geo], "/etc/ddr").unwrap(),
+            merged
+        );
+    }
+
+    #[test]
     fn cron_merge_keeps_foreign_strips_legacy_and_refuses_malformed() {
         let cur = "0 1 * * * /usr/bin/backup\n# A-Box PROBE BEGIN\n* * * * * /bin/bash /etc/ddr/socket_probe.sh >/dev/null 2>&1\n# A-Box PROBE END\n17 3 * * * /bin/bash /etc/ddr/geo_update.sh >/dev/null 2>&1\n";
         let merged =
@@ -4640,14 +4688,22 @@ mod sweep_v210_b_ops {
         let t = truncate_chars(&emoji, 4096);
         assert!(t.encode_utf16().count() <= 4096);
         let bad = ClashNode::Vision {
-            name: "n".into(), server: "203.0.113.7".into(), port: 443,
-            uuid: "u".into(), sni: "".into(), public_key: "".into(),
-            short_id: "".into(), mlkem: false,
+            name: "n".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            uuid: "u".into(),
+            sni: "".into(),
+            public_key: "".into(),
+            short_id: "".into(),
+            mlkem: false,
         };
         assert!(render_clash_yaml(&[bad], None).is_err());
         let bad_ss = ClashNode::Ss {
-            name: "n".into(), server: "203.0.113.7".into(), port: 443,
-            cipher: "bogus".into(), password: "p".into(),
+            name: "n".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            cipher: "bogus".into(),
+            password: "p".into(),
         };
         assert!(render_clash_yaml(&[bad_ss], None).is_err());
     }

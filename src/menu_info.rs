@@ -2625,7 +2625,10 @@ mod sweep_v210_b_menu_info {
     fn raw_fields_sanitized() {
         let ib = json!({"protocol":"evil\u{1b}[31m\u{202e}x"});
         let name = xray_node_name(&ib);
-        assert!(!name.contains('\u{1b}') && !name.contains('\u{202e}'), "{name:?}");
+        assert!(
+            !name.contains('\u{1b}') && !name.contains('\u{202e}'),
+            "{name:?}"
+        );
         assert_eq!(strip_ctrl("a\u{7}b"), "ab");
     }
 }

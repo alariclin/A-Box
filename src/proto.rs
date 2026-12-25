@@ -193,7 +193,11 @@ impl TrojanSpec {
                         "shortIds": [self.short_id],
                         "minClientVer": "1.8.2"
                     }
-                }
+                },
+                // Same sniffing as vless-in: without it domain
+                // cn-block/whitelist rules never see trojan
+                // traffic addressed by IP (v211 protocol audit).
+                "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}
             }),
             _ => json!({
                 "type": "trojan",
@@ -304,7 +308,8 @@ impl SocksSpec {
                     "listen": self.listen,
                     "port": self.port,
                     "protocol": "socks",
-                    "settings": settings
+                    "settings": settings,
+                    "sniffing": {"enabled": true, "destOverride": ["http", "tls", "quic"], "routeOnly": true}
                 })
             }
             _ => {
@@ -343,7 +348,7 @@ impl SocksSpec {
 fn skeleton(core: CoreKind) -> Value {
     match core {
         CoreKind::SingBox => json!({
-            "log": {"level": "warn", "timestamp": true},
+            "log": {"disabled": true, "level": "panic", "timestamp": true},
             "inbounds": [],
             // S2: sing-box block outbound is deprecated/removed
             // upstream and unreferenced (reject action instead).
@@ -351,9 +356,10 @@ fn skeleton(core: CoreKind) -> Value {
             "route": {"final": "direct", "auto_detect_interface": true, "rules": []}
         }),
         _ => json!({
-            "log": {"loglevel": "warning"},
+            "log": {"loglevel": "none"},
             "inbounds": [],
-            "outbounds": [{"tag": "direct", "protocol": "freedom"},
+            "outbounds": [{"tag": "direct", "protocol": "freedom",
+                           "settings": {"domainStrategy": "UseIPv4v6"}},
                           {"tag": "block", "protocol": "blackhole"}],
             "routing": {"domainStrategy": "AsIs", "rules": []}
         }),
@@ -406,9 +412,7 @@ fn port_spans(ib: &Value) -> Vec<(u64, u64)> {
                         Some((a, b)) => {
                             let (a, b) = (a.trim().parse::<u64>(), b.trim().parse::<u64>());
                             match (a, b) {
-                                (Ok(lo), Ok(hi)) if lo >= 1 && lo <= hi && hi <= 65535 => {
-                                    (lo, hi)
-                                }
+                                (Ok(lo), Ok(hi)) if lo >= 1 && lo <= hi && hi <= 65535 => (lo, hi),
                                 _ => (1, 65535),
                             }
                         }
@@ -496,7 +500,9 @@ fn transports(ib: &Value) -> (bool, bool) {
             // Explicit network pin (xray settings.network /
             // sing-box network) narrows the bind.
             // sing-box network may be an array ["tcp","udp"].
-            let net_val = ib.pointer("/settings/network").or_else(|| ib.get("network"));
+            let net_val = ib
+                .pointer("/settings/network")
+                .or_else(|| ib.get("network"));
             if let Some(arr) = net_val.and_then(|v| v.as_array()) {
                 let has = |n: &str| arr.iter().any(|v| v.as_str() == Some(n));
                 return match (has("tcp"), has("udp")) {
@@ -886,8 +892,7 @@ fn apply_addon_preserving(
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     let _ = tx::chown_service_config(root, &rel);
@@ -1158,8 +1163,7 @@ pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<S
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     Ok(vec![format!(
@@ -1537,10 +1541,13 @@ pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result
         .lines()
         .filter_map(|l| {
             let l = l.trim_start();
-            let l = l.strip_prefix("export ").map(|r| r.trim_start()).unwrap_or(l);
+            let l = l
+                .strip_prefix("export ")
+                .map(|r| r.trim_start())
+                .unwrap_or(l);
             l.strip_prefix("MODE=")
         })
-        .last()
+        .next_back()
         .unwrap_or("")
         .trim()
         .trim_matches(['"', '\''])
@@ -1601,8 +1608,7 @@ pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     let _ = tx::chown_service_config(root, &rel);
@@ -2373,10 +2379,22 @@ mod sweep_v210_b_proto {
     }
     #[test]
     fn transports_network_array_and_comma_ports() {
-        assert_eq!(transports(&json!({"type":"vless","network":["tcp","udp"]})), (true, true));
-        assert_eq!(transports(&json!({"type":"vless","network":["udp"]})), (false, true));
-        assert_eq!(port_spans(&json!({"port":"443,8443"})), vec![(443,443),(8443,8443)]);
-        assert!(!spans_any_overlap(&port_spans(&json!({"port":"443,8443"})), &[(1000,1000)]));
+        assert_eq!(
+            transports(&json!({"type":"vless","network":["tcp","udp"]})),
+            (true, true)
+        );
+        assert_eq!(
+            transports(&json!({"type":"vless","network":["udp"]})),
+            (false, true)
+        );
+        assert_eq!(
+            port_spans(&json!({"port":"443,8443"})),
+            vec![(443, 443), (8443, 8443)]
+        );
+        assert!(!spans_any_overlap(
+            &port_spans(&json!({"port":"443,8443"})),
+            &[(1000, 1000)]
+        ));
     }
     #[test]
     fn listen_overlap_matrix() {

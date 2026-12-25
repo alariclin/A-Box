@@ -689,9 +689,7 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
                 Some("hy2-in") => present
                     .iter()
                     .any(|(c, t)| c == "hysteria" && t == "hy2-in"),
-                Some(tag) => present
-                    .iter()
-                    .any(|(c, t)| c == spec_core && t == tag),
+                Some(tag) => present.iter().any(|(c, t)| c == spec_core && t == tag),
                 None => true,
             });
             if links.len() != before {

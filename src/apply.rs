@@ -379,7 +379,6 @@ pub fn config_state_files(
                 "manifest policy is not an object; refusing",
             ));
         }
-        let pol = pol;
         let rel = crate::schema::POLICY_REL;
         let cur = crate::schema::merged_policy(read_json(root, rel)?, pol, now);
         files.push((
@@ -1500,7 +1499,10 @@ fn stage_backup(src: &Path) -> io::Result<StagedBackup> {
                 format!("size mismatch: {rel}"),
             ));
         }
-        if !ct_eq(&tx::sha256_hex(&data), &f["sha256"].as_str().unwrap_or("").to_ascii_lowercase()) {
+        if !ct_eq(
+            &tx::sha256_hex(&data),
+            &f["sha256"].as_str().unwrap_or("").to_ascii_lowercase(),
+        ) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("sha256 mismatch: {rel}"),
@@ -4291,8 +4293,9 @@ mod sweep_v210_b_apply {
         assert!(routing_state_unified(&json!({"rules":"foreign"}), &[]).is_err());
         assert!(routing_state_unified(&json!({"rules":["foreign"]}), &[]).is_err());
         assert!(routing_state_unified(&json!({}), &[json!("foreign")]).is_err());
-        assert!(routing_state_unified(
-            &json!({"rules":[{"match":42,"action":"direct"}]}), &[]).is_err());
+        assert!(
+            routing_state_unified(&json!({"rules":[{"match":42,"action":"direct"}]}), &[]).is_err()
+        );
         assert!(routing_state_unified(&json!({"presets":"foreign"}), &[]).is_err());
         assert!(routing_state_unified(&json!({"outbounds":"foreign"}), &[]).is_err());
     }

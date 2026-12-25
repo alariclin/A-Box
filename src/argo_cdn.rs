@@ -1234,8 +1234,7 @@ fn valid_wg_key(k: &str) -> bool {
         }
     };
     let bytes = k.as_bytes();
-    bytes[..43].iter().all(|&c| val(c).is_some())
-        && val(bytes[42]).is_some_and(|v| v & 0x03 == 0)
+    bytes[..43].iter().all(|&c| val(c).is_some()) && val(bytes[42]).is_some_and(|v| v & 0x03 == 0)
 }
 
 fn valid_cidr(c: &str, v6: bool) -> bool {

@@ -1601,8 +1601,7 @@ fn deploy_converge(
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     for (rel, _, _) in &files {
@@ -2933,12 +2932,12 @@ fn wcfg(root: &std::path::Path, rel: &str, singbox: bool) -> std::io::Result<Val
             }
         }
         Err(_) if singbox => Ok(
-            json!({"log":{"level":"warn","timestamp":true},"inbounds":[],
+            json!({"log":{"disabled":true,"level":"panic","timestamp":true},"inbounds":[],
             // S2: no deprecated sing-box block outbound (unreferenced).
             "outbounds":[{"type":"direct","tag":"direct"}],
             "route":{"final":"direct","auto_detect_interface":true,"rules":[]}}),
         ),
-        Err(_) => Ok(json!({"log":{"loglevel":"warning"},"inbounds":[],
+        Err(_) => Ok(json!({"log":{"loglevel":"none"},"inbounds":[],
             "outbounds":[{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],
             "routing":{"domainStrategy":"AsIs","rules":[]}})),
     }
@@ -4595,6 +4594,21 @@ const TUNE_REL: &str = "etc/sysctl.d/99-A-Box-tune.conf";
 const TUNE_SNAP_REL: &str = "etc/ddr/tune-backup/sysctl.conf";
 const TUNE_BODY: &str = "# A-Box tuning\nnet.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr\nnet.ipv4.tcp_fastopen=3\nfs.file-max=1048576\n";
 
+/// v211: legacy tuning disabled IPv6 outright
+/// (net.ipv6.conf.*.disable_ipv6=1), which breaks dual-stack
+/// egress (UseIPv4v6 / mode 46). Strip those lines wherever
+/// A-Box owns the file (snapshot + restore); foreign sysctl
+/// files are never edited.
+fn strip_disable_ipv6(text: &str) -> String {
+    text.lines()
+        .filter(|l| {
+            let t = l.trim();
+            !(t.starts_with("net.ipv6.conf.") && t.contains(".disable_ipv6"))
+        })
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
 /// N25 (optimize): apply tuning. The pre-tuning snapshot is
 /// written ONCE -- re-applying must never overwrite it with
 /// the already-tuned body, or restore would restore tuning.
@@ -4624,7 +4638,8 @@ fn optimize_apply(
         // If the current file already IS our tuning (snapshot
         // lost / old version), the pre-tuning state is "no
         // file", not the tuned body.
-        let snap_body = if prev == TUNE_BODY { "" } else { &prev };
+        let stripped = strip_disable_ipv6(&prev);
+        let snap_body = if prev == TUNE_BODY { "" } else { &stripped };
         tx::atomic_write(&snap_path, snap_body.as_bytes(), 0o600)?;
     }
     tx::atomic_write(&path, TUNE_BODY.as_bytes(), 0o644)?;
@@ -4675,7 +4690,7 @@ fn optimize_restore(
             Err(e) => return Err(e),
         }
     } else {
-        tx::atomic_write(&path, prev.as_bytes(), 0o644)?;
+        tx::atomic_write(&path, strip_disable_ipv6(&prev).as_bytes(), 0o644)?;
     }
     if live {
         exec.run(&["sysctl", "--system"]).map_err(|e| {

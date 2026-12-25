@@ -233,7 +233,8 @@ fn iptables_generate_ssh_first_v4_v6_and_remove() {
         FwBackend::Iptables(IptablesVariant::Legacy),
         &spec(),
     ));
-    assert_eq!(remove[0], "iptables-legacy -D INPUT -j ABOX");
+    // v211: remove deletes EVERY ABOX jump (probe step), not one.
+    assert_eq!(remove[0], "iptables-legacy -S INPUT");
     assert!(remove.contains(&"ip6tables-legacy -X ABOX".to_string()));
 }
 

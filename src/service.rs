@@ -374,9 +374,7 @@ fn pick_shell(root: &Path) -> io::Result<&'static str> {
         let p = root.join(shell.trim_start_matches('/'));
         if fs::symlink_metadata(&p)
             .map(|m| {
-                m.is_file()
-                    && !m.file_type().is_symlink()
-                    && m.permissions().mode() & 0o111 != 0
+                m.is_file() && !m.file_type().is_symlink() && m.permissions().mode() & 0o111 != 0
             })
             .unwrap_or(false)
         {
@@ -848,8 +846,7 @@ pub fn apply_units(root: &Path, cores: &[&str], init: Init) -> io::Result<Vec<St
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     // B-C24: bound unit log growth where logrotate exists.
@@ -1254,8 +1251,7 @@ pub fn rollback_core(
     match r {
         Ok(()) => tx.commit()?,
         Err(e) => {
-            let _ = tx.rollback();
-            return Err(e);
+            return Err(crate::tx::err_with_rollback(e, tx.rollback()));
         }
     }
     // tx.write already lands 0o755; no post-commit chmod (it
@@ -1377,7 +1373,7 @@ mod ds107_tests {
         b[64..68].copy_from_slice(&1u32.to_le_bytes()); // p_type=PT_LOAD
         b[68..72].copy_from_slice(&5u32.to_le_bytes()); // p_flags=R+X
         b[72..80].copy_from_slice(&0u64.to_le_bytes());
-    b[80..96].copy_from_slice(&[0u8; 16]); // p_vaddr/p_paddr
+        b[80..96].copy_from_slice(&[0u8; 16]); // p_vaddr/p_paddr
         b[96..104].copy_from_slice(&128u64.to_le_bytes()); // p_filesz
         b[104..112].copy_from_slice(&128u64.to_le_bytes()); // p_memsz
         b

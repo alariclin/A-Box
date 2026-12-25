@@ -651,7 +651,9 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
                 any_config = true;
                 // Top-level listen only: the nested trafficStats
                 // listen must not resurrect a deleted hy2 inbound.
-                if y.lines().any(|l| l.starts_with("listen:")) {
+                if y.lines()
+                    .any(|l| crate::domain::yaml_top_key(l) == Some("listen"))
+                {
                     present.push(("hysteria".into(), "hy2-in".into()));
                 }
             }

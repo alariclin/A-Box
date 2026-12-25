@@ -1896,7 +1896,10 @@ pub fn hy2_listen_ports(text: &str) -> Vec<u16> {
     let mut ports: Vec<u16> = Vec::new();
     for line in text.lines() {
         // Top-level only: any indentation means a nested block.
-        let Some(rest) = line.strip_prefix("listen:") else {
+        let Some(rest) = crate::domain::yaml_top_entry(line)
+            .filter(|(k, _)| *k == "listen")
+            .map(|(_, v)| v)
+        else {
             continue;
         };
         let rest = rest.split('#').next().unwrap_or("").trim();

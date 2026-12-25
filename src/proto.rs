@@ -659,7 +659,10 @@ pub fn check_cross_core_collision(
         };
         if let Some(text) = hy2_text {
             for line in text.lines() {
-                let Some(rest) = line.strip_prefix("listen:") else {
+                let Some(rest) = crate::domain::yaml_top_entry(line)
+                    .filter(|(k, _)| *k == "listen")
+                    .map(|(_, v)| v)
+                else {
                     continue;
                 };
                 // N-54: strip a trailing YAML comment before
@@ -1248,7 +1251,9 @@ fn hy2_yaml_present(root: &Path) -> io::Result<bool> {
         root.join("etc/hysteria/config.yaml"),
         crate::safe_open::CAP_CONFIG_BYTES,
     ) {
-        Ok(y) => Ok(y.lines().any(|l| l.starts_with("listen:"))),
+        Ok(y) => Ok(y
+            .lines()
+            .any(|l| crate::domain::yaml_top_key(l) == Some("listen"))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(io::Error::new(
             e.kind(),

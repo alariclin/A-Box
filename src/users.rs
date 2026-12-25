@@ -110,7 +110,7 @@ pub fn valid_name(name: &str) -> bool {
 /// shapeless registry (`[]`, `null`, `{}`, `"users": {}`) is
 /// corrupt, not an empty user set -- treating it as empty lets a
 /// sync wipe live users or an add overwrite the whole registry.
-fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
+pub(crate) fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
     let bad = |why: &str| invalid(format!("user registry {what} corrupt: {why}"));
     let obj = v.as_object().ok_or_else(|| bad("not a JSON object"))?;
     match obj.get("core").and_then(|x| x.as_str()) {
@@ -1075,6 +1075,13 @@ pub fn sync_users(root: &Path, core_name: &str, tag: &str) -> io::Result<Vec<Str
             }
             let protocol = live_protocol.as_str();
             check_enabled_credentials(&enabled, protocol)?;
+            // R4-2 (hardening; the claimed panic was falsified
+            // -- serde_json index-assign materialises a missing
+            // settings object): make the container explicit
+            // instead of relying on that behaviour.
+            if inbound.get("settings").is_none() {
+                inbound["settings"] = json!({});
+            }
             // Clients not owned by this registry (the main
             // credential, foreign entries) survive the sync;
             // registry-owned rows are rebuilt from enabled users
@@ -1487,9 +1494,11 @@ fn strip_hy2_auth(text: &str) -> String {
     }
     loop {
         let lines: Vec<&str> = out.split_inclusive('\n').collect();
-        let Some(i) = lines.iter().position(|l| {
-            l.starts_with("auth:") || l.starts_with("\"auth\":") || l.starts_with("'auth':")
-        }) else {
+        // R4-3: `auth :` / `"auth" :` strip like `auth:`.
+        let Some(i) = lines
+            .iter()
+            .position(|l| crate::domain::yaml_top_key(l) == Some("auth"))
+        else {
             return out;
         };
         let mut j = i + 1;
@@ -1535,11 +1544,10 @@ fn sync_hy2_yaml(
         if t.starts_with('#') {
             continue;
         }
-        if t.starts_with("auth:")
-            || t.starts_with("\"auth\":")
-            || t.starts_with("'auth':")
-            || t.starts_with("{auth:")
-            || t.contains(", auth:")
+        // R4-3: any spelling of an auth key the stripper did
+        // not remove (indented, flow, spaced/quoted flow).
+        if crate::domain::yaml_top_key(t) == Some("auth")
+            || crate::domain::yaml_flow_key_present(t, "auth")
         {
             return Err(invalid(
                 "hy2 config has an auth block in an unsupported shape; refusing to append a duplicate auth key",
@@ -1593,9 +1601,14 @@ fn sync_hy2_yaml(
         }
         let secret = u.get("secret").and_then(|v| v.as_str()).unwrap_or("");
         check_yaml_secret("user secret", secret)?;
+        // S4-1: a scalar-like login (`true`, `123`, `on`)
+        // emitted plain re-parses as bool/int/null in YAML
+        // 1.1, not as the username string. yaml_plain_or_quote
+        // keeps ordinary names byte-identical and quotes the
+        // scalar-like ones (same rule as proxy-group names).
         block.push_str(&format!(
             "    {}: {}\n",
-            name,
+            crate::ops::yaml_plain_or_quote(name),
             crate::ops::yaml_quote(secret)
         ));
     }
@@ -2856,5 +2869,102 @@ mod round2_users {
         )
         .is_err());
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod round4_users {
+    use super::*;
+    fn root(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-r4-users-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|x| x.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(r.join("etc/ddr/users.d")).unwrap();
+        fs::create_dir_all(r.join("usr/local/etc/xray")).unwrap();
+        r
+    }
+    #[test]
+    fn r4_2_xray_inbound_missing_settings_syncs_not_panics() {
+        // Round4 claimed serde_json index-assign through a
+        // missing settings key panics; measured: it materialises
+        // the object. All client-shape protocols sync cleanly.
+        for proto in ["vless", "trojan", "vmess"] {
+            let r = root(&format!("nosettings-{proto}"));
+            let reg = json!({"core":"xray","tag":"vless-in","protocol":proto,
+                "users":[{"name":"alice","uuid":"11111111-1111-1111-1111-111111111111","secret":"alicepw","email":"vless-in/alice"}]});
+            write_registry(&r, &reg).unwrap();
+            fs::write(
+                r.join("usr/local/etc/xray/config.json"),
+                format!(r#"{{"inbounds":[{{"tag":"vless-in","protocol":"{proto}","port":443}}]}}"#),
+            )
+            .unwrap();
+            sync_users(&r, "xray", "vless-in").unwrap();
+            let _ = fs::remove_dir_all(&r);
+        }
+        let r = root("nosettings");
+        let reg = json!({"core":"xray","tag":"vless-in","protocol":"vless",
+            "users":[{"name":"alice","uuid":"11111111-1111-1111-1111-111111111111","secret":"alicepw","email":"vless-in/alice"}]});
+        write_registry(&r, &reg).unwrap();
+        fs::write(
+            r.join("usr/local/etc/xray/config.json"),
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","port":443}]}"#,
+        )
+        .unwrap();
+        sync_users(&r, "xray", "vless-in").unwrap();
+        let cfg: Value = serde_json::from_str(
+            &fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            cfg["inbounds"][0]["settings"]["clients"][0]["email"],
+            json!("vless-in/alice")
+        );
+        let _ = fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn r4_3_spaced_quoted_auth_key_stripped_not_duplicated() {
+        for head in ["auth :", "\"auth\" :", "'auth' :", "\"auth\":"] {
+            let text = format!("listen: :443\n{head}\n  type: password\n  password: oldpw\n");
+            let out = sync_hy2_yaml(&text, &[], "mainpw", true).unwrap();
+            assert_eq!(out.matches("auth").count(), 1, "{head}: {out}");
+            assert!(!out.contains("oldpw"), "{head}: {out}");
+        }
+        // Inline flow value under a top-level auth key strips
+        // with its line; a flow-mapping document fails closed.
+        let out = sync_hy2_yaml(
+            "listen: :443\nauth : {type: password, password: oldpw}\n",
+            &[],
+            "mainpw",
+            true,
+        )
+        .unwrap();
+        assert!(!out.contains("oldpw"), "{out}");
+        assert!(sync_hy2_yaml(
+            "{listen: :443, auth : {type: password}}\n",
+            &[],
+            "mainpw",
+            true
+        )
+        .is_err());
+    }
+    #[test]
+    fn s4_1_scalar_like_username_quoted_in_userpass() {
+        for name in ["true", "123", "on", "null", "1.5", "0x1a"] {
+            let users = vec![json!({"name":name,"login":name,"secret":"s"})];
+            let out = sync_hy2_yaml("listen: :443\n", &users, "mainpw", true).unwrap();
+            assert!(
+                out.contains(&format!("    \"{name}\": \"s\"\n")),
+                "{name}: {out}"
+            );
+        }
+        // Plain names stay plain (byte-stable generated shape).
+        let users = vec![json!({"name":"alice","login":"alice","secret":"s"})];
+        let out = sync_hy2_yaml("listen: :443\n", &users, "mainpw", true).unwrap();
+        assert!(out.contains("    alice: \"s\"\n"), "{out}");
     }
 }

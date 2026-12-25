@@ -63,11 +63,21 @@ fn secret_key_found(v: &Value, path: &str, out: &mut Vec<String>) {
         // Normalize separators so hyphen/dot/space variants
         // ("private-key", "api.key", "api key") match the
         // underscore forms below.
-        let lk: String = k
-            .to_lowercase()
-            .chars()
-            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
-            .collect();
+        // CamelCase humps split too (hy2Pass -> hy2_pass,
+        // ssPass -> ss_pass); author/passage stay whole segments.
+        let mut lk = String::new();
+        let mut prev_lower = false;
+        for c in k.chars() {
+            if c.is_ascii_uppercase() && prev_lower {
+                lk.push('_');
+            }
+            prev_lower = c.is_ascii_lowercase() || c.is_ascii_digit();
+            lk.push(if c.is_ascii_alphanumeric() {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            });
+        }
         if lk.contains("password")
             || lk.contains("secret")
             || lk.contains("token")
@@ -88,7 +98,8 @@ fn secret_key_found(v: &Value, path: &str, out: &mut Vec<String>) {
         lk.split(|c: char| !c.is_ascii_alphanumeric()).any(|seg| {
             matches!(
                 seg,
-                "psk" | "auth" | "pass" | "cookie" | "bearer" | "session" | "obfs"
+                "psk" | "auth" | "pass" | "passwd" | "pwd" | "cookie" | "bearer"
+                | "session" | "obfs"
             )
         })
     }
@@ -144,6 +155,11 @@ pub fn valid_match_csv(csv: &str) -> bool {
         let ok = if *tok == "all" {
             toks.len() == 1
         } else if let Some(rest) = tok.strip_prefix("geosite:").or(tok.strip_prefix("geoip:")) {
+            // singbox_geo derive rejects geoip@attr; manifest
+            // must not accept what derive refuses (B-C09).
+            if tok.starts_with("geoip:") && rest.contains('@') {
+                return false;
+            }
             let (name, attr) = match rest.split_once('@') {
                 Some((n, a)) => (n, Some(a)),
                 None => (rest, None),
@@ -321,7 +337,23 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
             None if ports.is_null() => {}
             None => problems.push("deploy.ports must be an object".into()),
             Some(map) => {
+                // B-C09: unknown port keys were silently ignored
+                // by apply; same-number collisions exploded at
+                // deploy. hy2 is UDP-only, so it may share with
+                // TCP-only keys; ss/socks bind both.
+                const PORT_KEYS: &[&str] =
+                    &["vless", "xhttp", "hy2", "ss", "socks", "trojan", "api"];
+                let transports = |k: &str| match k {
+                    "hy2" => (false, true),
+                    "ss" | "socks" => (true, true),
+                    _ => (true, false),
+                };
+                let mut seen: Vec<(&str, u64)> = Vec::new();
                 for (k, v) in map {
+                    if !PORT_KEYS.contains(&k.as_str()) {
+                        problems.push(format!("deploy.ports.{k} unknown port key"));
+                        continue;
+                    }
                     // N-32: integer only (443.0 is not a port).
                     let ok = v
                         .as_u64()
@@ -329,7 +361,19 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
                         .unwrap_or(false);
                     if !ok {
                         problems.push(format!("deploy.ports.{k} must be integer 1-65535"));
+                        continue;
                     }
+                    let n = v.as_u64().unwrap();
+                    for (k2, n2) in &seen {
+                        let (at, au) = transports(k);
+                        let (bt, bu) = transports(k2);
+                        if *n2 == n && ((at && bt) || (au && bu)) {
+                            problems.push(format!(
+                                "deploy.ports.{k} and deploy.ports.{k2} both use port {n}"
+                            ));
+                        }
+                    }
+                    seen.push((k.as_str(), n));
                 }
             }
         }
@@ -379,6 +423,11 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
                 }
             }
             _ => {}
+        }
+    }
+    if let Some(preset) = policy.get("preset") {
+        if !preset.is_null() && !preset.is_object() {
+            problems.push("policy.preset must be an object".into());
         }
     }
     if let Some(warp) = policy.pointer("/preset/warp") {
@@ -665,5 +714,30 @@ mod v207_tests {
             problems.iter().any(|p| p.contains("deploy.ports")),
             "{problems:?}"
         );
+    }
+}
+
+#[cfg(test)]
+mod sweep_v210_b_manifest {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn ports_preset_secret_gates() {
+        let (p, _) = validate(&json!({"version":1,"deploy":{"ports":{"vless":443,"xhttp":443,"bogus":123}}}));
+        assert!(p.iter().any(|x| x.contains("bogus")), "{p:?}");
+        assert!(p.iter().any(|x| x.contains("both use port 443")), "{p:?}");
+        // hy2 UDP may share with vless TCP
+        let (p, _) = validate(&json!({"version":1,"deploy":{"ports":{"vless":443,"hy2":443}}}));
+        assert!(!p.iter().any(|x| x.contains("both use")), "{p:?}");
+        let (p, _) = validate(&json!({"version":1,"policy":{"preset":"x"}}));
+        assert!(p.iter().any(|x| x.contains("preset must be an object")), "{p:?}");
+        for k in ["hy2Pass", "ssPass", "passwd", "pwd"] {
+            let (p, _) = validate(&json!({"version":1,"deploy":{k:"x"}}));
+            assert!(p.iter().any(|x| x.contains("secret-like")), "{k}: {p:?}");
+        }
+        let (p, _) = validate(&json!({"version":1,"deploy":{"author":"a","passage":"b"}}));
+        assert!(!p.iter().any(|x| x.contains("secret-like")), "{p:?}");
+        assert!(!valid_match_csv("geoip:cn@attr"));
+        assert!(valid_match_csv("geosite:cn@attr"));
     }
 }

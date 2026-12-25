@@ -9,7 +9,7 @@ name = "abox-rs"
 # epoch YYYYMMDDNNN, semver patch NNN, dates agree). Bump all three
 # together here and ABOX_BUILD/ABOX_BUILD_EPOCH in install.sh (CI
 # epoch gate fails on drift); src/state.rs reads them via env!.
-version = "0.1.211"
+version = "0.1.212"
 edition = "2021"
 # MSRV tracks the newest std APIs actually used, not the pinned
 # build toolchain (rust-toolchain.toml): slice::as_chunks and
@@ -23,8 +23,8 @@ license = "GPL-3.0-only"
 description = "A-Box proxy deployment and management tool (Rust rewrite of the A-Box shell script)"
 
 [package.metadata.abox]
-build = "2026-12-25-rust-v211"
-build_epoch = 20261225211
+build = "2026-12-25-rust-v212"
+build_epoch = 20261225212
 
 [features]
 # Fault-injection hooks (kill9/sighup/enospc env gate in tx.rs).

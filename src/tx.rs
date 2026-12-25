@@ -299,7 +299,23 @@ pub fn acquire_lock(root: &Path) -> io::Result<Lock> {
         return Err(io::Error::last_os_error());
     }
     let file = unsafe { File::from_raw_fd(fd) };
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    // Brief WouldBlock retry: a forked child inherits the lock fd
+    // until exec (O_CLOEXEC), so a just-released lock can read as
+    // held for a few ms after the owner drops it (CI flake:
+    // n24 specip sequential commits, WouldBlock on re-acquire).
+    // A genuinely concurrent holder still fails after ~2s.
+    let mut rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    for _ in 0..100 {
+        if rc == 0 {
+            break;
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() != io::ErrorKind::WouldBlock {
+            return Err(err);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    }
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }

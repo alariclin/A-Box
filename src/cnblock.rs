@@ -1251,18 +1251,23 @@ fn acl_block_is_managed(block: &str) -> bool {
     // managed block foreign, leaving the cn reject active
     // on cn-block off. Values/entries stay exact (a quoted
     // path or foreign entry is still foreign, R6-2).
-    let nested2 = |line: &str, key: &str| -> Option<String> {
-        if !line.starts_with("  ") || line.starts_with("   ") {
-            return None;
-        }
+    // R12-4: ownership by relative indent level, not exact
+    // space counts: indentless sequence entries (same
+    // indent as `inline:`), a deeper-indented block, geo
+    // lines after the inline entries, and `-  entry`
+    // (extra spaces after the dash) are the same managed
+    // acl; judging them foreign left cn reject active on
+    // off and refused re-inject on on.
+    let indent_of = |line: &str| line.len() - line.trim_start_matches([' ', '\t']).len();
+    let nested = |line: &str, key: &str| -> Option<String> {
         crate::domain::yaml_nested_value(line, key).map(|v| strip_comment(&v).to_string())
     };
     if content.len() == 1
-        && nested2(content[0], "file").as_deref() == Some("/etc/hysteria/abox-cn.acl")
+        && indent_of(content[0]) > 0
+        && nested(content[0], "file").as_deref() == Some("/etc/hysteria/abox-cn.acl")
     {
         return true;
     }
-    let lines = rest.iter().copied();
     let universe = whitelist_universe();
     let mut saw_cn_reject = false;
     let mut saw_entry = false;
@@ -1276,32 +1281,25 @@ fn acl_block_is_managed(block: &str) -> bool {
     let mut saw_inline = false;
     let mut saw_geoip = false;
     let mut saw_geosite = false;
-    for line in lines {
+    // Indent of the acl child mapping level (geo/inline
+    // keys), set by its first key; entries sit at or deeper
+    // than it (indentless sequence = equal).
+    let mut child_indent: Option<usize> = None;
+    for line in rest.iter().copied() {
         // R11-3: blank lines and indented comments inside the
         // block are not foreign content.
         if line.trim().is_empty() || line.trim_start().starts_with('#') {
             continue;
         }
-        if !saw_inline
-            && !saw_geoip
-            && nested2(line, "geoip").as_deref() == Some("/usr/local/share/xray/geoip.dat")
-        {
-            saw_geoip = true;
-        } else if !saw_inline
-            && !saw_geosite
-            && nested2(line, "geosite").as_deref() == Some("/usr/local/share/xray/geosite.dat")
-        {
-            saw_geosite = true;
-        } else if !saw_inline
-            && nested2(line, "inline").is_some_and(|v| v.is_empty() || v.starts_with('#'))
-        {
-            saw_inline = true;
-        } else {
-            let Some(entry) = line.strip_prefix("    - ") else {
-                return false;
-            };
-            let entry = strip_comment(entry);
-            if !saw_inline || entry != entry.trim() || entry.contains(char::is_whitespace) {
+        let indent = indent_of(line);
+        let trimmed = line.trim_start_matches([' ', '\t']);
+        if trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
+            let entry = strip_comment(trimmed[1..].trim_start_matches([' ', '\t']));
+            if !saw_inline
+                || child_indent.is_none_or(|child| indent < child)
+                || entry != entry.trim()
+                || entry.contains(char::is_whitespace)
+            {
                 return false;
             }
             saw_entry = true;
@@ -1320,6 +1318,30 @@ fn acl_block_is_managed(block: &str) -> bool {
             if !hy2_entry_managed(entry, &universe) {
                 return false;
             }
+            continue;
+        }
+        // Nested mapping key at the child level.
+        if indent == 0 {
+            return false;
+        }
+        match child_indent {
+            None => child_indent = Some(indent),
+            Some(child) if child != indent => return false,
+            _ => {}
+        }
+        if !saw_geoip && nested(line, "geoip").as_deref() == Some("/usr/local/share/xray/geoip.dat")
+        {
+            saw_geoip = true;
+        } else if !saw_geosite
+            && nested(line, "geosite").as_deref() == Some("/usr/local/share/xray/geosite.dat")
+        {
+            saw_geosite = true;
+        } else if !saw_inline
+            && nested(line, "inline").is_some_and(|v| v.is_empty() || v.starts_with('#'))
+        {
+            saw_inline = true;
+        } else {
+            return false;
         }
     }
     saw_inline && saw_entry && (saw_cn_reject || (saw_private_reject && saw_direct_all))
@@ -4744,5 +4766,53 @@ mod round11_cnblock {
         assert!(inject_hy2_yaml(foreign, true, &pol()).is_err());
         let off = inject_hy2_yaml(foreign, false, &pol()).unwrap();
         assert!(off.contains("direct(example.com)"), "{off}");
+    }
+}
+
+#[cfg(test)]
+mod round12_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r12_managed_acl_indent_and_order_variants() {
+        // R12-4: indentless entries / deep indent / geo
+        // after entries / extra dash spaces judged foreign:
+        // off returned Ok with cn reject still active.
+        for text in [
+            "listen: :443\nacl:\n  inline:\n  - reject(geosite:cn)\n  - direct(all)\n",
+            "listen: :443\nacl:\n    inline:\n        - reject(geosite:cn)\n        - direct(all)\n",
+            "listen: :443\nacl:\n  inline:\n    - reject(geosite:cn)\n    - direct(all)\n  geoip: /usr/local/share/xray/geoip.dat\n  geosite: /usr/local/share/xray/geosite.dat\n",
+            "listen: :443\nacl:\n  inline:\n    -  reject(geosite:cn)\n    -  direct(all)\n",
+            "listen: :443\nacl:\n    file: /etc/hysteria/abox-cn.acl\n",
+        ] {
+            let off = inject_hy2_yaml(text, false, &pol()).unwrap();
+            assert!(!off.contains("geosite:cn"), "{text:?} off: {off}");
+            assert!(!off.contains("abox-cn.acl"), "{text:?} off: {off}");
+            let on = inject_hy2_yaml(text, true, &pol()).unwrap();
+            assert_eq!(
+                on.matches("\nacl:").count() + on.starts_with("acl:") as usize,
+                1,
+                "{text:?} on: {on}"
+            );
+        }
+        // Foreign entries in the same indent variants stay
+        // foreign (R6-2): refused on on, preserved on off.
+        for foreign in [
+            "listen: :443\nacl:\n  inline:\n  - direct(example.com)\n",
+            "listen: :443\nacl:\n    inline:\n        -  direct(example.com)\n",
+            "listen: :443\nacl:\n  inline:\n    - reject(geosite:cn)\n  geoip: /tmp/evil.dat\n",
+        ] {
+            assert!(
+                inject_hy2_yaml(foreign, true, &pol()).is_err(),
+                "{foreign:?}"
+            );
+            let off = inject_hy2_yaml(foreign, false, &pol()).unwrap();
+            assert!(
+                off.contains("direct(example.com)") || off.contains("/tmp/evil.dat"),
+                "{foreign:?} off: {off}"
+            );
+        }
     }
 }

@@ -1855,3 +1855,31 @@ mod round11_wallos {
         assert!(!hy2_config_altport80("acme:\n  http: {altPort: 8080}\n"));
     }
 }
+
+#[cfg(test)]
+mod round12_wallos {
+    use super::*;
+    #[test]
+    fn r12_acme_marker_multiline_comment_apostrophe() {
+        // R12-1/2: marker+indent, explicit-key comment,
+        // multiline flow value, flow comment and a plain
+        // apostrophe in dir all read as not-configured or
+        // lost fields.
+        for text in [
+            "---\n  acme:\n    domains: [a.example.com]\n    type: dns\n    dir: /etc/hysteria/acme\n",
+            "? acme # mine\n:\n  domains: [a.example.com]\n  type: dns\n  dir: /etc/hysteria/acme\n",
+            "acme: {type: dns,\n  domains: [a.example.com], dir: /etc/hysteria/acme}\nlisten: :8443\n",
+            "acme: { # mine }\n  domains: [a.example.com], type: dns, dir: /etc/hysteria/acme}\n",
+        ] {
+            let f = parse_hy2_acme_config(text);
+            assert_eq!(f.domain, "a.example.com", "{text:?}");
+            assert_eq!(f.challenge, "dns", "{text:?}");
+            assert_eq!(f.dir, "/etc/hysteria/acme", "{text:?}");
+        }
+        let f = parse_hy2_acme_config(
+            "acme: {domains: [a.example.com], type: dns, dir: /etc/it's/acme, email: a@example.com}\n",
+        );
+        assert_eq!(f.dir, "/etc/it's/acme");
+        assert_eq!(f.email, "a@example.com");
+    }
+}

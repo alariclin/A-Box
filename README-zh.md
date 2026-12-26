@@ -50,7 +50,7 @@ A-Box 用于在 Linux VPS 上部署和维护代理与网络服务：安装和配
 在 VPS 上运行这一行即可：
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/3a75b4a4e1cbe6f438b3f229be7bd201f2d3bf75/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/f03814451a727874e146a6af09a276597f1299ef/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 - 第三方镜像仅作传输通道、不是官方入口：先下载，与上面官方来源逐字节比对（`cmp`）通过后才运行。安装程序运行前会校验签名下载；缺少 `python3`/`openssl` 需降级校验时会在屏幕上明示。

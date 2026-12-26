@@ -168,7 +168,10 @@ jobs:
             # v211 opt=s: sweep fixes measured 5,142,184 B in CI
             # (2026-12-25); gate 5,100,000 -> 5,200,000 rather
             # than dropping opt=s (user direction v210).
-            max_size: 5200000
+            # v219 round7 measured 5,200,904 B in CI
+            # (2026-12-26); gate 5,200,000 -> 5,300,000
+            # (user-approved).
+            max_size: 5300000
           - arch: aarch64
             target: aarch64-unknown-linux-musl
             # v211 opt=s: sweep fixes measured 4,407,128 B in CI

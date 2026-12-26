@@ -254,25 +254,399 @@ pub fn yaml_top_entry(line: &str) -> Option<(&str, &str)> {
 /// R4-3: a flow-mapping spelling of `key` on one line
 /// (`{auth: ...}`, `{ auth : ...}`, `..., "auth": ...}`), the
 /// shape block strippers cannot remove and gates must refuse.
+/// R6-3: explicit flow keys (`{? auth : ...}`), escaped
+/// double-quoted keys (`"au\u0074h":`) and null-valued flow
+/// keys (`{auth}`) are the same key and count too.
 pub fn yaml_flow_key_present(line: &str, key: &str) -> bool {
-    // R5-3: zero-to-many spaces/tabs after `{`/`,` and before
-    // the colon are all legal flow spellings (`,auth:` slipped
-    // past the old exactly-one-space forms).
-    let spellings = [key.to_string(), format!("\"{key}\""), format!("'{key}'")];
+    yaml_flow_key_shape(line, key).is_some()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum YamlKeyForm {
+    Plain,
+    DoubleQuoted,
+    SingleQuoted,
+}
+
+struct YamlKeyToken<'a> {
+    decoded: String,
+    rest: &'a str,
+    form: YamlKeyForm,
+    escaped: bool,
+}
+
+/// Decode a YAML double-quoted scalar at the start of `s`
+/// (which must begin with `"`), resolving every escape form
+/// that can spell a plain key letter (`\xXX`, `\uXXXX`,
+/// `\UXXXXXXXX`, plus the single-letter escapes).
+fn yaml_double_quoted(s: &str) -> Option<(String, &str, bool)> {
+    let mut out = String::new();
+    let mut escaped = false;
+    let mut chars = s[1..].char_indices();
+    while let Some((i, c)) = chars.next() {
+        match c {
+            '"' => return Some((out, &s[1 + i + 1..], escaped)),
+            '\\' => {
+                escaped = true;
+                let (_, e) = chars.next()?;
+                let hex = |chars: &mut std::str::CharIndices<'_>, n: usize| -> Option<char> {
+                    let mut v: u32 = 0;
+                    for _ in 0..n {
+                        let (_, h) = chars.next()?;
+                        v = v.checked_mul(16)?.checked_add(h.to_digit(16)?)?;
+                    }
+                    char::from_u32(v)
+                };
+                let decoded = match e {
+                    '0' => '\0',
+                    'a' => '\u{7}',
+                    'b' => '\u{8}',
+                    't' | '\t' => '\t',
+                    'n' => '\n',
+                    'v' => '\u{b}',
+                    'f' => '\u{c}',
+                    'r' => '\r',
+                    'e' => '\u{1b}',
+                    ' ' => ' ',
+                    '"' => '"',
+                    '/' => '/',
+                    '\\' => '\\',
+                    'N' => '\u{85}',
+                    '_' => '\u{a0}',
+                    'L' => '\u{2028}',
+                    'P' => '\u{2029}',
+                    'x' => hex(&mut chars, 2)?,
+                    'u' => hex(&mut chars, 4)?,
+                    'U' => hex(&mut chars, 8)?,
+                    _ => return None,
+                };
+                out.push(decoded);
+            }
+            _ => out.push(c),
+        }
+    }
+    None
+}
+
+/// Decode a YAML single-quoted scalar at the start of `s`
+/// (`''` is an embedded quote; no other escapes exist).
+fn yaml_single_quoted(s: &str) -> Option<(String, &str)> {
+    let mut out = String::new();
+    let mut chars = s[1..].char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if c == '\'' {
+            if chars.peek().is_some_and(|(_, n)| *n == '\'') {
+                chars.next();
+                out.push('\'');
+            } else {
+                return Some((out, &s[1 + i + 1..]));
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    None
+}
+
+/// One YAML mapping-key token at the start of `s`: plain,
+/// double-quoted (escapes decoded) or single-quoted.
+fn yaml_key_token(s: &str) -> Option<YamlKeyToken<'_>> {
+    if s.starts_with('"') {
+        let (decoded, rest, escaped) = yaml_double_quoted(s)?;
+        Some(YamlKeyToken {
+            decoded,
+            rest,
+            form: YamlKeyForm::DoubleQuoted,
+            escaped,
+        })
+    } else if s.starts_with('\'') {
+        let (decoded, rest) = yaml_single_quoted(s)?;
+        Some(YamlKeyToken {
+            decoded,
+            rest,
+            form: YamlKeyForm::SingleQuoted,
+            escaped: false,
+        })
+    } else {
+        let end = s
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .unwrap_or(s.len());
+        if end == 0 {
+            return None;
+        }
+        Some(YamlKeyToken {
+            decoded: s[..end].to_string(),
+            rest: &s[end..],
+            form: YamlKeyForm::Plain,
+            escaped: false,
+        })
+    }
+}
+
+/// Skip YAML anchor (`&name`) / tag (`!!str`, `!<...>`, `!x`)
+/// prefixes before a key; returns (rest, had_prefix).
+fn yaml_skip_anchor_tag(mut s: &str) -> (&str, bool) {
+    let mut had = false;
+    loop {
+        let t = s.trim_start_matches([' ', '\t']);
+        if let Some(r) = t.strip_prefix('&') {
+            let end = r
+                .find(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | ','))
+                .unwrap_or(r.len());
+            if end == 0 {
+                break;
+            }
+            s = &r[end..];
+            had = true;
+        } else if t.starts_with('!') {
+            let end = if t.starts_with("!<") {
+                match t.find('>') {
+                    Some(i) => i + 1,
+                    None => break,
+                }
+            } else {
+                t.find(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | ','))
+                    .unwrap_or(t.len())
+            };
+            if end <= 1 {
+                break;
+            }
+            s = &t[end..];
+            had = true;
+        } else {
+            break;
+        }
+    }
+    (s.trim_start_matches([' ', '\t']), had)
+}
+
+/// Shape name when `line` carries `key` as a flow-mapping key
+/// in any spelling; None otherwise.
+fn yaml_flow_key_shape(line: &str, key: &str) -> Option<&'static str> {
     for (i, c) in line.char_indices() {
         if c != '{' && c != ',' {
             continue;
         }
-        let rest = line[i + c.len_utf8()..].trim_start_matches([' ', '\t']);
-        for spelling in &spellings {
-            if let Some(after) = rest.strip_prefix(spelling.as_str()) {
-                if after.trim_start_matches([' ', '\t']).starts_with(':') {
-                    return true;
-                }
+        let mut rest = line[i + c.len_utf8()..].trim_start_matches([' ', '\t']);
+        let mut explicit = false;
+        if let Some(r) = rest.strip_prefix('?') {
+            if r.starts_with([' ', '\t']) {
+                explicit = true;
+                rest = r.trim_start_matches([' ', '\t']);
+            }
+        }
+        let (rest, anchored) = yaml_skip_anchor_tag(rest);
+        let Some(tok) = yaml_key_token(rest) else {
+            continue;
+        };
+        if tok.decoded != key {
+            continue;
+        }
+        let after = tok.rest.trim_start_matches([' ', '\t']);
+        // `{key: v}`, `{key : v}`, and null-valued `{key}` /
+        // `{key, ...}` are all the same mapping key.
+        if after.starts_with([':', ',', '}']) {
+            return Some(if explicit {
+                "explicit flow key"
+            } else if tok.escaped {
+                "escaped quoted flow key"
+            } else if tok.form != YamlKeyForm::Plain {
+                "quoted flow key"
+            } else if anchored {
+                "anchored/tagged flow key"
+            } else {
+                "flow key"
+            });
+        }
+    }
+    None
+}
+
+struct YamlBlockKey<'a> {
+    decoded: String,
+    /// Value text after the colon (empty for explicit keys).
+    value: &'a str,
+    form: YamlKeyForm,
+    escaped: bool,
+    explicit: bool,
+    anchored: bool,
+    spaced_colon: bool,
+    glued_colon: bool,
+}
+
+/// Parse a block-mapping key at the start of `body` (indent,
+/// sequence dash and document marker already removed by the
+/// caller): plain/quoted/escaped, explicit `? key`, optional
+/// anchor/tag prefix, optional spaces before the colon.
+fn yaml_block_key(body: &str) -> Option<YamlBlockKey<'_>> {
+    let mut explicit = false;
+    let mut rest = body;
+    if let Some(r) = rest.strip_prefix('?') {
+        if r.starts_with([' ', '\t']) || r.is_empty() {
+            explicit = true;
+            rest = r.trim_start_matches([' ', '\t']);
+            if rest.is_empty() {
+                return None;
             }
         }
     }
-    false
+    let (rest, anchored) = yaml_skip_anchor_tag(rest);
+    let tok = yaml_key_token(rest)?;
+    if explicit {
+        // `? key`, `? key : value`, `? key # comment`.
+        let after = tok.rest.trim_start_matches([' ', '\t']);
+        if after.is_empty() || after.starts_with([':', '#']) {
+            return Some(YamlBlockKey {
+                decoded: tok.decoded,
+                value: "",
+                form: tok.form,
+                escaped: tok.escaped,
+                explicit,
+                anchored,
+                spaced_colon: false,
+                glued_colon: false,
+            });
+        }
+        return None;
+    }
+    let spaced_colon = tok.rest.starts_with([' ', '\t']);
+    let after = tok.rest.trim_start_matches([' ', '\t']);
+    let value = after.strip_prefix(':')?;
+    let glued_colon = !value.is_empty() && !value.starts_with([' ', '\t']);
+    Some(YamlBlockKey {
+        decoded: tok.decoded,
+        value,
+        form: tok.form,
+        escaped: tok.escaped,
+        explicit,
+        anchored,
+        spaced_colon,
+        glued_colon,
+    })
+}
+
+/// R6-3 fail-closed gate: describe the first suspicious
+/// (non-generated-shape) top-level spelling of `key` in a
+/// Hy2 YAML text, or None when every occurrence is either the
+/// exact generated head (`key:` at column 0) or — only when
+/// `allow_nested` — clearly nested under a mapping ancestor
+/// (masquerade.proxy.acl is not the top-level acl). Explicit
+/// keys, escaped/quoted keys, flow keys, BOM, indentation,
+/// spaced/glued colons, anchors/tags and document markers are
+/// all suspicious: callers refuse by name instead of appending
+/// a duplicate key. The description never carries line text
+/// (an auth line may hold a secret).
+pub fn yaml_suspicious_top_key(text: &str, key: &str, allow_nested: bool) -> Option<String> {
+    let mut stack: Vec<usize> = Vec::new();
+    let mut pending_explicit = false;
+    for (idx, raw) in text.lines().enumerate() {
+        let line_no = idx + 1;
+        let bom = raw.starts_with('\u{feff}');
+        let line = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let trimmed = &line[indent..];
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        // Flow spelling anywhere on the line (a nested flow
+        // value included) is refused: block strippers cannot
+        // remove it and proving it nested needs a full parser.
+        if let Some(shape) = yaml_flow_key_shape(line, key) {
+            return Some(format!("{shape} '{key}' at line {line_no}"));
+        }
+        // `?` alone on a line: the key scalar follows.
+        if pending_explicit {
+            pending_explicit = false;
+            let (body, _) = yaml_skip_anchor_tag(trimmed);
+            if yaml_key_token(body).is_some_and(|t| t.decoded == key && t.rest.trim().is_empty()) {
+                return Some(format!("explicit key '{key}' at line {line_no}"));
+            }
+        }
+        if trimmed == "?" {
+            pending_explicit = true;
+            continue;
+        }
+        let (mut body, mut body_indent, mut sequenced) = (trimmed, indent, false);
+        if let Some(r) = body.strip_prefix("- ") {
+            body = r.trim_start_matches([' ', '\t']);
+            body_indent = indent + (trimmed.len() - body.len());
+            sequenced = true;
+        } else if body == "-" {
+            continue;
+        }
+        let mut document = false;
+        if let Some(r) = body.strip_prefix("---") {
+            if r.starts_with([' ', '\t']) {
+                document = true;
+                body = r.trim_start_matches([' ', '\t']);
+                if body.is_empty() {
+                    continue;
+                }
+                if let Some(shape) = yaml_flow_key_shape(body, key) {
+                    return Some(format!("{shape} '{key}' at line {line_no}"));
+                }
+            }
+        }
+        // Unterminated quoted key whose visible letters are a
+        // prefix of `key` (multi-line / escaped spelling we
+        // cannot decode on one line): fail closed.
+        if body.starts_with(['"', '\'']) && yaml_key_token(body).is_none() {
+            let letters: String = body.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+            if !letters.is_empty() && key.starts_with(&letters) {
+                return Some(format!("quoted key '{key}' at line {line_no}"));
+            }
+        }
+        let Some(parsed) = yaml_block_key(body) else {
+            continue;
+        };
+        while stack.last().is_some_and(|i| *i >= body_indent) {
+            stack.pop();
+        }
+        let nested = !stack.is_empty();
+        if parsed.decoded == key {
+            let exact = !bom
+                && indent == 0
+                && !sequenced
+                && !document
+                && !parsed.explicit
+                && !parsed.anchored
+                && !parsed.spaced_colon
+                && !parsed.glued_colon
+                && parsed.form == YamlKeyForm::Plain;
+            if !exact && !(allow_nested && nested) {
+                let shape = if bom {
+                    "BOM-headed key"
+                } else if parsed.explicit {
+                    "explicit key"
+                } else if parsed.escaped {
+                    "escaped quoted key"
+                } else if parsed.form != YamlKeyForm::Plain {
+                    "quoted key"
+                } else if parsed.anchored {
+                    "anchored/tagged key"
+                } else if document {
+                    "document-marker key"
+                } else if sequenced {
+                    "sequence key"
+                } else if indent > 0 {
+                    "indented key"
+                } else if parsed.spaced_colon {
+                    "spaced-colon key"
+                } else {
+                    "glued-colon key"
+                };
+                return Some(format!("{shape} '{key}' at line {line_no}"));
+            }
+        }
+        // Only a key with an empty/comment-only value (or an
+        // explicit key, whose value follows) can be a mapping
+        // ancestor for deeper keys.
+        let v = parsed.value.trim();
+        if parsed.explicit || v.is_empty() || v.starts_with('#') {
+            stack.push(body_indent);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

@@ -1085,6 +1085,21 @@ fn push_hy2_outbounds(out: &mut String) {
 
 pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<String> {
     let stripped = strip_hy2_block(text);
+    // R6-3: any non-generated spelling of a top-level acl /
+    // outbounds key that strip did not remove (explicit,
+    // escaped/quoted, flow, BOM, spaced, indented-orphan,
+    // anchored/tagged) refuses by name in both directions:
+    // appending would duplicate the key, and silently leaving
+    // it while claiming cn-block state changed would lie.
+    // Plain exact foreign acl/outbounds keep their existing
+    // handling below; clearly nested keys are not top-level.
+    for key in ["acl", "outbounds"] {
+        if let Some(shape) = crate::domain::yaml_suspicious_top_key(&stripped, key, true) {
+            return Err(invalid(format!(
+                "hysteria config has a suspicious {shape}; refusing to append a duplicate {key} key"
+            )));
+        }
+    }
     if !on {
         // H-04: strip leaves the base loopback ACL, never a bare
         // config. A foreign unmanaged acl: is left exactly as
@@ -1181,30 +1196,36 @@ fn hy2_entry_managed(entry: &str, universe: &BTreeSet<&str>) -> bool {
 }
 
 fn acl_block_is_managed(block: &str) -> bool {
-    // Structural only: a comment/string mentioning the path is
-    // not ownership (B-C27).
-    // R5-2: exact value only. The R4-3 substring clause let a
-    // comment (`acl: # file: ...`) or suffix (`.acl.bak`)
-    // impersonate ownership and silently strip a foreign acl,
-    // reopening B-C27. Spaced/quoted headers and a quoted path
-    // are the same generated form; anything else is foreign.
-    let path_forms = [
-        "/etc/hysteria/abox-cn.acl",
-        "\"/etc/hysteria/abox-cn.acl\"",
-        "'/etc/hysteria/abox-cn.acl'",
-    ];
-    let file_form = |v: &str| {
-        crate::domain::yaml_top_entry(v.trim())
-            .is_some_and(|(k, rest)| k == "file" && path_forms.contains(&rest.trim()))
+    // R6-2 fail-closed ownership: only the exact generated
+    // first line counts. Bash file forms are the single exact
+    // line `acl: file: /etc/hysteria/abox-cn.acl` or the exact
+    // two lines `acl:` + `  file: /etc/hysteria/abox-cn.acl`
+    // with nothing else (blank separator lines aside); a file
+    // line nested or parallel inside a foreign acl block, a
+    // spaced/quoted header, a quoted path, or any extra
+    // content line is foreign and must never be stripped.
+    // Inline form is the exact head `acl:` plus only
+    // generated structure lines (optional geoip/geosite, one
+    // inline:, managed entries).
+    let all: Vec<&str> = block.lines().collect();
+    let Some((&first, rest)) = all.split_first() else {
+        return false;
     };
-    if block.lines().any(|l| {
-        let t = l.trim();
-        crate::domain::yaml_top_entry(t).is_some_and(|(k, rest)| {
-            (k == "file" && path_forms.contains(&rest.trim())) || (k == "acl" && file_form(rest))
-        })
-    }) {
+    if first == "acl: file: /etc/hysteria/abox-cn.acl" {
+        return rest.iter().all(|l| l.trim().is_empty());
+    }
+    if first != "acl:" {
+        return false;
+    }
+    let content: Vec<&str> = rest
+        .iter()
+        .copied()
+        .filter(|l| !l.trim().is_empty())
+        .collect();
+    if content == ["  file: /etc/hysteria/abox-cn.acl"] {
         return true;
     }
+    let lines = rest.iter().copied();
     let universe = whitelist_universe();
     let mut saw_cn_reject = false;
     let mut saw_entry = false;
@@ -1215,30 +1236,47 @@ fn acl_block_is_managed(block: &str) -> bool {
     // identical to the base block we re-add.
     let mut saw_private_reject = false;
     let mut saw_direct_all = false;
-    for line in block.lines() {
-        let t = line.trim();
-        let Some(entry) = t.strip_prefix("- ") else {
-            continue;
-        };
-        saw_entry = true;
-        let entry = entry.trim();
-        if entry.contains(":cn)") && hy2_entry_managed(entry, &universe) {
-            saw_cn_reject = true;
-        }
-        if PRIVATE_CIDRS
-            .iter()
-            .any(|c| entry == format!("reject({c})"))
-        {
-            saw_private_reject = true;
-        }
-        if entry == "direct(all)" {
-            saw_direct_all = true;
-        }
-        if !hy2_entry_managed(entry, &universe) {
-            return false;
+    let mut saw_inline = false;
+    let mut saw_geoip = false;
+    let mut saw_geosite = false;
+    for line in lines {
+        match line {
+            "  geoip: /usr/local/share/xray/geoip.dat" if !saw_inline && !saw_geoip => {
+                saw_geoip = true;
+            }
+            "  geosite: /usr/local/share/xray/geosite.dat" if !saw_inline && !saw_geosite => {
+                saw_geosite = true;
+            }
+            "  inline:" if !saw_inline => {
+                saw_inline = true;
+            }
+            _ => {
+                let Some(entry) = line.strip_prefix("    - ") else {
+                    return false;
+                };
+                if !saw_inline || entry != entry.trim() || entry.contains(char::is_whitespace) {
+                    return false;
+                }
+                saw_entry = true;
+                if entry.contains(":cn)") && hy2_entry_managed(entry, &universe) {
+                    saw_cn_reject = true;
+                }
+                if PRIVATE_CIDRS
+                    .iter()
+                    .any(|c| entry == format!("reject({c})"))
+                {
+                    saw_private_reject = true;
+                }
+                if entry == "direct(all)" {
+                    saw_direct_all = true;
+                }
+                if !hy2_entry_managed(entry, &universe) {
+                    return false;
+                }
+            }
         }
     }
-    saw_entry && (saw_cn_reject || (saw_private_reject && saw_direct_all))
+    saw_inline && saw_entry && (saw_cn_reject || (saw_private_reject && saw_direct_all))
 }
 
 /// Remove every managed acl block (marked, truncated-marked,
@@ -1309,10 +1347,15 @@ fn strip_hy2_block(text: &str) -> String {
         let mut removed = false;
         let mut i = 0;
         while i < lines.len() {
-            // R4-3: `acl :` / `"acl":` strip like `acl:` when
-            // the block shape is managed (has_top_level_key
-            // already recognised those spellings as present).
-            if crate::domain::yaml_top_key(lines[i]) == Some("acl") {
+            // R6-2/R6-3: only the exact generated head `acl:`
+            // at column 0 is a strip candidate, and
+            // acl_block_is_managed then demands the exact
+            // generated first line + structure. Variant heads
+            // stay for inject_hy2_yaml's suspicious-key gate.
+            if lines[i]
+                .strip_prefix("acl:")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\n', '\r']))
+            {
                 let mut j = i + 1;
                 while j < lines.len()
                     && (lines[j].starts_with([' ', '\t']) || lines[j].trim().is_empty())
@@ -4334,16 +4377,17 @@ mod round4_cnblock {
         json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
     }
     #[test]
-    fn r4_3_spaced_quoted_managed_acl_strips_and_reinjects() {
-        // Managed-shape acl under a spaced/quoted header must
-        // strip like the plain form, not brick cn-block on.
+    fn r4_3_spaced_quoted_managed_acl_refused() {
+        // R6-2/R6-3 supersede strip-like-plain: managed shape
+        // under a spaced/quoted header is not ownership and
+        // refuses by name; only the exact generated first
+        // line strips.
         for head in ["acl :", "\"acl\" :", "'acl':"] {
             let text = format!(
                 "listen: :443\n{head}\n  inline:\n    - reject(127.0.0.0/8)\n    - reject(geosite:cn)\n    - direct(all)\n"
             );
-            let on = inject_hy2_yaml(&text, true, &pol()).unwrap_or_else(|e| panic!("{head}: {e}"));
-            assert_eq!(on.matches("\nacl:").count(), 1, "{head}: {on}");
-            assert!(on.contains("reject(geoip:cn)"), "{head}: {on}");
+            let err = inject_hy2_yaml(&text, true, &pol()).unwrap_err();
+            assert!(err.to_string().contains("acl"), "{head}: {err}");
         }
         // Foreign acl under spaced header still refuses.
         let foreign = "listen: :443\nacl :\n  inline:\n    - direct(example.com)\n";
@@ -4371,16 +4415,19 @@ mod round5_cnblock {
                 "foreign acl must refuse: {text}"
             );
         }
-        // Generated spaced/quoted inline file form still strips.
+        // R6-2: spaced/quoted file forms are not the exact
+        // generated first line: refuse, never strip. (The
+        // exact form stripping is pinned in round6.)
         for head in [
             "acl : file: /etc/hysteria/abox-cn.acl",
             "\"acl\": file: /etc/hysteria/abox-cn.acl",
             "acl: file: \"/etc/hysteria/abox-cn.acl\"",
         ] {
             let text = format!("listen: :443\n{head}\n");
-            let on = inject_hy2_yaml(&text, true, &pol()).unwrap_or_else(|e| panic!("{head}: {e}"));
-            assert_eq!(on.matches("\nacl:").count(), 1, "{head}: {on}");
-            assert!(on.contains("reject(geoip:cn)"), "{head}: {on}");
+            assert!(
+                inject_hy2_yaml(&text, true, &pol()).is_err(),
+                "variant file form must refuse: {head}"
+            );
         }
     }
     #[test]
@@ -4396,5 +4443,79 @@ mod round5_cnblock {
                 "foreign acl must refuse: {text:?}"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod round6_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r6_2_file_line_position_not_ownership() {
+        for text in [
+            "listen: :443\nacl:\n  inline:\n    - direct(example.com)\n  other:\n    file: /etc/hysteria/abox-cn.acl\n",
+            "listen: :443\nacl:\n  inline:\n    - direct(example.com)\n  file: /etc/hysteria/abox-cn.acl\n",
+            "listen: :443\nacl: file: /etc/hysteria/abox-cn.acl\n  other: x\n",
+            "listen: :443\nacl:\n  inline:\n    - reject(geosite:cn)\n    - direct(all)\n  other: x\n",
+        ] {
+            assert!(inject_hy2_yaml(text, true, &pol()).is_err(), "on: {text}");
+            assert_eq!(inject_hy2_yaml(text, false, &pol()).unwrap(), text, "off: {text}");
+        }
+        // Exact generated file forms still strip: single-line
+        // and the exact two-line Bash form with nothing else.
+        for text in [
+            "listen: :443\nacl: file: /etc/hysteria/abox-cn.acl\n",
+            "listen: :443\nacl:\n  file: /etc/hysteria/abox-cn.acl\n",
+        ] {
+            let on = inject_hy2_yaml(text, true, &pol()).unwrap();
+            assert_eq!(on.matches("\nacl:").count(), 1, "{on}");
+            assert!(on.contains("reject(geoip:cn)"), "{on}");
+        }
+    }
+    #[test]
+    fn r6_3_acl_outbounds_variants_named_refuse() {
+        for text in [
+            "listen: :443\n? acl\n: {inline: [direct(example.com)]}\n",
+            "listen: :443\n\"ac\\u006c\":\n  inline:\n    - direct(example.com)\n",
+            "{listen: ':443', ? acl : {inline: [direct(example.com)]}}\n",
+            "listen: :443\nacl :\n  inline:\n    - direct(example.com)\n",
+            "listen: :443\n\"acl\":\n  inline:\n    - direct(example.com)\n",
+            "\u{feff}acl:\n  inline:\n    - direct(example.com)\nlisten: :443\n",
+            "listen: :443\n  acl:\n    inline: []\n",
+        ] {
+            for on in [true, false] {
+                let err = inject_hy2_yaml(text, on, &pol()).unwrap_err();
+                assert!(err.to_string().contains("acl"), "{on} {text:?}: {err}");
+            }
+        }
+        for text in [
+            "listen: :443\n? outbounds\n: []\n",
+            "listen: :443\n\"out\\u0062ounds\": []\n",
+            "{listen: ':443', ? outbounds : []}\n",
+            "listen: :443\noutbounds : []\n",
+            "listen: :443\n'outbounds': []\n",
+            "\u{feff}outbounds: []\nlisten: :443\n",
+            "listen: :443\n  outbounds: []\n",
+        ] {
+            for on in [true, false] {
+                let err = inject_hy2_yaml(text, on, &pol()).unwrap_err();
+                assert!(
+                    err.to_string().contains("outbounds"),
+                    "{on} {text:?}: {err}"
+                );
+            }
+        }
+        // Plain foreign outbounds still kept (no duplicate append);
+        // clearly nested variant keys are not top-level.
+        let text = "listen: :443\noutbounds:\n  - name: mine\n    type: direct\n";
+        let on = inject_hy2_yaml(text, true, &pol()).unwrap();
+        assert_eq!(on.matches("\noutbounds:").count(), 1, "{on}");
+        let nested =
+            "listen: :443\nmasquerade:\n  proxy:\n    \"acl\": x\nfoo:\n  'outbounds': bar\n";
+        let on = inject_hy2_yaml(nested, true, &pol()).unwrap();
+        assert!(on.contains("reject(geosite:cn)"), "{on}");
+        assert!(on.contains("mode: 46"), "{on}");
     }
 }

@@ -1084,6 +1084,17 @@ fn push_hy2_outbounds(out: &mut String) {
 }
 
 pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<String> {
+    // R7: non-generated shapes (flow top-level, explicit ?
+    // keys incl. cross-line, multi-line flow/quoted scalars,
+    // column-0 comments inside a block) refuse by name in
+    // both directions before any strip/append: rewriting
+    // them line-wise orphans indented tails or duplicates
+    // acl/outbounds in illegal YAML.
+    if let Some(shape) = crate::domain::yaml_hy2_exotic_shape(text) {
+        return Err(invalid(format!(
+            "hysteria config has a non-generated YAML shape ({shape}); refusing to rewrite acl/outbounds"
+        )));
+    }
     let stripped = strip_hy2_block(text);
     // R6-3: any non-generated spelling of a top-level acl /
     // outbounds key that strip did not remove (explicit,
@@ -4517,5 +4528,38 @@ mod round6_cnblock {
         let on = inject_hy2_yaml(nested, true, &pol()).unwrap();
         assert!(on.contains("reject(geosite:cn)"), "{on}");
         assert!(on.contains("mode: 46"), "{on}");
+    }
+}
+
+#[cfg(test)]
+mod round7_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r7_hy2_exotic_shapes_named_refuse_both_directions() {
+        for text in [
+            "{listen: ':443', ?\nacl\n: {inline: ['direct(example.com)']}}\n",
+            "{listen: ':443',\noutbounds: [{name: mine, type: direct}]}\n",
+            "{listen: ':443',\nacl: {inline: ['direct(example.com)']}}\n",
+            "listen: :443\nacl:\n  inline:\n    - reject(geosite:cn)\n# comment\n    - direct(all)\n",
+            "{listen: ':443'}\n",
+            "listen: :443\nbandwidth: {up: 1,\n  down: 2}\n",
+            "listen: :443\n? outbounds\n: []\n",
+        ] {
+            for on in [true, false] {
+                let err = inject_hy2_yaml(text, on, &pol()).unwrap_err();
+                assert!(
+                    err.to_string().contains("non-generated"),
+                    "{on} {text:?}: {err}"
+                );
+            }
+        }
+        // Plain foreign outbounds + section comment still work.
+        let text = "listen: :443\noutbounds:\n  - name: mine\n    type: direct\n# section comment\nbandwidth:\n  up: 1\n";
+        let on = inject_hy2_yaml(text, true, &pol()).unwrap();
+        assert_eq!(on.matches("\noutbounds:").count(), 1, "{on}");
+        assert!(on.contains("# section comment"), "{on}");
     }
 }

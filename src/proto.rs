@@ -358,9 +358,11 @@ fn skeleton(core: CoreKind) -> Value {
         _ => json!({
             "log": {"loglevel": "none"},
             "inbounds": [],
-            "outbounds": [{"tag": "direct", "protocol": "freedom",
-                           "settings": {"domainStrategy": "UseIPv4v6"}},
-                          {"tag": "block", "protocol": "blackhole"}],
+            // Legacy dialect: safe on every core; deploy /
+            // winbounds injection converts to the installed
+            // core's dialect (v227).
+            "outbounds": [crate::cnblock::xray_direct_outbound(crate::cnblock::XrayDialect::Legacy),
+                          crate::cnblock::xray_block_outbound(crate::cnblock::XrayDialect::Legacy)],
             "routing": {"domainStrategy": "AsIs", "rules": []}
         }),
     }

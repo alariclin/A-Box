@@ -2801,10 +2801,11 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
         },
         "inbounds": inbounds,
         "outbounds": [
-            {"tag": "direct", "protocol": "freedom",
-             "settings": {"domainStrategy": "UseIPv4v6",
-                          "finalRules": [crate::cnblock::xray_local_dns_final_rule()]}},
-            {"tag": "block", "protocol": "blackhole"},
+            // Legacy dialect here (version unknown at pure
+            // generation); deploy/winbounds injection converts
+            // to the installed core's dialect (v227).
+            crate::cnblock::xray_direct_outbound(crate::cnblock::XrayDialect::Legacy),
+            crate::cnblock::xray_block_outbound(crate::cnblock::XrayDialect::Legacy),
             {"tag": XRAY_API_TAG, "protocol": "freedom"}
         ],
         "routing": {"domainStrategy": "IPOnDemand", "rules": rules}

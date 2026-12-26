@@ -3217,3 +3217,21 @@ mod round8_users {
         assert!(sync_hy2_yaml(&crlf, &[], "mainpw", true).is_ok());
     }
 }
+#[cfg(test)]
+mod round9_users {
+    use super::*;
+    #[test]
+    fn r9_whole_file_indent_and_case_variant_refuse() {
+        for text in [
+            "  listen: :443\n  tls:\n    cert: /x.crt\n    key: /x.key\n",
+            "  - name: mine\n    type: direct\n",
+            "  listen: :443\n  auth:\n    type: password\n    password: oldpw\n",
+            "listen: :443\nAuth:\n  type: password\n  password: oldpw\n",
+            "listen: :443\nAUTH:\n  type: password\n  password: oldpw\n",
+            "listen: :443\n  Auth:\n    type: password\n    password: oldpw\n",
+        ] {
+            let err = sync_hy2_yaml(text, &[], "mainpw", true).unwrap_err();
+            assert!(!err.to_string().contains("oldpw"), "secret in error: {err}");
+        }
+    }
+}

@@ -4617,3 +4617,30 @@ mod round8_cnblock {
         assert!(inject_hy2_yaml(&crlf, false, &pol()).is_ok());
     }
 }
+#[cfg(test)]
+mod round9_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r9_whole_file_indent_and_case_variants_refuse() {
+        for text in [
+            "  listen: :443\n  tls:\n    cert: /x.crt\n    key: /x.key\n",
+            "  listen: :443\n  x:\n    acl:\n      inline:\n        - direct(example.com)\n",
+            "  - name: mine\n    type: direct\n",
+            "  listen: :443\n  acl:\n    inline:\n      - direct(example.com)\n",
+            "  listen: :443\n  outbounds:\n    - name: mine\n      type: direct\n",
+            "listen: :443\nACL:\n  inline:\n    - direct(example.com)\n",
+            "listen: :443\nOutbounds:\n  - name: mine\n    type: direct\n",
+            "listen: :443\n  ACL:\n    inline:\n      - direct(example.com)\n",
+        ] {
+            for on in [true, false] {
+                assert!(
+                    inject_hy2_yaml(text, on, &pol()).is_err(),
+                    "{on} {text:?} must refuse"
+                );
+            }
+        }
+    }
+}

@@ -4358,13 +4358,23 @@ fn nft_rules(line: &str) -> Vec<FwRule<'static>> {
 fn nft_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
     // R4-1: scan only the input chain's brace scope; a drop in
     // a later chain must not fake presence for an empty input.
+    // R5-1: the chain name must be exactly `input` (a leading
+    // `chain input2`/`input-foo` is a different chain), and the
+    // base-chain header must be the generated one: hook moved
+    // to output/forward, a changed priority, or no header at
+    // all (regular chain, not in the packet path) all mean the
+    // restriction is not in force and replay must run.
     let mut rules: Vec<FwRule> = Vec::new();
     let mut depth: i32 = 0;
     let mut in_input = false;
+    let mut header_ok = false;
     for line in out.lines() {
         let trimmed = line.trim();
         if !in_input {
-            if trimmed.starts_with("chain input") {
+            let is_input = trimmed
+                .strip_prefix("chain input")
+                .is_some_and(|rest| rest.trim_start().starts_with('{'));
+            if is_input {
                 in_input = true;
                 depth = line.matches('{').count() as i32 - line.matches('}').count() as i32;
                 if depth <= 0 {
@@ -4379,17 +4389,27 @@ fn nft_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
         }
         // Chain header (`type filter ... policy accept;`) is
         // not a rule; its policy verdict must not read as an
-        // unconditional accept ahead of the drops.
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.contains("type filter")
-            || trimmed.starts_with("policy")
-        {
+        // unconditional accept ahead of the drops. Tokenised
+        // so priority -100 does not pass as -10.
+        if trimmed.starts_with("type ") || trimmed.contains("type filter") {
+            let toks: Vec<&str> = trimmed
+                .split(|c: char| c.is_whitespace() || c == ';')
+                .filter(|t| !t.is_empty())
+                .collect();
+            header_ok = toks
+                .windows(6)
+                .any(|w| w == ["type", "filter", "hook", "input", "priority", "-10"]);
+            if !header_ok {
+                return false;
+            }
+            continue;
+        }
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("policy") {
             continue;
         }
         rules.extend(nft_rules(trimmed));
     }
-    in_input && fw_present(&rules, ports, ssh_ports)
+    in_input && header_ok && fw_present(&rules, ports, ssh_ports)
 }
 
 /// M14 probe reconciliation: iptables/nft rules do not survive
@@ -7055,7 +7075,7 @@ mod neon_v209_fw_tests {
                 return Ok((
                     self.present,
                     if self.present {
-                        "table inet abox {\n chain input {\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}".into()
+                        "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}".into()
                     } else {
                         String::new()
                     },
@@ -7133,12 +7153,12 @@ mod round2_live {
         ));
         // drop only in a comment / accept verdict does not count
         assert!(!nft_chain_present(
-            "table inet abox {\n chain input {\n  tcp dport { 443 } accept comment \"drop\"\n  udp dport { 443 } accept\n }\n}\n",
+            "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport { 443 } accept comment \"drop\"\n  udp dport { 443 } accept\n }\n}\n",
             &[443],
             &[22]
         ));
         assert!(nft_chain_present(
-            "table inet abox {\n chain input {\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
+            "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
             &[443],
             &[22]
         ));
@@ -7184,17 +7204,17 @@ mod round2_live {
             &[22]
         ));
         assert!(!nft_chain_present(
-            "table inet abox {\n chain input {\n  tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
+            "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
             &[443],
             &[22]
         ));
         assert!(!nft_chain_present(
-            "table inet abox {\n chain input {\n  ip saddr { 203.0.113.7 } tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
+            "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  ip saddr { 203.0.113.7 } tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
             &[443],
             &[22]
         ));
         assert!(nft_chain_present(
-            "table inet abox {\n chain input {\n  tcp dport 22 accept comment \"abox-ssh\"\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
+            "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport 22 accept comment \"abox-ssh\"\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
             &[443],
             &[22]
         ));
@@ -7269,5 +7289,41 @@ mod round4_live {
             &[443],
             &[22]
         ));
+    }
+}
+
+#[cfg(test)]
+mod round5_live {
+    use super::*;
+    const HDR: &str = "  type filter hook input priority -10; policy accept;\n";
+    const DROPS: &str = "  tcp dport 443 drop\n  udp dport 443 drop\n";
+    #[test]
+    fn r5_1_prefixed_chain_and_wrong_hook_not_present() {
+        // Same-prefix chain first, real input empty: drops are
+        // not on the input path.
+        for other in ["input2", "input-foo", "input_old"] {
+            let out = format!(
+                "table inet abox {{\n chain {other} {{\n{DROPS} }}\n chain input {{\n{HDR} }}\n}}\n"
+            );
+            assert!(!nft_chain_present(&out, &[443], &[22]), "{other}: {out}");
+        }
+        // Hook moved off input, or priority changed: not the
+        // generated base chain, replay must run.
+        for hdr in [
+            "  type filter hook output priority -10; policy accept;\n",
+            "  type filter hook forward priority -10; policy accept;\n",
+            "  type filter hook input priority 0; policy accept;\n",
+            "  type filter hook input priority -100; policy accept;\n",
+        ] {
+            let out = format!("table inet abox {{\n chain input {{\n{hdr}{DROPS} }}\n}}\n");
+            assert!(!nft_chain_present(&out, &[443], &[22]), "{hdr}: {out}");
+        }
+        // No base-chain header at all: a regular chain named
+        // input is not hooked into the packet path.
+        let out = format!("table inet abox {{\n chain input {{\n{DROPS} }}\n}}\n");
+        assert!(!nft_chain_present(&out, &[443], &[22]), "{out}");
+        // Generated shape still present.
+        let out = format!("table inet abox {{\n chain input {{\n{HDR}{DROPS} }}\n}}\n");
+        assert!(nft_chain_present(&out, &[443], &[22]), "{out}");
     }
 }

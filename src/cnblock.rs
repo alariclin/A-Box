@@ -1023,6 +1023,8 @@ fn has_top_level_key(text: &str, key: &str) -> bool {
     // Ancestor mapping keys (indent) currently open.
     let mut stack: Vec<usize> = Vec::new();
     for line in text.lines() {
+        // R5-3: file-head BOM before the first key.
+        let line = line.strip_prefix('\u{feff}').unwrap_or(line);
         let trimmed = line.trim_start();
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
@@ -1181,14 +1183,25 @@ fn hy2_entry_managed(entry: &str, universe: &BTreeSet<&str>) -> bool {
 fn acl_block_is_managed(block: &str) -> bool {
     // Structural only: a comment/string mentioning the path is
     // not ownership (B-C27).
+    // R5-2: exact value only. The R4-3 substring clause let a
+    // comment (`acl: # file: ...`) or suffix (`.acl.bak`)
+    // impersonate ownership and silently strip a foreign acl,
+    // reopening B-C27. Spaced/quoted headers and a quoted path
+    // are the same generated form; anything else is foreign.
+    let path_forms = [
+        "/etc/hysteria/abox-cn.acl",
+        "\"/etc/hysteria/abox-cn.acl\"",
+        "'/etc/hysteria/abox-cn.acl'",
+    ];
+    let file_form = |v: &str| {
+        crate::domain::yaml_top_entry(v.trim())
+            .is_some_and(|(k, rest)| k == "file" && path_forms.contains(&rest.trim()))
+    };
     if block.lines().any(|l| {
         let t = l.trim();
-        t == "file: /etc/hysteria/abox-cn.acl"
-            || t == "acl: file: /etc/hysteria/abox-cn.acl"
-            || t == "file: \"/etc/hysteria/abox-cn.acl\""
-            // R4-3: spaced/quoted header, same inline file form.
-            || (crate::domain::yaml_top_key(t) == Some("acl")
-                && t.contains("file: /etc/hysteria/abox-cn.acl"))
+        crate::domain::yaml_top_entry(t).is_some_and(|(k, rest)| {
+            (k == "file" && path_forms.contains(&rest.trim())) || (k == "acl" && file_form(rest))
+        })
     }) {
         return true;
     }
@@ -4335,5 +4348,53 @@ mod round4_cnblock {
         // Foreign acl under spaced header still refuses.
         let foreign = "listen: :443\nacl :\n  inline:\n    - direct(example.com)\n";
         assert!(inject_hy2_yaml(foreign, true, &pol()).is_err());
+    }
+}
+
+#[cfg(test)]
+mod round5_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r5_2_comment_or_suffix_acl_not_managed() {
+        // B-C27: a comment/suffix mentioning our acl path is
+        // not ownership; foreign acl must refuse, not strip.
+        for text in [
+            "listen: :443\nacl: # file: /etc/hysteria/abox-cn.acl\n  inline:\n    - direct(example.com)\n",
+            "listen: :443\nacl : # file: /etc/hysteria/abox-cn.acl\n  inline:\n    - direct(example.com)\n",
+            "listen: :443\nacl: file: /etc/hysteria/abox-cn.acl.bak\n",
+        ] {
+            assert!(
+                inject_hy2_yaml(text, true, &pol()).is_err(),
+                "foreign acl must refuse: {text}"
+            );
+        }
+        // Generated spaced/quoted inline file form still strips.
+        for head in [
+            "acl : file: /etc/hysteria/abox-cn.acl",
+            "\"acl\": file: /etc/hysteria/abox-cn.acl",
+            "acl: file: \"/etc/hysteria/abox-cn.acl\"",
+        ] {
+            let text = format!("listen: :443\n{head}\n");
+            let on = inject_hy2_yaml(&text, true, &pol()).unwrap_or_else(|e| panic!("{head}: {e}"));
+            assert_eq!(on.matches("\nacl:").count(), 1, "{head}: {on}");
+            assert!(on.contains("reject(geoip:cn)"), "{head}: {on}");
+        }
+    }
+    #[test]
+    fn r5_3_flow_comma_no_space_and_bom_acl_refuse() {
+        // Foreign flow acl with no space after the comma, and
+        // a BOM-headed foreign acl, must not get a second acl:.
+        for text in [
+            "{listen: \":443\",acl: {inline: [direct(example.com)]}}\n",
+            "\u{feff}acl:\n  inline:\n    - direct(example.com)\nlisten: :443\n",
+        ] {
+            assert!(
+                inject_hy2_yaml(text, true, &pol()).is_err(),
+                "foreign acl must refuse: {text:?}"
+            );
+        }
     }
 }

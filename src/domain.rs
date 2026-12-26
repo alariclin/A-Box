@@ -282,12 +282,48 @@ pub fn yaml_nested_value(line: &str, key: &str) -> Option<String> {
     Some(parsed.value.trim().to_string())
 }
 
+/// R11-2: strip YAML anchor (`&name`) / tag (`!!str`,
+/// `!<...>`, `!x`) prefixes from a value text. They are
+/// node properties, not part of the scalar: `type: !!str
+/// dns` and `dir: &a /path` decode to `dns` / `/path`, and
+/// leaving them in misjudged challenge and dir. A prefix
+/// only counts when whitespace and a value follow it, so a
+/// plain scalar that merely starts with `&`/`!` is kept.
+pub fn yaml_value_without_prefix(v: &str) -> &str {
+    let mut v = v.trim_start();
+    loop {
+        let Some(first) = v.chars().next() else {
+            return v;
+        };
+        if first != '&' && first != '!' {
+            return v;
+        }
+        let end = if v.starts_with("!<") {
+            match v.find('>') {
+                Some(i) => i + 1,
+                None => return v,
+            }
+        } else {
+            v.find(|c: char| c.is_whitespace()).unwrap_or(v.len())
+        };
+        if end <= 1 {
+            return v;
+        }
+        let rest = v[end..].trim_start();
+        if rest.is_empty() {
+            return v;
+        }
+        v = rest;
+    }
+}
+
 /// R10: decode a single-line YAML scalar value text (as
 /// returned by `yaml_nested_value`): strip a trailing
 /// comment outside quotes, then unquote plain/single/
 /// double spellings (double-quote escapes decoded).
+/// R11-2: anchor/tag prefixes are stripped first.
 pub fn yaml_scalar_value(v: &str) -> String {
-    let v = v.trim();
+    let v = yaml_value_without_prefix(v.trim());
     let (mut single, mut double, mut escaped) = (false, false, false);
     let mut prev_ws = true;
     let mut end = v.len();
@@ -324,6 +360,224 @@ pub fn yaml_scalar_value(v: &str) -> String {
         }
     }
     v.to_string()
+}
+
+/// R11-1/2: entries of a flow mapping value
+/// (`{domains: [a.example.com], type: dns}`), decoded keys
+/// with raw value texts. Nested flow collections and quoted
+/// commas/colons do not split entries. Explicit flow keys
+/// (`{? type : dns}`) count. Returns empty for non-flow text.
+pub fn yaml_flow_entries(value: &str) -> Vec<(String, String)> {
+    let v = yaml_value_without_prefix(value.trim());
+    let Some(inner) = v.strip_prefix('{') else {
+        return Vec::new();
+    };
+    // Split the outermost mapping body on top-level commas.
+    let mut parts: Vec<&str> = Vec::new();
+    let (mut depth, mut single, mut double, mut escaped) = (0i32, false, false, false);
+    let mut start = 0usize;
+    let mut end = inner.len();
+    for (i, c) in inner.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match c {
+            '\\' if double => escaped = true,
+            '\'' if !double => single = !single,
+            '"' if !single => double = !double,
+            '{' | '[' if !single && !double => depth += 1,
+            ']' if !single && !double => depth -= 1,
+            '}' if !single && !double => {
+                if depth == 0 {
+                    end = i;
+                    break;
+                }
+                depth -= 1;
+            }
+            ',' if !single && !double && depth == 0 => {
+                parts.push(&inner[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&inner[start..end]);
+    let mut out = Vec::new();
+    for part in parts {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let part = match part.strip_prefix('?') {
+            Some(r) if r.starts_with([' ', '\t']) => r.trim_start(),
+            _ => part,
+        };
+        let (part, _) = yaml_skip_anchor_tag(part);
+        let Some(tok) = yaml_key_token(part) else {
+            continue;
+        };
+        let after = tok.rest.trim_start_matches([' ', '\t']);
+        let Some(val) = after.strip_prefix(':') else {
+            // Null-valued flow key (`{acl}`) is still the key.
+            if after.is_empty() {
+                out.push((tok.decoded, String::new()));
+            }
+            continue;
+        };
+        out.push((tok.decoded, val.trim().to_string()));
+    }
+    out
+}
+
+fn yaml_line_indent(line: &str) -> usize {
+    line.len() - line.trim_start_matches([' ', '\t']).len()
+}
+
+fn yaml_content_line(line: &str) -> bool {
+    let t = line.trim();
+    !t.is_empty() && !t.starts_with('#')
+}
+
+/// R11-1/2: every top-level value text for `key` in a whole
+/// Hy2 YAML document, in any legal document shape: block
+/// mapping at column 0, whole-file-indented mapping (the
+/// first content line sets the base indent; deeper lines
+/// stay nested, so trafficStats.listen never counts), flow
+/// document (`{listen: ':8443', ...}`), explicit key
+/// (`? listen` / `: :8443`), and the case/escaped spellings
+/// `yaml_top_entry` already canonicalises. Read consumers
+/// that only scanned column-0 lines judged the other shapes
+/// absent: the port-collision gate failed open, hy2-in
+/// presence and acme facts read as not-configured. Write
+/// paths keep their whitelist/suspicious gates; this only
+/// widens reading.
+pub fn yaml_top_values(text: &str, key: &str) -> Vec<String> {
+    yaml_top_blocks(text, key)
+        .into_iter()
+        .map(|(v, _)| v)
+        .collect()
+}
+
+/// R11-1/2: is `key` present at the document top level in
+/// any legal shape (see `yaml_top_values`)?
+pub fn yaml_has_top_key(text: &str, key: &str) -> bool {
+    !yaml_top_blocks(text, key).is_empty()
+}
+
+/// R11-2: first top-level `key` with its value text and the
+/// dedented block lines under it (empty for flow/scalar
+/// values), in any legal document shape.
+pub fn yaml_top_block(text: &str, key: &str) -> Option<(String, Vec<String>)> {
+    yaml_top_blocks(text, key).into_iter().next()
+}
+
+fn yaml_top_blocks(text: &str, key: &str) -> Vec<(String, Vec<String>)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let Some(first_idx) = lines.iter().position(|l| yaml_content_line(l)) else {
+        return Vec::new();
+    };
+    let first = lines[first_idx].trim_start_matches([' ', '\t']);
+    let first = first.strip_prefix('\u{feff}').unwrap_or(first);
+    let first = match first.strip_prefix("---") {
+        Some(r) if r.starts_with([' ', '\t']) || r.is_empty() => r.trim_start(),
+        _ => first,
+    };
+    // Flow document: the whole mapping is one flow value,
+    // possibly spanning lines.
+    if yaml_value_without_prefix(first).starts_with('{') {
+        let joined = lines[first_idx..].join("\n");
+        let joined = joined.trim_start_matches([' ', '\t']);
+        let joined = joined.strip_prefix('\u{feff}').unwrap_or(joined);
+        let joined = match joined.strip_prefix("---") {
+            Some(r) if r.starts_with([' ', '\t']) => r.trim_start(),
+            _ => joined,
+        };
+        return yaml_flow_entries(joined)
+            .into_iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| (v, Vec::new()))
+            .collect();
+    }
+    let base = yaml_line_indent(lines[first_idx]);
+    let mut out: Vec<(String, Vec<String>)> = Vec::new();
+    let mut i = 0usize;
+    while i < lines.len() {
+        let line = lines[i];
+        if !yaml_content_line(line) || yaml_line_indent(line) != base {
+            i += 1;
+            continue;
+        }
+        let body = &line[base.min(line.len())..];
+        let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+        let body = match body.strip_prefix("---") {
+            Some(r) if r.starts_with([' ', '\t']) => r.trim_start(),
+            _ => body,
+        };
+        if body == "..." {
+            break;
+        }
+        // Explicit key: `? key` then `: value` (or a block).
+        let mut value: Option<String> = None;
+        let mut value_line = i;
+        if let Some(r) = body.strip_prefix('?') {
+            if r.starts_with([' ', '\t']) {
+                let (r, _) = yaml_skip_anchor_tag(r.trim_start());
+                if let Some(tok) = yaml_key_token(r) {
+                    let after = tok.rest.trim_start_matches([' ', '\t']);
+                    if tok.decoded.eq_ignore_ascii_case(key)
+                        && (after.is_empty() || after.starts_with(':'))
+                    {
+                        if let Some(v) = after.strip_prefix(':') {
+                            value = Some(v.trim().to_string());
+                        } else {
+                            // Value on the following `: ...` line.
+                            let mut j = i + 1;
+                            while j < lines.len() && !yaml_content_line(lines[j]) {
+                                j += 1;
+                            }
+                            if j < lines.len()
+                                && yaml_line_indent(lines[j]) == base
+                                && lines[j][base..].starts_with(':')
+                            {
+                                value = Some(lines[j][base + 1..].trim().to_string());
+                                value_line = j;
+                            } else {
+                                value = Some(String::new());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if value.is_none() {
+            if let Some((k, v)) = yaml_top_entry(body) {
+                if k.eq_ignore_ascii_case(key) {
+                    value = Some(v.trim().to_string());
+                }
+            }
+        }
+        let Some(value) = value else {
+            i += 1;
+            continue;
+        };
+        // Block lines: following lines deeper than base
+        // (blank/comment lines ride along), dedented by base.
+        let mut block: Vec<String> = Vec::new();
+        let mut j = value_line + 1;
+        while j < lines.len() {
+            let l = lines[j];
+            if yaml_content_line(l) && yaml_line_indent(l) <= base {
+                break;
+            }
+            let cut = base.min(yaml_line_indent(l));
+            block.push(l[cut..].to_string());
+            j += 1;
+        }
+        out.push((value, block));
+        i = value_line + 1;
+    }
+    out
 }
 
 /// R4-3: a flow-mapping spelling of `key` on one line
@@ -943,7 +1197,11 @@ pub fn yaml_hy2_whitelist_shape(text: &str) -> Option<String> {
         // Bash-vintage generated acl file form is one exact
         // line whose plain value carries `: `; whitelist it
         // verbatim (strip/ownership rules judge it downstream).
-        if indent == 0 && trimmed == "acl: file: /etc/hysteria/abox-cn.acl" {
+        // R11-3: trailing comment on that exact line is fine.
+        if indent == 0
+            && trimmed.split(" #").next().unwrap_or(trimmed).trim_end()
+                == "acl: file: /etc/hysteria/abox-cn.acl"
+        {
             continue;
         }
         if let Some(shape) = yaml_whitelist_line(trimmed, indent) {
@@ -1603,5 +1861,44 @@ mod round10_domain {
         }
         assert_eq!(yaml_nested_value("  typex: userpass", "type"), None);
         assert_eq!(yaml_nested_value("  - type: userpass", "type"), None);
+    }
+}
+#[cfg(test)]
+mod round11_domain {
+    use super::*;
+    #[test]
+    fn r11_top_values_all_document_shapes() {
+        // R11-1: flow / whole-file-indented / explicit-key
+        // listen read as absent before; nested stays nested.
+        for text in [
+            "{listen: ':8443', auth: {type: password}}\n",
+            "  listen: :8443\n  auth:\n    type: password\n",
+            "? listen\n: :8443\n",
+            "Listen: :8443\n",
+            "listen: \":\\u0038443\"\n",
+            "listen: !!str :8443\n",
+            "listen: &a :8443\n",
+        ] {
+            let vals = yaml_top_values(text, "listen");
+            assert_eq!(vals.len(), 1, "{text:?}");
+            assert_eq!(yaml_scalar_value(&vals[0]), ":8443", "{text:?}");
+            assert!(yaml_has_top_key(text, "listen"), "{text:?}");
+        }
+        let nested = "listen: :443\ntrafficStats:\n  listen: 127.0.0.1:9999\n";
+        assert_eq!(yaml_top_values(nested, "listen"), vec![":443"]);
+        let indented_nested = "  listen: :443\n  trafficStats:\n    listen: 127.0.0.1:9999\n";
+        assert_eq!(yaml_top_values(indented_nested, "listen"), vec![":443"]);
+        assert!(!yaml_has_top_key("auth:\n  type: password\n", "listen"));
+    }
+    #[test]
+    fn r11_scalar_strips_tag_anchor() {
+        assert_eq!(yaml_scalar_value("!!str dns"), "dns");
+        assert_eq!(
+            yaml_scalar_value("&a /etc/hysteria/acme"),
+            "/etc/hysteria/acme"
+        );
+        assert_eq!(yaml_scalar_value("&a !!str dns # x"), "dns");
+        assert_eq!(yaml_scalar_value("!important"), "!important");
+        assert_eq!(yaml_scalar_value("&alone"), "&alone");
     }
 }

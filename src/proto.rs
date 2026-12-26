@@ -658,20 +658,13 @@ pub fn check_cross_core_collision(
             }
         };
         if let Some(text) = hy2_text {
-            for line in text.lines() {
-                let Some(rest) = crate::domain::yaml_top_entry(line)
-                    .filter(|(k, _)| *k == "listen")
-                    .map(|(_, v)| v)
-                else {
-                    continue;
-                };
-                // N-54: strip a trailing YAML comment before
-                // unquoting (`listen: :25303 # hy2`).
-                let rest = match rest.find(" #") {
-                    Some(i) => &rest[..i],
-                    None => rest,
-                };
-                let spec = rest.trim().trim_matches(['"', '\'']);
+            // R11-1: flow / whole-file-indented / explicit-key
+            // listen shapes count too; scanning column-0 lines
+            // only failed this collision gate open. Scalar
+            // decode covers quoted/escaped/tag/anchor values
+            // and trailing comments (N-54).
+            for rest in crate::domain::yaml_top_values(&text, "listen") {
+                let spec = crate::domain::yaml_scalar_value(&rest);
                 let Some((_, ports)) = spec.rsplit_once(':') else {
                     continue;
                 };
@@ -1251,9 +1244,9 @@ fn hy2_yaml_present(root: &Path) -> io::Result<bool> {
         root.join("etc/hysteria/config.yaml"),
         crate::safe_open::CAP_CONFIG_BYTES,
     ) {
-        Ok(y) => Ok(y
-            .lines()
-            .any(|l| crate::domain::yaml_top_key(l) == Some("listen"))),
+        // R11-1: any legal document shape (flow / indented /
+        // explicit key), not column-0 lines only.
+        Ok(y) => Ok(crate::domain::yaml_has_top_key(&y, "listen")),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(e) => Err(io::Error::new(
             e.kind(),

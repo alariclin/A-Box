@@ -214,7 +214,12 @@ pub fn yaml_top_key(line: &str) -> Option<&str> {
 /// R4-3: like `yaml_top_key`, plus the value text after the
 /// colon (`listen : :443` -> ("listen", " :443")).
 pub fn yaml_top_entry(line: &str) -> Option<(&str, &str)> {
+    // R5-3: a file-head BOM before the first key is legal YAML;
+    // without stripping it the key was neither stripped nor
+    // refused and a duplicate was appended. Per-line stripping
+    // is harmless (BOM elsewhere is not a key start either).
     let line = line.trim_end_matches(['\n', '\r']);
+    let line = line.strip_prefix('\u{feff}').unwrap_or(line);
     if line.starts_with([' ', '\t', '#']) {
         return None;
     }
@@ -250,13 +255,20 @@ pub fn yaml_top_entry(line: &str) -> Option<(&str, &str)> {
 /// (`{auth: ...}`, `{ auth : ...}`, `..., "auth": ...}`), the
 /// shape block strippers cannot remove and gates must refuse.
 pub fn yaml_flow_key_present(line: &str, key: &str) -> bool {
-    for spelling in [key.to_string(), format!("\"{key}\""), format!("'{key}'")] {
-        for sep in [":", " :"] {
-            if line.contains(&format!("{{{spelling}{sep}"))
-                || line.contains(&format!("{{ {spelling}{sep}"))
-                || line.contains(&format!(", {spelling}{sep}"))
-            {
-                return true;
+    // R5-3: zero-to-many spaces/tabs after `{`/`,` and before
+    // the colon are all legal flow spellings (`,auth:` slipped
+    // past the old exactly-one-space forms).
+    let spellings = [key.to_string(), format!("\"{key}\""), format!("'{key}'")];
+    for (i, c) in line.char_indices() {
+        if c != '{' && c != ',' {
+            continue;
+        }
+        let rest = line[i + c.len_utf8()..].trim_start_matches([' ', '\t']);
+        for spelling in &spellings {
+            if let Some(after) = rest.strip_prefix(spelling.as_str()) {
+                if after.trim_start_matches([' ', '\t']).starts_with(':') {
+                    return true;
+                }
             }
         }
     }
@@ -574,5 +586,35 @@ mod tests {
         assert!(!valid_domain("例子.测试", STRICT));
         assert!(valid_domain("xn--fsq.example", STRICT));
         assert!(!valid_domain("_dmarc.example.com", STRICT));
+    }
+}
+
+#[cfg(test)]
+mod round5_domain {
+    use super::*;
+    #[test]
+    fn r5_3_flow_comma_spacing_and_bom() {
+        for line in [
+            "{listen: \":443\",auth: {type: password}}",
+            "{listen: \":443\",  auth: {type: password}}",
+            "{listen: \":443\",\tauth : {type: password}}",
+            "{auth: {type: password}}",
+            "{  auth: {type: password}}",
+            "{listen: \":443\",\"auth\": {type: password}}",
+        ] {
+            assert!(yaml_flow_key_present(line, "auth"), "{line}");
+        }
+        // A longer key sharing the prefix is not the key.
+        assert!(!yaml_flow_key_present("{authx: 1}", "auth"));
+        assert!(!yaml_flow_key_present(
+            "{listen: \":443\",authx: 1}",
+            "auth"
+        ));
+        // BOM-headed top-level key parses like the plain form.
+        assert_eq!(yaml_top_key("\u{feff}auth:"), Some("auth"));
+        assert_eq!(
+            yaml_top_entry("\u{feff}listen: :443"),
+            Some(("listen", " :443"))
+        );
     }
 }

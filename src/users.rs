@@ -2968,3 +2968,30 @@ mod round4_users {
         assert!(out.contains("    alice: \"s\"\n"), "{out}");
     }
 }
+
+#[cfg(test)]
+mod round5_users {
+    use super::*;
+    #[test]
+    fn r5_3_flow_comma_no_space_and_bom_auth_not_duplicated() {
+        // Flow auth with no space after the comma: fail closed.
+        assert!(sync_hy2_yaml(
+            "{listen: \":443\",auth: {type: password, password: oldpw}}\n",
+            &[],
+            "mainpw",
+            true
+        )
+        .is_err());
+        // BOM-headed auth block strips like the plain form.
+        let out = sync_hy2_yaml(
+            "\u{feff}auth:\n  type: password\n  password: oldpw\nlisten: :443\n",
+            &[],
+            "mainpw",
+            true,
+        )
+        .unwrap();
+        assert_eq!(out.matches("auth").count(), 1, "{out}");
+        assert!(!out.contains("oldpw"), "{out}");
+        assert!(out.contains("listen: :443"), "{out}");
+    }
+}

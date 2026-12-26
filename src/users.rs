@@ -1541,6 +1541,16 @@ fn sync_hy2_yaml(
     main_password: &str,
     inject_main: bool,
 ) -> io::Result<String> {
+    // R7: non-generated shapes (flow top-level, explicit ?
+    // keys incl. cross-line, multi-line flow/quoted scalars,
+    // column-0 comments inside a block) refuse by name before
+    // any strip/append: rewriting them line-wise orphans
+    // indented tails or duplicates auth in illegal YAML.
+    if let Some(shape) = crate::domain::yaml_hy2_exotic_shape(text) {
+        return Err(invalid(format!(
+            "hy2 config has a non-generated YAML shape ({shape}); refusing to rewrite auth"
+        )));
+    }
     let mut base = strip_hy2_auth(text);
     // B-C18/R6-3: any auth key strip_hy2_auth did not remove
     // is a non-generated spelling (explicit, escaped/quoted,
@@ -3042,6 +3052,73 @@ mod round6_users {
         // managed block is not a top-level auth key.
         let managed = "listen: :443\n# A-Box users begin (managed)\nauth:\n  type: userpass\n  userpass:\n    auth: \"oldpw\"\n# A-Box users end\n";
         let out = sync_hy2_yaml(managed, &[], "mainpw", true).unwrap();
+        assert!(!out.contains("oldpw"), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod round7_users {
+    use super::*;
+    #[test]
+    fn r7_hy2_exotic_shapes_named_refuse() {
+        // R7-1: flow explicit key split across lines.
+        // R7-2: multi-line flow continuation at column 0.
+        // R7-3: column-0 comment inside the auth block.
+        // Plus the same class: flow top-level document (with
+        // or without auth), multi-line flow value, nested
+        // explicit key, bare cross-line key, multi-line
+        // quoted scalar, top-level sequence document.
+        for text in [
+            "{listen: ':443', ?\nauth\n: {type: password, password: oldpw}}\n",
+            "{listen: ':443', ? auth\n: {type: password, password: oldpw}}\n",
+            "{listen: ':443',\nauth: {type: password, password: oldpw}}\n",
+            "listen: :443\nauth:\n  type: userpass\n# comment\n  userpass:\n    alice: oldpw\n",
+            "{listen: ':443'}\n",
+            "--- {listen: ':443'}\n",
+            "listen: :443\nbandwidth: {up: 1,\n  down: 2}\n",
+            "listen: :443\nmasquerade:\n  ? type\n  : proxy\n",
+            "listen: :443\nauth\n: {type: password, password: oldpw}\n",
+            "listen: :443\nauth:\n  type: password\n  password: \"old\npw\"\n",
+            "- auth: oldpw\n",
+            "&a {listen: ':443'}\n",
+            "listen: :443\u{2028}auth: {type: password, password: oldpw}\n",
+            "listen: :443\nbandwidth:\n  up: 1\n# comment\n  down: 2\n",
+        ] {
+            let err = sync_hy2_yaml(text, &[], "mainpw", true).unwrap_err();
+            assert!(err.to_string().contains("non-generated"), "{text:?}: {err}");
+            assert!(!err.to_string().contains("oldpw"), "secret in error: {err}");
+        }
+    }
+    #[test]
+    fn r7_generated_and_plain_shapes_still_sync() {
+        // Quoted secrets may carry ? { } # bytes; a comment
+        // between sections and the empty userpass flow map
+        // are generated/plain shapes and keep working.
+        let out = sync_hy2_yaml(
+            "listen: :443\nauth:\n  type: password\n  password: 'old ? {pw} # x'\nbandwidth:\n  up: 1\n# section comment\nmasquerade:\n  type: proxy\n",
+            &[],
+            "mainpw",
+            true,
+        )
+        .unwrap();
+        assert!(!out.contains("old ?"), "{out}");
+        assert!(out.contains("# section comment"), "{out}");
+        let empty = sync_hy2_yaml(
+            "listen: :443\n# A-Box users begin (managed)\nauth:\n  type: userpass\n  userpass: {}\n# A-Box users end\n",
+            &[],
+            "mainpw",
+            true,
+        )
+        .unwrap();
+        assert_eq!(empty.matches("auth:").count(), 1, "{empty}");
+        // Block-scalar literal content is not structure.
+        let out = sync_hy2_yaml(
+            "listen: :443\nauth:\n  type: password\n  password: |\n    ? {oldpw}\n",
+            &[],
+            "mainpw",
+            true,
+        )
+        .unwrap();
         assert!(!out.contains("oldpw"), "{out}");
     }
 }

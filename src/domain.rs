@@ -649,6 +649,230 @@ pub fn yaml_suspicious_top_key(text: &str, key: &str, allow_nested: bool) -> Opt
     None
 }
 
+/// Scan one YAML line outside quotes/comments: exotic shape
+/// (explicit `?` key token, multi-line flow, multi-line quoted
+/// scalar, unbalanced flow close) plus whether a block mapping
+/// colon is present. Quoted bytes never count: a generated
+/// password may carry `? { } #` inside quotes.
+fn yaml_scan_line(body: &str) -> (Option<&'static str>, bool) {
+    let chars: Vec<char> = body.chars().collect();
+    let mut quote: Option<char> = None;
+    let mut depth: i32 = 0;
+    let mut prev_sig: Option<char> = None;
+    let mut prev_char: Option<char> = None;
+    let mut mapping_colon = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if let Some(q) = quote {
+            if q == '"' && c == '\\' {
+                i += 2;
+                prev_char = Some(c);
+                continue;
+            }
+            if c == q {
+                if q == '\'' && chars.get(i + 1) == Some(&'\'') {
+                    i += 2;
+                    prev_char = Some(c);
+                    continue;
+                }
+                quote = None;
+                prev_sig = Some(q);
+            }
+            prev_char = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '#' && prev_char.is_none_or(|p| p == ' ' || p == '\t') {
+            break;
+        }
+        if (c == '\'' || c == '"')
+            && prev_sig.is_none_or(|p| matches!(p, ':' | '{' | '[' | ',' | '-' | '?'))
+        {
+            quote = Some(c);
+            prev_sig = Some(c);
+            prev_char = Some(c);
+            i += 1;
+            continue;
+        }
+        if c == '?' {
+            let explicit_ctx = prev_sig.is_none_or(|p| matches!(p, '{' | '[' | ',' | '-' | ':'));
+            let next_ok = chars
+                .get(i + 1)
+                .is_none_or(|n| matches!(n, ' ' | '\t' | '"' | '\'' | '{' | '['));
+            if explicit_ctx && next_ok {
+                return (Some("explicit key"), mapping_colon);
+            }
+        }
+        match c {
+            '{' | '[' => depth += 1,
+            '}' | ']' => {
+                depth -= 1;
+                if depth < 0 {
+                    return (Some("unbalanced flow closing"), mapping_colon);
+                }
+            }
+            ':' if chars.get(i + 1).is_none_or(|n| matches!(n, ' ' | '\t')) => {
+                mapping_colon = true;
+            }
+            _ => {}
+        }
+        if c != ' ' && c != '\t' {
+            prev_sig = Some(c);
+        }
+        prev_char = Some(c);
+        i += 1;
+    }
+    if quote.is_some() {
+        return (Some("multi-line quoted scalar"), mapping_colon);
+    }
+    if depth > 0 {
+        return (Some("multi-line flow"), mapping_colon);
+    }
+    (None, mapping_colon)
+}
+
+/// True when the line opens a block scalar (`key: |`, `- >-`):
+/// following indented lines are literal content, not structure.
+fn yaml_block_scalar_header(body: &str) -> bool {
+    let value = if let Some(rest) = body.strip_prefix("- ") {
+        rest.trim()
+    } else if let Some((_, rest)) = body.split_once(": ") {
+        rest.trim()
+    } else {
+        return false;
+    };
+    let mut chars = value.chars();
+    if !matches!(chars.next(), Some('|' | '>')) {
+        return false;
+    }
+    let rest: String = chars.collect();
+    let rest = rest.trim();
+    rest.is_empty()
+        || rest.starts_with('#')
+        || rest
+            .chars()
+            .all(|c| matches!(c, '+' | '-' | '0'..='9' | ' ' | '\t'))
+            && !rest.contains('#')
+}
+
+/// R7 fail-closed gate for Hy2 YAML rewrites (users sync,
+/// cn-block inject): name the first non-generated shape that
+/// line-based strip/append cannot rewrite safely, or None for
+/// generated/plain block documents. Covers flow top-level
+/// documents, explicit `?` keys (block, flow, and split across
+/// lines), multi-line flow/quoted scalars, column-0 comments
+/// inside a block (they truncate strip ranges and orphan the
+/// indented tail), bare/cross-line top-level keys, top-level
+/// sequences, multi-document markers, directives and tab
+/// indentation. The description never carries line text (an
+/// auth line may hold a secret). Plain foreign sections,
+/// section comments, inline single-line flow values under an
+/// exact key, quoted secrets and block scalars stay allowed.
+pub fn yaml_hy2_exotic_shape(text: &str) -> Option<String> {
+    // Raw control / Unicode line separators split lines for a
+    // YAML parser but not for the line stripper; generated
+    // configs only ever carry them escaped inside quotes.
+    for (i, c) in text.char_indices() {
+        if (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
+            || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
+        {
+            let line_no = text[..i].matches('\n').count() + 1;
+            return Some(format!("raw control/line-separator at line {line_no}"));
+        }
+    }
+    let lines: Vec<&str> = text.lines().collect();
+    let mut seen_meaningful = false;
+    let mut block_scalar: Option<usize> = None;
+    for (idx, raw) in lines.iter().enumerate() {
+        let line_no = idx + 1;
+        let line = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let trimmed = &line[indent..];
+        if let Some(parent) = block_scalar {
+            if trimmed.is_empty() || indent > parent {
+                continue;
+            }
+            block_scalar = None;
+        }
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with('#') {
+            if indent == 0 {
+                // A column-0 comment whose block continues with
+                // an indented line truncates strip ranges
+                // (R7-3); section comments before a column-0
+                // key (managed markers included) are fine.
+                for next in &lines[idx + 1..] {
+                    let n = next.strip_prefix('\u{feff}').unwrap_or(next);
+                    let ni = n.len() - n.trim_start_matches([' ', '\t']).len();
+                    let nt = &n[ni..];
+                    if nt.is_empty() || nt.starts_with('#') {
+                        continue;
+                    }
+                    if ni > 0 {
+                        return Some(format!("column-0 comment inside a block at line {line_no}"));
+                    }
+                    break;
+                }
+            }
+            continue;
+        }
+        if line[..indent].contains('\t') {
+            return Some(format!("tab indentation at line {line_no}"));
+        }
+        let first = !seen_meaningful;
+        seen_meaningful = true;
+        if indent == 0 && trimmed.starts_with('%') {
+            return Some(format!("YAML directive at line {line_no}"));
+        }
+        if trimmed == "..." || trimmed.starts_with("... ") {
+            return Some(format!("document-end marker at line {line_no}"));
+        }
+        let mut body = trimmed;
+        if trimmed == "---" || trimmed.starts_with("--- ") || trimmed.starts_with("---\t") {
+            if !first {
+                return Some(format!("multi-document marker at line {line_no}"));
+            }
+            body = trimmed[3..].trim_start_matches([' ', '\t']);
+            if body.is_empty() {
+                continue;
+            }
+        }
+        let (exotic, mapping_colon) = yaml_scan_line(body);
+        if let Some(shape) = exotic {
+            return Some(format!("{shape} at line {line_no}"));
+        }
+        // Anchor/tag prefixes do not change the shape:
+        // `&a {listen: ...}` is still a flow document.
+        let (sbody, _) = yaml_skip_anchor_tag(body);
+        if (sbody.starts_with('{') || sbody.starts_with('[')) && (first || indent == 0) {
+            return Some(format!("flow top-level document at line {line_no}"));
+        }
+        if first && (sbody == "-" || sbody.starts_with("- ")) {
+            return Some(format!("top-level sequence document at line {line_no}"));
+        }
+        if sbody == ":" || sbody.starts_with(": ") {
+            return Some(format!("cross-line explicit value at line {line_no}"));
+        }
+        if indent == 0
+            && sbody != "-"
+            && !sbody.starts_with("- ")
+            && yaml_block_key(body).is_none()
+            && !mapping_colon
+        {
+            return Some(format!(
+                "bare top-level scalar / cross-line key at line {line_no}"
+            ));
+        }
+        if yaml_block_scalar_header(body) {
+            block_scalar = Some(indent);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

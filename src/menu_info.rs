@@ -669,6 +669,8 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
     }
     fn key_value(body: &str) -> Option<String> {
         // (decoded key, value) for a block mapping line.
+        // R12-1: anchor/tag-prefixed key (`&a listen:`).
+        let body = strip_prefixes(body);
         let (key, rest) = if body.starts_with(['"', '\'']) {
             decode_quoted(body)?
         } else {
@@ -692,47 +694,195 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
         }
         Some(decode_value(value))
     }
+    // R12-1: directive/marker-only lines carry no mapping;
+    // base indent and flow decision come from the first real
+    // content line (`---` then whole-file indent reads).
+    fn doc_body(line: &str) -> Option<&str> {
+        let t = line.trim_start();
+        let t = t.strip_prefix('\u{feff}').unwrap_or(t);
+        if line.starts_with('%') {
+            return None;
+        }
+        if let Some(r) = t.strip_prefix("---") {
+            if r.is_empty() || r.starts_with([' ', '\t']) {
+                let r = r.trim_start();
+                if r.is_empty() || r.starts_with('#') {
+                    return None;
+                }
+                return Some(r);
+            }
+        }
+        Some(t)
+    }
     let lines: Vec<&str> = yaml.lines().collect();
-    let first_idx = lines
-        .iter()
-        .position(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))?;
-    let first = lines[first_idx].trim_start();
-    let first = first.strip_prefix('\u{feff}').unwrap_or(first);
-    let first = match first.strip_prefix("---") {
-        Some(r) if r.starts_with([' ', '\t']) => r.trim_start(),
-        _ => first,
-    };
+    let first_idx = lines.iter().position(|l| {
+        !l.trim().is_empty() && !l.trim_start().starts_with('#') && doc_body(l).is_some()
+    })?;
+    let first = doc_body(lines[first_idx])?;
     if strip_prefixes(first).starts_with('{') {
-        // Flow document: scan top-level entries textually.
-        let text = lines[first_idx..].join("\n");
-        let bytes = text.as_bytes();
-        let mut i = 0usize;
-        while i < bytes.len() {
-            if bytes[i] == b'{' || bytes[i] == b',' {
-                let rest = text[i + 1..].trim_start();
+        // R12-3: flow document scan tracks depth, quotes and
+        // comments; only a depth-1 `listen` is the main port
+        // (nested trafficStats.listen and quoted/comment
+        // text never count). Plain apostrophes stay literal.
+        let mut text = first.to_string();
+        for l in &lines[first_idx + 1..] {
+            text.push('\n');
+            text.push_str(l);
+        }
+        let (mut depth, mut single, mut double, mut escaped, mut comment) =
+            (0i32, false, false, false, false);
+        let mut prev: Option<char> = None;
+        let mut pending_entry = false;
+        let mut chars = text.char_indices().peekable();
+        while let Some((i, c)) = chars.next() {
+            if comment {
+                if c == '\n' {
+                    comment = false;
+                }
+                prev = Some(c);
+                continue;
+            }
+            if pending_entry && !c.is_whitespace() && c != '#' {
+                pending_entry = false;
+                let rest = &text[i..];
                 let rest = match rest.strip_prefix('?') {
-                    Some(r) if r.starts_with([' ', '\t']) => r.trim_start(),
+                    Some(r) if r.starts_with([' ', '\t', '\n']) => r.trim_start(),
                     _ => rest,
                 };
                 if let Some(v) = key_value(rest) {
-                    // Flow value ends at top-level , or }.
                     let raw = v.split([',', '}']).next().unwrap_or("").trim().to_string();
                     return Some(raw);
                 }
             }
-            i += 1;
+            if escaped {
+                escaped = false;
+            } else if double && c == '\\' {
+                escaped = true;
+            } else if single && c == '\'' && chars.peek().is_some_and(|(_, n)| *n == '\'') {
+                chars.next();
+                prev = Some('\'');
+                continue;
+            } else if c == '#'
+                && !single
+                && !double
+                && prev.is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ','))
+            {
+                comment = true;
+            } else {
+                let opens = prev
+                    .is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ',' | ':' | '?'));
+                match c {
+                    '\'' if !double && (single || opens) => single = !single,
+                    '"' if !single && (double || opens) => double = !double,
+                    '{' | '[' if !single && !double => {
+                        depth += 1;
+                        if depth == 1 && c == '{' {
+                            pending_entry = true;
+                        }
+                    }
+                    '}' | ']' if !single && !double => depth -= 1,
+                    ',' if !single && !double && depth == 1 => pending_entry = true,
+                    _ => {}
+                }
+            }
+            prev = Some(c);
         }
         return None;
     }
     let base = lines[first_idx].len() - lines[first_idx].trim_start().len();
+    // R12-2: lines starting inside a flow collection or a
+    // quoted scalar are continuations, never top-level keys
+    // (col0 `listen:` in a multiline masquerade flow value).
+    let (mut depth, mut single, mut double, mut escaped) = (0i32, false, false, false);
+    let mut prev: Option<char> = None;
+    let mut prev_sig: Option<char> = None;
+    let mut block_scalar_indent: Option<usize> = None;
     let mut pending_explicit = false;
-    for line in &lines {
+    for (idx, line) in lines.iter().enumerate() {
         let indent = line.len() - line.trim_start().len();
-        if line.trim().is_empty() || line.trim_start().starts_with('#') || indent != base {
+        if let Some(head) = block_scalar_indent {
+            if line.trim().is_empty() || indent > head {
+                continue;
+            }
+            block_scalar_indent = None;
+        }
+        let clean = depth <= 0 && !single && !double;
+        // Feed the line to the lexical state.
+        {
+            let mut comment = false;
+            let mut chars = line.chars().peekable();
+            while let Some(c) = chars.next() {
+                if comment {
+                    // to end of line
+                } else if escaped {
+                    escaped = false;
+                } else if double && c == '\\' {
+                    escaped = true;
+                } else if single && c == '\'' && chars.peek() == Some(&'\'') {
+                    chars.next();
+                    prev = Some('\'');
+                    prev_sig = Some('\'');
+                    continue;
+                } else if c == '#'
+                    && !single
+                    && !double
+                    && prev.is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ','))
+                {
+                    comment = true;
+                    prev = Some(c);
+                    continue;
+                } else {
+                    let opens = match prev {
+                        Some('\n') => {
+                            depth > 0
+                                || prev_sig
+                                    .is_some_and(|p| matches!(p, ':' | '-' | '?' | '{' | '[' | ','))
+                        }
+                        p => p.is_none_or(|p| {
+                            p.is_whitespace() || matches!(p, '{' | '[' | ',' | ':' | '?')
+                        }),
+                    };
+                    match c {
+                        '\'' if !double && (single || opens) => single = !single,
+                        '"' if !single && (double || opens) => double = !double,
+                        '{' | '[' if !single && !double && opens => depth += 1,
+                        '}' | ']' if !single && !double && depth > 0 => depth -= 1,
+                        _ => {}
+                    }
+                }
+                prev = Some(c);
+                if !c.is_whitespace() {
+                    prev_sig = Some(c);
+                }
+            }
+            prev = Some('\n');
+        }
+        if clean {
+            let head = line.split(" #").next().unwrap_or(line).trim_end();
+            let ind = head
+                .trim_end_matches(['+', '-'])
+                .trim_end_matches(|c: char| c.is_ascii_digit())
+                .trim_end_matches(['+', '-']);
+            if (ind.ends_with('|') || ind.ends_with('>'))
+                && ind[..ind.len() - 1]
+                    .chars()
+                    .last()
+                    .is_some_and(|p| p.is_whitespace() || p == ':' || p == '-')
+            {
+                block_scalar_indent = Some(indent);
+            }
+        }
+        if idx < first_idx
+            || !clean
+            || line.trim().is_empty()
+            || line.trim_start().starts_with('#')
+            || indent != base
+        {
             continue;
         }
-        let body = &line[base.min(line.len())..];
-        let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+        let Some(body) = doc_body(&line[base.min(line.len())..]) else {
+            continue;
+        };
         if pending_explicit {
             pending_explicit = false;
             if let Some(v) = body.strip_prefix(':') {
@@ -742,7 +892,7 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
         }
         if let Some(r) = body.strip_prefix('?') {
             if r.starts_with([' ', '\t']) {
-                let r = r.trim_start();
+                let r = strip_prefixes(r.trim_start());
                 let key = if r.starts_with(['"', '\'']) {
                     decode_quoted(r).map(|(k, _)| k)
                 } else {
@@ -754,7 +904,8 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
                     )
                 };
                 if key.is_some_and(|k| k.eq_ignore_ascii_case("listen")) {
-                    // `? listen : value` or pending `: value`.
+                    // `? listen : value` or pending `: value`
+                    // (`? listen # mine` has no colon: pending).
                     if let Some(v) =
                         key_value(&format!("listen{}", &r[r.find(':').unwrap_or(r.len())..]))
                     {
@@ -2832,5 +2983,40 @@ mod round11_menu {
         }
         let nested = "trafficStats:\n  listen: 127.0.0.1:9999\n";
         assert_eq!(hy2_listen_value_local(nested), None);
+    }
+}
+
+#[cfg(test)]
+mod round12_menu {
+    use super::*;
+    #[test]
+    fn r12_listen_marker_anchor_and_flow_depth() {
+        // R12-1: marker+indent / anchor key read as absent.
+        // R12-3: nested flow listen impersonated the main
+        // port; quoted/comment text did too.
+        for text in [
+            "---\n  listen: :8443\n  auth:\n    type: password\n",
+            "---\n  {listen: ':8443', auth: {type: password}}\n",
+            "&a listen: :8443\n",
+            "!!str listen: :8443\n",
+            "? listen # mine\n: :8443\n",
+            "{trafficStats: {listen: '127.0.0.1:9999'}, listen: ':8443'}\n",
+            "{ # mine }\n  listen: ':8443'}\n",
+            "listen: :8443\nmasquerade: {type: proxy,\nlisten: ':9999'}\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            hy2_listen_value_local("{trafficStats: {listen: '127.0.0.1:9999'}}\n"),
+            None
+        );
+        assert_eq!(
+            hy2_listen_value_local("{auth: {password: ', listen: :9999'}}\n"),
+            None
+        );
     }
 }

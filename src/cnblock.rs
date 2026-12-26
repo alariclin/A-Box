@@ -1084,13 +1084,13 @@ fn push_hy2_outbounds(out: &mut String) {
 }
 
 pub fn inject_hy2_yaml(text: &str, on: bool, policy: &Value) -> io::Result<String> {
-    // R7: non-generated shapes (flow top-level, explicit ?
-    // keys incl. cross-line, multi-line flow/quoted scalars,
-    // column-0 comments inside a block) refuse by name in
-    // both directions before any strip/append: rewriting
-    // them line-wise orphans indented tails or duplicates
-    // acl/outbounds in illegal YAML.
-    if let Some(shape) = crate::domain::yaml_hy2_exotic_shape(text) {
+    // R8 whitelist gate: any non-generated YAML feature
+    // (anchor/alias/tag/merge/block scalar/flow/explicit ?/
+    // multi-line scalar/lone CR/...) refuses by name in both
+    // directions before any strip/append: rewriting it
+    // line-wise orphans tails, duplicates acl/outbounds, or
+    // silently overrides foreign sections via merge.
+    if let Some(shape) = crate::domain::yaml_hy2_whitelist_shape(text) {
         return Err(invalid(format!(
             "hysteria config has a non-generated YAML shape ({shape}); refusing to rewrite acl/outbounds"
         )));
@@ -4561,5 +4561,59 @@ mod round7_cnblock {
         let on = inject_hy2_yaml(text, true, &pol()).unwrap();
         assert_eq!(on.matches("\noutbounds:").count(), 1, "{on}");
         assert!(on.contains("# section comment"), "{on}");
+    }
+}
+#[cfg(test)]
+mod round8_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r8_whitelist_gate_named_refuse_both_directions() {
+        // R8-1 outbounds/acl inside anchor multi-line scalar,
+        // R8-2 lone CR acl/outbounds, R8-4 deep anchor + merge,
+        // plus anchor/alias/tag/block/flow/explicit class.
+        for (text, shape) in [
+            ("listen: :443\nnote: &a \"x\noutbounds:\n  - name: mine\n    type: direct\"\n", "anchor"),
+            ("listen: :443\nnote: &a \"x\nacl:\n  inline:\n    - reject(geosite:cn)\n    - direct(all)\"\n", "anchor"),
+            ("listen: :443\racl: {inline: ['direct(all)']}\r", "lone CR"),
+            ("listen: :443\routbounds: [{name: mine, type: direct}]\r", "lone CR"),
+            ("listen: :443\nx:\n  y: &a\n    acl: {inline: ['direct(example.com)']}\n<<: *a\n", "anchor"),
+            ("listen: :443\nx:\n  - &a\n    outbounds: [{name: mine, type: direct}]\n<<: *a\n", "anchor"),
+            ("listen: :443\n<<: *a\n", "merge key"),
+            ("listen: :443\nacl: *a\n", "alias"),
+            ("listen: :443\nacl: &a\n  inline:\n    - direct(all)\n", "anchor"),
+            ("listen: :443\noutbounds: !!seq []\n", "tag"),
+            ("listen: :443\nnote: >\n  folded\n", "block scalar"),
+            ("listen: :443\nacl: {inline: ['direct(all)']}\n", "flow"),
+            ("listen: :443\n? acl\n: []\n", "explicit key"),
+            ("listen: :443\nnote: \"x\nacl: []\"\n", "multi-line quoted"),
+        ] {
+            for on in [true, false] {
+                let err = inject_hy2_yaml(text, on, &pol()).unwrap_err();
+                assert!(
+                    err.to_string().contains(shape),
+                    "{on} {text:?}: want {shape:?} in {err}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn r8_generated_and_common_shapes_still_inject() {
+        // Nested masquerade.proxy.acl is not top-level; plain
+        // foreign outbounds preserved; generated base+outbounds
+        // round-trips; CRLF works.
+        let text = "listen: :443\nmasquerade:\n  type: proxy\n  proxy:\n    url: \"https://example.com/?a=1&b=2\"\n    acl: keepme\noutbounds:\n  - name: mine\n    type: direct\n";
+        let on = inject_hy2_yaml(text, true, &pol()).unwrap();
+        assert!(on.contains("acl: keepme"), "{on}");
+        assert_eq!(on.matches("\noutbounds:").count(), 1, "{on}");
+        let off = inject_hy2_yaml("listen: :443\n", false, &pol()).unwrap();
+        let on2 = inject_hy2_yaml(&off, true, &pol()).unwrap();
+        let off2 = inject_hy2_yaml(&on2, false, &pol()).unwrap();
+        assert_eq!(off2, off);
+        let crlf = off.replace('\n', "\r\n");
+        assert!(inject_hy2_yaml(&crlf, true, &pol()).is_ok());
+        assert!(inject_hy2_yaml(&crlf, false, &pol()).is_ok());
     }
 }

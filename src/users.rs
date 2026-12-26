@@ -1477,8 +1477,18 @@ const HY2_USERS_END: &str = "# A-Box users end\n";
 /// claimed to strip it but never did (Neon batch 2).
 fn strip_hy2_auth(text: &str) -> String {
     let mut out = text.to_string();
-    while let Some(start) = out.find(HY2_USERS_BEGIN) {
-        match out[start..].find(HY2_USERS_END) {
+    // R8-3: markers count only at line start (cnblock
+    // find_line_marker parity); marker text inside a trailing
+    // comment or other foreign content must never trigger a
+    // delete of everything up to the end marker.
+    let find_marker = |text: &str, marker: &str| -> Option<usize> {
+        if text.starts_with(marker) {
+            return Some(0);
+        }
+        text.find(&format!("\n{marker}")).map(|i| i + 1)
+    };
+    while let Some(start) = find_marker(&out, HY2_USERS_BEGIN) {
+        match find_marker(&out[start..], HY2_USERS_END) {
             Some(end_rel) => {
                 let end = start + end_rel + HY2_USERS_END.len();
                 out = format!("{}{}", &out[..start], &out[end..]);
@@ -1541,12 +1551,12 @@ fn sync_hy2_yaml(
     main_password: &str,
     inject_main: bool,
 ) -> io::Result<String> {
-    // R7: non-generated shapes (flow top-level, explicit ?
-    // keys incl. cross-line, multi-line flow/quoted scalars,
-    // column-0 comments inside a block) refuse by name before
-    // any strip/append: rewriting them line-wise orphans
+    // R8 whitelist gate: any non-generated YAML feature
+    // (anchor/alias/tag/merge/block scalar/flow/explicit ?/
+    // multi-line scalar/lone CR/...) refuses by name before
+    // any strip/append: rewriting it line-wise orphans
     // indented tails or duplicates auth in illegal YAML.
-    if let Some(shape) = crate::domain::yaml_hy2_exotic_shape(text) {
+    if let Some(shape) = crate::domain::yaml_hy2_whitelist_shape(text) {
         return Err(invalid(format!(
             "hy2 config has a non-generated YAML shape ({shape}); refusing to rewrite auth"
         )));
@@ -2946,17 +2956,18 @@ mod round4_users {
             let err = sync_hy2_yaml(&text, &[], "mainpw", true).unwrap_err();
             assert!(err.to_string().contains("auth"), "{head}: {err}");
         }
-        // Inline flow value under an exact top-level auth key
-        // strips with its line; a flow-mapping document and a
-        // spaced head with flow value fail closed.
-        let out = sync_hy2_yaml(
+        // R8 whitelist supersedes the R4 allowance: an inline
+        // flow value under an exact auth key is non-generated
+        // and refuses by name like every flow shape.
+        let err = sync_hy2_yaml(
             "listen: :443\nauth: {type: password, password: oldpw}\n",
             &[],
             "mainpw",
             true,
         )
-        .unwrap();
-        assert!(!out.contains("oldpw"), "{out}");
+        .unwrap_err();
+        assert!(err.to_string().contains("flow"), "{err}");
+        assert!(!err.to_string().contains("oldpw"), "{err}");
         assert!(sync_hy2_yaml(
             "listen: :443\nauth : {type: password, password: oldpw}\n",
             &[],
@@ -3111,14 +3122,98 @@ mod round7_users {
         )
         .unwrap();
         assert_eq!(empty.matches("auth:").count(), 1, "{empty}");
-        // Block-scalar literal content is not structure.
-        let out = sync_hy2_yaml(
+        // R8 whitelist: block scalars are non-generated and
+        // refuse by name (supersedes the R7 allowance).
+        let err = sync_hy2_yaml(
             "listen: :443\nauth:\n  type: password\n  password: |\n    ? {oldpw}\n",
             &[],
             "mainpw",
             true,
         )
+        .unwrap_err();
+        assert!(err.to_string().contains("block scalar"), "{err}");
+    }
+}
+#[cfg(test)]
+mod round8_users {
+    use super::*;
+    #[test]
+    fn r8_whitelist_gate_named_refuse() {
+        // R8-1 anchor/tag + multi-line quoted scalar (auth inside
+        // the scalar), R8-2 lone CR, plus the whole exotic class
+        // the whitelist gate ends: anchor/alias/tag/merge/block
+        // scalar/flow/explicit ?/multi-line quote/directive/doc
+        // marker/BOM/tab/plain continuation. Every one refuses by
+        // name before any strip/append; no secret in the error.
+        for (text, shape) in [
+            ("listen: :443\nnote: &a \"x\nauth:\n  type: password\n  password: oldpw\"\n", "anchor"),
+            ("listen: :443\nnote: !!str \"x\nauth:\n  type: password\n  password: oldpw\"\n", "tag"),
+            ("listen: :443\nnote: &a 'x\nauth:\n  type: password\n  password: oldpw'\n", "anchor"),
+            ("listen: :443\rauth: {type: password, password: oldpw}\r", "lone CR"),
+            ("listen: :443\nauth:\n  type: password\n  password: &a \"oldpw\"\n", "anchor"),
+            ("listen: :443\nauth:\n  type: password\n  password: *a\n", "alias"),
+            ("listen: :443\nauth:\n  type: password\n  password: !!str oldpw\n", "tag"),
+            ("listen: :443\nx:\n  y: &a\n    type: password\n<<: *a\n", "anchor"),
+            ("listen: :443\nauth:\n  <<: *a\n  type: password\n", "merge key"),
+            ("listen: :443\nauth:\n  \"<<\": *a\n", "merge key"),
+            ("listen: :443\nauth:\n  type: password\n  password: |\n    oldpw\n", "block scalar"),
+            ("listen: :443\nauth:\n  type: password\n  password: >-\n    oldpw\n", "block scalar"),
+            ("listen: :443\nauth: {type: password, password: oldpw}\n", "flow"),
+            ("listen: :443\nacme:\n  domains: [example.com]\n", "flow"),
+            ("listen: :443\n? auth\n: oldpw\n", "explicit key"),
+            ("listen: :443\nauth:\n  type: password\n  password: \"old\npw\"\n", "multi-line quoted"),
+            ("%YAML 1.2\n---\nlisten: :443\n", "directive"),
+            ("---\nlisten: :443\n", "document marker"),
+            ("\u{feff}listen: :443\n", "BOM"),
+            ("listen: :443\nauth:\n\ttype: password\n", "tab"),
+            ("listen: :443\nnote: some\n  continuation\n", "non-generated line"),
+            ("listen: :443\nnote: &a |\n  # A-Box users begin (managed)\n  keepme\n", "anchor"),
+            ("listen: :443\nnote: |\n  # A-Box users begin (managed)\n  keepme\n  # A-Box users end\n  tail\n", "block scalar"),
+        ] {
+            let err = sync_hy2_yaml(text, &[], "mainpw", true).unwrap_err();
+            assert!(
+                err.to_string().contains(shape),
+                "{text:?}: want {shape:?} in {err}"
+            );
+            assert!(!err.to_string().contains("oldpw"), "secret in error: {err}");
+        }
+    }
+    #[test]
+    fn r8_marker_in_comment_preserves_foreign() {
+        // R8-3: marker text inside a trailing comment is not a
+        // managed block; foreign lines survive sync verbatim.
+        let out = sync_hy2_yaml(
+            "listen: :443\nnote: x # A-Box users begin (managed)\nkeep: 1\n# A-Box users end\nauth:\n  type: password\n  password: oldpw\n",
+            &[],
+            "mainpw",
+            true,
+        )
         .unwrap();
+        assert!(out.contains("keep: 1"), "{out}");
+        assert!(
+            out.contains("note: x # A-Box users begin (managed)"),
+            "{out}"
+        );
         assert!(!out.contains("oldpw"), "{out}");
+        assert_eq!(out.matches("\nauth:").count(), 1, "{out}");
+    }
+    #[test]
+    fn r8_generated_and_common_shapes_still_sync() {
+        // Full common shape: listen/tls/auth/acl/outbounds/
+        // trafficStats + obfs/bandwidth/masquerade, quoted
+        // secrets carrying exotic bytes, plain URL with &,
+        // quoted scalar-like userpass name, empty userpass.
+        let text = "listen: :443\ntls:\n  cert: /etc/hysteria/server.crt\n  key: /etc/hysteria/server.key\nobfs:\n  type: salamander\n  salamander:\n    password: 'ob ? {x} # y'\nauth:\n  type: userpass\n  userpass:\n    \"true\": \"s3cret & * ! | > { }\"\n    alice@example.com: \"pw\"\nbandwidth:\n  up: 100 mbps\n  down: 50 mbps\nmasquerade:\n  type: proxy\n  proxy:\n    url: https://example.com/?a=1&b=2\n    rewriteHost: true\ntrafficStats:\n  listen: 127.0.0.1:9999\n  secret: \"0123456789abcdef0123456789abcdef\"\nacl:\n  inline:\n    - direct(127.0.0.53)\n    - reject(geosite:cn)\n    - direct(all)\noutbounds:\n  - name: direct\n    type: direct\n    direct:\n      mode: 46\n";
+        let out = sync_hy2_yaml(text, &[], "mainpw", true).unwrap();
+        assert!(out.contains("trafficStats:"), "{out}");
+        assert!(out.contains("acl:"), "{out}");
+        // Re-sync of our own output (generated shape) works.
+        let out2 = sync_hy2_yaml(&out, &[], "mainpw", true).unwrap();
+        assert_eq!(out2.matches("\nauth:").count(), 1, "{out2}");
+        // ACME variant + quoted IPv6 listen + CRLF file.
+        let acme = "listen: \"[2001:db8::1]:443\"\nacme:\n  dir: /etc/hysteria/acme\n  domains:\n    - \"example.com\"\n  email: \"admin@example.com\"\n  type: dns\n  dns:\n    name: cloudflare\n    config:\n      cloudflare_api_token: \"tok ? {x}\"\nauth:\n  type: password\n  password: 'oldpw'\n";
+        assert!(sync_hy2_yaml(acme, &[], "mainpw", true).is_ok());
+        let crlf = text.replace('\n', "\r\n");
+        assert!(sync_hy2_yaml(&crlf, &[], "mainpw", true).is_ok());
     }
 }

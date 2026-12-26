@@ -12010,6 +12010,13 @@ fn wired_cmd(
                 }
                 let yaml =
                     wallos_acme::acme_hy2_yaml(&order, &token).map_err(|e| werr(e.to_string()))?;
+                // R8 whitelist gate before stripping acme/tls
+                // blocks out of the live config line-wise.
+                if let Some(shape) = domain::yaml_hy2_whitelist_shape(&cur_cfg) {
+                    return Err(werr(format!(
+                        "acme apply: hysteria config has a non-generated YAML shape ({shape}); refusing to rewrite it (nothing written)"
+                    )));
+                }
                 // tls: and acme: are mutually exclusive in hysteria.
                 let mut text = core::yaml_strip_top_block(&cur_cfg, "acme");
                 text = core::yaml_strip_top_block(&text, "tls");

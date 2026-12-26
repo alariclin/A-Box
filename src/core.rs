@@ -4041,6 +4041,15 @@ fn preserve_hy2_yaml(root: &Path, generated: &[u8]) -> io::Result<Vec<u8>> {
     .ok();
     let mut out = gen.clone();
     if let Some(cur) = &cur {
+        // R8 whitelist gate: a live config carrying any
+        // non-generated YAML feature refuses the redeploy by
+        // name instead of splicing acme/auth/trafficStats out
+        // of a shape line extraction cannot read safely.
+        if let Some(shape) = crate::domain::yaml_hy2_whitelist_shape(cur) {
+            return Err(invalid(format!(
+                "live hysteria config has a non-generated YAML shape ({shape}); refusing to rewrite it on redeploy"
+            )));
+        }
         if yaml_top_block(&out, "acme").is_none() && yaml_top_block(&out, "tls").is_none() {
             if let Some(acme) = yaml_top_block(cur, "acme") {
                 out = yaml_strip_top_block(&out, "tls");
@@ -4709,6 +4718,51 @@ mod leg_g_tests {
                 .any(|i| i["tag"] == "api" && i["port"] == 10085),
             "{cfg}"
         );
+    }
+
+    #[test]
+    fn r8_generated_hy2_yaml_passes_whitelist_gate() {
+        // Every generated variant (tls, acme http/dns, IPv6
+        // listen, exotic bytes inside quoted secrets) is inside
+        // the whitelist: the gate must never refuse our own
+        // output. A live exotic config refuses preserve by name.
+        let mut sec = secrets();
+        sec.hy2_password = "p ? {&*!|>} # x".into();
+        let yaml = hysteria_yaml(&spec(), &sec).unwrap();
+        assert_eq!(
+            crate::domain::yaml_hy2_whitelist_shape(&yaml),
+            None,
+            "{yaml}"
+        );
+        let mut acme = spec();
+        acme.core = CoreKind::Hysteria;
+        acme.hy2_domain = "hy2.example.com".into();
+        acme.acme_type = "dns".into();
+        acme.acme_provider = "cloudflare".into();
+        acme.acme_token = "tok-123".into();
+        acme.listen = "2001:db8::1".into();
+        let yaml = hysteria_yaml(&acme, &sec).unwrap();
+        assert!(yaml.contains("acme:"), "{yaml}");
+        assert_eq!(
+            crate::domain::yaml_hy2_whitelist_shape(&yaml),
+            None,
+            "{yaml}"
+        );
+        let root = tempdir("r8preserve");
+        fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+        fs::write(
+            root.join("etc/hysteria/config.yaml"),
+            "listen: :443\nnote: &a \"x\nauth:\n  type: password\n  password: oldpw\"\n",
+        )
+        .unwrap();
+        let mut files = vec![(
+            "etc/hysteria/config.yaml".to_string(),
+            hysteria_yaml(&spec(), &secrets()).unwrap().into_bytes(),
+        )];
+        let err = preserve_existing(&root, &mut files).unwrap_err();
+        assert!(err.to_string().contains("anchor"), "{err}");
+        assert!(!err.to_string().contains("oldpw"), "{err}");
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

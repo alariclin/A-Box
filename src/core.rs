@@ -196,28 +196,37 @@ impl Libc {
             ),
             Err(_) => (&[], &[]),
         };
-        for rel in musl_loaders {
-            if root.join(rel).exists() {
-                return Some(Libc::Musl);
-            }
+        let has_musl = musl_loaders.iter().any(|rel| root.join(rel).exists());
+        let has_gnu = gnu_loaders.iter().any(|rel| root.join(rel).exists());
+        if has_musl && !has_gnu {
+            return Some(Libc::Musl);
         }
-        for rel in gnu_loaders {
-            if root.join(rel).exists() {
-                return Some(Libc::Gnu);
-            }
+        if has_gnu && !has_musl {
+            return Some(Libc::Gnu);
         }
+        // Both loaders installed (e.g. musl toolchain on Ubuntu):
+        // the distro identity below decides, not loader order.
+        // R24-6: /etc/os-release first, /usr/lib/os-release
+        // fallback; both missing is empty identity (the
+        // both-loaders gnu fallback below stays reachable).
         let os = crate::safe_open::read_capped_string(
             root.join("etc/os-release"),
             crate::safe_open::CAP_CONFIG_BYTES,
         )
-        .ok()?;
+        .or_else(|_| {
+            crate::safe_open::read_capped_string(
+                root.join("usr/lib/os-release"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+        })
+        .unwrap_or_default();
         let mut id = "";
         let mut id_like = "";
         for line in os.lines() {
             if let Some(v) = line.strip_prefix("ID=") {
-                id = v.trim_matches('"');
+                id = v.trim().trim_matches(['"', '\'']);
             } else if let Some(v) = line.strip_prefix("ID_LIKE=") {
-                id_like = v.trim_matches('"');
+                id_like = v.trim().trim_matches(['"', '\'']);
             }
         }
         if id == "alpine" || id_like.split_whitespace().any(|x| x == "alpine") {
@@ -252,6 +261,11 @@ impl Libc {
                 .split_whitespace()
                 .any(|x| GLIBC_IDS.contains(&x) || x == "rhel" || x == "fedora")
         {
+            return Some(Libc::Gnu);
+        }
+        // Both loaders but unknown distro: either asset family
+        // runs; prefer gnu.
+        if has_musl && has_gnu {
             return Some(Libc::Gnu);
         }
         None
@@ -5199,6 +5213,25 @@ mod arena_c_tests {
         }
         assert_eq!(Libc::detect_at(&r).unwrap(), Libc::Gnu);
         let _ = fs::remove_dir_all(&r);
+        // Both native loaders (musl toolchain on a glibc distro):
+        // distro identity decides.
+        let native_musl = if Arch::detect().unwrap() == Arch::X86_64 {
+            "lib/ld-musl-x86_64.so.1"
+        } else {
+            "lib/ld-musl-aarch64.so.1"
+        };
+        for (id, want) in [("ubuntu", Libc::Gnu), ("alpine", Libc::Musl)] {
+            let r = tdir(&format!("libc-both-{id}"));
+            for rel in [native_musl, native] {
+                let p = r.join(rel);
+                fs::create_dir_all(p.parent().unwrap()).unwrap();
+                fs::write(p, b"x").unwrap();
+            }
+            fs::create_dir_all(r.join("etc")).unwrap();
+            fs::write(r.join("etc/os-release"), format!("ID={id}\n")).unwrap();
+            assert_eq!(Libc::probe_root(&r), Some(want), "{id}");
+            let _ = fs::remove_dir_all(&r);
+        }
         // void/nixos/gentoo ship musl variants: ID alone is not
         // glibc evidence, and no loader means fail-closed.
         for id in ["void", "nixos", "gentoo"] {

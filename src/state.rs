@@ -831,6 +831,12 @@ fn hy2_listen_port(text: &str) -> Result<Option<u16>, String> {
     // quoted/escaped/tag/anchor values and trailing comments.
     for rest in crate::domain::yaml_top_values(text, "listen") {
         let rest = crate::domain::yaml_scalar_value(&rest);
+        if rest
+            .chars()
+            .any(|c| !c.is_ascii_graphic() && !crate::domain::yaml_ws(c))
+        {
+            continue;
+        }
         let rest = rest.as_str();
         let bad = || format!("invalid listen value: {rest:?}");
         // `:443,20000-30000` hopping: every comma segment is a
@@ -839,24 +845,26 @@ fn hy2_listen_port(text: &str) -> Result<Option<u16>, String> {
         // parse error as an invalid anchor.
         let mut anchor_port: Option<u16> = None;
         for (i, seg) in rest.split(',').enumerate() {
-            let seg = seg.trim().trim_matches(|c| c == '"' || c == '\'');
+            let seg = crate::domain::yaml_trim(seg).trim_matches(|c| c == '"' || c == '\'');
             let tail = if i == 0 {
-                seg.rsplit(':').next().unwrap_or("").trim()
+                crate::domain::yaml_trim(seg.rsplit(':').next().unwrap_or(""))
             } else {
                 seg
             };
             let mut parts = tail.split('-');
             let first: u32 = parts
                 .next()
+                .map(crate::domain::yaml_trim)
                 .unwrap_or("")
-                .trim()
                 .parse()
                 .map_err(|_| bad())?;
             if !(1..=65535).contains(&first) {
                 return Err(bad());
             }
             if let Some(second) = parts.next() {
-                let second: u32 = second.trim().parse().map_err(|_| bad())?;
+                let second: u32 = crate::domain::yaml_trim(second)
+                    .parse()
+                    .map_err(|_| bad())?;
                 if !(1..=65535).contains(&second) || second < first {
                     return Err(bad());
                 }

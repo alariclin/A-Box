@@ -1,7 +1,7 @@
-//! Wallos runtime default is digest-pinned (v6.2.0), not the
+//! Wallos runtime default is digest-pinned (v6.2.1), not the
 //! mutable `latest` tag. A default `wallos install` (the menu
 //! path passes only --port) must record the pinned index digest
-//! and VERSION=6.2.0 in state/compose; an explicit --image
+//! and VERSION=6.2.1 in state/compose; an explicit --image
 //! override without --version must not inherit the pinned
 //! version claim.
 use std::fs;
@@ -12,7 +12,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 static SEQ: AtomicU32 = AtomicU32::new(0);
 
 const PINNED_IMAGE: &str = "bellamy/wallos@sha256:\
-    2bafb54e0068af7a7841a4d88769c485ae6d155c4b7fcfcf3f1086dfb6621842";
+    4a1307d062877f39b741844dcd9b2ea33aaf7a9abf33590ecc0c72a186377225";
 
 fn root(name: &str) -> PathBuf {
     let n = SEQ.fetch_add(1, Ordering::SeqCst);
@@ -49,14 +49,14 @@ fn default_install_records_pinned_digest_and_version() {
         state.contains(&format!("IMAGE={PINNED_IMAGE}\n")),
         "{state}"
     );
-    assert!(state.contains("VERSION=6.2.0\n"), "{state}");
+    assert!(state.contains("VERSION=6.2.1\n"), "{state}");
     assert!(!state.contains("latest"), "{state}");
     let compose = fs::read_to_string(r.join("opt/wallos/docker-compose.yml")).unwrap();
     assert!(compose.contains(PINNED_IMAGE), "{compose}");
     assert!(!compose.contains("latest"), "{compose}");
     let (ok, out) = cli(&r, &["wallos", "status"]);
     assert!(
-        ok && out.contains(PINNED_IMAGE) && out.contains("6.2.0"),
+        ok && out.contains(PINNED_IMAGE) && out.contains("6.2.1"),
         "{out}"
     );
     let _ = fs::remove_dir_all(&r);

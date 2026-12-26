@@ -1894,16 +1894,12 @@ pub fn udp_socket_listening(
 /// drift apart again.
 pub fn hy2_listen_ports(text: &str) -> Vec<u16> {
     let mut ports: Vec<u16> = Vec::new();
-    for line in text.lines() {
-        // Top-level only: any indentation means a nested block.
-        let Some(rest) = crate::domain::yaml_top_entry(line)
-            .filter(|(k, _)| *k == "listen")
-            .map(|(_, v)| v)
-        else {
-            continue;
-        };
-        let rest = rest.split('#').next().unwrap_or("").trim();
-        let rest = rest.trim_matches(|c| c == '"' || c == '\'');
+    // R11-1: top-level in any legal document shape (flow /
+    // whole-file-indented / explicit key); deeper nested
+    // trafficStats.listen still never counts. Scalar decode
+    // covers quoted/escaped/tag/anchor values and comments.
+    for rest in crate::domain::yaml_top_values(text, "listen") {
+        let rest = crate::domain::yaml_scalar_value(&rest);
         let anchor = rest.split(',').next().unwrap_or("").trim();
         let anchor = anchor.trim_matches(|c| c == '"' || c == '\'');
         if let Some(p) = anchor

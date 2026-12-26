@@ -1222,16 +1222,28 @@ fn acl_block_is_managed(block: &str) -> bool {
     let Some((&first, rest)) = all.split_first() else {
         return false;
     };
-    if first == "acl: file: /etc/hysteria/abox-cn.acl" {
-        return rest.iter().all(|l| l.trim().is_empty());
+    // R11-3: trailing comments are not content (`acl: # cn`,
+    // `acl: file: ... # mine`); judging them foreign left
+    // the cn reject active on cn-block off. Values/entries
+    // below still must match exactly (R6-2).
+    fn strip_comment(l: &str) -> &str {
+        match l.find(" #") {
+            Some(i) => l[..i].trim_end(),
+            None => l.trim_end(),
+        }
     }
-    if first != "acl:" {
+    if strip_comment(first) == "acl: file: /etc/hysteria/abox-cn.acl" {
+        return rest
+            .iter()
+            .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'));
+    }
+    if strip_comment(first) != "acl:" {
         return false;
     }
     let content: Vec<&str> = rest
         .iter()
         .copied()
-        .filter(|l| !l.trim().is_empty())
+        .filter(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))
         .collect();
     // R10-2: nested key spelling variants (`File:`,
     // `"inline" :`, `GeoIP:`) are the same fields to Hy2's
@@ -1243,7 +1255,7 @@ fn acl_block_is_managed(block: &str) -> bool {
         if !line.starts_with("  ") || line.starts_with("   ") {
             return None;
         }
-        crate::domain::yaml_nested_value(line, key)
+        crate::domain::yaml_nested_value(line, key).map(|v| strip_comment(&v).to_string())
     };
     if content.len() == 1
         && nested2(content[0], "file").as_deref() == Some("/etc/hysteria/abox-cn.acl")
@@ -1265,6 +1277,11 @@ fn acl_block_is_managed(block: &str) -> bool {
     let mut saw_geoip = false;
     let mut saw_geosite = false;
     for line in lines {
+        // R11-3: blank lines and indented comments inside the
+        // block are not foreign content.
+        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+            continue;
+        }
         if !saw_inline
             && !saw_geoip
             && nested2(line, "geoip").as_deref() == Some("/usr/local/share/xray/geoip.dat")
@@ -1283,6 +1300,7 @@ fn acl_block_is_managed(block: &str) -> bool {
             let Some(entry) = line.strip_prefix("    - ") else {
                 return false;
             };
+            let entry = strip_comment(entry);
             if !saw_inline || entry != entry.trim() || entry.contains(char::is_whitespace) {
                 return false;
             }
@@ -4687,6 +4705,42 @@ mod round10_cnblock {
         }
         // Foreign entries under a variant nested key stay foreign.
         let foreign = "listen: :443\nacl:\n  Inline:\n    - direct(example.com)\n";
+        assert!(inject_hy2_yaml(foreign, true, &pol()).is_err());
+        let off = inject_hy2_yaml(foreign, false, &pol()).unwrap();
+        assert!(off.contains("direct(example.com)"), "{off}");
+    }
+}
+#[cfg(test)]
+mod round11_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r11_managed_acl_comments_and_blanks() {
+        // R11-3: blank/indented-comment lines and trailing
+        // comments judged our unmarked managed acl foreign:
+        // off returned Ok with cn reject still active.
+        for text in [
+            "listen: :443\nacl:\n  inline:\n    - reject(geosite:cn)\n\n    - direct(all)\n",
+            "listen: :443\nacl:\n  inline:\n    # mine\n    - reject(geosite:cn)\n    - direct(all)\n",
+            "listen: :443\nacl: # cn\n  inline:\n    - reject(geosite:cn)\n    - direct(all)\n",
+            "listen: :443\nacl:\n  inline:\n    - reject(geosite:cn) # cn\n    - direct(all)\n",
+            "listen: :443\nacl:\n  geoip: /usr/local/share/xray/geoip.dat # geo\n  inline:\n    - reject(geosite:cn)\n    - direct(all)\n",
+            "listen: :443\nacl: file: /etc/hysteria/abox-cn.acl # mine\n",
+        ] {
+            let off = inject_hy2_yaml(text, false, &pol()).unwrap();
+            assert!(!off.contains("geosite:cn"), "{text:?} off: {off}");
+            assert!(!off.contains("abox-cn.acl"), "{text:?} off: {off}");
+            let on = inject_hy2_yaml(text, true, &pol()).unwrap();
+            assert_eq!(
+                on.matches("\nacl:").count() + on.starts_with("acl:") as usize,
+                1,
+                "{text:?} on: {on}"
+            );
+        }
+        // Foreign entry with a comment stays foreign (R6-2).
+        let foreign = "listen: :443\nacl:\n  inline:\n    - direct(example.com) # mine\n";
         assert!(inject_hy2_yaml(foreign, true, &pol()).is_err());
         let off = inject_hy2_yaml(foreign, false, &pol()).unwrap();
         assert!(off.contains("direct(example.com)"), "{off}");

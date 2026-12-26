@@ -919,13 +919,27 @@ pub fn acme_hy2_yaml(order: &AcmeOrder, cf_token: &str) -> PResult<String> {
 /// `_wallos_hy2_http01_keeps_80` / `hy2_http01_port_still_needed`:
 /// optional quotes, leading zeros allowed, trailing comment ok)?
 pub fn hy2_config_altport80(config_text: &str) -> bool {
+    // R11-2: flow shape (`http: {altPort: 80}`, incl. inside
+    // a flow acme/document) is the same field; the per-line
+    // nested scan below cannot see it.
+    let flow_hit = config_text.match_indices('{').any(|(i, _)| {
+        crate::domain::yaml_flow_entries(&config_text[i..])
+            .iter()
+            .any(|(k, v)| {
+                k.eq_ignore_ascii_case("altPort")
+                    && crate::domain::yaml_scalar_value(v).trim_start_matches('0') == "80"
+            })
+    });
+    if flow_hit {
+        return true;
+    }
     config_text.lines().any(|line| {
         // R10-3: nested `AltPort:`/`"altPort" :` is the same
         // field to Hy2's decoder.
         let Some(value) = crate::domain::yaml_nested_value(line, "altPort") else {
             return false;
         };
-        let rest = value.trim_start();
+        let rest = crate::domain::yaml_value_without_prefix(value.trim_start());
         // N-32: YAML single-quoted scalars count too.
         let rest = rest
             .strip_prefix('"')
@@ -1050,85 +1064,77 @@ pub struct AcmeConfigFacts {
 pub fn parse_hy2_acme_config(text: &str) -> AcmeConfigFacts {
     let mut f = AcmeConfigFacts {
         alt_port_80: hy2_config_altport80(text),
-        has_tls_block: text
-            .lines()
-            .any(|l| crate::domain::yaml_top_key(l) == Some("tls")),
+        // R11-2: tls presence in any legal document shape.
+        has_tls_block: crate::domain::yaml_has_top_key(text, "tls"),
         ..Default::default()
     };
-    // YAML trailing comment: a `#` outside quotes, preceded by
-    // whitespace (or at line start). A glued `#` is value text.
-    fn strip_comment(line: &str) -> &str {
-        let (mut single, mut double) = (false, false);
-        let mut prev_ws = true;
-        for (i, c) in line.char_indices() {
-            match c {
-                '\'' if !double => single = !single,
-                '"' if !single => double = !double,
-                '#' if !single && !double && prev_ws => return line[..i].trim_end(),
-                _ => {}
-            }
-            prev_ws = c.is_whitespace();
-        }
-        line
-    }
-    let unquote = |v: &str| -> String {
-        let v = v.trim();
-        for q in ['"', '\''] {
-            if v.len() >= 2 && v.starts_with(q) && v.ends_with(q) {
-                return v[1..v.len() - 1].to_string();
-            }
-        }
-        v.to_string()
+    // R11-2: acme block in any legal shape -- block mapping,
+    // whole-file-indented, explicit key, flow value/document.
+    // Scanning column-0 `acme:` lines only judged the other
+    // shapes not-configured (renew never restarted, cert
+    // expired). Values decode through yaml_scalar_value, so
+    // tag/anchor prefixes (`type: !!str dns`, `dir: &a /p`)
+    // and quoted/escaped spellings read as the real scalar.
+    let Some((value, block)) = crate::domain::yaml_top_block(text, "acme") else {
+        return f;
     };
-    let mut in_acme = false;
-    let mut in_domains = false;
-    for raw_line in text.lines() {
-        let line = strip_comment(raw_line);
-        if crate::domain::yaml_top_key(line) == Some("acme") {
-            in_acme = true;
-            continue;
-        }
-        // N-48: a top-level comment/blank line inside the block
-        // does not end it (comments carry no indentation rule);
-        // only a real top-level key does.
-        if in_acme && !line.starts_with([' ', '\t']) && !line.trim().is_empty() {
-            in_acme = false;
-            in_domains = false;
-        }
-        if !in_acme {
-            continue;
-        }
-        let t = line.trim();
-        if let Some(v) = crate::domain::yaml_nested_value(t, "dir").as_deref() {
-            f.dir = unquote(v);
-            in_domains = false;
-        } else if let Some(v) = crate::domain::yaml_nested_value(t, "domains").as_deref() {
-            // Inline flow array `[a, b]` (hysteria example shape)
-            // or block list on following `- item` lines; first
-            // domain wins either way.
-            let v = v.trim();
-            let first = if let Some(inner) = v.strip_prefix('[') {
-                let inner = inner.strip_suffix(']').unwrap_or(inner);
-                inner.split(',').next().map(unquote).unwrap_or_default()
-            } else {
-                unquote(v)
-            };
-            if !first.is_empty() && f.domain.is_empty() {
-                f.domain = first;
+    let value = crate::domain::yaml_value_without_prefix(value.trim()).to_string();
+    let apply = |f: &mut AcmeConfigFacts, key: &str, raw: &str| {
+        let v = crate::domain::yaml_scalar_value(raw);
+        match key.to_ascii_lowercase().as_str() {
+            "dir" => f.dir = v,
+            "email" => f.email = v,
+            "type" => {
+                if f.challenge.is_empty() {
+                    f.challenge = v;
+                }
             }
-            in_domains = f.domain.is_empty();
-        } else if in_domains && t.starts_with("- ") {
-            if f.domain.is_empty() {
-                f.domain = unquote(t.strip_prefix("- ").unwrap_or(t));
+            "domains" if f.domain.is_empty() => {
+                let raw = crate::domain::yaml_value_without_prefix(raw.trim());
+                let first = if let Some(inner) = raw.strip_prefix('[') {
+                    // `[a] # main`: comment after the bracket.
+                    let inner = match inner.find(']') {
+                        Some(i) => &inner[..i],
+                        None => inner,
+                    };
+                    inner.split(',').next().unwrap_or("")
+                } else {
+                    raw
+                };
+                f.domain = crate::domain::yaml_scalar_value(first);
             }
-        } else if let Some(v) = crate::domain::yaml_nested_value(t, "email").as_deref() {
-            f.email = unquote(v);
-            in_domains = false;
-        } else if let Some(v) = crate::domain::yaml_nested_value(t, "type").as_deref() {
-            if f.challenge.is_empty() {
-                f.challenge = unquote(v);
+            _ => {}
+        }
+    };
+    if value.starts_with('{') {
+        for (k, v) in crate::domain::yaml_flow_entries(&value) {
+            apply(&mut f, &k, &v);
+        }
+    } else {
+        let mut in_domains = false;
+        for line in &block {
+            let t = line.trim();
+            if t.is_empty() || t.starts_with('#') {
+                continue;
             }
-            in_domains = false;
+            let mut matched = false;
+            for key in ["dir", "domains", "email", "type"] {
+                if let Some(v) = crate::domain::yaml_nested_value(t, key) {
+                    apply(&mut f, key, &v);
+                    in_domains = key == "domains" && f.domain.is_empty();
+                    matched = true;
+                    break;
+                }
+            }
+            if matched {
+                continue;
+            }
+            if in_domains && t.starts_with("- ") {
+                if f.domain.is_empty() {
+                    f.domain = crate::domain::yaml_scalar_value(t.strip_prefix("- ").unwrap_or(t));
+                }
+                in_domains = f.domain.is_empty();
+            }
         }
     }
     if f.dir.is_empty() && !f.domain.is_empty() {
@@ -1821,5 +1827,31 @@ mod round10_wallos {
         assert!(f.has_tls_block);
         assert!(hy2_config_altport80("acme:\n  AltPort: 80\n"));
         assert!(hy2_config_altport80("acme:\n  \"altPort\" : 80\n"));
+    }
+}
+#[cfg(test)]
+mod round11_wallos {
+    use super::*;
+    #[test]
+    fn r11_acme_all_shapes_and_value_prefixes() {
+        // R11-2: flow / indented / explicit acme read as
+        // not-configured; tag/anchor values misread.
+        for text in [
+            "acme: {domains: [a.example.com], type: dns, dir: /etc/hysteria/acme}\n",
+            "{acme: {domains: [a.example.com], type: dns, dir: /etc/hysteria/acme}}\n",
+            "  acme:\n    domains:\n      - a.example.com\n    type: dns\n    dir: /etc/hysteria/acme\n",
+            "? acme\n:\n  domains:\n    - a.example.com\n  type: dns\n  dir: /etc/hysteria/acme\n",
+            "acme:\n  domains:\n    - a.example.com\n  type: !!str dns\n  dir: &a /etc/hysteria/acme\n",
+        ] {
+            let f = parse_hy2_acme_config(text);
+            assert_eq!(f.domain, "a.example.com", "{text:?}");
+            assert_eq!(f.challenge, "dns", "{text:?}");
+            assert_eq!(f.dir, "/etc/hysteria/acme", "{text:?}");
+        }
+        assert!(hy2_config_altport80("acme:\n  http: {altPort: 80}\n"));
+        assert!(hy2_config_altport80(
+            "acme: {type: http, http: {altPort: 80}}\n"
+        ));
+        assert!(!hy2_config_altport80("acme:\n  http: {altPort: 8080}\n"));
     }
 }

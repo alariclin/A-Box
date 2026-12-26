@@ -583,33 +583,201 @@ fn json_port_value(cfg: &Value) -> Value {
     serde_json::json!({"port": cfg.get("server_port").cloned().unwrap_or(Value::Null)})
 }
 
+/// R11-1 local listen read (menu_info compiles standalone in
+/// tests, so no domain helper): top-level `listen` value in
+/// any legal shape -- block, whole-file-indented, explicit
+/// key, flow document, case/escaped-quoted key -- decoded
+/// (quotes/escapes/tag/anchor/comment). The old local prefix
+/// table missed `Listen:`/escaped/flow/indented/explicit
+/// forms and fell back to a possibly stale .env port.
+/// Nested trafficStats.listen (deeper than base) never counts.
+fn hy2_listen_value_local(yaml: &str) -> Option<String> {
+    fn decode_quoted(s: &str) -> Option<(String, &str)> {
+        let q = s.chars().next()?;
+        if q != '"' && q != '\'' {
+            return None;
+        }
+        let mut out = String::new();
+        let mut chars = s[q.len_utf8()..].char_indices();
+        while let Some((i, c)) = chars.next() {
+            if c == q {
+                if q == '\'' && s[q.len_utf8() + i + 1..].starts_with('\'') {
+                    chars.next();
+                    out.push('\'');
+                    continue;
+                }
+                return Some((out, &s[q.len_utf8() + i + 1..]));
+            }
+            if q == '"' && c == '\\' {
+                let (_, e) = chars.next()?;
+                let hex = |chars: &mut std::str::CharIndices<'_>, n: usize| -> Option<char> {
+                    let mut v: u32 = 0;
+                    for _ in 0..n {
+                        let (_, h) = chars.next()?;
+                        v = v.checked_mul(16)?.checked_add(h.to_digit(16)?)?;
+                    }
+                    char::from_u32(v)
+                };
+                out.push(match e {
+                    'x' => hex(&mut chars, 2)?,
+                    'u' => hex(&mut chars, 4)?,
+                    'U' => hex(&mut chars, 8)?,
+                    'n' => '\n',
+                    't' => '\t',
+                    'r' => '\r',
+                    other => other,
+                });
+            } else {
+                out.push(c);
+            }
+        }
+        None
+    }
+    fn strip_prefixes(mut v: &str) -> &str {
+        loop {
+            v = v.trim_start();
+            let Some(first) = v.chars().next() else {
+                return v;
+            };
+            if first != '&' && first != '!' {
+                return v;
+            }
+            let end = if v.starts_with("!<") {
+                match v.find('>') {
+                    Some(i) => i + 1,
+                    None => return v,
+                }
+            } else {
+                v.find(|c: char| c.is_whitespace()).unwrap_or(v.len())
+            };
+            if end <= 1 || v[end..].trim().is_empty() {
+                return v;
+            }
+            v = &v[end..];
+        }
+    }
+    fn decode_value(raw: &str) -> String {
+        let v = strip_prefixes(raw.trim());
+        if let Some((decoded, _)) = decode_quoted(v) {
+            return decoded;
+        }
+        let v = match v.find(" #") {
+            Some(i) => &v[..i],
+            None => v,
+        };
+        v.trim().to_string()
+    }
+    fn key_value(body: &str) -> Option<String> {
+        // (decoded key, value) for a block mapping line.
+        let (key, rest) = if body.starts_with(['"', '\'']) {
+            decode_quoted(body)?
+        } else {
+            let end = body
+                .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                .unwrap_or(body.len());
+            if end == 0 {
+                return None;
+            }
+            (body[..end].to_string(), &body[end..])
+        };
+        if !key.eq_ignore_ascii_case("listen") {
+            return None;
+        }
+        let rest = rest.trim_start_matches([' ', '\t']);
+        // Glued colon (`listen::8443` value aside, `listen:x`
+        // is a plain scalar) -- generated form has space/EOL.
+        let value = rest.strip_prefix(':')?;
+        if !value.is_empty() && !value.starts_with([' ', '\t']) && !value.starts_with(':') {
+            return None;
+        }
+        Some(decode_value(value))
+    }
+    let lines: Vec<&str> = yaml.lines().collect();
+    let first_idx = lines
+        .iter()
+        .position(|l| !l.trim().is_empty() && !l.trim_start().starts_with('#'))?;
+    let first = lines[first_idx].trim_start();
+    let first = first.strip_prefix('\u{feff}').unwrap_or(first);
+    let first = match first.strip_prefix("---") {
+        Some(r) if r.starts_with([' ', '\t']) => r.trim_start(),
+        _ => first,
+    };
+    if strip_prefixes(first).starts_with('{') {
+        // Flow document: scan top-level entries textually.
+        let text = lines[first_idx..].join("\n");
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes[i] == b'{' || bytes[i] == b',' {
+                let rest = text[i + 1..].trim_start();
+                let rest = match rest.strip_prefix('?') {
+                    Some(r) if r.starts_with([' ', '\t']) => r.trim_start(),
+                    _ => rest,
+                };
+                if let Some(v) = key_value(rest) {
+                    // Flow value ends at top-level , or }.
+                    let raw = v.split([',', '}']).next().unwrap_or("").trim().to_string();
+                    return Some(raw);
+                }
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let base = lines[first_idx].len() - lines[first_idx].trim_start().len();
+    let mut pending_explicit = false;
+    for line in &lines {
+        let indent = line.len() - line.trim_start().len();
+        if line.trim().is_empty() || line.trim_start().starts_with('#') || indent != base {
+            continue;
+        }
+        let body = &line[base.min(line.len())..];
+        let body = body.strip_prefix('\u{feff}').unwrap_or(body);
+        if pending_explicit {
+            pending_explicit = false;
+            if let Some(v) = body.strip_prefix(':') {
+                return Some(decode_value(v));
+            }
+            continue;
+        }
+        if let Some(r) = body.strip_prefix('?') {
+            if r.starts_with([' ', '\t']) {
+                let r = r.trim_start();
+                let key = if r.starts_with(['"', '\'']) {
+                    decode_quoted(r).map(|(k, _)| k)
+                } else {
+                    Some(
+                        r.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                            .next()
+                            .unwrap_or("")
+                            .to_string(),
+                    )
+                };
+                if key.is_some_and(|k| k.eq_ignore_ascii_case("listen")) {
+                    // `? listen : value` or pending `: value`.
+                    if let Some(v) =
+                        key_value(&format!("listen{}", &r[r.find(':').unwrap_or(r.len())..]))
+                    {
+                        return Some(v);
+                    }
+                    pending_explicit = true;
+                    continue;
+                }
+            }
+        }
+        if let Some(v) = key_value(body) {
+            return Some(v);
+        }
+    }
+    None
+}
+
 /// Live Hy2 base port from the YAML top-level listen, falling
 /// back to the .env record only when the YAML proves nothing.
 fn hy2_live_base_port(root: &Path, env: &crate::envfile::EnvFile) -> String {
     let yaml = read_state(root, "etc/hysteria/config.yaml");
-    // Top-level listen only (nested trafficStats is not an
-    // inbound); hopping/comment forms: first segment is anchor.
-    // Local copy: menu_info is also compiled standalone by
-    // tests/menu_align.rs without the health module.
-    for line in yaml.lines() {
-        // R4-3 spellings (`listen :`, `"listen":`); local list
-        // because this file also compiles standalone in tests.
-        let Some(rest) = [
-            "listen:",
-            "listen :",
-            "\"listen\":",
-            "\"listen\" :",
-            "'listen':",
-            "'listen' :",
-        ]
-        .iter()
-        .find_map(|p| line.strip_prefix(p)) else {
-            continue;
-        };
-        let rest = rest.split('#').next().unwrap_or("").trim();
-        let rest = rest.trim_matches(|c| c == '"' || c == '\'');
-        let anchor = rest.split(',').next().unwrap_or("").trim();
-        let anchor = anchor.trim_matches(|c| c == '"' || c == '\'');
+    if let Some(spec) = hy2_listen_value_local(&yaml) {
+        let anchor = spec.split(',').next().unwrap_or("").trim();
         if let Some(p) = anchor
             .rsplit(':')
             .next()
@@ -2641,5 +2809,28 @@ mod sweep_v210_b_menu_info {
             "{name:?}"
         );
         assert_eq!(strip_ctrl("a\u{7}b"), "ab");
+    }
+}
+#[cfg(test)]
+mod round11_menu {
+    use super::*;
+    #[test]
+    fn r11_listen_value_local_all_shapes() {
+        for text in [
+            "Listen: :8443\n",
+            "\"lis\\u0074en\": :8443\n",
+            "{listen: ':8443', auth: {type: password}}\n",
+            "  listen: :8443\n  auth:\n    type: password\n",
+            "? listen\n: :8443\n",
+            "listen: !!str :8443\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+        let nested = "trafficStats:\n  listen: 127.0.0.1:9999\n";
+        assert_eq!(hy2_listen_value_local(nested), None);
     }
 }

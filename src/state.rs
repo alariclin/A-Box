@@ -827,15 +827,11 @@ pub(crate) fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Opt
 /// mirroring health::hy2_listen_ports plus range anchors.
 fn hy2_listen_port(text: &str) -> Result<Option<u16>, String> {
     let mut found: Option<u16> = None;
-    for line in text.lines() {
-        let Some(rest) = crate::domain::yaml_top_entry(line)
-            .filter(|(k, _)| *k == "listen")
-            .map(|(_, v)| v)
-        else {
-            continue;
-        };
-        let rest = rest.split('#').next().unwrap_or("").trim();
-        let rest = rest.trim_matches(|c| c == '"' || c == '\'');
+    // R11-1: any legal document shape; scalar decode covers
+    // quoted/escaped/tag/anchor values and trailing comments.
+    for rest in crate::domain::yaml_top_values(text, "listen") {
+        let rest = crate::domain::yaml_scalar_value(&rest);
+        let rest = rest.as_str();
         let bad = || format!("invalid listen value: {rest:?}");
         // `:443,20000-30000` hopping: every comma segment is a
         // port or port range; the anchor is the first segment's
@@ -1031,9 +1027,7 @@ fn core_summaries(
                     );
                     entry.insert(
                         "has_acl".into(),
-                        json!(text
-                            .lines()
-                            .any(|l| crate::domain::yaml_top_key(l) == Some("acl"))),
+                        json!(crate::domain::yaml_has_top_key(&text, "acl")),
                     );
                 } else {
                     match jsonc::parse_jsonc(&text) {

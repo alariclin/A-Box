@@ -441,14 +441,19 @@ fn yaml_flow_key_shape(line: &str, key: &str) -> Option<&'static str> {
         let Some(tok) = yaml_key_token(rest) else {
             continue;
         };
-        if tok.decoded != key {
+        // S9-1: a case variant (`ACL:` for `acl`) is the same
+        // struct field to a case-folding YAML decoder and no
+        // exact-key stripper sees it: suspicious by name.
+        if !tok.decoded.eq_ignore_ascii_case(key) {
             continue;
         }
         let after = tok.rest.trim_start_matches([' ', '\t']);
         // `{key: v}`, `{key : v}`, and null-valued `{key}` /
         // `{key, ...}` are all the same mapping key.
         if after.starts_with([':', ',', '}']) {
-            return Some(if explicit {
+            return Some(if tok.decoded != key {
+                "case-variant flow key"
+            } else if explicit {
                 "explicit flow key"
             } else if tok.escaped {
                 "escaped quoted flow key"
@@ -534,11 +539,42 @@ fn yaml_block_key(body: &str) -> Option<YamlBlockKey<'_>> {
 /// `allow_nested` — clearly nested under a mapping ancestor
 /// (masquerade.proxy.acl is not the top-level acl). Explicit
 /// keys, escaped/quoted keys, flow keys, BOM, indentation,
-/// spaced/glued colons, anchors/tags and document markers are
-/// all suspicious: callers refuse by name instead of appending
+/// spaced/glued colons, anchors/tags, document markers and
+/// (S9-1) case variants (`Auth:` for `auth`) are all
+/// suspicious: callers refuse by name instead of appending
 /// a duplicate key. The description never carries line text
 /// (an auth line may hold a secret).
+///
+/// Four-consumer unification (R9-1): users sync and cn-block
+/// inject strip only the exact generated head, so they gate
+/// with this exact form; preserve and acme apply extract /
+/// strip through `yaml_top_key`, which also recognises
+/// spaced and quoted原文 heads, so they gate with
+/// `yaml_unstrippable_top_key` — the same scan, except a
+/// recognised head passes and only spellings the extractor
+/// cannot see (escaped, indented-orphan, case-variant, ...)
+/// refuse. No consumer rewrites a spelling it cannot see.
 pub fn yaml_suspicious_top_key(text: &str, key: &str, allow_nested: bool) -> Option<String> {
+    yaml_suspicious_scan(text, key, allow_nested, false)
+}
+
+/// R9-1 second gate for preserve / acme apply: like
+/// `yaml_suspicious_top_key`, but a head `yaml_top_key`
+/// recognises (plain, spaced-colon, or unescaped quoted at
+/// column 0) passes, since those consumers strip/extract it
+/// correctly. Escaped-quoted, indented-orphan, case-variant
+/// and every other unseen spelling refuse by name instead of
+/// being silently dropped or duplicated.
+pub fn yaml_unstrippable_top_key(text: &str, key: &str, allow_nested: bool) -> Option<String> {
+    yaml_suspicious_scan(text, key, allow_nested, true)
+}
+
+fn yaml_suspicious_scan(
+    text: &str,
+    key: &str,
+    allow_nested: bool,
+    allow_recognised: bool,
+) -> Option<String> {
     let mut stack: Vec<usize> = Vec::new();
     let mut pending_explicit = false;
     for (idx, raw) in text.lines().enumerate() {
@@ -560,7 +596,9 @@ pub fn yaml_suspicious_top_key(text: &str, key: &str, allow_nested: bool) -> Opt
         if pending_explicit {
             pending_explicit = false;
             let (body, _) = yaml_skip_anchor_tag(trimmed);
-            if yaml_key_token(body).is_some_and(|t| t.decoded == key && t.rest.trim().is_empty()) {
+            if yaml_key_token(body)
+                .is_some_and(|t| t.decoded.eq_ignore_ascii_case(key) && t.rest.trim().is_empty())
+            {
                 return Some(format!("explicit key '{key}' at line {line_no}"));
             }
         }
@@ -594,7 +632,11 @@ pub fn yaml_suspicious_top_key(text: &str, key: &str, allow_nested: bool) -> Opt
         // cannot decode on one line): fail closed.
         if body.starts_with(['"', '\'']) && yaml_key_token(body).is_none() {
             let letters: String = body.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-            if !letters.is_empty() && key.starts_with(&letters) {
+            if !letters.is_empty()
+                && key
+                    .to_ascii_lowercase()
+                    .starts_with(&letters.to_ascii_lowercase())
+            {
                 return Some(format!("quoted key '{key}' at line {line_no}"));
             }
         }
@@ -605,8 +647,10 @@ pub fn yaml_suspicious_top_key(text: &str, key: &str, allow_nested: bool) -> Opt
             stack.pop();
         }
         let nested = !stack.is_empty();
-        if parsed.decoded == key {
-            let exact = !bom
+        if parsed.decoded.eq_ignore_ascii_case(key) {
+            let case_variant = parsed.decoded != key;
+            let exact = !case_variant
+                && !bom
                 && indent == 0
                 && !sequenced
                 && !document
@@ -615,8 +659,22 @@ pub fn yaml_suspicious_top_key(text: &str, key: &str, allow_nested: bool) -> Opt
                 && !parsed.spaced_colon
                 && !parsed.glued_colon
                 && parsed.form == YamlKeyForm::Plain;
-            if !exact && !(allow_nested && nested) {
-                let shape = if bom {
+            // Recognised head (preserve/acme extractors): plain
+            // or unescaped-quoted at column 0, spaced colon ok.
+            let recognised = allow_recognised
+                && !case_variant
+                && !bom
+                && indent == 0
+                && !sequenced
+                && !document
+                && !parsed.explicit
+                && !parsed.anchored
+                && !parsed.escaped
+                && !parsed.glued_colon;
+            if !exact && !recognised && !(allow_nested && nested) {
+                let shape = if case_variant {
+                    "case-variant key"
+                } else if bom {
                     "BOM-headed key"
                 } else if parsed.explicit {
                     "explicit key"
@@ -651,6 +709,33 @@ pub fn yaml_suspicious_top_key(text: &str, key: &str, allow_nested: bool) -> Opt
     None
 }
 
+/// Hy2 top-level config keys (generated set plus the other
+/// server fields a hand-edited config may carry): a
+/// case-variant spelling of any of these at column 0 is
+/// S9-1 suspicious, since a case-folding YAML decoder reads
+/// it as the same section exact-key strippers cannot see.
+const HY2_TOP_KEYS: &[&str] = &[
+    "listen",
+    "tls",
+    "acme",
+    "realm",
+    "obfs",
+    "auth",
+    "resolver",
+    "acl",
+    "outbounds",
+    "masquerade",
+    "bandwidth",
+    "ignoreClientBandwidth",
+    "speedTest",
+    "disableUDP",
+    "udpIdleTimeout",
+    "authTimeout",
+    "sniff",
+    "quic",
+    "trafficStats",
+];
+
 /// R8 whitelist gate for Hy2 YAML edits (users sync, cn-block
 /// inject, preserve, acme apply): the generated shape is plain
 /// block mappings / indented sequences with single-line plain or
@@ -662,8 +747,15 @@ pub fn yaml_suspicious_top_key(text: &str, key: &str, allow_nested: bool) -> Opt
 /// (`{}`/`[]`, the generated empty `userpass: {}` excepted),
 /// explicit `?` keys, multi-line quoted/plain scalars, lone CR
 /// and other raw line separators, directives, document markers,
-/// BOM, tab indentation, indentless/top-level sequences and any
-/// line that is not a mapping/sequence/comment line. Quoted
+/// BOM, tab indentation, indentless/top-level sequences, any
+/// line that is not a mapping/sequence/comment line, a
+/// whole-file-indented document (R9-2: first content line off
+/// column 0 -- legal YAML whose top-level keys every
+/// column-0 stripper misses, so appended blocks land outside
+/// the mapping and corrupt the file) and case-variant
+/// top-level keys (S9-1: `Auth:`/`ACL:`/`TrafficStats:` --
+/// the same struct field to a case-folding decoder, invisible
+/// to exact-key strippers). Quoted
 /// bytes never count (a generated password may carry
 /// `? { } # & * !` inside quotes); plain scalars may carry
 /// `&`/`*`/`!` mid-token (unquoted masquerade URL query). The
@@ -696,6 +788,7 @@ pub fn yaml_hy2_whitelist_shape(text: &str) -> Option<String> {
         }
     }
     let lines: Vec<&str> = text.lines().collect();
+    let mut seen_content = false;
     for (idx, raw) in lines.iter().enumerate() {
         let line_no = idx + 1;
         if raw.starts_with('\u{feff}') {
@@ -707,7 +800,7 @@ pub fn yaml_hy2_whitelist_shape(text: &str) -> Option<String> {
             continue;
         }
         if trimmed.starts_with('#') {
-            if indent == 0 {
+            if indent == 0 && seen_content {
                 // A column-0 comment whose block continues with
                 // an indented line truncates strip ranges
                 // (R7-3); section comments before a column-0
@@ -728,6 +821,37 @@ pub fn yaml_hy2_whitelist_shape(text: &str) -> Option<String> {
         }
         if raw[..indent].contains('\t') {
             return Some(format!("tab indentation at line {line_no}"));
+        }
+        // R9-2 top-level anchor: the first content line must
+        // sit at column 0 (generated shape; empty/comment-only
+        // documents pass). A uniformly indented mapping or an
+        // indented sequence document is legal YAML, but every
+        // consumer appends column-0 blocks, which would land
+        // outside the indented mapping and corrupt the file.
+        if !seen_content {
+            seen_content = true;
+            if indent > 0 {
+                return Some(format!("whole-file indentation at line {line_no}"));
+            }
+        }
+        // S9-1: case-variant spelling of a known Hy2 top-level
+        // key at column 0 (plain or quoted). Exact generated
+        // keys -- trafficStats camelCase included -- and
+        // foreign keys pass; nested variants are not top-level.
+        if indent == 0 {
+            if let Some(tok) = yaml_key_token(trimmed) {
+                let after = tok.rest.trim_start_matches([' ', '\t']);
+                if after.starts_with(':') {
+                    if let Some(k) = HY2_TOP_KEYS
+                        .iter()
+                        .find(|k| **k != tok.decoded && k.eq_ignore_ascii_case(&tok.decoded))
+                    {
+                        return Some(format!(
+                            "case-variant top-level key '{k}' at line {line_no}"
+                        ));
+                    }
+                }
+            }
         }
         if indent == 0 && trimmed.starts_with('%') {
             return Some(format!("YAML directive at line {line_no}"));
@@ -1233,5 +1357,126 @@ mod round5_domain {
             yaml_top_entry("\u{feff}listen: :443"),
             Some(("listen", " :443"))
         );
+    }
+}
+
+#[cfg(test)]
+mod round9_domain {
+    use super::*;
+    #[test]
+    fn r9_whole_file_indentation_refused() {
+        // R9-1: a uniformly indented document is legal YAML
+        // whose top-level keys sit off column 0; every
+        // line-wise stripper misses them and appends duplicates.
+        for text in [
+            "  listen: :443\n  auth:\n    type: password\n    password: oldpw\n",
+            "# head\n\n    listen: :443\n    acl:\n      inline:\n        - direct(all)\n",
+            "  - direct(all)\n",
+        ] {
+            let shape = yaml_hy2_whitelist_shape(text).unwrap_or_default();
+            assert!(
+                shape.contains("whole-file indentation"),
+                "{text:?}: {shape}"
+            );
+            assert!(!shape.contains("oldpw"), "secret in shape: {shape}");
+        }
+        // Indented comments / nested children stay legal.
+        for text in [
+            "  # indented comment\nlisten: :443\nauth:\n  type: password\n",
+            "listen: :443\nmasquerade:\n  proxy:\n    acl: keepme\n",
+            "# only a comment\n\n",
+            "",
+        ] {
+            assert_eq!(yaml_hy2_whitelist_shape(text), None, "{text:?}");
+        }
+    }
+    #[test]
+    fn s9_case_variant_top_keys_refused() {
+        // S9-1: Hy2's YAML decoder matches struct fields
+        // case-insensitively, so `Auth:`/`ACL:`/`TrafficStats:`
+        // are the real sections to the parser while exact-key
+        // strippers miss them and append duplicates.
+        for text in [
+            "listen: :443\nAuth:\n  type: password\n",
+            "listen: :443\nAUTH:\n  type: password\n",
+            "Listen: :443\n",
+            "listen: :443\nACL:\n  inline:\n    - direct(all)\n",
+            "listen: :443\nOutbounds:\n  - name: mine\n    type: direct\n",
+            "listen: :443\nACME:\n  domains:\n    - example.com\n",
+            "listen: :443\nTLS:\n  cert: /x.crt\n",
+            "listen: :443\nTrafficStats:\n  listen: 127.0.0.1:9999\n",
+            "listen: :443\ntrafficstats:\n  listen: 127.0.0.1:9999\n",
+            "listen: :443\n\"Auth\":\n  type: password\n",
+            "listen: :443\n'ACL' :\n  inline:\n    - direct(all)\n",
+        ] {
+            let shape = yaml_hy2_whitelist_shape(text).unwrap_or_default();
+            assert!(
+                shape.contains("case-variant top-level key"),
+                "{text:?}: {shape}"
+            );
+        }
+        // Exact generated keys (trafficStats camelCase included)
+        // and foreign keys pass; nested case variants are not
+        // top-level.
+        for text in [
+            "listen: :443\ntrafficStats:\n  listen: 127.0.0.1:9999\n  secret: \"0123456789abcdef0123456789abcdef\"\n",
+            "listen: :443\nNote: keepme\nmasquerade:\n  proxy:\n    ACL: keepme\n    Auth: keepme\n",
+        ] {
+            assert_eq!(yaml_hy2_whitelist_shape(text), None, "{text:?}");
+        }
+        // Suspicious gate itself names case variants in every
+        // spelling the whitelist does not already end (orphan
+        // indented, flow), and honours allow_nested.
+        for (text, key) in [
+            ("listen: :443\n  Auth:\n    type: password\n", "auth"),
+            ("listen: :443\nAuth:\n  type: password\n", "auth"),
+            ("{listen: ':443', ACL: []}\n", "acl"),
+            ("listen: :443\n? Acme\n: {}\n", "acme"),
+        ] {
+            let shape = yaml_suspicious_top_key(text, key, true).unwrap_or_default();
+            assert!(shape.contains("case-variant"), "{text:?}: {shape}");
+            assert!(shape.contains(key), "{text:?}: {shape}");
+        }
+        assert_eq!(
+            yaml_suspicious_top_key(
+                "listen: :443\nmasquerade:\n  proxy:\n    Auth: keepme\n",
+                "auth",
+                true
+            ),
+            None
+        );
+        assert_eq!(
+            yaml_suspicious_top_key("listen: :443\nauth:\n  type: password\n", "auth", false),
+            None
+        );
+    }
+    #[test]
+    fn r9_unstrippable_gate_recognised_spellings_pass() {
+        // R9-1 second gate for preserve/acme apply: spellings
+        // yaml_top_key recognises (plain/spaced/quoted原文)
+        // strip/extract fine and pass; escaped, indented
+        // orphan and case-variant spellings refuse by name.
+        for text in [
+            "listen: :443\nacme:\n  domains:\n    - example.com\n",
+            "listen: :443\nacme :\n  domains:\n    - example.com\n",
+            "listen: :443\n\"acme\":\n  domains:\n    - example.com\n",
+            "listen: :443\n'acme' :\n  domains:\n    - example.com\n",
+            "listen: :443\nmasquerade:\n  proxy:\n    acme: keepme\n",
+        ] {
+            assert_eq!(
+                yaml_unstrippable_top_key(text, "acme", true),
+                None,
+                "{text:?}"
+            );
+        }
+        for text in [
+            "listen: :443\n\"ac\\u006de\":\n  domains:\n    - example.com\n",
+            "listen: :443\n  acme:\n    domains:\n      - example.com\n",
+            "listen: :443\nACME:\n  domains:\n    - example.com\n",
+            "listen: :443\n\"ACME\":\n  domains:\n    - example.com\n",
+        ] {
+            let shape = yaml_unstrippable_top_key(text, "acme", true).unwrap_or_default();
+            assert!(shape.contains("acme"), "{text:?}: {shape}");
+        }
     }
 }

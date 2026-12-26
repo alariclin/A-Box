@@ -4050,6 +4050,21 @@ fn preserve_hy2_yaml(root: &Path, generated: &[u8]) -> io::Result<Vec<u8>> {
                 "live hysteria config has a non-generated YAML shape ({shape}); refusing to rewrite it on redeploy"
             )));
         }
+        // R9-1 second gate (four-consumer unification): a
+        // spelling of acme/auth/tls/trafficStats the extractor
+        // cannot see (escaped-quoted, indented-orphan,
+        // case-variant) would be silently dropped on redeploy
+        // -- userpass credentials, ACME state or the stats
+        // secret lost with no error. Refuse by name; recognised
+        // plain/spaced/quoted heads still preserve, and clearly
+        // nested keys (a userpass username named `auth`) pass.
+        for key in ["acme", "auth", "tls", "trafficStats"] {
+            if let Some(shape) = crate::domain::yaml_unstrippable_top_key(cur, key, true) {
+                return Err(invalid(format!(
+                    "live hysteria config has a suspicious {shape}; refusing to rewrite it on redeploy"
+                )));
+            }
+        }
         if yaml_top_block(&out, "acme").is_none() && yaml_top_block(&out, "tls").is_none() {
             if let Some(acme) = yaml_top_block(cur, "acme") {
                 out = yaml_strip_top_block(&out, "tls");
@@ -5877,5 +5892,114 @@ mod round4_core {
         }
         // Nested acme is not top-level.
         assert!(yaml_top_block("masquerade:\n  acme :\n    x: y\n", "acme").is_none());
+    }
+}
+
+#[cfg(test)]
+mod round9_core {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-core-r9-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn spec() -> DeploySpec {
+        DeploySpec {
+            core: CoreKind::Xray,
+            mode: "ALL".into(),
+            server: "203.0.113.7".into(),
+            ..Default::default()
+        }
+    }
+    fn secrets() -> Secrets {
+        Secrets {
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: "pw".into(),
+            hy2_password: "hy2pw".into(),
+            hy2_obfs: "obfspassword1234".into(),
+            reality_private_key: "a".repeat(43),
+            reality_public_key: "b".repeat(43),
+            reality_short_id: "0123abcd".into(),
+        }
+    }
+    #[test]
+    fn r9_preserve_suspicious_gate_unified() {
+        // R9-1: preserve joins cn-block/users under the
+        // suspicious gate: spellings the extractor cannot see
+        // (escaped-quoted, indented-orphan, case-variant) of
+        // the sections it splices (acme/auth/tls/trafficStats)
+        // refuse by name instead of being silently dropped on
+        // redeploy. Plain/spaced/quoted原文形 the extractor
+        // recognises still preserve normally (round9 fixture).
+        for (live, key) in [
+            ("listen: :443\n\"ac\\u006de\":\n  domains:\n    - example.com\n", "acme"),
+            ("listen: :443\n  acme:\n    domains:\n      - example.com\n", "acme"),
+            ("listen: :443\nAcme:\n  domains:\n    - example.com\n", "acme"),
+            ("listen: :443\n\"au\\u0074h\":\n  type: userpass\n  userpass:\n    alice: \"pw\"\n", "auth"),
+            ("listen: :443\nAuth:\n  type: userpass\n  userpass:\n    alice: \"pw\"\n", "auth"),
+            ("listen: :443\n\"tl\\u0073\":\n  cert: /x.crt\n  key: /x.key\n", "tls"),
+            ("listen: :443\nTLS:\n  cert: /x.crt\n  key: /x.key\n", "tls"),
+            ("listen: :443\nTrafficStats:\n  listen: 127.0.0.1:9999\n  secret: \"0123456789abcdef0123456789abcdef\"\n", "trafficStats"),
+            ("  listen: :443\n  auth:\n    type: userpass\n    userpass:\n      alice: \"pw\"\n", "auth"),
+        ] {
+            let root = tempdir("r9preserve");
+            fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+            fs::write(root.join("etc/hysteria/config.yaml"), live).unwrap();
+            let mut files = vec![(
+                "etc/hysteria/config.yaml".to_string(),
+                hysteria_yaml(&spec(), &secrets()).unwrap().into_bytes(),
+            )];
+            let err = preserve_existing(&root, &mut files).unwrap_err();
+            assert!(
+                err.to_string().contains(key) || err.to_string().contains("indentation"),
+                "{live:?}: want {key} named in {err}"
+            );
+            let _ = fs::remove_dir_all(&root);
+        }
+        // Recognised spellings still preserve: quoted/spaced
+        // acme and userpass auth survive the redeploy splice.
+        for live in [
+            "listen: :443\n\"acme\":\n  domains:\n    - example.com\n",
+            "listen: :443\nacme :\n  domains:\n    - example.com\n",
+        ] {
+            let root = tempdir("r9preserve-ok");
+            fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+            fs::write(root.join("etc/hysteria/config.yaml"), live).unwrap();
+            // Generated shape carrying neither acme nor tls
+            // inherits the live acme block.
+            let gen = yaml_strip_top_block(&hysteria_yaml(&spec(), &secrets()).unwrap(), "tls");
+            let mut files = vec![("etc/hysteria/config.yaml".to_string(), gen.into_bytes())];
+            preserve_existing(&root, &mut files).unwrap();
+            let out = String::from_utf8(files[0].1.clone()).unwrap();
+            assert!(out.contains("example.com"), "{live:?}: {out}");
+            let _ = fs::remove_dir_all(&root);
+        }
+        // A userpass username literally named `auth` is nested,
+        // not a suspicious top-level key: preserve still works.
+        let root = tempdir("r9preserve-nested");
+        fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+        fs::write(
+            root.join("etc/hysteria/config.yaml"),
+            "listen: :443\n# A-Box users begin (managed)\nauth:\n  type: userpass\n  userpass:\n    auth: \"pw\"\n# A-Box users end\n",
+        )
+        .unwrap();
+        let mut files = vec![(
+            "etc/hysteria/config.yaml".to_string(),
+            hysteria_yaml(&spec(), &secrets()).unwrap().into_bytes(),
+        )];
+        preserve_existing(&root, &mut files).unwrap();
+        let out = String::from_utf8(files[0].1.clone()).unwrap();
+        assert!(out.contains("auth: \"pw\""), "{out}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

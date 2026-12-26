@@ -12017,6 +12017,20 @@ fn wired_cmd(
                         "acme apply: hysteria config has a non-generated YAML shape ({shape}); refusing to rewrite it (nothing written)"
                     )));
                 }
+                // R9-1 second gate (four-consumer unification):
+                // an acme/tls spelling the stripper cannot see
+                // (escaped-quoted, indented-orphan, case-variant)
+                // would survive the strip and duplicate the
+                // appended acme block (or leave tls beside it).
+                // Refuse by name; recognised plain/spaced/quoted
+                // heads still strip, nested keys pass.
+                for key in ["acme", "tls"] {
+                    if let Some(shape) = domain::yaml_unstrippable_top_key(&cur_cfg, key, true) {
+                        return Err(werr(format!(
+                            "acme apply: hysteria config has a suspicious {shape}; refusing to rewrite it (nothing written)"
+                        )));
+                    }
+                }
                 // tls: and acme: are mutually exclusive in hysteria.
                 let mut text = core::yaml_strip_top_block(&cur_cfg, "acme");
                 text = core::yaml_strip_top_block(&text, "tls");

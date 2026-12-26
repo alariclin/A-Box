@@ -3055,14 +3055,18 @@ fn hy2_stats_secret_preserving(root: &Path, live_yaml: Option<&str>) -> io::Resu
     if let Some(live) = live_yaml {
         if let Some(block) = yaml_top_block(live, "trafficStats") {
             for line in block.lines() {
-                if let Some(rest) = line.trim().strip_prefix("secret:") {
-                    let v = rest.trim().trim_matches(['"', '\'']);
-                    if valid_hy2_stats_secret(v) {
+                // R10-1: nested `Secret:`/`"secret" :` is the
+                // same field; exact-spelling read silently
+                // rotated the live stats secret instead of
+                // adopting it.
+                if let Some(raw) = crate::domain::yaml_nested_value(line, "secret") {
+                    let v = crate::domain::yaml_scalar_value(&raw);
+                    if valid_hy2_stats_secret(&v) {
                         // Persist the adopted secret (0600), then
                         // return it. Ancestors validated and the
                         // lock held above.
                         tx::atomic_write(&path, format!("{v}\n").as_bytes(), 0o600)?;
-                        return Ok(v.to_string());
+                        return Ok(v);
                     }
                 }
             }
@@ -4008,12 +4012,25 @@ pub fn yaml_strip_top_block(text: &str, key: &str) -> String {
 /// True when an extracted `auth:` block declares
 /// `type: userpass` (quoted spellings included).
 fn yaml_auth_type_is_userpass(block: &str) -> bool {
-    block.lines().any(|l| {
-        matches!(
-            l.trim(),
-            "type: userpass" | "type: \"userpass\"" | "type: 'userpass'"
-        )
-    })
+    // R10-1: nested spelling variants (`Type:`, `"type" :`)
+    // are the same field to Hy2's decoder; exact-spelling
+    // judgement dropped every userpass credential on
+    // redeploy. The shallowest `type:` line is auth.type;
+    // deeper lookalikes (a userpass username named `type`)
+    // do not decide.
+    let mut best: Option<(usize, String)> = None;
+    for l in block.lines() {
+        let indent = l.len() - l.trim_start_matches([' ', '\t']).len();
+        if indent == 0 {
+            continue;
+        }
+        if let Some(v) = crate::domain::yaml_nested_value(l, "type") {
+            if best.as_ref().is_none_or(|(i, _)| indent < *i) {
+                best = Some((indent, crate::domain::yaml_scalar_value(&v)));
+            }
+        }
+    }
+    best.is_some_and(|(_, v)| v == "userpass")
 }
 
 /// Hysteria yaml preservation: a live acme: block (set by
@@ -6001,5 +6018,82 @@ mod round9_core {
         let out = String::from_utf8(files[0].1.clone()).unwrap();
         assert!(out.contains("auth: \"pw\""), "{out}");
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod round10_core {
+    use super::*;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    fn tempdir(tag: &str) -> PathBuf {
+        let n = SEQ.fetch_add(1, Ordering::SeqCst);
+        let d = std::env::temp_dir().join(format!(
+            "abox-core-r10-{tag}-{}-{n}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+    fn spec() -> DeploySpec {
+        DeploySpec {
+            core: CoreKind::Xray,
+            mode: "ALL".into(),
+            server: "203.0.113.7".into(),
+            ..Default::default()
+        }
+    }
+    fn secrets() -> Secrets {
+        Secrets {
+            uuid: "11111111-2222-4333-8444-555555555555".into(),
+            password: "pw".into(),
+            hy2_password: "hy2pw".into(),
+            hy2_obfs: "obfspassword1234".into(),
+            reality_private_key: "a".repeat(43),
+            reality_public_key: "b".repeat(43),
+            reality_short_id: "0123abcd".into(),
+        }
+    }
+    #[test]
+    fn r10_nested_auth_type_and_stats_secret_preserved() {
+        // R10-1: nested `Type: userpass` / `"type" : userpass`
+        // is the same field to Hy2's decoder; judging it
+        // non-userpass dropped every userpass credential on
+        // redeploy. Nested `Secret:` likewise must be adopted,
+        // not silently rotated.
+        let live_secret = "0123456789abcdef0123456789abcdef";
+        for auth_head in [
+            "  Type: userpass\n",
+            "  \"type\" : userpass\n",
+            "  TYPE: 'userpass'\n",
+        ] {
+            let root = tempdir("preserve");
+            fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+            fs::write(
+                root.join("etc/hysteria/config.yaml"),
+                format!(
+                    "listen: :443\n# A-Box users begin (managed)\nauth:\n{auth_head}  userpass:\n    alice: \"alice-secret\"\n# A-Box users end\ntrafficStats:\n  listen: 127.0.0.1:9999\n  Secret: \"{live_secret}\"\n"
+                ),
+            )
+            .unwrap();
+            let mut files = vec![(
+                "etc/hysteria/config.yaml".to_string(),
+                hysteria_yaml(&spec(), &secrets()).unwrap().into_bytes(),
+            )];
+            preserve_existing(&root, &mut files).unwrap();
+            let out = String::from_utf8(files[0].1.clone()).unwrap();
+            assert!(out.contains("alice-secret"), "{auth_head:?}: {out}");
+            assert!(out.contains(live_secret), "{auth_head:?}: {out}");
+            let _ = fs::remove_dir_all(&root);
+        }
+        // A nested username/type lookalike inside userpass must
+        // not flip a password auth block to userpass.
+        assert!(!yaml_auth_type_is_userpass(
+            "auth:\n  type: password\n  password: \"userpass\"\n"
+        ));
     }
 }

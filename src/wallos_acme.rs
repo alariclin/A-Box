@@ -920,11 +920,12 @@ pub fn acme_hy2_yaml(order: &AcmeOrder, cf_token: &str) -> PResult<String> {
 /// optional quotes, leading zeros allowed, trailing comment ok)?
 pub fn hy2_config_altport80(config_text: &str) -> bool {
     config_text.lines().any(|line| {
-        let t = line.trim_start();
-        let Some(rest) = t.strip_prefix("altPort:") else {
+        // R10-3: nested `AltPort:`/`"altPort" :` is the same
+        // field to Hy2's decoder.
+        let Some(value) = crate::domain::yaml_nested_value(line, "altPort") else {
             return false;
         };
-        let rest = rest.trim_start();
+        let rest = value.trim_start();
         // N-32: YAML single-quoted scalars count too.
         let rest = rest
             .strip_prefix('"')
@@ -1098,10 +1099,10 @@ pub fn parse_hy2_acme_config(text: &str) -> AcmeConfigFacts {
             continue;
         }
         let t = line.trim();
-        if let Some(v) = t.strip_prefix("dir:") {
+        if let Some(v) = crate::domain::yaml_nested_value(t, "dir").as_deref() {
             f.dir = unquote(v);
             in_domains = false;
-        } else if let Some(v) = t.strip_prefix("domains:") {
+        } else if let Some(v) = crate::domain::yaml_nested_value(t, "domains").as_deref() {
             // Inline flow array `[a, b]` (hysteria example shape)
             // or block list on following `- item` lines; first
             // domain wins either way.
@@ -1120,10 +1121,10 @@ pub fn parse_hy2_acme_config(text: &str) -> AcmeConfigFacts {
             if f.domain.is_empty() {
                 f.domain = unquote(t.strip_prefix("- ").unwrap_or(t));
             }
-        } else if let Some(v) = t.strip_prefix("email:") {
+        } else if let Some(v) = crate::domain::yaml_nested_value(t, "email").as_deref() {
             f.email = unquote(v);
             in_domains = false;
-        } else if let Some(v) = t.strip_prefix("type:") {
+        } else if let Some(v) = crate::domain::yaml_nested_value(t, "type").as_deref() {
             if f.challenge.is_empty() {
                 f.challenge = unquote(v);
             }
@@ -1797,5 +1798,28 @@ mod sweep_v210_b_wallos {
         let back = wallos_spec_from_state(&wallos_parse_state(&text)).unwrap();
         assert_eq!(back.bind6.as_deref(), Some("::1"));
         assert_eq!(back.port_specs().len(), 2);
+    }
+}
+#[cfg(test)]
+mod round10_wallos {
+    use super::*;
+    #[test]
+    fn r10_acme_nested_and_top_spellings_read() {
+        // R10-3 read side: `Acme:`/`Domains:`/`Type:` etc are
+        // the same fields to Hy2's decoder; status/renew must
+        // not report not-configured.
+        for text in [
+            "Acme:\n  Domains:\n    - a.example.com\n  Email: x@example.com\n  Type: http\n  Dir: /etc/hysteria/acme\n",
+            "\"acme\":\n  \"domains\" : [a.example.com]\n  'type': dns\n",
+            "acme :\n  domains :\n    - a.example.com\n  type : http\n",
+        ] {
+            let f = parse_hy2_acme_config(text);
+            assert_eq!(f.domain, "a.example.com", "{text:?}");
+            assert!(!f.challenge.is_empty(), "{text:?}");
+        }
+        let f = parse_hy2_acme_config("TLS:\n  cert: /x.crt\n");
+        assert!(f.has_tls_block);
+        assert!(hy2_config_altport80("acme:\n  AltPort: 80\n"));
+        assert!(hy2_config_altport80("acme:\n  \"altPort\" : 80\n"));
     }
 }

@@ -1233,7 +1233,21 @@ fn acl_block_is_managed(block: &str) -> bool {
         .copied()
         .filter(|l| !l.trim().is_empty())
         .collect();
-    if content == ["  file: /etc/hysteria/abox-cn.acl"] {
+    // R10-2: nested key spelling variants (`File:`,
+    // `"inline" :`, `GeoIP:`) are the same fields to Hy2's
+    // decoder; exact-spelling ownership judged our own
+    // managed block foreign, leaving the cn reject active
+    // on cn-block off. Values/entries stay exact (a quoted
+    // path or foreign entry is still foreign, R6-2).
+    let nested2 = |line: &str, key: &str| -> Option<String> {
+        if !line.starts_with("  ") || line.starts_with("   ") {
+            return None;
+        }
+        crate::domain::yaml_nested_value(line, key)
+    };
+    if content.len() == 1
+        && nested2(content[0], "file").as_deref() == Some("/etc/hysteria/abox-cn.acl")
+    {
         return true;
     }
     let lines = rest.iter().copied();
@@ -1251,39 +1265,42 @@ fn acl_block_is_managed(block: &str) -> bool {
     let mut saw_geoip = false;
     let mut saw_geosite = false;
     for line in lines {
-        match line {
-            "  geoip: /usr/local/share/xray/geoip.dat" if !saw_inline && !saw_geoip => {
-                saw_geoip = true;
+        if !saw_inline
+            && !saw_geoip
+            && nested2(line, "geoip").as_deref() == Some("/usr/local/share/xray/geoip.dat")
+        {
+            saw_geoip = true;
+        } else if !saw_inline
+            && !saw_geosite
+            && nested2(line, "geosite").as_deref() == Some("/usr/local/share/xray/geosite.dat")
+        {
+            saw_geosite = true;
+        } else if !saw_inline
+            && nested2(line, "inline").is_some_and(|v| v.is_empty() || v.starts_with('#'))
+        {
+            saw_inline = true;
+        } else {
+            let Some(entry) = line.strip_prefix("    - ") else {
+                return false;
+            };
+            if !saw_inline || entry != entry.trim() || entry.contains(char::is_whitespace) {
+                return false;
             }
-            "  geosite: /usr/local/share/xray/geosite.dat" if !saw_inline && !saw_geosite => {
-                saw_geosite = true;
+            saw_entry = true;
+            if entry.contains(":cn)") && hy2_entry_managed(entry, &universe) {
+                saw_cn_reject = true;
             }
-            "  inline:" if !saw_inline => {
-                saw_inline = true;
+            if PRIVATE_CIDRS
+                .iter()
+                .any(|c| entry == format!("reject({c})"))
+            {
+                saw_private_reject = true;
             }
-            _ => {
-                let Some(entry) = line.strip_prefix("    - ") else {
-                    return false;
-                };
-                if !saw_inline || entry != entry.trim() || entry.contains(char::is_whitespace) {
-                    return false;
-                }
-                saw_entry = true;
-                if entry.contains(":cn)") && hy2_entry_managed(entry, &universe) {
-                    saw_cn_reject = true;
-                }
-                if PRIVATE_CIDRS
-                    .iter()
-                    .any(|c| entry == format!("reject({c})"))
-                {
-                    saw_private_reject = true;
-                }
-                if entry == "direct(all)" {
-                    saw_direct_all = true;
-                }
-                if !hy2_entry_managed(entry, &universe) {
-                    return false;
-                }
+            if entry == "direct(all)" {
+                saw_direct_all = true;
+            }
+            if !hy2_entry_managed(entry, &universe) {
+                return false;
             }
         }
     }
@@ -4642,5 +4659,36 @@ mod round9_cnblock {
                 );
             }
         }
+    }
+}
+#[cfg(test)]
+mod round10_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r10_nested_acl_key_spellings_managed() {
+        // R10-2: nested `Inline:`/`"inline" :`/`File:` spellings
+        // of our own managed acl block are the same field to
+        // Hy2's decoder; judging them foreign left the cn
+        // reject active on cn-block off and refused re-inject.
+        for text in [
+            "listen: :443\nacl:\n  Inline:\n    - reject(geosite:cn)\n    - direct(all)\n",
+            "listen: :443\nacl:\n  \"inline\" :\n    - reject(geosite:cn)\n    - direct(all)\n",
+            "listen: :443\nacl:\n  GeoIP: /usr/local/share/xray/geoip.dat\n  inline:\n    - reject(geosite:cn)\n    - direct(all)\n",
+            "listen: :443\nacl:\n  File: /etc/hysteria/abox-cn.acl\n",
+        ] {
+            let off = inject_hy2_yaml(text, false, &pol()).unwrap();
+            assert!(!off.contains("geosite:cn"), "{text:?} off: {off}");
+            assert!(!off.contains("abox-cn.acl"), "{text:?} off: {off}");
+            let on = inject_hy2_yaml(text, true, &pol()).unwrap();
+            assert_eq!(on.matches("\nacl:").count() + on.starts_with("acl:") as usize, 1, "{text:?} on: {on}");
+        }
+        // Foreign entries under a variant nested key stay foreign.
+        let foreign = "listen: :443\nacl:\n  Inline:\n    - direct(example.com)\n";
+        assert!(inject_hy2_yaml(foreign, true, &pol()).is_err());
+        let off = inject_hy2_yaml(foreign, false, &pol()).unwrap();
+        assert!(off.contains("direct(example.com)"), "{off}");
     }
 }

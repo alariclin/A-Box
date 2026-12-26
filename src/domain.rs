@@ -223,32 +223,107 @@ pub fn yaml_top_entry(line: &str) -> Option<(&str, &str)> {
     if line.starts_with([' ', '\t', '#']) {
         return None;
     }
-    let (key, rest) = if let Some(r) = line.strip_prefix('"') {
-        let end = r.find('"')?;
-        (&r[..end], &r[end + 1..])
-    } else if let Some(r) = line.strip_prefix('\'') {
-        let end = r.find('\'')?;
-        (&r[..end], &r[end + 1..])
-    } else {
-        let end = line
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
-            .unwrap_or(line.len());
-        if end == 0 {
-            return None;
-        }
-        (&line[..end], &line[end..])
-    };
-    if key.is_empty()
-        || !key
+    let tok = yaml_key_token(line)?;
+    if tok.decoded.is_empty()
+        || !tok
+            .decoded
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
     {
         return None;
     }
     // Optional spaces before the colon (`key : value`).
-    let rest = rest.trim_start_matches([' ', '\t']);
+    let rest = tok.rest.trim_start_matches([' ', '\t']);
     let value = rest.strip_prefix(':')?;
+    // R10-3 read side: a case-variant or escaped-quoted head
+    // (`Listen:`, `"lis\\u0074en":`) is the same struct field
+    // to Hy2's case-folding decoder; canonicalise known Hy2
+    // keys so read consumers (listen ports, acl/tls/acme
+    // presence) judge the real section instead of absent.
+    // Write-side gates still refuse these spellings before
+    // any rewrite, so canonicalising the read never licenses
+    // a strip/append past them.
+    if let Some(canon) = HY2_TOP_KEYS
+        .iter()
+        .find(|k| k.eq_ignore_ascii_case(&tok.decoded))
+    {
+        return Some((canon, value));
+    }
+    if tok.escaped {
+        return None;
+    }
+    let key = match tok.form {
+        YamlKeyForm::Plain => &line[..tok.decoded.len()],
+        _ => &line[1..1 + tok.decoded.len()],
+    };
     Some((key, value))
+}
+
+/// R10-1/2/3 nested-field read: the value text of a nested
+/// mapping line whose key spells `key` in any form Hy2's
+/// decoder folds to the same field -- plain, quoted,
+/// escaped-quoted, spaced colon, case variant (`Type:`,
+/// `"type" :`, `Secret:`, `Domains:`). Exact-spelling reads
+/// judged such lines absent: userpass credentials dropped
+/// on redeploy, stats secret rotated, managed acl judged
+/// foreign, acme reported not-configured. Sequence items
+/// and glued colons (`type:userpass` is a plain scalar, not
+/// a mapping) are not nested fields. Value is returned
+/// trimmed, quotes/comments left for the caller.
+pub fn yaml_nested_value(line: &str, key: &str) -> Option<String> {
+    let body = line.trim_start_matches([' ', '\t']);
+    if body.starts_with('#') || body == "-" || body.starts_with("- ") {
+        return None;
+    }
+    let parsed = yaml_block_key(body)?;
+    if parsed.explicit || parsed.glued_colon || !parsed.decoded.eq_ignore_ascii_case(key) {
+        return None;
+    }
+    Some(parsed.value.trim().to_string())
+}
+
+/// R10: decode a single-line YAML scalar value text (as
+/// returned by `yaml_nested_value`): strip a trailing
+/// comment outside quotes, then unquote plain/single/
+/// double spellings (double-quote escapes decoded).
+pub fn yaml_scalar_value(v: &str) -> String {
+    let v = v.trim();
+    let (mut single, mut double, mut escaped) = (false, false, false);
+    let mut prev_ws = true;
+    let mut end = v.len();
+    for (i, c) in v.char_indices() {
+        if escaped {
+            escaped = false;
+        } else if double && c == '\\' {
+            escaped = true;
+        } else {
+            match c {
+                '\'' if !double => single = !single,
+                '"' if !single => double = !double,
+                '#' if !single && !double && prev_ws => {
+                    end = i;
+                    break;
+                }
+                _ => {}
+            }
+        }
+        prev_ws = c.is_whitespace();
+    }
+    let v = v[..end].trim();
+    if v.starts_with('"') {
+        if let Some((decoded, rest, _)) = yaml_double_quoted(v) {
+            if rest.trim().is_empty() {
+                return decoded;
+            }
+        }
+    } else if v.starts_with('\'') {
+        if let Some((decoded, rest)) = yaml_single_quoted(v) {
+            if rest.trim().is_empty() {
+                return decoded;
+            }
+        }
+    }
+    v.to_string()
 }
 
 /// R4-3: a flow-mapping spelling of `key` on one line
@@ -1478,5 +1553,55 @@ mod round9_domain {
             let shape = yaml_unstrippable_top_key(text, "acme", true).unwrap_or_default();
             assert!(shape.contains("acme"), "{text:?}: {shape}");
         }
+    }
+}
+#[cfg(test)]
+mod round10_domain {
+    use super::*;
+    #[test]
+    fn r10_read_side_top_key_canonicalises() {
+        // R10-3: read-side consumers compare yaml_top_key
+        // against the canonical spelling; a case-variant or
+        // escaped-quoted head is the same field to Hy2's
+        // decoder and must not read as absent (listen port
+        // missed, acl/tls/acme misjudged). Write-side gates
+        // still refuse these spellings before any rewrite.
+        for (line, want) in [
+            ("Listen: :443", "listen"),
+            ("LISTEN : :443", "listen"),
+            ("\"lis\\u0074en\": :443", "listen"),
+            ("'ACL':", "acl"),
+            ("Acme:", "acme"),
+            ("TLS:", "tls"),
+            ("TrafficStats:", "trafficStats"),
+            ("trafficstats:", "trafficStats"),
+            ("Auth:", "auth"),
+            ("Note: keepme", "Note"),
+        ] {
+            assert_eq!(yaml_top_key(line), Some(want), "{line:?}");
+        }
+        assert_eq!(yaml_top_entry("Listen: :443"), Some(("listen", " :443")));
+        // Nested lines stay non-top-level.
+        assert_eq!(yaml_top_key("  Listen: :443"), None);
+    }
+    #[test]
+    fn r10_nested_key_value_spellings() {
+        for (line, key, want) in [
+            ("  type: userpass", "type", "userpass"),
+            ("  Type: userpass", "type", "userpass"),
+            ("  \"type\" : \"userpass\"", "type", "\"userpass\""),
+            ("  'secret': abc", "secret", "abc"),
+            ("  Secret: abc", "secret", "abc"),
+            ("  \"sec\\u0072et\": abc", "secret", "abc"),
+            ("  Domains:", "domains", ""),
+        ] {
+            assert_eq!(
+                yaml_nested_value(line, key).as_deref(),
+                Some(want),
+                "{line:?}"
+            );
+        }
+        assert_eq!(yaml_nested_value("  typex: userpass", "type"), None);
+        assert_eq!(yaml_nested_value("  - type: userpass", "type"), None);
     }
 }

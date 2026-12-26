@@ -149,18 +149,18 @@ pub const WALLOS_IMAGE_REPO: &str = "bellamy/wallos";
 /// image is referenced by its multi-arch index digest, never by
 /// the mutable `latest` (or version) tag: a tag repoint must not
 /// silently change what a fresh install runs. Verified
-/// 2026-12-21: Docker Hub registry index for
-/// `bellamy/wallos:6.2.0` hashes to this digest, and its
+/// 2026-12-26: Docker Hub registry index for
+/// `bellamy/wallos:6.2.1` hashes to this digest, and its
 /// per-arch child digests (amd64/arm64/armv7) match the signed
-/// `wallos-mirror` manifest `wallos-manifest-v6.2.0.txt`
+/// `wallos-mirror` manifest `wallos-manifest-v6.2.1.txt`
 /// (Ed25519 `wallos-manifest.txt.sig` / `SHA256SUMS.sig`
 /// verified against the release-2026 key). Bump procedure: let
 /// update-mirrors.yml publish + sign the new manifest first,
 /// cross-check the registry index digest and child digests
 /// against it, then update version + digest here together.
-pub const WALLOS_PINNED_VERSION: &str = "6.2.0";
+pub const WALLOS_PINNED_VERSION: &str = "6.2.1";
 pub const WALLOS_PINNED_IMAGE: &str = "bellamy/wallos@sha256:\
-    2bafb54e0068af7a7841a4d88769c485ae6d155c4b7fcfcf3f1086dfb6621842";
+    4a1307d062877f39b741844dcd9b2ea33aaf7a9abf33590ecc0c72a186377225";
 pub const WALLOS_CONTAINER: &str = "wallos";
 pub const WALLOS_LABEL: &str = "com.alariclin.abox.managed=true";
 /// Bash `WALLOS_DOCKER_HARDENING` (src/01): deliberately narrow.
@@ -1597,24 +1597,24 @@ mod tests {
 
     #[test]
     fn default_image_is_digest_pinned_not_latest() {
-        // Runtime default must be the signed v6.2.0 image pinned by
+        // Runtime default must be the signed v6.2.1 image pinned by
         // its multi-arch index digest, never the mutable `latest`
         // tag: a tag repoint would silently change what a fresh
-        // install runs. Digest verified 2026-12-21 against the
-        // Docker Hub registry (bellamy/wallos:6.2.0 index) and the
+        // install runs. Digest verified 2026-12-26 against the
+        // Docker Hub registry (bellamy/wallos:6.2.1 index) and the
         // signed wallos-mirror manifest (per-arch child digests).
         let s = WallosSpec::default();
         assert_eq!(
             s.image,
             "bellamy/wallos@sha256:\
-             2bafb54e0068af7a7841a4d88769c485ae6d155c4b7fcfcf3f1086dfb6621842"
+             4a1307d062877f39b741844dcd9b2ea33aaf7a9abf33590ecc0c72a186377225"
         );
         assert!(!s.image.contains("latest"));
-        assert_eq!(s.version.as_deref(), Some("6.2.0"));
+        assert_eq!(s.version.as_deref(), Some("6.2.1"));
         assert!(s.validate().is_ok());
         let state = wallos_state_text(&s).unwrap();
         assert!(state.contains(&format!("IMAGE={}\n", s.image)), "{state}");
-        assert!(state.contains("VERSION=6.2.0\n"), "{state}");
+        assert!(state.contains("VERSION=6.2.1\n"), "{state}");
         let compose = wallos_compose_yaml(&s).unwrap();
         assert!(compose.contains(&s.image), "{compose}");
         assert!(!compose.contains("latest"), "{compose}");

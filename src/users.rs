@@ -1494,11 +1494,17 @@ fn strip_hy2_auth(text: &str) -> String {
     }
     loop {
         let lines: Vec<&str> = out.split_inclusive('\n').collect();
-        // R4-3: `auth :` / `"auth" :` strip like `auth:`.
-        let Some(i) = lines
-            .iter()
-            .position(|l| crate::domain::yaml_top_key(l) == Some("auth"))
-        else {
+        // R6-3: only the exact generated head `auth:` at
+        // column 0 strips. Every variant spelling (spaced,
+        // quoted, escaped, explicit, BOM, indented, flow) is
+        // left in place for the suspicious-key gate in
+        // sync_hy2_yaml to refuse by name; stripping a shape
+        // we do not generate could delete foreign credentials
+        // silently, and appending past it would duplicate.
+        let Some(i) = lines.iter().position(|l| {
+            l.strip_prefix("auth:")
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with([' ', '\t', '\n', '\r']))
+        }) else {
             return out;
         };
         let mut j = i + 1;
@@ -1536,23 +1542,18 @@ fn sync_hy2_yaml(
     inject_main: bool,
 ) -> io::Result<String> {
     let mut base = strip_hy2_auth(text);
-    // B-C18: an auth key in a shape strip_hy2_auth does not
-    // remove (indented, flow mapping) would leave a duplicate
-    // `auth:` after append. Fail closed instead.
-    for line in base.lines() {
-        let t = line.trim_start();
-        if t.starts_with('#') {
-            continue;
-        }
-        // R4-3: any spelling of an auth key the stripper did
-        // not remove (indented, flow, spaced/quoted flow).
-        if crate::domain::yaml_top_key(t) == Some("auth")
-            || crate::domain::yaml_flow_key_present(t, "auth")
-        {
-            return Err(invalid(
-                "hy2 config has an auth block in an unsupported shape; refusing to append a duplicate auth key",
-            ));
-        }
+    // B-C18/R6-3: any auth key strip_hy2_auth did not remove
+    // is a non-generated spelling (explicit, escaped/quoted,
+    // flow, BOM, spaced, indented, anchored/tagged). Appending
+    // would duplicate the auth key, so refuse by name instead
+    // of appending. Nested auth spellings refuse too: Hy2 has
+    // no legitimate nested auth section (a userpass username
+    // named auth lives inside the managed/plain auth block
+    // strip_hy2_auth already removed).
+    if let Some(shape) = crate::domain::yaml_suspicious_top_key(&base, "auth", false) {
+        return Err(invalid(format!(
+            "hy2 config has a suspicious {shape}; refusing to append a duplicate auth key"
+        )));
     }
     let mut block = String::from(HY2_USERS_BEGIN);
     if enabled.is_empty() {
@@ -2791,16 +2792,16 @@ mod sweep_v210_b_users {
     }
     #[test]
     fn hy2_auth_odd_shapes() {
-        // quoted top-level auth is stripped, not duplicated
-        let out = sync_hy2_yaml(
+        // R6-3: quoted top-level auth is a non-generated
+        // spelling: named refusal, never strip-or-append.
+        let err = sync_hy2_yaml(
             "listen: :443\n\"auth\":\n  type: password\n  password: old\n",
             &[],
             "mainpw",
             true,
         )
-        .unwrap();
-        assert_eq!(out.matches("auth:").count(), 1, "{out}");
-        assert!(!out.contains("old"), "{out}");
+        .unwrap_err();
+        assert!(err.to_string().contains("auth"), "{err}");
         // indented auth fails closed
         assert!(sync_hy2_yaml(
             "listen: :443\n  auth:\n    type: password\n",
@@ -2927,23 +2928,32 @@ mod round4_users {
         let _ = fs::remove_dir_all(&r);
     }
     #[test]
-    fn r4_3_spaced_quoted_auth_key_stripped_not_duplicated() {
+    fn r4_3_spaced_quoted_auth_key_refused_not_duplicated() {
+        // R6-3 supersedes strip-like-plain: every variant head
+        // is a named refusal; only exact `auth:` strips.
         for head in ["auth :", "\"auth\" :", "'auth' :", "\"auth\":"] {
             let text = format!("listen: :443\n{head}\n  type: password\n  password: oldpw\n");
-            let out = sync_hy2_yaml(&text, &[], "mainpw", true).unwrap();
-            assert_eq!(out.matches("auth").count(), 1, "{head}: {out}");
-            assert!(!out.contains("oldpw"), "{head}: {out}");
+            let err = sync_hy2_yaml(&text, &[], "mainpw", true).unwrap_err();
+            assert!(err.to_string().contains("auth"), "{head}: {err}");
         }
-        // Inline flow value under a top-level auth key strips
-        // with its line; a flow-mapping document fails closed.
+        // Inline flow value under an exact top-level auth key
+        // strips with its line; a flow-mapping document and a
+        // spaced head with flow value fail closed.
         let out = sync_hy2_yaml(
-            "listen: :443\nauth : {type: password, password: oldpw}\n",
+            "listen: :443\nauth: {type: password, password: oldpw}\n",
             &[],
             "mainpw",
             true,
         )
         .unwrap();
         assert!(!out.contains("oldpw"), "{out}");
+        assert!(sync_hy2_yaml(
+            "listen: :443\nauth : {type: password, password: oldpw}\n",
+            &[],
+            "mainpw",
+            true
+        )
+        .is_err());
         assert!(sync_hy2_yaml(
             "{listen: :443, auth : {type: password}}\n",
             &[],
@@ -2982,16 +2992,56 @@ mod round5_users {
             true
         )
         .is_err());
-        // BOM-headed auth block strips like the plain form.
-        let out = sync_hy2_yaml(
+        // R6-3: BOM-headed auth is a variant spelling: named
+        // refusal, not strip-and-append.
+        let err = sync_hy2_yaml(
             "\u{feff}auth:\n  type: password\n  password: oldpw\nlisten: :443\n",
             &[],
             "mainpw",
             true,
         )
+        .unwrap_err();
+        assert!(err.to_string().contains("auth"), "{err}");
+    }
+}
+
+#[cfg(test)]
+mod round6_users {
+    use super::*;
+    #[test]
+    fn r6_3_auth_variants_named_refuse() {
+        for text in [
+            "? auth\n: {type: password, password: oldpw}\nlisten: :443\n",
+            "\"au\\u0074h\":\n  type: password\n  password: oldpw\nlisten: :443\n",
+            "{listen: ':443', ? auth : {type: password, password: oldpw}}\n",
+            "listen: :443\nauth :\n  type: password\n  password: oldpw\n",
+            "listen: :443\n\"auth\":\n  type: password\n  password: oldpw\n",
+            "listen: :443\n'auth':\n  type: password\n  password: oldpw\n",
+            "\u{feff}auth:\n  type: password\n  password: oldpw\nlisten: :443\n",
+            "listen: :443\n  auth:\n    type: password\n    password: oldpw\n",
+            "listen: :443\nmasquerade:\n  \"auth\": x\n",
+            "&a auth: {type: password, password: oldpw}\nlisten: :443\n",
+            "!!str auth: {type: password, password: oldpw}\nlisten: :443\n",
+            "{auth}\nlisten: :443\n",
+        ] {
+            let err = sync_hy2_yaml(text, &[], "mainpw", true).unwrap_err();
+            assert!(err.to_string().contains("auth"), "{text:?}: {err}");
+            assert!(!err.to_string().contains("oldpw"), "secret in error: {err}");
+        }
+        // Plain generated auth still strips and is replaced once.
+        let out = sync_hy2_yaml(
+            "listen: :443\nauth:\n  type: password\n  password: oldpw\n",
+            &[],
+            "mainpw",
+            true,
+        )
         .unwrap();
-        assert_eq!(out.matches("auth").count(), 1, "{out}");
+        assert_eq!(out.matches("auth:").count(), 1, "{out}");
         assert!(!out.contains("oldpw"), "{out}");
-        assert!(out.contains("listen: :443"), "{out}");
+        // A userpass username literally named auth inside the
+        // managed block is not a top-level auth key.
+        let managed = "listen: :443\n# A-Box users begin (managed)\nauth:\n  type: userpass\n  userpass:\n    auth: \"oldpw\"\n# A-Box users end\n";
+        let out = sync_hy2_yaml(managed, &[], "mainpw", true).unwrap();
+        assert!(!out.contains("oldpw"), "{out}");
     }
 }

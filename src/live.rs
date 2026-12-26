@@ -4232,184 +4232,180 @@ fn iptables_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
     fw_present(&rules, ports, ssh_ports)
 }
 
-/// Exact generated nft shape, as `nft list` prints it inside
-/// `chain input`: `[ip|ip6 saddr { ... }] <proto> dport
-/// [{] <ports> [}] accept|drop [comment "..."]`. Anything else
-/// (iifname/daddr/sport/ct restriction, jump/goto, return,
-/// reject, a drop in a later chain) is Other / not scanned.
-fn nft_rule(line: &str) -> FwRule<'static> {
-    let toks: Vec<&str> = line
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';'))
-        .filter(|t| !t.is_empty())
-        .collect();
-    let mut i = 0;
-    let mut allow = false;
-    if matches!(toks.first(), Some(&"ip") | Some(&"ip6")) && toks.get(1) == Some(&"saddr") {
-        // saddr set: `{ a, b }` or a single address/prefix.
-        i = 2;
-        if toks.get(i) == Some(&"{") {
-            i += 1;
-            let mut n = 0;
-            while i < toks.len() && toks[i] != "}" {
-                // A /0 source is unconditional, not allowlist.
-                if matches!(toks[i], "0.0.0.0/0" | "::/0") {
-                    return FwRule::Other;
-                }
-                n += 1;
-                i += 1;
-            }
-            if n == 0 || i >= toks.len() {
-                return FwRule::Other;
-            }
-            i += 1; // past `}`
-        } else {
-            match toks.get(i) {
-                Some(&"0.0.0.0/0") | Some(&"::/0") | None => return FwRule::Other,
-                Some(_) => i += 1,
-            }
-        }
-        allow = true;
-    }
-    let proto: &'static str = match toks.get(i) {
-        Some(&"tcp") => "tcp",
-        Some(&"udp") => "udp",
-        _ => return FwRule::Other,
-    };
-    if toks.get(i + 1) != Some(&"dport") {
-        return FwRule::Other;
-    }
-    i += 2;
-    let mut dports: Vec<u16> = Vec::new();
-    if toks.get(i) == Some(&"{") {
-        i += 1;
-        while i < toks.len() && toks[i] != "}" {
-            match toks[i].parse::<u16>() {
-                Ok(n) => dports.push(n),
-                Err(_) => return FwRule::Other,
-            }
-            i += 1;
-        }
-        if dports.is_empty() || i >= toks.len() {
-            return FwRule::Other;
-        }
-        i += 1;
-    } else {
-        match toks.get(i).and_then(|t| t.parse::<u16>().ok()) {
-            Some(n) => {
-                dports.push(n);
-                i += 1;
-            }
-            None => return FwRule::Other,
-        }
-    }
-    let verdict = toks.get(i).copied();
-    i += 1;
-    // Optional trailing comment (generated ssh accept).
-    if toks.get(i) == Some(&"comment") {
-        i += 2; // comment + quoted string (one token in list output)
-    }
-    if i != toks.len() {
-        return FwRule::Other;
-    }
-    // Multi-port set: expand by returning the first port and
-    // letting the caller push the rest via nft_rules.
-    match verdict {
-        Some("drop") if !allow => FwRule::Drop(proto, dports[0]),
-        Some("accept") if allow => FwRule::Allow(proto, dports[0]),
-        Some("accept") => FwRule::Accept(proto, dports[0]),
-        _ => FwRule::Other,
-    }
-}
-
-/// One nft line can carry a port set; expand it to one rule
-/// per port so fw_present sees every covered port.
-fn nft_rules(line: &str) -> Vec<FwRule<'static>> {
-    let first = nft_rule(line);
-    // Re-derive the port set for expansion; nft_rule already
-    // validated the exact shape, so a plain scan is safe here.
-    let toks: Vec<&str> = line
-        .split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '{' | '}'))
-        .filter(|t| !t.is_empty())
-        .collect();
-    let Some(at) = toks.iter().position(|t| *t == "dport") else {
-        return vec![first];
-    };
-    let mut ports = Vec::new();
-    for t in &toks[at + 1..] {
-        match t.parse::<u16>() {
-            Ok(n) => ports.push(n),
-            Err(_) => break,
-        }
-    }
-    if ports.len() <= 1 {
-        return vec![first];
-    }
-    ports
-        .iter()
-        .map(|p| match first {
-            FwRule::Allow(proto, _) => FwRule::Allow(proto, *p),
-            FwRule::Accept(proto, _) => FwRule::Accept(proto, *p),
-            FwRule::Drop(proto, _) => FwRule::Drop(proto, *p),
-            FwRule::Other => FwRule::Other,
-        })
-        .collect()
-}
-
-fn nft_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
-    // R4-1: scan only the input chain's brace scope; a drop in
-    // a later chain must not fake presence for an empty input.
-    // R5-1: the chain name must be exactly `input` (a leading
-    // `chain input2`/`input-foo` is a different chain), and the
-    // base-chain header must be the generated one: hook moved
-    // to output/forward, a changed priority, or no header at
-    // all (regular chain, not in the packet path) all mean the
-    // restriction is not in force and replay must run.
-    let mut rules: Vec<FwRule> = Vec::new();
-    let mut depth: i32 = 0;
-    let mut in_input = false;
-    let mut header_ok = false;
-    for line in out.lines() {
-        let trimmed = line.trim();
-        if !in_input {
-            let is_input = trimmed
-                .strip_prefix("chain input")
-                .is_some_and(|rest| rest.trim_start().starts_with('{'));
-            if is_input {
-                in_input = true;
-                depth = line.matches('{').count() as i32 - line.matches('}').count() as i32;
-                if depth <= 0 {
-                    break;
-                }
-            }
-            continue;
-        }
-        depth += line.matches('{').count() as i32 - line.matches('}').count() as i32;
-        if depth <= 0 {
-            break;
-        }
-        // Chain header (`type filter ... policy accept;`) is
-        // not a rule; its policy verdict must not read as an
-        // unconditional accept ahead of the drops. Tokenised
-        // so priority -100 does not pass as -10.
-        if trimmed.starts_with("type ") || trimmed.contains("type filter") {
-            let toks: Vec<&str> = trimmed
-                .split(|c: char| c.is_whitespace() || c == ';')
-                .filter(|t| !t.is_empty())
-                .collect();
-            header_ok = toks
-                .windows(6)
-                .any(|w| w == ["type", "filter", "hook", "input", "priority", "-10"]);
-            if !header_ok {
+/// R6-1: exact generated nft rule line, as `nft list table
+/// inet abox` prints it inside `chain input` (two-space indent
+/// stripped by the caller):
+/// `[ip|ip6 saddr { <addr>[, <addr>]* } ]<tcp|udp> dport
+/// (<port>|{ <port>[, <port>]* }) <accept|drop>`
+/// plus the one generated comment, ` comment "abox-ssh"`, on
+/// the ssh tcp accept only. Anything else -- any other
+/// comment (a comment can impersonate the chain header),
+/// extra match dimensions, jump/goto/return/reject, odd
+/// spacing/punctuation, non-canonical addresses/ports -- is
+/// not the generated shape and yields None (not present).
+fn nft_addr_ok(addr: &str, v6: bool) -> bool {
+    let (ip_text, prefix) = match addr.split_once('/') {
+        Some((ip, p)) => {
+            if p.is_empty()
+                || p.len() > 3
+                || !p.bytes().all(|b| b.is_ascii_digit())
+                || (p.len() > 1 && p.starts_with('0'))
+            {
                 return false;
             }
-            continue;
+            match p.parse::<u32>() {
+                Ok(n) => (ip, Some(n)),
+                Err(_) => return false,
+            }
         }
-        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("policy") {
-            continue;
+        None => (addr, None),
+    };
+    let Ok(ip) = ip_text.parse::<IpAddr>() else {
+        return false;
+    };
+    // Canonical spelling only, family must match, and a /0
+    // source is unconditional, not an allowlist.
+    ip.is_ipv6() == v6
+        && ip.to_string() == ip_text
+        && prefix != Some(0)
+        && !prefix.is_some_and(|p| p > if v6 { 128 } else { 32 })
+}
+
+fn nft_rule_exact(line: &str) -> Option<Vec<FwRule<'static>>> {
+    let mut rest = line;
+    let mut allow = false;
+    // Generated set form, or the bare single-address form nft
+    // may print for a one-element source.
+    for (family, v6) in [("ip6 saddr ", true), ("ip saddr ", false)] {
+        if let Some(r) = rest.strip_prefix(family) {
+            if let Some(set) = r.strip_prefix("{ ") {
+                let close = set.find(" } ")?;
+                if set[..close].is_empty() || !set[..close].split(", ").all(|a| nft_addr_ok(a, v6))
+                {
+                    return None;
+                }
+                rest = &set[close + 3..];
+            } else {
+                let (addr, r2) = r.split_once(' ')?;
+                if !nft_addr_ok(addr, v6) {
+                    return None;
+                }
+                rest = r2;
+            }
+            allow = true;
+            break;
         }
-        rules.extend(nft_rules(trimmed));
     }
-    in_input && header_ok && fw_present(&rules, ports, ssh_ports)
+    let proto: &'static str = if let Some(r) = rest.strip_prefix("tcp dport ") {
+        rest = r;
+        "tcp"
+    } else {
+        rest = rest.strip_prefix("udp dport ")?;
+        "udp"
+    };
+    let parse_port = |t: &str| -> Option<u16> {
+        if t.is_empty()
+            || t.len() > 5
+            || !t.bytes().all(|b| b.is_ascii_digit())
+            || (t.len() > 1 && t.starts_with('0'))
+        {
+            return None;
+        }
+        match t.parse::<u16>() {
+            Ok(0) | Err(_) => None,
+            Ok(n) => Some(n),
+        }
+    };
+    let mut ports: Vec<u16> = Vec::new();
+    if let Some(r) = rest.strip_prefix("{ ") {
+        let close = r.find(" } ")?;
+        for t in r[..close].split(", ") {
+            ports.push(parse_port(t)?);
+        }
+        rest = &r[close + 3..];
+    } else {
+        let (t, r) = rest.split_once(' ')?;
+        ports.push(parse_port(t)?);
+        rest = r;
+    }
+    if ports.is_empty() {
+        return None;
+    }
+    let (verdict, comment) = match rest {
+        "accept" => ("accept", false),
+        "drop" => ("drop", false),
+        "accept comment \"abox-ssh\"" if proto == "tcp" && !allow && ports.len() == 1 => {
+            ("accept", true)
+        }
+        _ => return None,
+    };
+    match (verdict, allow, comment) {
+        ("drop", false, false) => Some(ports.iter().map(|p| FwRule::Drop(proto, *p)).collect()),
+        ("accept", true, false) => Some(ports.iter().map(|p| FwRule::Allow(proto, *p)).collect()),
+        // The only generated unconditional accept carries the
+        // abox-ssh comment; a bare accept is foreign.
+        ("accept", false, true) => Some(ports.iter().map(|p| FwRule::Accept(proto, *p)).collect()),
+        _ => None,
+    }
+}
+
+/// R6-1 fail-closed presence: the whole `nft list table inet
+/// abox` output must be exactly the generated shape, line for
+/// line -- table head, `chain input {`, the exact base-chain
+/// header, exact generated rule lines, closing braces, EOF.
+/// A dormant table (`flags dormant`), a comment impersonating
+/// the header, an extra chain/set/rule, an unknown line, or
+/// any spacing drift means the restriction is not proven in
+/// force: not present, replay runs. Rule ports must also be
+/// the restricted ports (ssh tcp accept excepted), so a
+/// foreign accept/drop for an unrelated port cannot ride
+/// along as "present".
+fn nft_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
+    let lines: Vec<&str> = out.lines().collect();
+    // nft prints one tab per level; the space scheme is the
+    // same content at one/two spaces. Either scheme must be
+    // consistent across every line -- mixed indent is unknown.
+    let (chain_line, rule_indent, close_line) = if lines.get(1) == Some(&"\tchain input {") {
+        ("\tchain input {", "\t\t", "\t}")
+    } else {
+        (" chain input {", "  ", " }")
+    };
+    if lines.len() < 5
+        || lines[0] != "table inet abox {"
+        || lines[1] != chain_line
+        || lines[2] != format!("{rule_indent}type filter hook input priority -10; policy accept;")
+        || lines[lines.len() - 2] != close_line
+        || lines[lines.len() - 1] != "}"
+    {
+        return false;
+    }
+    let mut rules: Vec<FwRule> = Vec::new();
+    for line in &lines[3..lines.len() - 2] {
+        let Some(body) = line.strip_prefix(rule_indent) else {
+            return false;
+        };
+        if body.starts_with([' ', '\t']) {
+            return false;
+        }
+        let Some(parsed) = nft_rule_exact(body) else {
+            return false;
+        };
+        for rule in &parsed {
+            let ok = match rule {
+                FwRule::Allow(_, p) | FwRule::Drop(_, p) => ports.contains(p),
+                // The only generated unconditional accept is
+                // the ssh tcp accept (comment shape enforced
+                // in nft_rule_exact; port checked here).
+                FwRule::Accept(proto, p) => *proto == "tcp" && ssh_ports.contains(p),
+                FwRule::Other => false,
+            };
+            if !ok {
+                return false;
+            }
+        }
+        rules.extend(parsed);
+    }
+    fw_present(&rules, ports, ssh_ports)
 }
 
 /// M14 probe reconciliation: iptables/nft rules do not survive
@@ -7325,5 +7321,56 @@ mod round5_live {
         // Generated shape still present.
         let out = format!("table inet abox {{\n chain input {{\n{HDR}{DROPS} }}\n}}\n");
         assert!(nft_chain_present(&out, &[443], &[22]), "{out}");
+    }
+}
+
+#[cfg(test)]
+mod round6_live {
+    use super::*;
+    const HDR: &str = "  type filter hook input priority -10; policy accept;\n";
+    const DROPS: &str = "  tcp dport { 443 } drop\n  udp dport { 443 } drop\n";
+    fn wrap(body: &str) -> String {
+        format!("table inet abox {{\n chain input {{\n{body} }}\n}}\n")
+    }
+    #[test]
+    fn r6_1_comment_dormant_unknown_not_present() {
+        // Comment impersonating the header must not skip ACCEPTs.
+        let out = wrap(&format!(
+            "{HDR}  tcp dport 443 accept comment \"x type filter hook input priority -10 y\"\n  udp dport 443 accept comment \"x type filter hook input priority -10 y\"\n{DROPS}"
+        ));
+        assert!(!nft_chain_present(&out, &[443], &[22]), "{out}");
+        // No real header; comment alone must not mint header_ok.
+        let out = wrap(&format!(
+            "  tcp dport 443 accept comment \"x type filter hook input priority -10 y\"\n{DROPS}"
+        ));
+        assert!(!nft_chain_present(&out, &[443], &[22]), "{out}");
+        // Dormant table: restriction not evaluated.
+        let out =
+            format!("table inet abox {{\n flags dormant\n chain input {{\n{HDR}{DROPS} }}\n}}\n");
+        assert!(!nft_chain_present(&out, &[443], &[22]), "{out}");
+        // Any unknown/comment/extra line anywhere: not present.
+        for out in [
+            wrap(&format!("{HDR}  tcp dport 443 drop comment \"mine\"\n  udp dport 443 drop\n")),
+            wrap(&format!("{HDR}  counter packets 1 bytes 2\n{DROPS}")),
+            wrap(&format!("{HDR}{DROPS}  # hello\n")),
+            wrap(&format!("  type filter hook input priority -10; policy accept; comment \"x\"\n{DROPS}")),
+            wrap(&format!("  type filter hook input priority -10; policy drop;\n{DROPS}")),
+            format!("table inet abox {{\n chain input {{\n{HDR}{DROPS} }}\n chain other {{\n  accept\n }}\n}}\n"),
+            format!("table inet abox {{\n chain input {{\n{HDR}{DROPS} }}\n}}\njunk\n"),
+            format!("chain input {{\n{HDR}{DROPS}}}\n"),
+        ] {
+            assert!(!nft_chain_present(&out, &[443], &[22]), "{out}");
+        }
+        // Exact generated shape still present.
+        let out = wrap(&format!(
+            "{HDR}  tcp dport 22 accept comment \"abox-ssh\"\n  ip saddr {{ 203.0.113.7 }} tcp dport {{ 443 }} accept\n  ip saddr {{ 203.0.113.7 }} udp dport {{ 443 }} accept\n{DROPS}"
+        ));
+        assert!(nft_chain_present(&out, &[443], &[22]), "{out}");
+        // Real nft tab-per-level indent, bare saddr form.
+        let out = "table inet abox {\n\tchain input {\n\t\ttype filter hook input priority -10; policy accept;\n\t\ttcp dport 22 accept comment \"abox-ssh\"\n\t\tip saddr 203.0.113.7 tcp dport { 443 } accept\n\t\tudp dport { 443 } drop\n\t\ttcp dport { 443 } drop\n\t}\n}\n";
+        assert!(nft_chain_present(out, &[443], &[22]), "{out}");
+        // Mixed indent schemes are unknown: not present.
+        let mixed = out.replace("\t\ttcp dport { 443 } drop", "  tcp dport { 443 } drop");
+        assert!(!nft_chain_present(&mixed, &[443], &[22]), "{mixed}");
     }
 }

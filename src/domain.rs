@@ -233,8 +233,18 @@ pub fn yaml_top_entry(line: &str) -> Option<(&str, &str)> {
         return None;
     }
     // Optional spaces before the colon (`key : value`).
+    let spaced_colon = tok.rest.starts_with([' ', '\t']);
     let rest = tok.rest.trim_start_matches([' ', '\t']);
     let value = rest.strip_prefix(':')?;
+    // R16-4: a plain key's glued colon (`listen::8443`) is
+    // one plain scalar, not a mapping; quoted keys and
+    // spaced colons have no separation requirement.
+    if matches!(tok.form, YamlKeyForm::Plain)
+        && ((!spaced_colon && !value.is_empty() && !value.starts_with([' ', '\t']))
+            || value.starts_with('#'))
+    {
+        return None;
+    }
     // R10-3 read side: a case-variant or escaped-quoted head
     // (`Listen:`, `"lis\\u0074en":`) is the same struct field
     // to Hy2's case-folding decoder; canonicalise known Hy2
@@ -279,7 +289,7 @@ pub fn yaml_nested_value(line: &str, key: &str) -> Option<String> {
     if parsed.explicit || parsed.glued_colon || !parsed.decoded.eq_ignore_ascii_case(key) {
         return None;
     }
-    Some(parsed.value.trim().to_string())
+    Some(yaml_trim(parsed.value).to_string())
 }
 
 /// R11-2: strip YAML anchor (`&name`) / tag (`!!str`,
@@ -290,8 +300,19 @@ pub fn yaml_nested_value(line: &str, key: &str) -> Option<String> {
 /// only counts when whitespace and a value follow it, so a
 /// plain scalar that merely starts with `&`/`!` is kept.
 pub fn yaml_value_without_prefix(v: &str) -> &str {
-    let mut v = v.trim_start();
+    let mut v = yaml_trim_start(v);
     loop {
+        // R18-3/R18-4: whole-line comments may precede the
+        // value or sit between anchor/tag and value.
+        if let Some(rest) = v.strip_prefix('#') {
+            match rest.find('\n') {
+                Some(i) => {
+                    v = yaml_trim_start(&rest[i + 1..]);
+                    continue;
+                }
+                None => return "",
+            }
+        }
         let Some(first) = v.chars().next() else {
             return v;
         };
@@ -304,14 +325,17 @@ pub fn yaml_value_without_prefix(v: &str) -> &str {
                 None => return v,
             }
         } else {
-            v.find(|c: char| c.is_whitespace()).unwrap_or(v.len())
+            v.find(yaml_ws).unwrap_or(v.len())
         };
-        if end <= 1 {
+        // R28-2: bare `!` + whitespace is a non-specific tag.
+        if end <= 1 && !(first == '!' && (v.len() == 1 || yaml_ws(v[1..].chars().next().unwrap())))
+        {
             return v;
         }
-        let rest = v[end..].trim_start();
+        let rest = yaml_trim_start(&v[end..]);
         if rest.is_empty() {
-            return v;
+            // R19-2: a bare anchor/tag is a null node.
+            return "";
         }
         v = rest;
     }
@@ -327,49 +351,705 @@ pub fn yaml_value_without_prefix(v: &str) -> &str {
 /// apostrophe inside a plain scalar (`/etc/it's/acme`) is
 /// literal text and must not flip quote state, or every
 /// following comma/comment is misread.
-fn yaml_quote_opens(prev: Option<char>) -> bool {
-    prev.is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ',' | ':' | '?'))
+/// R13-1/R13-2: shared YAML lexical state for the read
+/// paths. A flow bracket or quote only opens at a scalar
+/// start (document start, after a `:`/`-`/`?` indicator,
+/// after a flow `,`/`{`/`[`, or after an anchor/tag word);
+/// the same characters inside a plain scalar (`a {b`,
+/// `a 'b`) are literal text -- opening state on them
+/// poisoned every later top-level key. A `#` glued to a
+/// flow/quote close (`}#`, `'#`) starts a comment, while
+/// a `#` glued to a plain scalar (`a#b`) stays literal.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum YamlTok {
+    Normal,
+    Skip,
+    CommentStart,
+    InComment,
+    Comma,
+    OpenBrace,
+    OpenBracket,
+    Close,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct YamlLex {
+    pub(crate) depth: i32,
+    single: bool,
+    double: bool,
+    escaped: bool,
+    comment: bool,
+    skip_next: bool,
+    at_start: bool,
+    anchor_word: bool,
+    tag_word: bool,
+    verbatim: bool,
+    just_closed: bool,
+    prev_structural: bool,
+    bol: bool,
+    line_indent: usize,
+    plain_ctx: Option<usize>,
+    pending_ctx: Option<usize>,
+    value_plain: bool,
+    prev: Option<char>,
+}
+
+impl Default for YamlLex {
+    fn default() -> Self {
+        YamlLex {
+            depth: 0,
+            single: false,
+            double: false,
+            escaped: false,
+            comment: false,
+            skip_next: false,
+            at_start: true,
+            anchor_word: false,
+            tag_word: false,
+            verbatim: false,
+            just_closed: false,
+            prev_structural: false,
+            bol: true,
+            line_indent: 0,
+            plain_ctx: None,
+            pending_ctx: None,
+            value_plain: false,
+            prev: None,
+        }
+    }
+}
+
+pub(crate) fn yaml_trim(s: &str) -> &str {
+    s.trim_matches([' ', '\t', '\n', '\r'])
+}
+pub(crate) fn yaml_trim_start(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t', '\n', '\r'])
+}
+pub(crate) fn yaml_trim_end(s: &str) -> &str {
+    s.trim_end_matches([' ', '\t', '\n', '\r'])
+}
+
+pub(crate) fn yaml_ws(c: char) -> bool {
+    // R15-3: YAML separation space is only SP/TAB/LF/CR;
+    // Unicode spaces (NBSP etc.) are plain-scalar content.
+    matches!(c, ' ' | '\t' | '\n' | '\r')
+}
+
+impl YamlLex {
+    pub(crate) fn clean(&self) -> bool {
+        self.depth <= 0 && !self.single && !self.double
+    }
+    pub(crate) fn in_comment(&self) -> bool {
+        self.comment
+    }
+    pub(crate) fn feed_line(&mut self, line: &str) {
+        self.line_indent = 0;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            self.feed(c, chars.peek().copied());
+        }
+        self.feed('\n', None);
+    }
+    pub(crate) fn feed(&mut self, c: char, next: Option<char>) -> YamlTok {
+        if self.skip_next {
+            self.skip_next = false;
+            self.prev = Some(c);
+            return YamlTok::Skip;
+        }
+        if self.bol && matches!(c, ' ' | '\t') {
+            self.line_indent += 1;
+        }
+        if self.comment {
+            if c == '\n' {
+                self.comment = false;
+                self.bol = true;
+                self.line_indent = 0;
+            }
+            self.prev = Some(c);
+            return YamlTok::InComment;
+        }
+        if self.escaped {
+            self.escaped = false;
+            self.prev = Some(c);
+            return YamlTok::Normal;
+        }
+        if self.double && c == '\\' {
+            self.escaped = true;
+            self.prev = Some(c);
+            return YamlTok::Normal;
+        }
+        if self.single && c == '\'' && next == Some('\'') {
+            self.skip_next = true;
+            self.prev = Some(c);
+            return YamlTok::Normal;
+        }
+        if self.single || self.double {
+            let closes = (self.single && c == '\'') || (self.double && c == '"');
+            if closes {
+                self.single = false;
+                self.double = false;
+                self.just_closed = true;
+                self.at_start = false;
+            }
+            if c == '\n' {
+                self.bol = true;
+                self.line_indent = 0;
+            } else if !yaml_ws(c) {
+                self.bol = false;
+            }
+            self.prev = Some(c);
+            return YamlTok::Normal;
+        }
+        // R14-2: verbatim tag `!<...>` is consumed whole;
+        // its URI may contain `,`/`]`/`[`/quotes.
+        if self.verbatim {
+            if c == '>' {
+                self.verbatim = false;
+                self.anchor_word = true;
+            }
+            self.prev = Some(c);
+            return YamlTok::Normal;
+        }
+        // R28-1: shorthand tag URI may contain , ] [ ;
+        // consume the tag word whole until whitespace.
+        if self.tag_word && !yaml_ws(c) {
+            self.prev = Some(c);
+            return YamlTok::Normal;
+        }
+        // Outside quotes. R14-3: `,`/`{`/`[` before `#`
+        // only start a comment when structural, not when
+        // literal inside a block plain scalar (`a,#x`).
+        if c == '#' && (self.just_closed || self.prev_structural || self.prev.is_none_or(yaml_ws)) {
+            self.comment = true;
+            self.just_closed = false;
+            self.prev = Some(c);
+            return YamlTok::CommentStart;
+        }
+        let was_bol = self.bol;
+        if c == '\n' {
+            self.bol = true;
+            self.line_indent = 0;
+        } else if !yaml_ws(c) {
+            self.bol = false;
+        }
+        let sep_next =
+            next.is_none_or(|n| yaml_ws(n) || (self.depth > 0 && matches!(n, ',' | '}' | ']')));
+        let tok = match c {
+            '\'' | '"' if self.at_start => {
+                if c == '\'' {
+                    self.single = true;
+                } else {
+                    self.double = true;
+                }
+                self.at_start = false;
+                self.plain_ctx = None;
+                YamlTok::Normal
+            }
+            '{' | '[' if self.at_start => {
+                self.depth += 1;
+                self.at_start = true;
+                self.plain_ctx = None;
+                if c == '{' {
+                    YamlTok::OpenBrace
+                } else {
+                    YamlTok::OpenBracket
+                }
+            }
+            '}' | ']' if self.depth > 0 => {
+                self.depth -= 1;
+                self.at_start = false;
+                self.plain_ctx = None;
+                self.just_closed = true;
+                self.prev = Some(c);
+                return YamlTok::Close;
+            }
+            ',' if self.depth > 0 => {
+                self.at_start = true;
+                self.plain_ctx = None;
+                YamlTok::Comma
+            }
+            ':' if sep_next => {
+                self.at_start = true;
+                self.plain_ctx = None;
+                self.pending_ctx = Some(self.line_indent);
+                YamlTok::Normal
+            }
+            // R14-1: a bol `-`/`?` deeper than the plain
+            // scalar's context indent is scalar continuation
+            // text, not an indicator.
+            // R15-1: inside flow, a plain scalar in progress
+            // makes a bol `-` literal at any indent.
+            '-' | '?'
+                if (sep_next || (c == '?' && self.depth > 0 && next == Some('#')))
+                    && !self.value_plain
+                    && (self.at_start
+                        || (was_bol
+                            && !(self.depth > 0 && self.plain_ctx.is_some())
+                            && self.plain_ctx.is_none_or(|ctx| self.line_indent <= ctx))) =>
+            {
+                self.at_start = true;
+                self.plain_ctx = None;
+                self.pending_ctx = Some(self.line_indent);
+                // R17-2: `?#mine` glued comment in flow.
+                self.prev_structural = true;
+                YamlTok::Normal
+            }
+            '&' | '!' if self.at_start => {
+                if c == '!' && next == Some('<') {
+                    self.verbatim = true;
+                } else if c == '!' {
+                    self.tag_word = true;
+                } else {
+                    self.anchor_word = true;
+                }
+                self.at_start = false;
+                YamlTok::Normal
+            }
+            c if yaml_ws(c) => {
+                if self.anchor_word || self.tag_word {
+                    self.anchor_word = false;
+                    self.tag_word = false;
+                    self.at_start = true;
+                }
+                YamlTok::Normal
+            }
+            _ => {
+                if !self.anchor_word {
+                    if self.at_start && self.plain_ctx.is_none() {
+                        self.plain_ctx = Some(self.pending_ctx.unwrap_or(self.line_indent));
+                    }
+                    self.at_start = false;
+                }
+                YamlTok::Normal
+            }
+        };
+        self.prev_structural = self.prev_structural && c == '?'
+            || matches!(
+                tok,
+                YamlTok::Comma | YamlTok::OpenBrace | YamlTok::OpenBracket
+            );
+        self.just_closed = false;
+        self.prev = Some(c);
+        tok
+    }
+}
+
+/// R15-5: is this line a literal/folded block scalar head?
+/// The comment start is located with YamlLex so a ` # `
+/// inside a quoted key does not truncate the head.
+pub(crate) fn yaml_block_scalar_head(line: &str) -> bool {
+    let mut probe = YamlLex::default();
+    let mut end = line.len();
+    let mut chars = line.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        if probe.feed(c, chars.peek().map(|(_, n)| *n)) == YamlTok::CommentStart {
+            end = i;
+            break;
+        }
+    }
+    let head = yaml_trim_end(&line[..end]);
+    let ind = head
+        .trim_end_matches(['+', '-'])
+        .trim_end_matches(|c: char| c.is_ascii_digit())
+        .trim_end_matches(['+', '-']);
+    (ind.ends_with('|') || ind.ends_with('>'))
+        && (ind.len() == 1
+            || ind[..ind.len() - 1]
+                .chars()
+                .last()
+                .is_some_and(|p| yaml_ws(p) || p == ':' || p == '-'))
+}
+
+/// R20-1: a deeper continuation line is a scalar node
+/// only when it is not a block mapping/sequence head.
+pub(crate) fn yaml_continuation_is_scalar(line: &str) -> bool {
+    let t = yaml_trim(line);
+    if t == "-" || t.starts_with("- ") || t.starts_with("-\t") {
+        return false;
+    }
+    // R21-1: explicit-key mapping head is a mapping.
+    if t == "?" || t.starts_with("? ") || t.starts_with("?\t") {
+        return false;
+    }
+    if t.starts_with(['"', '\'']) {
+        // R22-1: a quoted-key mapping head (`'type': dns`)
+        // is a mapping, not a quoted scalar node.
+        return yaml_block_key(t).is_none();
+    }
+    if t.starts_with(['[', '{']) {
+        return true;
+    }
+    match yaml_block_key(t) {
+        Some(parsed) => parsed.glued_colon,
+        // Plain key outside the narrow key charset
+        // (`my key: v`, `a/b: v`) is still a mapping head:
+        // a `: ` separator cannot occur in a plain scalar.
+        None => !t.contains(": ") && !t.ends_with(':'),
+    }
+}
+
+fn yaml_block_explicit_indent(head: &str, base: usize) -> Option<usize> {
+    let t = yaml_trim(head);
+    let rest = t.strip_prefix(['|', '>'])?;
+    let digit = rest.chars().find(|c| c.is_ascii_digit())?;
+    // Only a digit in the indicator token (`|2`, `|-2`, `|2-`)
+    // counts, not one in a trailing comment.
+    let token = rest.split_whitespace().next().unwrap_or("");
+    token
+        .contains(digit)
+        .then(|| base + digit.to_digit(10).unwrap_or(0) as usize)
+}
+
+fn yaml_append_scalar_rest<S: AsRef<str>>(
+    joined: &mut String,
+    lines: &[S],
+    start: usize,
+    base: usize,
+    block_scalar: bool,
+    head: &str,
+) {
+    // R23-3: explicit indent indicator fixes the content bound;
+    // otherwise the first non-blank line (a `#` line inside a
+    // block scalar is content, not a comment) fixes it.
+    let mut content_indent: Option<usize> = if block_scalar {
+        yaml_block_explicit_indent(head, base)
+    } else {
+        None
+    };
+    // R23-5: an unclosed flow/quoted node may dedent to base
+    // or column 0; keep joining until the lex state closes.
+    let mut lex = YamlLex::default();
+    if !block_scalar {
+        lex.feed_line(head);
+    }
+    for line in &lines[start..] {
+        let line = line.as_ref();
+        let t = yaml_trim(line);
+        if t.is_empty() {
+            joined.push('\n');
+            joined.push_str(line);
+            continue;
+        }
+        if !block_scalar && !lex.clean() {
+            joined.push('\n');
+            joined.push_str(line);
+            lex.feed_line(line);
+            continue;
+        }
+        let indent = yaml_line_indent(line);
+        if indent <= base {
+            break;
+        }
+        if block_scalar {
+            if let Some(content) = content_indent {
+                // R22-4: a shallower line ends the block
+                // scalar; in particular a comment between
+                // base and content indent is outside it.
+                if indent < content {
+                    break;
+                }
+            } else {
+                content_indent = Some(indent);
+            }
+        }
+        joined.push('\n');
+        joined.push_str(line);
+        if !block_scalar {
+            lex.feed_line(line);
+        }
+    }
+}
+
+/// R22-2/R22-4: join a scalar node on a deeper continuation
+/// line (blank/comment lines may intervene), using the
+/// continuation's actual index and block-scalar content bound.
+pub(crate) fn yaml_join_scalar_continuation<S: AsRef<str>>(
+    lines: &[S],
+    start: usize,
+    base: usize,
+) -> Option<String> {
+    let mut j = start;
+    while j < lines.len()
+        && (yaml_trim(lines[j].as_ref()).is_empty()
+            || lines[j]
+                .as_ref()
+                .trim_start_matches([' ', '\t'])
+                .starts_with('#'))
+    {
+        j += 1;
+    }
+    if j >= lines.len() || !yaml_continuation_is_scalar(lines[j].as_ref()) {
+        return None;
+    }
+    let first = yaml_trim(lines[j].as_ref());
+    let bare = yaml_value_without_prefix(first);
+    // R24-3: prefixed head (`&x |2`) is still a block scalar.
+    let block_scalar = yaml_block_scalar_head(bare) && bare.starts_with(['|', '>']);
+    // R24-2: a bare block-scalar head may sit at base indent
+    // (content deeper); other nodes must be deeper.
+    let indent = yaml_line_indent(lines[j].as_ref());
+    if indent < base || (indent == base && !(block_scalar && bare == first)) {
+        return None;
+    }
+    // R25-3: prefix-only first line, block head on a later
+    // line (`&x` / `|2`, head possibly at base indent):
+    // join as a block scalar so the content bound applies.
+    if bare.is_empty() {
+        let mut k = j + 1;
+        loop {
+            while k < lines.len()
+                && (yaml_trim(lines[k].as_ref()).is_empty()
+                    || lines[k]
+                        .as_ref()
+                        .trim_start_matches([' ', '\t'])
+                        .starts_with('#'))
+            {
+                k += 1;
+            }
+            if k >= lines.len() {
+                break;
+            }
+            let head_first = yaml_trim(lines[k].as_ref());
+            let head_bare = yaml_value_without_prefix(head_first);
+            if head_bare.is_empty() && yaml_line_indent(lines[k].as_ref()) > base {
+                k += 1;
+                continue;
+            }
+            if yaml_block_scalar_head(head_bare) && head_bare.starts_with(['|', '>']) {
+                let head_indent = yaml_line_indent(lines[k].as_ref());
+                if head_indent > base || (head_indent == base && head_bare == head_first) {
+                    let mut joined = first.to_string();
+                    for line in &lines[j + 1..=k] {
+                        joined.push('\n');
+                        joined.push_str(line.as_ref());
+                    }
+                    yaml_append_scalar_rest(&mut joined, lines, k + 1, base, true, head_bare);
+                    return Some(joined);
+                }
+            }
+            break;
+        }
+    }
+    let mut joined = first.to_string();
+    yaml_append_scalar_rest(&mut joined, lines, j + 1, base, block_scalar, bare);
+    Some(joined)
+}
+
+/// R22-3: value text is an inline block-scalar head
+/// (`&x |`, `|`); join its deeper content lines.
+pub(crate) fn yaml_join_block_scalar_value<S: AsRef<str>>(
+    value: &str,
+    lines: &[S],
+    start: usize,
+    base: usize,
+) -> Option<String> {
+    let bare = yaml_value_without_prefix(yaml_trim(value));
+    if !bare.starts_with(['|', '>']) || !yaml_block_scalar_head(bare.lines().next().unwrap_or("")) {
+        return None;
+    }
+    let mut joined = value.to_string();
+    yaml_append_scalar_rest(&mut joined, lines, start, base, true, bare);
+    (joined != value).then_some(joined)
+}
+
+/// R24-5: value text opens a flow/quoted node that closes on
+/// a later line (dedent allowed); join until lex-clean.
+pub(crate) fn yaml_join_unclosed_value<S: AsRef<str>>(
+    value: &str,
+    lines: &[S],
+    start: usize,
+) -> Option<String> {
+    let bare = yaml_value_without_prefix(yaml_trim(value));
+    if !bare.starts_with(['{', '[', '"', '\'']) {
+        return None;
+    }
+    let mut probe = YamlLex::default();
+    probe.feed_line(value);
+    if probe.clean() {
+        return None;
+    }
+    let mut joined = value.to_string();
+    for line in &lines[start..] {
+        let line = line.as_ref();
+        joined.push('\n');
+        joined.push_str(line);
+        probe.feed_line(line);
+        if probe.clean() {
+            break;
+        }
+    }
+    Some(joined)
+}
+
+/// R26-2: decode an explicit key node that is a block scalar
+/// or multiline quoted scalar (`? >-` + `type`, `? "ty\` +
+/// `pe"`); None for ordinary single-line key text.
+pub(crate) fn yaml_decode_key_node<S: AsRef<str>>(
+    first: &str,
+    lines: &[S],
+    start: usize,
+    base: usize,
+) -> Option<String> {
+    let bare = yaml_value_without_prefix(yaml_trim(first));
+    if bare.starts_with(['|', '>']) && yaml_block_scalar_head(bare) {
+        // R27-2/R27-3: exact key text -- chomping, extra
+        // indent and trailing spaces are part of the key;
+        // explicit-indicator content bound excludes shallow
+        // comment lines.
+        let folded = bare.starts_with('>');
+        let token = bare.split_whitespace().next().unwrap_or("");
+        let bound = yaml_block_explicit_indent(bare, base);
+        let mut content: Vec<String> = Vec::new();
+        let mut content_indent = bound;
+        for line in &lines[start..] {
+            let line = line.as_ref();
+            if yaml_trim(line).is_empty() {
+                content.push(String::new());
+                continue;
+            }
+            let indent = yaml_line_indent(line);
+            let bound = match content_indent {
+                Some(b) => b,
+                None => {
+                    content_indent = Some(indent);
+                    indent
+                }
+            };
+            if indent < bound {
+                break;
+            }
+            content.push(line[bound.min(line.len())..].to_string());
+        }
+        while content.last().is_some_and(|l| l.is_empty()) {
+            content.pop();
+        }
+        let mut decoded = if folded {
+            content.join(" ")
+        } else {
+            content.join("\n")
+        };
+        if !token.contains('-') {
+            decoded.push('\n');
+        }
+        return Some(decoded);
+    }
+    if bare.starts_with(['"', '\'']) {
+        if let Some(joined) = yaml_join_unclosed_value(first, lines, start) {
+            // Exact decoded text, no trim (R27-2).
+            return Some(yaml_scalar_value(&joined));
+        }
+    }
+    None
+}
+
+/// R27-4: first item text of a flow sequence body (after
+/// `[`), split with YamlLex so plain glued quotes and
+/// verbatim tags do not open state / split.
+pub(crate) fn yaml_flow_first_item(inner: &str) -> &str {
+    let mut lex = YamlLex {
+        depth: 1,
+        ..Default::default()
+    };
+    let mut chars = inner.char_indices().peekable();
+    while let Some((i, c)) = chars.next() {
+        match lex.feed(c, chars.peek().map(|(_, n)| *n)) {
+            YamlTok::Comma if lex.depth == 1 => return &inner[..i],
+            YamlTok::Close if lex.depth == 0 => return &inner[..i],
+            _ => {}
+        }
+    }
+    inner
 }
 
 pub fn yaml_scalar_value(v: &str) -> String {
-    let v = yaml_value_without_prefix(v.trim());
-    let (mut single, mut double, mut escaped) = (false, false, false);
-    let mut prev: Option<char> = None;
+    let v = yaml_value_without_prefix(yaml_trim(v));
+    // R21-4: block scalar node (`|`/`>` head + content).
+    if yaml_block_scalar_head(v.lines().next().unwrap_or(""))
+        && (v.starts_with('|') || v.starts_with('>'))
+    {
+        let folded = v.starts_with('>');
+        let raw_parts: Vec<&str> = v.lines().skip(1).collect();
+        // R23-3: explicit indicator lines were already bounded
+        // at join time (base unknown here); automatic indent is
+        // fixed by the first non-blank line, `#` included.
+        let head = v.lines().next().unwrap_or("");
+        let explicit = yaml_block_explicit_indent(head, 0).is_some();
+        let content_indent = if explicit {
+            None
+        } else {
+            raw_parts
+                .iter()
+                .filter(|l| !yaml_trim(l).is_empty())
+                .map(|l| yaml_line_indent(l))
+                .next()
+        };
+        let mut parts: Vec<&str> = Vec::new();
+        for line in raw_parts {
+            let t = yaml_trim(line);
+            if !t.is_empty()
+                && content_indent.is_some_and(|content| yaml_line_indent(line) < content)
+            {
+                break;
+            }
+            parts.push(t);
+        }
+        while parts.last().is_some_and(|p| p.is_empty()) {
+            parts.pop();
+        }
+        return if folded {
+            parts.join(" ")
+        } else {
+            let mut out = parts.join("\n");
+            if !out.is_empty() {
+                out.push('\n');
+            }
+            out
+        };
+    }
+    // R16-3: this text is already a value; a bol `-`/`?`
+    // in a multiline plain value is continuation text.
+    let mut lex = YamlLex {
+        value_plain: true,
+        ..Default::default()
+    };
     let mut end = v.len();
     let mut chars = v.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if escaped {
-            escaped = false;
-        } else if double && c == '\\' {
-            escaped = true;
-        } else if single && c == '\'' && chars.peek().is_some_and(|(_, n)| *n == '\'') {
-            chars.next();
-        } else {
-            match c {
-                '\'' if !double && (single || yaml_quote_opens(prev)) => single = !single,
-                '"' if !single && (double || yaml_quote_opens(prev)) => double = !double,
-                '#' if !single
-                    && !double
-                    && prev.is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ',')) =>
-                {
-                    end = i;
-                    break;
+        if lex.feed(c, chars.peek().map(|(_, n)| *n)) == YamlTok::CommentStart {
+            end = i;
+            break;
+        }
+    }
+    let v = yaml_trim(&v[..end]);
+    // R26-2: double-quoted escaped line break folds away.
+    let owned;
+    let v = if v.starts_with('"') && v.contains("\\\n") {
+        let mut cleaned = String::with_capacity(v.len());
+        let mut chars = v.chars().peekable();
+        while let Some(c) = chars.next() {
+            if c == '\\' && chars.peek() == Some(&'\n') {
+                chars.next();
+                while matches!(chars.peek(), Some(' ' | '\t')) {
+                    chars.next();
                 }
-                _ => {}
+            } else {
+                cleaned.push(c);
             }
         }
-        prev = Some(c);
-    }
-    let v = v[..end].trim();
+        owned = cleaned;
+        &owned
+    } else {
+        v
+    };
     if v.starts_with('"') {
         if let Some((decoded, rest, _)) = yaml_double_quoted(v) {
-            if rest.trim().is_empty() {
+            if yaml_trim(rest).is_empty() {
                 return decoded;
             }
         }
     } else if v.starts_with('\'') {
         if let Some((decoded, rest)) = yaml_single_quoted(v) {
-            if rest.trim().is_empty() {
+            if yaml_trim(rest).is_empty() {
                 return decoded;
             }
         }
@@ -379,46 +1059,28 @@ pub fn yaml_scalar_value(v: &str) -> String {
 
 /// R12-2: remove `#` comments (to end of line) outside
 /// quotes, keeping the newline as separation. Plain-scalar
-/// apostrophes do not open quotes (yaml_quote_opens), and a
+/// apostrophes do not open quotes (YamlLex), and a
 /// `#` glued to a scalar (`a#b`) is literal.
-fn yaml_strip_comments(s: &str) -> String {
+pub(crate) fn yaml_strip_comments(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
-    let (mut single, mut double, mut escaped, mut comment) = (false, false, false, false);
-    let mut prev: Option<char> = None;
+    // R16-3: entry parts come from inside a flow mapping;
+    // keep that context so a flow plain continuation
+    // (`- 'def # mine`) does not reopen quote state.
+    let mut lex = YamlLex {
+        depth: 1,
+        ..Default::default()
+    };
     let mut chars = s.chars().peekable();
     while let Some(c) = chars.next() {
-        if comment {
-            if c == '\n' {
-                comment = false;
-                out.push(c);
+        match lex.feed(c, chars.peek().copied()) {
+            YamlTok::CommentStart => {}
+            YamlTok::InComment => {
+                if c == '\n' {
+                    out.push(c);
+                }
             }
-        } else if escaped {
-            escaped = false;
-            out.push(c);
-        } else if double && c == '\\' {
-            escaped = true;
-            out.push(c);
-        } else if single && c == '\'' && chars.peek() == Some(&'\'') {
-            chars.next();
-            out.push_str("''");
-            prev = Some('\'');
-            continue;
-        } else if c == '#'
-            && !single
-            && !double
-            && prev.is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ','))
-        {
-            comment = true;
-            continue;
-        } else {
-            match c {
-                '\'' if !double && (single || yaml_quote_opens(prev)) => single = !single,
-                '"' if !single && (double || yaml_quote_opens(prev)) => double = !double,
-                _ => {}
-            }
-            out.push(c);
+            _ => out.push(c),
         }
-        prev = Some(c);
     }
     out
 }
@@ -429,61 +1091,32 @@ fn yaml_strip_comments(s: &str) -> String {
 /// commas/colons do not split entries. Explicit flow keys
 /// (`{? type : dns}`) count. Returns empty for non-flow text.
 pub fn yaml_flow_entries(value: &str) -> Vec<(String, String)> {
-    let v = yaml_value_without_prefix(value.trim());
+    let v = yaml_value_without_prefix(yaml_trim(value));
     let Some(inner) = v.strip_prefix('{') else {
         return Vec::new();
     };
     // Split the outermost mapping body on top-level commas.
     // R12-2: `#` comments run to end of line (a `}` inside
     // one is not the close) and plain-scalar apostrophes do
-    // not open quotes (see yaml_quote_opens).
+    // not open quotes (see YamlLex).
     let mut parts: Vec<&str> = Vec::new();
-    let (mut depth, mut single, mut double, mut escaped, mut comment) =
-        (0i32, false, false, false, false);
-    let mut prev: Option<char> = Some('{');
+    let mut lex = YamlLex::default();
+    lex.feed('{', inner.chars().next());
     let mut start = 0usize;
     let mut end = inner.len();
     let mut chars = inner.char_indices().peekable();
     while let Some((i, c)) = chars.next() {
-        if comment {
-            if c == '\n' {
-                comment = false;
+        match lex.feed(c, chars.peek().map(|(_, n)| *n)) {
+            YamlTok::Comma if lex.depth == 1 => {
+                parts.push(&inner[start..i]);
+                start = i + 1;
             }
-        } else if escaped {
-            escaped = false;
-        } else if double && c == '\\' {
-            escaped = true;
-        } else if single && c == '\'' && chars.peek().is_some_and(|(_, n)| *n == '\'') {
-            chars.next();
-            prev = Some('\'');
-            continue;
-        } else {
-            match c {
-                '\'' if !double && (single || yaml_quote_opens(prev)) => single = !single,
-                '"' if !single && (double || yaml_quote_opens(prev)) => double = !double,
-                '#' if !single
-                    && !double
-                    && prev.is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ',')) =>
-                {
-                    comment = true;
-                }
-                '{' | '[' if !single && !double => depth += 1,
-                ']' if !single && !double => depth -= 1,
-                '}' if !single && !double => {
-                    if depth == 0 {
-                        end = i;
-                        break;
-                    }
-                    depth -= 1;
-                }
-                ',' if !single && !double && depth == 0 => {
-                    parts.push(&inner[start..i]);
-                    start = i + 1;
-                }
-                _ => {}
+            YamlTok::Close if lex.depth == 0 => {
+                end = i;
+                break;
             }
+            _ => {}
         }
-        prev = Some(c);
     }
     parts.push(&inner[start..end]);
     let mut out = Vec::new();
@@ -491,19 +1124,23 @@ pub fn yaml_flow_entries(value: &str) -> Vec<(String, String)> {
         // R12-2: a comment may precede the key or trail the
         // value inside the entry text.
         let part = yaml_strip_comments(part);
-        let part = part.trim();
+        let part = yaml_trim(&part);
         if part.is_empty() {
             continue;
         }
+        // R16-2: `?` is the explicit-key indicator; it may
+        // be followed by a comment (stripped above) or glued
+        // to the key in flow context.
         let part = match part.strip_prefix('?') {
-            Some(r) if r.starts_with([' ', '\t', '\n']) => r.trim_start(),
-            _ => part,
+            Some(r) => yaml_trim_start(r),
+            None => part,
         };
         let (part, _) = yaml_skip_anchor_tag(part);
         let Some(tok) = yaml_key_token(part) else {
             continue;
         };
-        let after = tok.rest.trim_start_matches([' ', '\t']);
+        let spaced_colon = tok.rest.starts_with([' ', '\t', '\n', '\r']);
+        let after = tok.rest.trim_start_matches([' ', '\t', '\n', '\r']);
         let Some(val) = after.strip_prefix(':') else {
             // Null-valued flow key (`{acl}`) is still the key.
             if after.is_empty() {
@@ -511,7 +1148,25 @@ pub fn yaml_flow_entries(value: &str) -> Vec<(String, String)> {
             }
             continue;
         };
-        out.push((tok.decoded, val.trim().to_string()));
+        // R16-4: a plain key's colon must be separated
+        // (whitespace, spaced colon, or a flow indicator)
+        // to be a mapping colon; otherwise the whole part
+        // is one plain key (`{listen:8443}`).
+        if matches!(tok.form, YamlKeyForm::Plain)
+            && ((!spaced_colon
+                && !val.is_empty()
+                && !val.starts_with([' ', '\t', '\n', '\r', ',', '}', ']', '{', '[']))
+                || val.starts_with('#'))
+        {
+            out.push((yaml_trim(part).to_string(), String::new()));
+            continue;
+        }
+        let val = if val.starts_with([',', '}', ']']) {
+            ""
+        } else {
+            yaml_trim(val)
+        };
+        out.push((tok.decoded, val.to_string()));
     }
     out
 }
@@ -521,7 +1176,7 @@ fn yaml_line_indent(line: &str) -> usize {
 }
 
 fn yaml_content_line(line: &str) -> bool {
-    let t = line.trim();
+    let t = yaml_trim(line);
     !t.is_empty() && !t.starts_with('#')
 }
 
@@ -575,7 +1230,7 @@ fn yaml_top_blocks(text: &str, key: &str) -> Vec<(String, Vec<String>)> {
         }
         if let Some(r) = t.strip_prefix("---") {
             if r.is_empty() || r.starts_with([' ', '\t']) {
-                let r = r.trim_start();
+                let r = yaml_trim_start(r);
                 if r.is_empty() || r.starts_with('#') {
                     return None;
                 }
@@ -614,89 +1269,8 @@ fn yaml_top_blocks(text: &str, key: &str) -> Vec<(String, Vec<String>)> {
     // Flow brackets only open at a scalar start (a `[`/`{`
     // glued inside a plain scalar is literal), comments run
     // to end of line, plain apostrophes stay literal.
-    #[derive(Default)]
-    struct Lex {
-        depth: i32,
-        single: bool,
-        double: bool,
-        escaped: bool,
-        prev: Option<char>,
-        prev_sig: Option<char>,
-    }
-    impl Lex {
-        fn opens(&self) -> bool {
-            // A quote/bracket at a line start only opens a
-            // scalar inside flow or where a value is pending
-            // (previous line ended `:`/`-`/`?`); a plain
-            // scalar continuation line starting with a quote
-            // is literal text.
-            match self.prev {
-                Some('\n') => {
-                    self.depth > 0
-                        || self
-                            .prev_sig
-                            .is_some_and(|p| matches!(p, ':' | '-' | '?' | '{' | '[' | ','))
-                }
-                prev => yaml_quote_opens(prev),
-            }
-        }
-        fn clean(&self) -> bool {
-            self.depth <= 0 && !self.single && !self.double
-        }
-        fn feed(&mut self, s: &str) {
-            let mut comment = false;
-            let mut chars = s.chars().peekable();
-            while let Some(c) = chars.next() {
-                if comment {
-                    if c == '\n' {
-                        comment = false;
-                    }
-                } else if self.escaped {
-                    self.escaped = false;
-                } else if self.double && c == '\\' {
-                    self.escaped = true;
-                } else if self.single && c == '\'' && chars.peek() == Some(&'\'') {
-                    chars.next();
-                    self.prev = Some('\'');
-                    self.prev_sig = Some('\'');
-                    continue;
-                } else if c == '#'
-                    && !self.single
-                    && !self.double
-                    && self
-                        .prev
-                        .is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ','))
-                {
-                    comment = true;
-                    self.prev = Some(c);
-                    continue;
-                } else {
-                    match c {
-                        '\'' if !self.double && (self.single || self.opens()) => {
-                            self.single = !self.single;
-                        }
-                        '"' if !self.single && (self.double || self.opens()) => {
-                            self.double = !self.double;
-                        }
-                        '{' | '[' if !self.single && !self.double && self.opens() => {
-                            self.depth += 1;
-                        }
-                        '}' | ']' if !self.single && !self.double && self.depth > 0 => {
-                            self.depth -= 1;
-                        }
-                        _ => {}
-                    }
-                }
-                self.prev = Some(c);
-                if !c.is_whitespace() {
-                    self.prev_sig = Some(c);
-                }
-            }
-            self.prev = Some('\n');
-        }
-    }
     let mut out: Vec<(String, Vec<String>)> = Vec::new();
-    let mut lex = Lex::default();
+    let mut lex = YamlLex::default();
     let mut block_scalar_indent: Option<usize> = None;
     let mut i = 0usize;
     while i < lines.len() {
@@ -705,28 +1279,16 @@ fn yaml_top_blocks(text: &str, key: &str) -> Vec<(String, Vec<String>)> {
         // quotes/brackets/col0-looking lines inside it are
         // not structure. Content is indented past its head.
         if let Some(head) = block_scalar_indent {
-            if line.trim().is_empty() || yaml_line_indent(line) > head {
+            if yaml_trim(line).is_empty() || yaml_line_indent(line) > head {
                 i += 1;
                 continue;
             }
             block_scalar_indent = None;
         }
         let clean = lex.clean();
-        lex.feed(line);
-        if clean {
-            let head = line.split(" #").next().unwrap_or(line).trim_end();
-            let ind = head
-                .trim_end_matches(['+', '-'])
-                .trim_end_matches(|c: char| c.is_ascii_digit())
-                .trim_end_matches(['+', '-']);
-            if (ind.ends_with('|') || ind.ends_with('>'))
-                && ind[..ind.len() - 1]
-                    .chars()
-                    .last()
-                    .is_some_and(|p| p.is_whitespace() || p == ':' || p == '-')
-            {
-                block_scalar_indent = Some(yaml_line_indent(line));
-            }
+        lex.feed_line(line);
+        if clean && yaml_block_scalar_head(line) {
+            block_scalar_indent = Some(yaml_line_indent(line));
         }
         if i < first_idx || !clean || !yaml_content_line(line) || yaml_line_indent(line) != base {
             i += 1;
@@ -740,21 +1302,104 @@ fn yaml_top_blocks(text: &str, key: &str) -> Vec<(String, Vec<String>)> {
         if body == "..." {
             break;
         }
-        // Explicit key: `? key` then `: value` (or a block).
-        // R12-1: `? key # comment` is the same explicit key.
         let mut value: Option<String> = None;
         let mut value_line = i;
+        // R19-1: explicit key on a following deeper line
+        // (`?` / `? &a #mine` then `  listen` then `: v`).
+        if value.is_none() {
+            let mut probe = body;
+            if let Some(r) = probe.strip_prefix('?') {
+                probe = yaml_trim_start(r);
+                let (rest, _) = yaml_skip_anchor_tag(probe);
+                if yaml_trim(rest).is_empty() || yaml_trim(rest).starts_with('#') {
+                    let mut j = i + 1;
+                    // R26-1: prefix-only lines keep probing.
+                    while j < lines.len()
+                        && (yaml_trim(lines[j]).is_empty()
+                            || lines[j].trim_start_matches([' ', '\t']).starts_with('#')
+                            || (yaml_line_indent(lines[j]) > base
+                                && yaml_value_without_prefix(yaml_trim(lines[j])).is_empty()))
+                    {
+                        j += 1;
+                    }
+                    if j < lines.len() && yaml_line_indent(lines[j]) > base {
+                        if let Some(decoded) = yaml_decode_key_node(lines[j], &lines, j + 1, base) {
+                            if decoded.eq_ignore_ascii_case(key) {
+                                let mut k = j + 1;
+                                while k < lines.len()
+                                    && !(yaml_line_indent(lines[k]) == base
+                                        && lines[k][base..].starts_with(':'))
+                                {
+                                    k += 1;
+                                }
+                                if k < lines.len() {
+                                    value = Some(yaml_trim(&lines[k][base + 1..]).to_string());
+                                    value_line = k;
+                                }
+                            }
+                        }
+                        let kline = yaml_trim(lines[j]);
+                        let (kline, _) = yaml_skip_anchor_tag(kline);
+                        if let Some(tok) = yaml_key_token(kline) {
+                            if tok.decoded.eq_ignore_ascii_case(key)
+                                && (yaml_trim(tok.rest).is_empty()
+                                    || yaml_trim(tok.rest).starts_with('#'))
+                            {
+                                let mut k = j + 1;
+                                while k < lines.len() && !yaml_content_line(lines[k]) {
+                                    k += 1;
+                                }
+                                if k < lines.len()
+                                    && yaml_line_indent(lines[k]) == base
+                                    && lines[k][base..].starts_with(':')
+                                {
+                                    value = Some(yaml_trim(&lines[k][base + 1..]).to_string());
+                                    value_line = k;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        // Explicit key: `? key` then `: value` (or a block).
+        // R12-1: `? key # comment` is the same explicit key.
+        if value.is_none() {
+            if let Some(r) = body.strip_prefix('?') {
+                if r.starts_with([' ', '\t']) {
+                    if let Some(decoded) =
+                        yaml_decode_key_node(yaml_trim_start(r), &lines, i + 1, base)
+                    {
+                        if decoded.eq_ignore_ascii_case(key) {
+                            let mut k = i + 1;
+                            while k < lines.len()
+                                && !(yaml_line_indent(lines[k]) == base
+                                    && lines[k][base..].starts_with(':'))
+                            {
+                                k += 1;
+                            }
+                            if k < lines.len() {
+                                value = Some(yaml_trim(&lines[k][base + 1..]).to_string());
+                                value_line = k;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if let Some(r) = body.strip_prefix('?') {
             if r.starts_with([' ', '\t']) {
-                let (r, _) = yaml_skip_anchor_tag(r.trim_start());
+                let (r, _) = yaml_skip_anchor_tag(yaml_trim_start(r));
                 if let Some(tok) = yaml_key_token(r) {
                     let after = tok.rest.trim_start_matches([' ', '\t']);
+                    // R24-1: `? key : v` / `? key: v` in block
+                    // form makes {key: v} the mapping KEY, not
+                    // a field; only empty/comment after the key
+                    // is an explicit field awaiting `: v`.
                     if tok.decoded.eq_ignore_ascii_case(key)
-                        && (after.is_empty() || after.starts_with(':') || after.starts_with('#'))
+                        && (after.is_empty() || after.starts_with('#'))
                     {
-                        if let Some(v) = after.strip_prefix(':') {
-                            value = Some(v.trim().to_string());
-                        } else {
+                        {
                             // Value on the following `: ...` line.
                             let mut j = i + 1;
                             while j < lines.len() && !yaml_content_line(lines[j]) {
@@ -764,7 +1409,7 @@ fn yaml_top_blocks(text: &str, key: &str) -> Vec<(String, Vec<String>)> {
                                 && yaml_line_indent(lines[j]) == base
                                 && lines[j][base..].starts_with(':')
                             {
-                                value = Some(lines[j][base + 1..].trim().to_string());
+                                value = Some(yaml_trim(&lines[j][base + 1..]).to_string());
                                 value_line = j;
                                 // The colon line is consumed as
                                 // the value; feed it to the lex
@@ -782,7 +1427,7 @@ fn yaml_top_blocks(text: &str, key: &str) -> Vec<(String, Vec<String>)> {
         if value.is_none() {
             if let Some((k, v)) = yaml_top_entry(body) {
                 if k.eq_ignore_ascii_case(key) {
-                    value = Some(v.trim().to_string());
+                    value = Some(yaml_trim(v).to_string());
                 }
             } else if let Some(parsed) = yaml_block_key(body) {
                 // R12-1: anchor/tag-prefixed block key
@@ -794,7 +1439,7 @@ fn yaml_top_blocks(text: &str, key: &str) -> Vec<(String, Vec<String>)> {
                     && !parsed.glued_colon
                     && parsed.decoded.eq_ignore_ascii_case(key)
                 {
-                    value = Some(parsed.value.trim().to_string());
+                    value = Some(yaml_trim(parsed.value).to_string());
                 }
             }
         }
@@ -810,15 +1455,37 @@ fn yaml_top_blocks(text: &str, key: &str) -> Vec<(String, Vec<String>)> {
         // double-read as top-level keys either.
         let mut joined_multiline = false;
         {
-            let bare = yaml_value_without_prefix(value.trim());
+            // R18-4/R19-1: value text is only prefix/comment
+            // (`&x`, `!!str #a`): the node sits on a later
+            // deeper-indented content line (blank/comment
+            // lines may intervene).
+            // R23-2: the node may carry its own prefix on the
+            // continuation line; probe whenever the value text
+            // is empty (helper rejects mapping/sequence heads).
+            if yaml_value_without_prefix(yaml_trim(&value)).is_empty() {
+                if let Some(joined) = yaml_join_scalar_continuation(&lines, value_line + 1, base) {
+                    value.push('\n');
+                    value.push_str(&joined);
+                    joined_multiline = true;
+                }
+            }
+            if !joined_multiline {
+                if let Some(joined) =
+                    yaml_join_block_scalar_value(&value, &lines, value_line + 1, base)
+                {
+                    value = joined;
+                    joined_multiline = true;
+                }
+            }
+            let bare = yaml_value_without_prefix(yaml_trim(&value));
             if bare.starts_with(['{', '[', '"', '\'']) {
-                let mut probe = Lex::default();
-                probe.feed(&value);
+                let mut probe = YamlLex::default();
+                probe.feed_line(&value);
                 let mut j = value_line + 1;
                 while !probe.clean() && j < lines.len() {
                     value.push('\n');
                     value.push_str(lines[j]);
-                    probe.feed(lines[j]);
+                    probe.feed_line(lines[j]);
                     joined_multiline = true;
                     j += 1;
                 }
@@ -829,13 +1496,17 @@ fn yaml_top_blocks(text: &str, key: &str) -> Vec<(String, Vec<String>)> {
         let mut block: Vec<String> = Vec::new();
         if !joined_multiline {
             let mut j = value_line + 1;
+            // R24-5: an unclosed flow/quoted nested value may
+            // dedent; keep collecting until it closes.
+            let mut probe = YamlLex::default();
             while j < lines.len() {
                 let l = lines[j];
-                if yaml_content_line(l) && yaml_line_indent(l) <= base {
+                if probe.clean() && yaml_content_line(l) && yaml_line_indent(l) <= base {
                     break;
                 }
                 let cut = base.min(yaml_line_indent(l));
                 block.push(l[cut..].to_string());
+                probe.feed_line(l);
                 j += 1;
             }
         }
@@ -984,10 +1655,19 @@ fn yaml_key_token(s: &str) -> Option<YamlKeyToken<'_>> {
 fn yaml_skip_anchor_tag(mut s: &str) -> (&str, bool) {
     let mut had = false;
     loop {
-        let t = s.trim_start_matches([' ', '\t']);
+        let t = yaml_trim_start(s);
+        if let Some(rest) = t.strip_prefix('#') {
+            match rest.find('\n') {
+                Some(i) => {
+                    s = &rest[i + 1..];
+                    continue;
+                }
+                None => break,
+            }
+        }
         if let Some(r) = t.strip_prefix('&') {
             let end = r
-                .find(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | ','))
+                .find(|c: char| yaml_ws(c) || matches!(c, '[' | ']' | '{' | '}' | ','))
                 .unwrap_or(r.len());
             if end == 0 {
                 break;
@@ -1001,10 +1681,14 @@ fn yaml_skip_anchor_tag(mut s: &str) -> (&str, bool) {
                     None => break,
                 }
             } else {
-                t.find(|c: char| c.is_whitespace() || matches!(c, '[' | ']' | '{' | '}' | ','))
-                    .unwrap_or(t.len())
+                // R28-1: shorthand tag URI may contain , ] [.
+                t.find(yaml_ws).unwrap_or(t.len())
             };
-            if end <= 1 {
+            if end <= 1
+                && !(t.len() == 1
+                    || t.strip_prefix('!')
+                        .is_some_and(|r| r.chars().next().is_some_and(yaml_ws)))
+            {
                 break;
             }
             s = &t[end..];
@@ -1013,7 +1697,7 @@ fn yaml_skip_anchor_tag(mut s: &str) -> (&str, bool) {
             break;
         }
     }
-    (s.trim_start_matches([' ', '\t']), had)
+    (yaml_trim_start(s), had)
 }
 
 /// Shape name when `line` carries `key` as a flow-mapping key
@@ -2163,8 +2847,8 @@ mod round11_domain {
             "/etc/hysteria/acme"
         );
         assert_eq!(yaml_scalar_value("&a !!str dns # x"), "dns");
-        assert_eq!(yaml_scalar_value("!important"), "!important");
-        assert_eq!(yaml_scalar_value("&alone"), "&alone");
+        assert_eq!(yaml_scalar_value("!important"), "");
+        assert_eq!(yaml_scalar_value("&alone"), "");
     }
 }
 
@@ -2221,5 +2905,461 @@ mod round12_domain {
         // Block scalar content does not poison later keys.
         let block = "auth:\n  password: |\n    'secret\nlisten: :8443\n";
         assert_eq!(yaml_top_values(block, "listen"), vec![":8443"]);
+    }
+}
+
+#[cfg(test)]
+mod round13_domain {
+    use super::*;
+    #[test]
+    fn r13_plain_scalar_brackets_quotes_do_not_poison() {
+        // R13-1: unbalanced ` {`/` [`/space-quote inside a
+        // plain scalar is literal text; the Lex opened
+        // flow/quote state and every later top key vanished.
+        for text in [
+            "auth:\n  password: a {b\nlisten: :8443\n",
+            "auth:\n  password: p@ss [word\nlisten: :8443\n",
+            "auth:\n  password: a 'b\nlisten: :8443\n",
+            "auth:\n  password: a \"b\nlisten: :8443\n",
+            "auth:\n  password: abc\n    'def\nlisten: :8443\n",
+            "masquerade:\n  proxy:\n    url: https://x.example/a {b\nlisten: :8443\n",
+        ] {
+            assert_eq!(yaml_top_values(text, "listen"), vec![":8443"], "{text:?}");
+        }
+        let entries = yaml_flow_entries("{dir: /etc/a 'b, email: a@example.com}");
+        assert!(
+            entries.contains(&("email".into(), "a@example.com".into())),
+            "{entries:?}"
+        );
+        assert_eq!(yaml_scalar_value("a 'b # mine"), "a 'b");
+        assert_eq!(yaml_scalar_value("a {b # mine"), "a {b");
+        // True flow/quoted values still open (controls).
+        assert_eq!(
+            yaml_top_values("acme: {type: dns}\nlisten: :8443\n", "listen"),
+            vec![":8443"]
+        );
+        assert_eq!(
+            yaml_top_values("auth:\n  password: 'x\ny'\nlisten: :8443\n", "listen"),
+            vec![":8443"]
+        );
+    }
+    #[test]
+    fn r13_glued_comment_after_close() {
+        // R13-2: `}#`/`]#`/`'#` is a comment; brackets in
+        // it poisoned later top keys.
+        for text in [
+            "acme: {type: dns}# mine {\nlisten: :8443\n",
+            "acme:\n  domains: [a.example.com]# mine [\nlisten: :8443\n",
+            "auth:\n  password: 'x'# mine {\nlisten: :8443\n",
+            "auth:\n  password: \"x\"# mine '\nlisten: :8443\n",
+        ] {
+            assert_eq!(yaml_top_values(text, "listen"), vec![":8443"], "{text:?}");
+        }
+        // Plain glued `#` stays literal (control).
+        assert_eq!(yaml_scalar_value("a#b"), "a#b");
+        assert_eq!(yaml_scalar_value("'x'# mine"), "x");
+    }
+}
+
+#[cfg(test)]
+mod round14_domain {
+    use super::*;
+    #[test]
+    fn r14_plain_continuation_indicator_literal() {
+        for text in [
+            "auth:\n  password: abc\n    - {def\nlisten: :8443\n",
+            "auth:\n  password: abc\n    - 'def\nlisten: :8443\n",
+            "auth:\n  password: abc\n    ? {def\nlisten: :8443\n",
+            "auth:\n  password: abc\n    ? \"def\nlisten: :8443\n",
+            "x:\n  - abc\n    - {def\nlisten: :8443\n",
+        ] {
+            assert_eq!(yaml_top_values(text, "listen"), vec![":8443"], "{text:?}");
+        }
+        // True seq flow entry still suppresses col0 pseudo-key.
+        let seq = "masquerade:\n  - abc\n  - {type: proxy,\nlisten: ':9999'}\nlisten: :8443\n";
+        assert_eq!(yaml_top_values(seq, "listen"), vec![":8443"]);
+    }
+    #[test]
+    fn r14_verbatim_tag_and_plain_hash() {
+        let entries = yaml_flow_entries("{type: !<a]b> dns, email: a@example.com}");
+        assert!(
+            entries.contains(&("email".into(), "a@example.com".into())),
+            "{entries:?}"
+        );
+        let entries = yaml_flow_entries("{type: !<a,b> dns, email: a@example.com}");
+        assert!(
+            entries.contains(&("email".into(), "a@example.com".into())),
+            "{entries:?}"
+        );
+        assert_eq!(
+            yaml_top_values("{auth: !<a]b> x, listen: ':8443'}\n", "listen"),
+            vec!["':8443'"]
+        );
+        assert_eq!(yaml_scalar_value("a,#x"), "a,#x");
+        assert_eq!(yaml_scalar_value("a{#x"), "a{#x");
+        assert_eq!(yaml_scalar_value("a[#x"), "a[#x");
+        assert_eq!(yaml_scalar_value("a # mine"), "a");
+    }
+}
+
+#[cfg(test)]
+mod round15_domain {
+    use super::*;
+    #[test]
+    fn r15_flow_plain_continuation_and_close_ctx() {
+        assert_eq!(
+            yaml_top_values("{auth: abc\n    - 'def, listen: ':8443'}\n", "listen"),
+            vec!["':8443'"]
+        );
+        assert_eq!(
+            yaml_top_values("{auth: abc\n- 'def, listen: ':8443'}\n", "listen"),
+            vec!["':8443'"]
+        );
+        let entries = yaml_flow_entries("{dir: abc\n  - 'def, email: a@example.com}");
+        assert!(
+            entries.contains(&("email".into(), "a@example.com".into())),
+            "{entries:?}"
+        );
+        let seq = "x:\n    - {'a': '1',\n'b': abc}\n    - {type: other,\nlisten: ':9999'}\nlisten: :8443\n";
+        assert_eq!(yaml_top_values(seq, "listen"), vec![":8443"]);
+    }
+    #[test]
+    fn r15_unicode_space_and_block_scalar_head() {
+        for ws in ['\u{a0}', '\u{2003}', '\u{202f}', '\u{3000}'] {
+            let text = format!("auth:\n  password:{ws}'abc\nlisten: :8443\n");
+            assert_eq!(yaml_top_values(&text, "listen"), vec![":8443"], "{text:?}");
+            assert_eq!(yaml_scalar_value(&format!("a{ws}#x")), format!("a{ws}#x"));
+        }
+        assert_eq!(
+            yaml_top_values("'a # b': |\n  x: 'b\nlisten: :8443\n", "listen"),
+            vec![":8443"]
+        );
+        assert_eq!(
+            yaml_top_values("\"a # b\": >\n  x: 'b\nlisten: :8443\n", "listen"),
+            vec![":8443"]
+        );
+    }
+}
+
+#[cfg(test)]
+mod round16_domain {
+    use super::*;
+    #[test]
+    fn r16_unicode_ws_consumers() {
+        assert!(yaml_top_values("listen: \u{a0}:8443\n", "listen")
+            .iter()
+            .all(|v| yaml_scalar_value(v) != ":8443"));
+        assert_eq!(
+            yaml_top_values("{\u{a0}listen: ':9999', listen: ':8443'}\n", "listen"),
+            vec!["':8443'"]
+        );
+    }
+    #[test]
+    fn r16_flow_explicit_key_and_glued_colon() {
+        for text in [
+            "{?listen : ':8443'}\n",
+            "{?'listen' : ':8443'}\n",
+            "{?\"listen\" : ':8443'}\n",
+            "{?&a listen : ':8443'}\n",
+            "{?!!str listen : ':8443'}\n",
+            "{? # mine\n listen : ':8443'}\n",
+        ] {
+            assert_eq!(yaml_top_values(text, "listen"), vec!["':8443'"], "{text:?}");
+        }
+        for text in [
+            "{listen:8443}\n",
+            "{listen:':8443'}\n",
+            "{?listen:':8443'}\n",
+            "listen::8443\n",
+        ] {
+            assert!(yaml_top_values(text, "listen").is_empty(), "{text:?}");
+        }
+        let entries = yaml_flow_entries("{type:dns, email: a@example.com}");
+        assert!(!entries.iter().any(|(k, _)| k == "type"), "{entries:?}");
+        assert_eq!(
+            yaml_top_values("{listen:, auth: x}\n", "listen"),
+            vec!["".to_string()]
+        );
+    }
+    #[test]
+    fn r16_flow_plain_continuation_comment_stripped() {
+        let entries = yaml_flow_entries("{dir: abc\n- 'def # mine\n, email: a@example.com}");
+        assert!(
+            entries.contains(&("dir".into(), "abc\n- 'def".into())),
+            "{entries:?}"
+        );
+        assert!(
+            entries.contains(&("email".into(), "a@example.com".into())),
+            "{entries:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod round17_domain {
+    use super::*;
+    #[test]
+    fn r17_explicit_glued_comment_and_cr() {
+        assert_eq!(
+            yaml_top_values("{?#mine\n listen : ':8443'}\n", "listen"),
+            vec!["':8443'"]
+        );
+        assert_eq!(
+            yaml_top_values("{?#mine, x\n listen: ':8443'}\n", "listen"),
+            vec!["':8443'"]
+        );
+        assert_eq!(yaml_scalar_value("a?#x"), "a?#x");
+        let entries = yaml_flow_entries("{altPort:\r\n80, x: 1}");
+        assert!(
+            entries.contains(&("altPort".into(), "80".into())),
+            "{entries:?}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod round18_domain {
+    use super::*;
+    #[test]
+    fn r18_dash_hash_and_colon_comment() {
+        assert_eq!(
+            yaml_top_values("{x: [-#a, b], listen: ':8443'}\n", "listen"),
+            vec!["':8443'"]
+        );
+        assert!(yaml_top_values("{listen:#mine\n ':8443'}\n", "listen").is_empty());
+        assert!(yaml_top_values("{listen :#mine\n ':8443'}\n", "listen").is_empty());
+        let vals = yaml_top_values("{'listen':#mine\n ':8443'}\n", "listen");
+        assert_eq!(yaml_scalar_value(&vals[0]), ":8443");
+        let entries = yaml_flow_entries("{'altPort':#mine\n 80, x: 1}");
+        assert_eq!(yaml_scalar_value(&entries[0].1), "80");
+    }
+    #[test]
+    fn r18_prefix_comment_interleave() {
+        for text in [
+            "{listen: &x #a\n ':8443'}\n",
+            "{listen: !!str #a\n ':8443'}\n",
+            "{? &a #mine\n listen : ':8443'}\n",
+            "listen: &x #a\n  ':8443'\n",
+        ] {
+            let vals = yaml_top_values(text, "listen");
+            assert_eq!(vals.len(), 1, "{text:?}");
+            assert_eq!(yaml_scalar_value(&vals[0]), ":8443", "{text:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod round19_domain {
+    use super::*;
+    #[test]
+    fn r19_block_continuation_forms() {
+        for text in [
+            "listen: &x\n  ':8443'\n",
+            "listen: !!str\n  ':8443'\n",
+            "listen: &x #a\n  #b\n  ':8443'\n",
+            "listen: &x #a\n\n  ':8443'\n",
+            "?\n  listen\n: ':8443'\n",
+            "? &a #mine\n  listen\n: ':8443'\n",
+            "? !!str #mine\n  listen\n: ':8443'\n",
+        ] {
+            let vals = yaml_top_values(text, "listen");
+            assert_eq!(vals.len(), 1, "{text:?}");
+            assert_eq!(yaml_scalar_value(&vals[0]), ":8443", "{text:?}");
+        }
+        // Anchor null does not swallow the next key.
+        let vals = yaml_top_values("listen: &x\nauth: y\n", "listen");
+        assert_eq!(yaml_scalar_value(&vals[0]), "");
+        assert_eq!(yaml_scalar_value("&x"), "");
+    }
+}
+
+#[cfg(test)]
+mod round20_domain {
+    use super::*;
+    #[test]
+    fn r20_continuation_node_type_and_explicit() {
+        let (v, block) = yaml_top_block(
+            "acme: &x #a\n  type: dns\n  domains:\n    - a.example.com\n",
+            "acme",
+        )
+        .unwrap();
+        assert!(!block.is_empty(), "v={v:?} block={block:?}");
+        assert!(yaml_top_values("?\n  listen #mine\n: ':8443'\n", "listen")
+            .iter()
+            .any(|v| yaml_scalar_value(v) == ":8443"));
+        assert_eq!(
+            yaml_top_values("{? listen\n: ':8443'}\n", "listen"),
+            vec!["':8443'"]
+        );
+        // Scalar continuation still joins.
+        let vals = yaml_top_values("listen: &x #a\n  ':8443'\n", "listen");
+        assert_eq!(yaml_scalar_value(&vals[0]), ":8443");
+    }
+}
+
+#[cfg(test)]
+mod round21_domain {
+    use super::*;
+    #[test]
+    fn r21_continuation_and_key_prefix() {
+        let (v, block) = yaml_top_block(
+            "acme: &x\n  ? type\n  : dns\n  domains:\n    - a.example.com\n",
+            "acme",
+        )
+        .unwrap();
+        assert!(!block.is_empty(), "v={v:?}");
+        for text in [
+            "&a listen:\n  ':8443'\n",
+            "!!str listen:\n  ':8443'\n",
+            "? &a listen\n:\n  ':8443'\n",
+            "listen: &x\n  |\n    :8443\n",
+            "listen: &x\n  :8443,\n  20000-30000\n",
+        ] {
+            let vals = yaml_top_values(text, "listen");
+            assert_eq!(vals.len(), 1, "{text:?}");
+            let got = yaml_scalar_value(&vals[0]);
+            assert!(got.contains(":8443"), "{text:?} got={got:?}");
+        }
+        let vals = yaml_top_values("listen: &x\n  :8443,\n  20000-30000\n", "listen");
+        assert!(yaml_scalar_value(&vals[0]).contains("20000-30000"));
+    }
+}
+
+#[cfg(test)]
+mod round22_domain {
+    use super::*;
+    #[test]
+    fn r22_quoted_key_inline_block_and_comment_bound() {
+        let (v, block) = yaml_top_block(
+            "acme: &x\n  'type': dns\n  domains:\n    - a.example.com\n",
+            "acme",
+        )
+        .unwrap();
+        assert!(!block.is_empty(), "v={v:?} block={block:?}");
+        // Quoted scalar continuation remains a scalar.
+        let vals = yaml_top_values("listen: &x\n  ':8443'\n", "listen");
+        assert_eq!(yaml_scalar_value(&vals[0]), ":8443");
+        // Quoted-key mapping is not a listen scalar.
+        let vals = yaml_top_values("&a listen:\n  'port': 8443\n", "listen");
+        assert_eq!(yaml_scalar_value(&vals[0]), "");
+        for text in [
+            "listen: &x |\n  :8443\n",
+            "&a listen: |\n  :8443\n",
+            "listen: |\n  :8443\n",
+            "listen: &x\n  |\n    :8443\n   #c\n",
+        ] {
+            let vals = yaml_top_values(text, "listen");
+            assert_eq!(vals.len(), 1, "{text:?}");
+            assert_eq!(yaml_trim(&yaml_scalar_value(&vals[0])), ":8443", "{text:?}");
+        }
+        // A # line at content indent is literal content.
+        let vals = yaml_top_values("listen: &x\n  |\n    #c\n    :8443\n", "listen");
+        assert!(yaml_scalar_value(&vals[0]).contains("#c"));
+    }
+}
+
+#[cfg(test)]
+mod round23_domain {
+    use super::*;
+    #[test]
+    fn r23_prefix_on_node_block_bound_and_flow_dedent() {
+        for text in [
+            "listen:\n  &x\n  :8443\n",
+            "listen:\n  &x ':8443'\n",
+            "listen:\n  &x |\n    :8443\n",
+            "listen: #mine\n  :8443\n",
+        ] {
+            let vals = yaml_top_values(text, "listen");
+            assert_eq!(yaml_trim(&yaml_scalar_value(&vals[0])), ":8443", "{text:?}");
+        }
+        // Mapping continuation still not a scalar.
+        let vals = yaml_top_values("listen:\n  port: 8443\n", "listen");
+        assert_eq!(yaml_scalar_value(&vals[0]), "");
+        for text in [
+            "listen: |2\n     :8443,\n  20000-30000\n",
+            "listen: |\n #c\n  :8443\n",
+        ] {
+            let vals = yaml_top_values(text, "listen");
+            let got = yaml_scalar_value(&vals[0]);
+            assert!(got.contains(":8443"), "{text:?} got={got:?}");
+        }
+        let vals = yaml_top_values("listen: |2\n     :8443,\n  20000-30000\n", "listen");
+        assert!(yaml_scalar_value(&vals[0]).contains("20000-30000"));
+        let (v, _block) = yaml_top_block(
+            "acme: &x\n  {type: dns,\ndomains: [a.example.com]}\n",
+            "acme",
+        )
+        .unwrap();
+        assert!(v.contains("a.example.com"), "v={v:?}");
+        assert_eq!(v.matches("type: dns").count(), 1, "v={v:?}");
+    }
+}
+
+#[cfg(test)]
+mod round24_domain {
+    use super::*;
+    #[test]
+    fn r24_explicit_mapping_key_and_base_block_head() {
+        for text in ["? listen : ':8443'\n", "? listen: ':8443'\n"] {
+            let vals = yaml_top_values(text, "listen");
+            assert!(
+                vals.iter().all(|v| yaml_scalar_value(v) != ":8443"),
+                "{text:?} {vals:?}"
+            );
+        }
+        for text in [
+            "listen:\n|\n  :8443\n",
+            "listen:\n  &x |2\n    :8443\n #c\nother: 1\n",
+        ] {
+            let vals = yaml_top_values(text, "listen");
+            assert_eq!(yaml_trim(&yaml_scalar_value(&vals[0])), ":8443", "{text:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod round25_domain {
+    use super::*;
+    #[test]
+    fn r25_prefix_line_then_block_head() {
+        for text in [
+            "listen:\n  &x\n  |2\n    :8443\n #c\nother: 1\n",
+            "listen:\n  !!str\n  |2\n    :8443\n #c\nother: 1\n",
+            "listen:\n  &x\n\n  #c\n  |2\n    :8443\n #c\nother: 1\n",
+            "listen:\n  &x\n|\n  :8443\n",
+        ] {
+            let vals = yaml_top_values(text, "listen");
+            assert_eq!(yaml_trim(&yaml_scalar_value(&vals[0])), ":8443", "{text:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod round26_domain {
+    use super::*;
+    #[test]
+    fn r26_explicit_prefix_line_and_block_key() {
+        for text in [
+            "?\n  &a\n  listen\n: ':8443'\n",
+            "?\n  &a\n  !!str\n  listen\n: ':8443'\n",
+            "? >-\n  listen\n: ':8443'\n",
+            "? \"lis\\\n  ten\"\n: ':8443'\n",
+        ] {
+            let vals = yaml_top_values(text, "listen");
+            assert!(
+                vals.iter().any(|v| yaml_scalar_value(v) == ":8443"),
+                "{text:?} {vals:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod round28_domain {
+    use super::*;
+    #[test]
+    fn r28_bare_bang_prefix() {
+        let vals = yaml_top_values("listen: ! ':8443'\n", "listen");
+        assert_eq!(yaml_scalar_value(&vals[0]), ":8443");
     }
 }

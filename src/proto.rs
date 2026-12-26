@@ -382,7 +382,7 @@ fn port_span(ib: &Value) -> Option<(u64, u64)> {
     // a malformed port string fails closed as the full range so
     // collision checks never silently skip it.
     let parse = |t: &str| {
-        t.trim()
+        crate::domain::yaml_trim(t)
             .parse::<u64>()
             .ok()
             .filter(|n| (1..=65535).contains(n))
@@ -407,10 +407,13 @@ fn port_spans(ib: &Value) -> Vec<(u64, u64)> {
             return text
                 .split(',')
                 .map(|part| {
-                    let part = part.trim();
+                    let part = crate::domain::yaml_trim(part);
                     match part.split_once('-') {
                         Some((a, b)) => {
-                            let (a, b) = (a.trim().parse::<u64>(), b.trim().parse::<u64>());
+                            let (a, b) = (
+                                crate::domain::yaml_trim(a).parse::<u64>(),
+                                crate::domain::yaml_trim(b).parse::<u64>(),
+                            );
                             match (a, b) {
                                 (Ok(lo), Ok(hi)) if lo >= 1 && lo <= hi && hi <= 65535 => (lo, hi),
                                 _ => (1, 65535),
@@ -442,7 +445,7 @@ fn listen_overlap(a: &Value, b: &Value) -> bool {
             .get("listen")
             .and_then(|v| v.as_str())
             .unwrap_or("")
-            .trim()
+            .trim_matches(|c: char| crate::domain::yaml_ws(c))
             .trim_matches(['[', ']'])
             .to_ascii_lowercase();
         match raw.as_str() {
@@ -665,11 +668,17 @@ pub fn check_cross_core_collision(
             // and trailing comments (N-54).
             for rest in crate::domain::yaml_top_values(&text, "listen") {
                 let spec = crate::domain::yaml_scalar_value(&rest);
+                if spec
+                    .chars()
+                    .any(|c| !c.is_ascii_graphic() && !crate::domain::yaml_ws(c))
+                {
+                    continue;
+                }
                 let Some((_, ports)) = spec.rsplit_once(':') else {
                     continue;
                 };
                 for part in ports.split(',') {
-                    let part = part.trim();
+                    let part = crate::domain::yaml_trim(part);
                     let hit = match part.split_once('-') {
                         Some((a, b)) => {
                             let (Ok(a), Ok(b)) = (a.parse::<u64>(), b.parse::<u64>()) else {

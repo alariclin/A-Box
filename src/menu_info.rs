@@ -570,8 +570,7 @@ fn port_of(v: &Value) -> Option<u64> {
     // (parse_server_port); the panel must not drop the node.
     match v.get("port").or_else(|| v.get("listen_port")) {
         Some(Value::Number(n)) => n.as_u64().filter(|p| (1..=65535).contains(p)),
-        Some(Value::String(s)) => s
-            .trim()
+        Some(Value::String(s)) => crate::domain::yaml_trim(s)
             .parse::<u64>()
             .ok()
             .filter(|p| (1..=65535).contains(p)),
@@ -635,7 +634,16 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
     }
     fn strip_prefixes(mut v: &str) -> &str {
         loop {
-            v = v.trim_start();
+            v = crate::domain::yaml_trim_start(v);
+            if let Some(rest) = v.strip_prefix('#') {
+                match rest.find('\n') {
+                    Some(i) => {
+                        v = &rest[i + 1..];
+                        continue;
+                    }
+                    None => return "",
+                }
+            }
             let Some(first) = v.chars().next() else {
                 return v;
             };
@@ -647,31 +655,67 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
                     Some(i) => i + 1,
                     None => return v,
                 }
+            } else if first == '!' {
+                v.find(crate::domain::yaml_ws).unwrap_or(v.len())
             } else {
-                v.find(|c: char| c.is_whitespace()).unwrap_or(v.len())
+                v.find(|c: char| {
+                    crate::domain::yaml_ws(c) || matches!(c, '[' | ']' | '{' | '}' | ',')
+                })
+                .unwrap_or(v.len())
             };
-            if end <= 1 || v[end..].trim().is_empty() {
+            if end <= 1
+                && !(first == '!'
+                    && (v.len() == 1 || v[1..].chars().next().is_some_and(crate::domain::yaml_ws)))
+            {
                 return v;
+            }
+            if crate::domain::yaml_trim(&v[end..]).is_empty()
+                || v[end..].starts_with([',', '}', ']'])
+            {
+                return "";
             }
             v = &v[end..];
         }
     }
     fn decode_value(raw: &str) -> String {
-        let v = strip_prefixes(raw.trim());
+        // R17-3: value may sit after a whole-line comment.
+        let mut raw = crate::domain::yaml_trim(raw);
+        while let Some(rest) = raw.strip_prefix('#') {
+            match rest.find('\n') {
+                Some(i) => raw = crate::domain::yaml_trim(&rest[i + 1..]),
+                None => return String::new(),
+            }
+        }
+        let mut v = strip_prefixes(raw);
+        if v.starts_with('|') || v.starts_with('>') {
+            // R24-3: same content bound as domain decode.
+            let decoded = crate::domain::yaml_scalar_value(v);
+            let decoded = crate::domain::yaml_trim(&decoded);
+            if !decoded.is_empty() {
+                return decoded.to_string();
+            }
+        }
+        while let Some(rest) = v.strip_prefix('#') {
+            match rest.find('\n') {
+                Some(i) => v = strip_prefixes(crate::domain::yaml_trim(&rest[i + 1..])),
+                None => return String::new(),
+            }
+        }
         if let Some((decoded, _)) = decode_quoted(v) {
-            return decoded;
+            return crate::domain::yaml_trim(&decoded).to_string();
         }
         let v = match v.find(" #") {
             Some(i) => &v[..i],
             None => v,
         };
-        v.trim().to_string()
+        crate::domain::yaml_trim(v).to_string()
     }
-    fn key_value(body: &str) -> Option<String> {
+    fn key_value_raw(body: &str) -> Option<&str> {
         // (decoded key, value) for a block mapping line.
         // R12-1: anchor/tag-prefixed key (`&a listen:`).
         let body = strip_prefixes(body);
-        let (key, rest) = if body.starts_with(['"', '\'']) {
+        let quoted_key = body.starts_with(['"', '\'']);
+        let (key, rest) = if quoted_key {
             decode_quoted(body)?
         } else {
             let end = body
@@ -685,27 +729,43 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
         if !key.eq_ignore_ascii_case("listen") {
             return None;
         }
-        let rest = rest.trim_start_matches([' ', '\t']);
-        // Glued colon (`listen::8443` value aside, `listen:x`
-        // is a plain scalar) -- generated form has space/EOL.
+        let spaced_colon = rest.starts_with([' ', '\t', '\n', '\r']);
+        let mut rest = rest.trim_start_matches([' ', '\t', '\n', '\r']);
+        // R21-3: comment between explicit key and colon.
+        while let Some(r) = rest.strip_prefix('#') {
+            let i = r.find('\n')?;
+            rest = r[i + 1..].trim_start_matches([' ', '\t', '\n', '\r']);
+        }
+        // R16-4: plain glued colon (`listen::8443`) is one
+        // plain scalar; quoted keys may glue (`'listen':':8443'`).
         let value = rest.strip_prefix(':')?;
-        if !value.is_empty() && !value.starts_with([' ', '\t']) && !value.starts_with(':') {
+        if !quoted_key && value.starts_with('#') {
             return None;
         }
-        Some(decode_value(value))
+        if !quoted_key
+            && !spaced_colon
+            && !value.is_empty()
+            && !value.starts_with([' ', '\t', '\n', '\r', ',', '}', ']', '{', '['])
+        {
+            return None;
+        }
+        Some(value)
+    }
+    fn key_value(body: &str) -> Option<String> {
+        key_value_raw(body).map(decode_value)
     }
     // R12-1: directive/marker-only lines carry no mapping;
     // base indent and flow decision come from the first real
     // content line (`---` then whole-file indent reads).
     fn doc_body(line: &str) -> Option<&str> {
-        let t = line.trim_start();
+        let t = line.trim_start_matches([' ', '\t']);
         let t = t.strip_prefix('\u{feff}').unwrap_or(t);
         if line.starts_with('%') {
             return None;
         }
         if let Some(r) = t.strip_prefix("---") {
             if r.is_empty() || r.starts_with([' ', '\t']) {
-                let r = r.trim_start();
+                let r = crate::domain::yaml_trim_start(r);
                 if r.is_empty() || r.starts_with('#') {
                     return None;
                 }
@@ -716,7 +776,9 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
     }
     let lines: Vec<&str> = yaml.lines().collect();
     let first_idx = lines.iter().position(|l| {
-        !l.trim().is_empty() && !l.trim_start().starts_with('#') && doc_body(l).is_some()
+        !crate::domain::yaml_trim(l).is_empty()
+            && !l.trim_start_matches([' ', '\t']).starts_with('#')
+            && doc_body(l).is_some()
     })?;
     let first = doc_body(lines[first_idx])?;
     if strip_prefixes(first).starts_with('{') {
@@ -729,153 +791,100 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
             text.push('\n');
             text.push_str(l);
         }
-        let (mut depth, mut single, mut double, mut escaped, mut comment) =
-            (0i32, false, false, false, false);
-        let mut prev: Option<char> = None;
+        let mut lex = crate::domain::YamlLex::default();
         let mut pending_entry = false;
         let mut chars = text.char_indices().peekable();
         while let Some((i, c)) = chars.next() {
-            if comment {
-                if c == '\n' {
-                    comment = false;
-                }
-                prev = Some(c);
-                continue;
-            }
-            if pending_entry && !c.is_whitespace() && c != '#' {
+            if pending_entry
+                && !lex.in_comment()
+                && !crate::domain::yaml_ws(c)
+                && c != '#'
+                && c != '?'
+            {
                 pending_entry = false;
                 let rest = &text[i..];
                 let rest = match rest.strip_prefix('?') {
-                    Some(r) if r.starts_with([' ', '\t', '\n']) => r.trim_start(),
+                    Some(r) if r.starts_with([' ', '\t', '\n']) => {
+                        crate::domain::yaml_trim_start(r)
+                    }
                     _ => rest,
                 };
                 if let Some(v) = key_value(rest) {
-                    let raw = v.split([',', '}']).next().unwrap_or("").trim().to_string();
-                    return Some(raw);
-                }
-            }
-            if escaped {
-                escaped = false;
-            } else if double && c == '\\' {
-                escaped = true;
-            } else if single && c == '\'' && chars.peek().is_some_and(|(_, n)| *n == '\'') {
-                chars.next();
-                prev = Some('\'');
-                continue;
-            } else if c == '#'
-                && !single
-                && !double
-                && prev.is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ','))
-            {
-                comment = true;
-            } else {
-                let opens = prev
-                    .is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ',' | ':' | '?'));
-                match c {
-                    '\'' if !double && (single || opens) => single = !single,
-                    '"' if !single && (double || opens) => double = !double,
-                    '{' | '[' if !single && !double => {
-                        depth += 1;
-                        if depth == 1 && c == '{' {
-                            pending_entry = true;
-                        }
+                    let raw = crate::domain::yaml_trim(v.split([',', '}']).next().unwrap_or(""))
+                        .to_string();
+                    if !raw.is_empty() {
+                        return Some(raw);
                     }
-                    '}' | ']' if !single && !double => depth -= 1,
-                    ',' if !single && !double && depth == 1 => pending_entry = true,
-                    _ => {}
                 }
             }
-            prev = Some(c);
+            match lex.feed(c, chars.peek().map(|(_, n)| *n)) {
+                crate::domain::YamlTok::OpenBrace if lex.depth == 1 => {
+                    pending_entry = true;
+                }
+                crate::domain::YamlTok::Comma if lex.depth == 1 => {
+                    pending_entry = true;
+                }
+                _ => {}
+            }
         }
         return None;
     }
-    let base = lines[first_idx].len() - lines[first_idx].trim_start().len();
+    let base = lines[first_idx].len() - lines[first_idx].trim_start_matches([' ', '\t']).len();
     // R12-2: lines starting inside a flow collection or a
     // quoted scalar are continuations, never top-level keys
     // (col0 `listen:` in a multiline masquerade flow value).
-    let (mut depth, mut single, mut double, mut escaped) = (0i32, false, false, false);
-    let mut prev: Option<char> = None;
-    let mut prev_sig: Option<char> = None;
+    let mut lex = crate::domain::YamlLex::default();
     let mut block_scalar_indent: Option<usize> = None;
     let mut pending_explicit = false;
+    let mut pending_explicit_key = false;
     for (idx, line) in lines.iter().enumerate() {
-        let indent = line.len() - line.trim_start().len();
+        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
         if let Some(head) = block_scalar_indent {
-            if line.trim().is_empty() || indent > head {
+            if crate::domain::yaml_trim(line).is_empty() || indent > head {
                 continue;
             }
             block_scalar_indent = None;
         }
-        let clean = depth <= 0 && !single && !double;
-        // Feed the line to the lexical state.
-        {
-            let mut comment = false;
-            let mut chars = line.chars().peekable();
-            while let Some(c) = chars.next() {
-                if comment {
-                    // to end of line
-                } else if escaped {
-                    escaped = false;
-                } else if double && c == '\\' {
-                    escaped = true;
-                } else if single && c == '\'' && chars.peek() == Some(&'\'') {
-                    chars.next();
-                    prev = Some('\'');
-                    prev_sig = Some('\'');
-                    continue;
-                } else if c == '#'
-                    && !single
-                    && !double
-                    && prev.is_none_or(|p| p.is_whitespace() || matches!(p, '{' | '[' | ','))
-                {
-                    comment = true;
-                    prev = Some(c);
-                    continue;
-                } else {
-                    let opens = match prev {
-                        Some('\n') => {
-                            depth > 0
-                                || prev_sig
-                                    .is_some_and(|p| matches!(p, ':' | '-' | '?' | '{' | '[' | ','))
-                        }
-                        p => p.is_none_or(|p| {
-                            p.is_whitespace() || matches!(p, '{' | '[' | ',' | ':' | '?')
-                        }),
-                    };
-                    match c {
-                        '\'' if !double && (single || opens) => single = !single,
-                        '"' if !single && (double || opens) => double = !double,
-                        '{' | '[' if !single && !double && opens => depth += 1,
-                        '}' | ']' if !single && !double && depth > 0 => depth -= 1,
-                        _ => {}
-                    }
-                }
-                prev = Some(c);
-                if !c.is_whitespace() {
-                    prev_sig = Some(c);
-                }
-            }
-            prev = Some('\n');
+        let clean = lex.clean();
+        lex.feed_line(line);
+        if clean && crate::domain::yaml_block_scalar_head(line) {
+            block_scalar_indent = Some(indent);
         }
-        if clean {
-            let head = line.split(" #").next().unwrap_or(line).trim_end();
-            let ind = head
-                .trim_end_matches(['+', '-'])
-                .trim_end_matches(|c: char| c.is_ascii_digit())
-                .trim_end_matches(['+', '-']);
-            if (ind.ends_with('|') || ind.ends_with('>'))
-                && ind[..ind.len() - 1]
-                    .chars()
-                    .last()
-                    .is_some_and(|p| p.is_whitespace() || p == ':' || p == '-')
-            {
-                block_scalar_indent = Some(indent);
+        if pending_explicit_key
+            && clean
+            && indent > base
+            && !crate::domain::yaml_trim(line).is_empty()
+            && !line.trim_start_matches([' ', '\t']).starts_with('#')
+        {
+            // R26-1: prefix-only line keeps pending.
+            if strip_prefixes(crate::domain::yaml_trim(line)).is_empty() {
+                continue;
             }
+            pending_explicit_key = false;
+            if let Some(decoded) = crate::domain::yaml_decode_key_node(line, &lines, idx + 1, base)
+            {
+                if decoded.eq_ignore_ascii_case("listen") {
+                    pending_explicit = true;
+                }
+                continue;
+            }
+            let k = strip_prefixes(crate::domain::yaml_trim(line));
+            let k = k.split(" #").next().unwrap_or(k);
+            let k = crate::domain::yaml_trim(k);
+            let k = if k.starts_with(['"', '\'']) {
+                decode_quoted(k).map(|(d, _)| d).unwrap_or_default()
+            } else {
+                k.to_string()
+            };
+            if k.eq_ignore_ascii_case("listen") {
+                pending_explicit = true;
+            }
+            continue;
         }
         if idx < first_idx
             || !clean
-            || line.trim().is_empty()
-            || line.trim_start().starts_with('#')
+            || crate::domain::yaml_trim(line).is_empty()
+            || line.trim_start_matches([' ', '\t']).starts_with('#')
             || indent != base
         {
             continue;
@@ -886,38 +895,92 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
         if pending_explicit {
             pending_explicit = false;
             if let Some(v) = body.strip_prefix(':') {
-                return Some(decode_value(v));
+                if let Some(joined) =
+                    crate::domain::yaml_join_block_scalar_value(v, &lines, idx + 1, base)
+                {
+                    return Some(decode_value(&joined));
+                }
+                if let Some(joined) = crate::domain::yaml_join_unclosed_value(v, &lines, idx + 1) {
+                    return Some(decode_value(&joined));
+                }
+                let decoded = decode_value(v);
+                if !decoded.is_empty() {
+                    return Some(decoded);
+                }
+                {
+                    if let Some(joined) =
+                        crate::domain::yaml_join_scalar_continuation(&lines, idx + 1, base)
+                    {
+                        return Some(decode_value(&joined));
+                    }
+                }
+                return Some(decoded);
             }
             continue;
         }
         if let Some(r) = body.strip_prefix('?') {
+            if strip_prefixes(crate::domain::yaml_trim(r)).is_empty() {
+                pending_explicit_key = true;
+                continue;
+            }
             if r.starts_with([' ', '\t']) {
-                let r = strip_prefixes(r.trim_start());
-                let key = if r.starts_with(['"', '\'']) {
-                    decode_quoted(r).map(|(k, _)| k)
+                if let Some(decoded) = crate::domain::yaml_decode_key_node(
+                    crate::domain::yaml_trim_start(r),
+                    &lines,
+                    idx + 1,
+                    base,
+                ) {
+                    if decoded.eq_ignore_ascii_case("listen") {
+                        pending_explicit = true;
+                    }
+                    continue;
+                }
+                let r = strip_prefixes(crate::domain::yaml_trim_start(r));
+                let (key, after) = if r.starts_with(['"', '\'']) {
+                    match decode_quoted(r) {
+                        Some((k, rest)) => (Some(k), rest),
+                        None => (None, ""),
+                    }
                 } else {
-                    Some(
-                        r.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
-                            .next()
-                            .unwrap_or("")
-                            .to_string(),
-                    )
+                    let end = r
+                        .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-')))
+                        .unwrap_or(r.len());
+                    (Some(r[..end].to_string()), &r[end..])
                 };
                 if key.is_some_and(|k| k.eq_ignore_ascii_case("listen")) {
-                    // `? listen : value` or pending `: value`
-                    // (`? listen # mine` has no colon: pending).
-                    if let Some(v) =
-                        key_value(&format!("listen{}", &r[r.find(':').unwrap_or(r.len())..]))
-                    {
-                        return Some(v);
+                    let after = crate::domain::yaml_trim_start(after);
+                    // R24-1: `? listen : v` block form makes
+                    // {listen: v} the mapping key, not a field.
+                    if after.starts_with(':') {
+                        continue;
                     }
                     pending_explicit = true;
                     continue;
                 }
             }
         }
-        if let Some(v) = key_value(body) {
-            return Some(v);
+        if let Some(raw) = key_value_raw(body) {
+            if let Some(joined) =
+                crate::domain::yaml_join_block_scalar_value(raw, &lines, idx + 1, base)
+            {
+                return Some(decode_value(&joined));
+            }
+            if let Some(joined) = crate::domain::yaml_join_unclosed_value(raw, &lines, idx + 1) {
+                return Some(decode_value(&joined));
+            }
+            let v = decode_value(raw);
+            if !v.is_empty() {
+                return Some(v);
+            }
+            // R19-1/R20-1/R23-2: value node on a deeper
+            // continuation line (its own prefix included);
+            // helper rejects mapping/sequence heads.
+            if let Some(joined) =
+                crate::domain::yaml_join_scalar_continuation(&lines, idx + 1, base)
+            {
+                return Some(decode_value(&joined));
+            }
+            return None;
         }
     }
     None
@@ -927,12 +990,15 @@ fn hy2_listen_value_local(yaml: &str) -> Option<String> {
 /// back to the .env record only when the YAML proves nothing.
 fn hy2_live_base_port(root: &Path, env: &crate::envfile::EnvFile) -> String {
     let yaml = read_state(root, "etc/hysteria/config.yaml");
-    if let Some(spec) = hy2_listen_value_local(&yaml) {
-        let anchor = spec.split(',').next().unwrap_or("").trim();
+    if let Some(spec) = hy2_listen_value_local(&yaml).filter(|s| {
+        !s.chars()
+            .any(|c| !c.is_ascii_graphic() && !crate::domain::yaml_ws(c))
+    }) {
+        let anchor = crate::domain::yaml_trim(spec.split(',').next().unwrap_or(""));
         if let Some(p) = anchor
             .rsplit(':')
             .next()
-            .and_then(|v| v.trim().parse::<u16>().ok())
+            .and_then(|v| crate::domain::yaml_trim(v).parse::<u16>().ok())
             .filter(|p| *p > 0)
         {
             return p.to_string();
@@ -3018,5 +3084,278 @@ mod round12_menu {
             hy2_listen_value_local("{auth: {password: ', listen: :9999'}}\n"),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod round13_menu {
+    use super::*;
+    #[test]
+    fn r13_plain_and_glued_comment_shapes() {
+        for text in [
+            "auth:\n  password: a {b\nlisten: :8443\n",
+            "auth:\n  password: a 'b\nlisten: :8443\n",
+            "acme: {type: dns}# mine {\nlisten: :8443\n",
+            "auth:\n  password: 'x'# mine {\nlisten: :8443\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod round14_menu {
+    use super::*;
+    #[test]
+    fn r14_flow_comment_before_entry() {
+        for text in [
+            "{ # mine\n  listen: ':8443'}\n",
+            "{auth: x, # mine\n listen: ':8443'}\n",
+            "{ # mine }\n listen: ':8443'}\n",
+            "auth:\n  password: abc\n    - {def\nlisten: :8443\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod round15_menu {
+    use super::*;
+    #[test]
+    fn r15_flow_plain_and_block_scalar_head() {
+        for text in [
+            "{auth: abc\n    - 'def, listen: ':8443'}\n",
+            "'a # b': |\n  x: 'b\nlisten: :8443\n",
+            "x:\n    - {'a': '1',\n'b': abc}\n    - {type: other,\nlisten: ':9999'}\nlisten: :8443\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod round16_menu {
+    use super::*;
+    #[test]
+    fn r16_explicit_glued_and_unicode() {
+        for text in [
+            "{? # mine\n listen : ':8443'}\n",
+            "{auth: x, ? # mine\n listen : ':8443'}\n",
+            "{?listen : ':8443'}\n",
+            "{'listen':':8443'}\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+        for text in ["\u{a0}listen: :8443\n", "listen::8443\n"] {
+            assert_eq!(hy2_listen_value_local(text), None, "{text:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod round17_menu {
+    use super::*;
+    #[test]
+    fn r17_flow_value_separators() {
+        for text in [
+            "{?#mine\n listen : ':8443'}\n",
+            "{listen:\n':8443'}\n",
+            "{listen:\r\n':8443'}\n",
+            "{listen: #mine\n ':8443'}\n",
+            "{'listen':#mine\n, listen: ':8443'}\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod round18_menu {
+    use super::*;
+    #[test]
+    fn r18_dash_hash_colon_comment_prefix() {
+        assert_eq!(
+            hy2_listen_value_local("{x: [-#a, b], listen: ':8443'}\n").as_deref(),
+            Some(":8443")
+        );
+        assert_eq!(hy2_listen_value_local("{listen:#mine\n ':8443'}\n"), None);
+        assert_eq!(
+            hy2_listen_value_local("{listen: &x #a\n ':8443'}\n").as_deref(),
+            Some(":8443")
+        );
+        assert_eq!(
+            hy2_listen_value_local("{? &a #mine\n listen : ':8443'}\n").as_deref(),
+            Some(":8443")
+        );
+    }
+}
+
+#[cfg(test)]
+mod round19_menu {
+    use super::*;
+    #[test]
+    fn r19_block_and_anchor_null() {
+        for text in [
+            "listen: &x #a\n  ':8443'\n",
+            "listen: &x\n  ':8443'\n",
+            "?\n  listen\n: ':8443'\n",
+            "{listen: &x, listen: ':8443'}\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+        assert_eq!(
+            hy2_listen_value_local("{listen: &x, x: 127.0.0.1:9999}\n"),
+            None
+        );
+    }
+}
+
+#[cfg(test)]
+mod round20_menu {
+    use super::*;
+    #[test]
+    fn r20_continuation_and_explicit() {
+        for text in [
+            "? listen\n: &x #a\n  ':8443'\n",
+            "?\n  'listen'\n: ':8443'\n",
+            "?\n  listen #mine\n: ':8443'\n",
+            "{? listen\n: ':8443'}\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+        for text in [
+            "listen:\n  port: 8443\n",
+            "listen: #c\n  port: 8443\n",
+            "listen:\n  - :8443\n",
+            "listen: &x #a\n  port: 8443\n",
+        ] {
+            assert_eq!(hy2_listen_value_local(text), None, "{text:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod round21_menu {
+    use super::*;
+    #[test]
+    fn r21_explicit_comment_and_block_scalar() {
+        for text in [
+            "{? listen #c\n: ':8443'}\n",
+            "{? 'listen' #c\n: ':8443'}\n",
+            "listen: &x\n  |\n    :8443\n",
+        ] {
+            let got = hy2_listen_value_local(text).unwrap_or_default();
+            assert!(got.contains(":8443"), "{text:?} got={got:?}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod round22_menu {
+    use super::*;
+    #[test]
+    fn r22_continuation_index_inline_block_and_comment_bound() {
+        for text in [
+            "listen: &x\n\n  :8443\n",
+            "listen: &x\n  #c\n  :8443\n",
+            "listen: &x |\n  :8443\n",
+            "&a listen: |\n  :8443\n",
+            "listen: &x\n  |\n    :8443\n   #c\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+        assert_eq!(hy2_listen_value_local("&a listen:\n  'port': 8443\n"), None);
+    }
+}
+
+#[cfg(test)]
+mod round23_menu {
+    use super::*;
+    #[test]
+    fn r23_prefix_on_node_and_block_bound() {
+        for text in [
+            "listen:\n  &x\n  :8443\n",
+            "listen:\n  &x ':8443'\n",
+            "? listen\n:\n  &x\n  :8443\n",
+            "listen: |2\n     :8443,\n  20000-30000\n",
+        ] {
+            let got = hy2_listen_value_local(text).unwrap_or_default();
+            assert!(got.contains(":8443"), "{text:?} got={got:?}");
+        }
+        let got =
+            hy2_listen_value_local("listen: |2\n     :8443,\n  20000-30000\n").unwrap_or_default();
+        assert!(got.contains("20000-30000"), "got={got:?}");
+    }
+}
+
+#[cfg(test)]
+mod round24_menu {
+    use super::*;
+    #[test]
+    fn r24_explicit_mapping_key_base_head_and_unclosed_quote() {
+        assert_eq!(hy2_listen_value_local("? listen : ':8443'\n"), None);
+        for text in [
+            "listen:\n|\n  :8443\n",
+            "listen:\n  &x |\n    :8443\n   #c\n",
+            "listen: ':8443\n'\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod round26_menu {
+    use super::*;
+    #[test]
+    fn r26_explicit_prefix_line_and_block_key() {
+        for text in [
+            "?\n  &a\n  listen\n: ':8443'\n",
+            "? >-\n  listen\n: ':8443'\n",
+            "? \"lis\\\n  ten\"\n: ':8443'\n",
+        ] {
+            assert_eq!(
+                hy2_listen_value_local(text).as_deref(),
+                Some(":8443"),
+                "{text:?}"
+            );
+        }
     }
 }

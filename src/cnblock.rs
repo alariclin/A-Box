@@ -1025,7 +1025,7 @@ fn has_top_level_key(text: &str, key: &str) -> bool {
     for line in text.lines() {
         // R5-3: file-head BOM before the first key.
         let line = line.strip_prefix('\u{feff}').unwrap_or(line);
-        let trimmed = line.trim_start();
+        let trimmed = line.trim_start_matches([' ', '\t']);
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -1228,14 +1228,15 @@ fn acl_block_is_managed(block: &str) -> bool {
     // below still must match exactly (R6-2).
     fn strip_comment(l: &str) -> &str {
         match l.find(" #") {
-            Some(i) => l[..i].trim_end(),
-            None => l.trim_end(),
+            Some(i) => crate::domain::yaml_trim_end(&l[..i]),
+            None => crate::domain::yaml_trim_end(l),
         }
     }
     if strip_comment(first) == "acl: file: /etc/hysteria/abox-cn.acl" {
-        return rest
-            .iter()
-            .all(|l| l.trim().is_empty() || l.trim_start().starts_with('#'));
+        return rest.iter().all(|l| {
+            crate::domain::yaml_trim(l).is_empty()
+                || l.trim_start_matches([' ', '\t']).starts_with('#')
+        });
     }
     if strip_comment(first) != "acl:" {
         return false;
@@ -1285,10 +1286,21 @@ fn acl_block_is_managed(block: &str) -> bool {
     // keys), set by its first key; entries sit at or deeper
     // than it (indentless sequence = equal).
     let mut child_indent: Option<usize> = None;
+    // R13-3: the first entry sets the sequence indent;
+    // a later entry at a different indent folds into the
+    // previous plain scalar in YAML (one foreign entry),
+    // so inconsistent entry indent is foreign, not managed.
+    let mut seq_indent: Option<usize> = None;
+    // R15-4: a child key after entries closes the entry
+    // segment; later entries fold into that key's scalar
+    // in YAML and are foreign, not managed.
+    let mut entries_closed = false;
     for line in rest.iter().copied() {
         // R11-3: blank lines and indented comments inside the
         // block are not foreign content.
-        if line.trim().is_empty() || line.trim_start().starts_with('#') {
+        if crate::domain::yaml_trim(line).is_empty()
+            || line.trim_start_matches([' ', '\t']).starts_with('#')
+        {
             continue;
         }
         let indent = indent_of(line);
@@ -1296,12 +1308,15 @@ fn acl_block_is_managed(block: &str) -> bool {
         if trimmed.starts_with("- ") || trimmed.starts_with("-\t") {
             let entry = strip_comment(trimmed[1..].trim_start_matches([' ', '\t']));
             if !saw_inline
+                || entries_closed
+                || seq_indent.is_some_and(|seq| seq != indent)
                 || child_indent.is_none_or(|child| indent < child)
-                || entry != entry.trim()
-                || entry.contains(char::is_whitespace)
+                || entry != crate::domain::yaml_trim(entry)
+                || entry.contains(crate::domain::yaml_ws)
             {
                 return false;
             }
+            seq_indent = Some(indent);
             saw_entry = true;
             if entry.contains(":cn)") && hy2_entry_managed(entry, &universe) {
                 saw_cn_reject = true;
@@ -1321,6 +1336,9 @@ fn acl_block_is_managed(block: &str) -> bool {
             continue;
         }
         // Nested mapping key at the child level.
+        if saw_entry {
+            entries_closed = true;
+        }
         if indent == 0 {
             return false;
         }
@@ -4813,6 +4831,83 @@ mod round12_cnblock {
                 off.contains("direct(example.com)") || off.contains("/tmp/evil.dat"),
                 "{foreign:?} off: {off}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod round13_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r13_inconsistent_entry_indent_is_foreign() {
+        // R13-3: a deeper-indented later entry folds into
+        // the previous plain scalar in YAML (one foreign
+        // entry), but ownership judged each line managed
+        // and stripped the whole block.
+        for text in [
+            "listen: :443\nacl:\n  inline:\n  - reject(geosite:cn)\n    - direct(all)\n",
+            "listen: :443\nacl:\n  inline:\n    - reject(geosite:cn)\n      - direct(all)\n",
+        ] {
+            assert!(inject_hy2_yaml(text, true, &pol()).is_err(), "{text:?}");
+            let off = inject_hy2_yaml(text, false, &pol()).unwrap();
+            assert!(off.contains("geosite:cn"), "{text:?} off: {off}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod round15_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r15_geo_between_entries_is_foreign() {
+        for text in [
+            "listen: :443\nacl:\n  inline:\n    - reject(geosite:cn)\n  geoip: /usr/local/share/xray/geoip.dat\n    - direct(all)\n",
+            "listen: :443\nacl:\n  inline:\n    - reject(geosite:cn)\n  geosite: /usr/local/share/xray/geosite.dat\n    - direct(all)\n",
+        ] {
+            assert!(inject_hy2_yaml(text, true, &pol()).is_err(), "{text:?}");
+            let off = inject_hy2_yaml(text, false, &pol()).unwrap();
+            assert!(off.contains("geosite:cn"), "{text:?} off: {off}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod round16_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r16_unicode_geo_is_foreign() {
+        let text = "listen: :443\nacl:\n  geoip: \u{a0}/usr/local/share/xray/geoip.dat\n  inline:\n    - reject(geosite:cn)\n    - direct(all)\n";
+        assert!(inject_hy2_yaml(text, true, &pol()).is_err());
+        let off = inject_hy2_yaml(text, false, &pol()).unwrap();
+        assert!(off.contains("geosite:cn"), "{off}");
+    }
+}
+
+#[cfg(test)]
+mod round17_cnblock {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    #[test]
+    fn r17_unicode_tail_is_foreign() {
+        for text in [
+            "listen: :443\nacl:\n  geoip: /usr/local/share/xray/geoip.dat\u{a0}\n  inline:\n    - reject(geosite:cn)\n    - direct(all)\n",
+            "listen: :443\nacl:\n  inline:\n    - reject(geosite:cn)\u{a0}\n    - direct(all)\n",
+            "listen: :443\nacl:\n  inline: \u{a0}\n    - reject(geosite:cn)\n    - direct(all)\n",
+        ] {
+            assert!(inject_hy2_yaml(text, true, &pol()).is_err(), "{text:?}");
+            let off = inject_hy2_yaml(text, false, &pol()).unwrap();
+            assert!(off.contains("geosite:cn"), "{text:?} off: {off}");
         }
     }
 }

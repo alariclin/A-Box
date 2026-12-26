@@ -1900,12 +1900,18 @@ pub fn hy2_listen_ports(text: &str) -> Vec<u16> {
     // covers quoted/escaped/tag/anchor values and comments.
     for rest in crate::domain::yaml_top_values(text, "listen") {
         let rest = crate::domain::yaml_scalar_value(&rest);
-        let anchor = rest.split(',').next().unwrap_or("").trim();
+        if rest
+            .chars()
+            .any(|c| !c.is_ascii_graphic() && !crate::domain::yaml_ws(c))
+        {
+            continue;
+        }
+        let anchor = crate::domain::yaml_trim(rest.split(',').next().unwrap_or(""));
         let anchor = anchor.trim_matches(|c| c == '"' || c == '\'');
         if let Some(p) = anchor
             .rsplit(':')
             .next()
-            .and_then(|v| v.trim().parse::<u16>().ok())
+            .and_then(|v| crate::domain::yaml_trim(v).parse::<u16>().ok())
         {
             if p > 0 && !ports.contains(&p) {
                 ports.push(p);
@@ -3409,5 +3415,44 @@ mod sweep_v210_b_health {
             DiagReport::clean("see https://u:p@h.example/x"),
             "see https://***@h.example/x"
         );
+    }
+}
+
+#[cfg(test)]
+mod round18_health {
+    use super::*;
+    #[test]
+    fn r18_unicode_listen_not_counted() {
+        assert!(hy2_listen_ports("listen: :8443\u{a0}\n").is_empty());
+        assert!(hy2_listen_ports("listen: \u{a0}:8443\n").is_empty());
+        assert_eq!(hy2_listen_ports("listen: 127.0.0.1:8443\n"), vec![8443]);
+        assert_eq!(hy2_listen_ports("listen: [::]:8443\n"), vec![8443]);
+    }
+}
+
+#[cfg(test)]
+mod round19_health {
+    use super::*;
+    #[test]
+    fn r19_format_char_host_not_counted() {
+        for c in ['\u{200b}', '\u{feff}', '\u{2060}', '\u{ad}'] {
+            let text = format!("listen: {c}:8443\n");
+            assert!(hy2_listen_ports(&text).is_empty(), "{text:?}");
+        }
+        assert_eq!(hy2_listen_ports("listen: example.com:8443\n"), vec![8443]);
+    }
+}
+
+#[cfg(test)]
+mod round20_health {
+    use super::*;
+    #[test]
+    fn r20_format_chars_not_counted() {
+        for c in [
+            '\u{202e}', '\u{200e}', '\u{2066}', '\u{61c}', '\u{34f}', '\u{2800}',
+        ] {
+            let text = format!("listen: {c}:8443\n");
+            assert!(hy2_listen_ports(&text).is_empty(), "{text:?}");
+        }
     }
 }

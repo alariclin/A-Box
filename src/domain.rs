@@ -368,8 +368,10 @@ fn yaml_key_token(s: &str) -> Option<YamlKeyToken<'_>> {
             escaped: false,
         })
     } else {
+        // '@' rides along: generated userpass usernames may be
+        // email-shaped plain keys (`alice@example.com:`).
         let end = s
-            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.')))
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '@')))
             .unwrap_or(s.len());
         if end == 0 {
             return None;
@@ -649,152 +651,58 @@ pub fn yaml_suspicious_top_key(text: &str, key: &str, allow_nested: bool) -> Opt
     None
 }
 
-/// Scan one YAML line outside quotes/comments: exotic shape
-/// (explicit `?` key token, multi-line flow, multi-line quoted
-/// scalar, unbalanced flow close) plus whether a block mapping
-/// colon is present. Quoted bytes never count: a generated
-/// password may carry `? { } #` inside quotes.
-fn yaml_scan_line(body: &str) -> (Option<&'static str>, bool) {
-    let chars: Vec<char> = body.chars().collect();
-    let mut quote: Option<char> = None;
-    let mut depth: i32 = 0;
-    let mut prev_sig: Option<char> = None;
-    let mut prev_char: Option<char> = None;
-    let mut mapping_colon = false;
-    let mut i = 0;
-    while i < chars.len() {
-        let c = chars[i];
-        if let Some(q) = quote {
-            if q == '"' && c == '\\' {
-                i += 2;
-                prev_char = Some(c);
-                continue;
-            }
-            if c == q {
-                if q == '\'' && chars.get(i + 1) == Some(&'\'') {
-                    i += 2;
-                    prev_char = Some(c);
-                    continue;
-                }
-                quote = None;
-                prev_sig = Some(q);
-            }
-            prev_char = Some(c);
-            i += 1;
-            continue;
-        }
-        if c == '#' && prev_char.is_none_or(|p| p == ' ' || p == '\t') {
-            break;
-        }
-        if (c == '\'' || c == '"')
-            && prev_sig.is_none_or(|p| matches!(p, ':' | '{' | '[' | ',' | '-' | '?'))
-        {
-            quote = Some(c);
-            prev_sig = Some(c);
-            prev_char = Some(c);
-            i += 1;
-            continue;
-        }
-        if c == '?' {
-            let explicit_ctx = prev_sig.is_none_or(|p| matches!(p, '{' | '[' | ',' | '-' | ':'));
-            let next_ok = chars
-                .get(i + 1)
-                .is_none_or(|n| matches!(n, ' ' | '\t' | '"' | '\'' | '{' | '['));
-            if explicit_ctx && next_ok {
-                return (Some("explicit key"), mapping_colon);
-            }
-        }
-        match c {
-            '{' | '[' => depth += 1,
-            '}' | ']' => {
-                depth -= 1;
-                if depth < 0 {
-                    return (Some("unbalanced flow closing"), mapping_colon);
-                }
-            }
-            ':' if chars.get(i + 1).is_none_or(|n| matches!(n, ' ' | '\t')) => {
-                mapping_colon = true;
-            }
-            _ => {}
-        }
-        if c != ' ' && c != '\t' {
-            prev_sig = Some(c);
-        }
-        prev_char = Some(c);
-        i += 1;
-    }
-    if quote.is_some() {
-        return (Some("multi-line quoted scalar"), mapping_colon);
-    }
-    if depth > 0 {
-        return (Some("multi-line flow"), mapping_colon);
-    }
-    (None, mapping_colon)
-}
-
-/// True when the line opens a block scalar (`key: |`, `- >-`):
-/// following indented lines are literal content, not structure.
-fn yaml_block_scalar_header(body: &str) -> bool {
-    let value = if let Some(rest) = body.strip_prefix("- ") {
-        rest.trim()
-    } else if let Some((_, rest)) = body.split_once(": ") {
-        rest.trim()
-    } else {
-        return false;
-    };
-    let mut chars = value.chars();
-    if !matches!(chars.next(), Some('|' | '>')) {
-        return false;
-    }
-    let rest: String = chars.collect();
-    let rest = rest.trim();
-    rest.is_empty()
-        || rest.starts_with('#')
-        || rest
-            .chars()
-            .all(|c| matches!(c, '+' | '-' | '0'..='9' | ' ' | '\t'))
-            && !rest.contains('#')
-}
-
-/// R7 fail-closed gate for Hy2 YAML rewrites (users sync,
-/// cn-block inject): name the first non-generated shape that
-/// line-based strip/append cannot rewrite safely, or None for
-/// generated/plain block documents. Covers flow top-level
-/// documents, explicit `?` keys (block, flow, and split across
-/// lines), multi-line flow/quoted scalars, column-0 comments
-/// inside a block (they truncate strip ranges and orphan the
-/// indented tail), bare/cross-line top-level keys, top-level
-/// sequences, multi-document markers, directives and tab
-/// indentation. The description never carries line text (an
-/// auth line may hold a secret). Plain foreign sections,
-/// section comments, inline single-line flow values under an
-/// exact key, quoted secrets and block scalars stay allowed.
-pub fn yaml_hy2_exotic_shape(text: &str) -> Option<String> {
-    // Raw control / Unicode line separators split lines for a
-    // YAML parser but not for the line stripper; generated
-    // configs only ever carry them escaped inside quotes.
+/// R8 whitelist gate for Hy2 YAML edits (users sync, cn-block
+/// inject, preserve, acme apply): the generated shape is plain
+/// block mappings / indented sequences with single-line plain or
+/// quoted scalars, comments and blank lines -- nothing else.
+/// Every other YAML feature refuses by name before any
+/// strip/append, ending the exotic-shape class instead of
+/// chasing spellings: anchors (`&`), aliases (`*`), tags (`!`),
+/// merge keys (`<<`), block scalars (`|`/`>`), flow collections
+/// (`{}`/`[]`, the generated empty `userpass: {}` excepted),
+/// explicit `?` keys, multi-line quoted/plain scalars, lone CR
+/// and other raw line separators, directives, document markers,
+/// BOM, tab indentation, indentless/top-level sequences and any
+/// line that is not a mapping/sequence/comment line. Quoted
+/// bytes never count (a generated password may carry
+/// `? { } # & * !` inside quotes); plain scalars may carry
+/// `&`/`*`/`!` mid-token (unquoted masquerade URL query). The
+/// description never carries line text (an auth line may hold a
+/// secret). CRLF files stay allowed.
+pub fn yaml_hy2_whitelist_shape(text: &str) -> Option<String> {
+    // Raw separators split lines for a YAML parser but not for
+    // the line stripper; generated configs carry them only
+    // escaped inside quotes. Lone CR is a YAML b-break too
+    // (R8-2); CRLF is fine because lines() strips it.
+    let bytes = text.as_bytes();
     for (i, c) in text.char_indices() {
-        if (c.is_control() && !matches!(c, '\t' | '\n' | '\r'))
-            || matches!(c, '\u{85}' | '\u{2028}' | '\u{2029}')
-        {
+        let bad = if c == '\r' {
+            bytes.get(i + 1) != Some(&b'\n')
+        } else {
+            (c.is_control() && !matches!(c, '\t' | '\n'))
+                || matches!(
+                    c,
+                    '\u{85}' | '\u{2028}' | '\u{2029}' | '\u{fffe}' | '\u{ffff}'
+                )
+        };
+        if bad {
             let line_no = text[..i].matches('\n').count() + 1;
-            return Some(format!("raw control/line-separator at line {line_no}"));
+            let shape = if c == '\r' {
+                "lone CR line separator"
+            } else {
+                "raw control/line-separator"
+            };
+            return Some(format!("{shape} at line {line_no}"));
         }
     }
     let lines: Vec<&str> = text.lines().collect();
-    let mut seen_meaningful = false;
-    let mut block_scalar: Option<usize> = None;
     for (idx, raw) in lines.iter().enumerate() {
         let line_no = idx + 1;
-        let line = raw.strip_prefix('\u{feff}').unwrap_or(raw);
-        let indent = line.len() - line.trim_start_matches([' ', '\t']).len();
-        let trimmed = &line[indent..];
-        if let Some(parent) = block_scalar {
-            if trimmed.is_empty() || indent > parent {
-                continue;
-            }
-            block_scalar = None;
+        if raw.starts_with('\u{feff}') {
+            return Some(format!("BOM at line {line_no}"));
         }
+        let indent = raw.len() - raw.trim_start_matches([' ', '\t']).len();
+        let trimmed = &raw[indent..];
         if trimmed.is_empty() {
             continue;
         }
@@ -805,9 +713,8 @@ pub fn yaml_hy2_exotic_shape(text: &str) -> Option<String> {
                 // (R7-3); section comments before a column-0
                 // key (managed markers included) are fine.
                 for next in &lines[idx + 1..] {
-                    let n = next.strip_prefix('\u{feff}').unwrap_or(next);
-                    let ni = n.len() - n.trim_start_matches([' ', '\t']).len();
-                    let nt = &n[ni..];
+                    let ni = next.len() - next.trim_start_matches([' ', '\t']).len();
+                    let nt = &next[ni..];
                     if nt.is_empty() || nt.starts_with('#') {
                         continue;
                     }
@@ -819,56 +726,168 @@ pub fn yaml_hy2_exotic_shape(text: &str) -> Option<String> {
             }
             continue;
         }
-        if line[..indent].contains('\t') {
+        if raw[..indent].contains('\t') {
             return Some(format!("tab indentation at line {line_no}"));
         }
-        let first = !seen_meaningful;
-        seen_meaningful = true;
         if indent == 0 && trimmed.starts_with('%') {
             return Some(format!("YAML directive at line {line_no}"));
         }
-        if trimmed == "..." || trimmed.starts_with("... ") {
-            return Some(format!("document-end marker at line {line_no}"));
+        if indent == 0
+            && (trimmed == "---"
+                || trimmed.starts_with("--- ")
+                || trimmed.starts_with("---\t")
+                || trimmed == "..."
+                || trimmed.starts_with("... "))
+        {
+            return Some(format!("document marker at line {line_no}"));
         }
-        let mut body = trimmed;
-        if trimmed == "---" || trimmed.starts_with("--- ") || trimmed.starts_with("---\t") {
-            if !first {
-                return Some(format!("multi-document marker at line {line_no}"));
-            }
-            body = trimmed[3..].trim_start_matches([' ', '\t']);
-            if body.is_empty() {
-                continue;
-            }
+        // Bash-vintage generated acl file form is one exact
+        // line whose plain value carries `: `; whitelist it
+        // verbatim (strip/ownership rules judge it downstream).
+        if indent == 0 && trimmed == "acl: file: /etc/hysteria/abox-cn.acl" {
+            continue;
         }
-        let (exotic, mapping_colon) = yaml_scan_line(body);
-        if let Some(shape) = exotic {
+        if let Some(shape) = yaml_whitelist_line(trimmed, indent) {
             return Some(format!("{shape} at line {line_no}"));
         }
-        // Anchor/tag prefixes do not change the shape:
-        // `&a {listen: ...}` is still a flow document.
-        let (sbody, _) = yaml_skip_anchor_tag(body);
-        if (sbody.starts_with('{') || sbody.starts_with('[')) && (first || indent == 0) {
-            return Some(format!("flow top-level document at line {line_no}"));
+    }
+    None
+}
+
+/// One non-comment line against the whitelist grammar: an
+/// indented sequence item (`- scalar` / `- key: value`) or a
+/// mapping line (`key: value` / `key:`). Anything else names
+/// its exotic feature or falls to "non-generated line".
+fn yaml_whitelist_line(body: &str, indent: usize) -> Option<&'static str> {
+    if body == "-" || body.starts_with("- ") {
+        if indent == 0 {
+            return Some("top-level/indentless sequence");
         }
-        if first && (sbody == "-" || sbody.starts_with("- ")) {
-            return Some(format!("top-level sequence document at line {line_no}"));
+        let rest = body[1..].trim_start_matches(' ');
+        if rest.is_empty() || rest.starts_with('#') {
+            return None;
         }
-        if sbody == ":" || sbody.starts_with(": ") {
-            return Some(format!("cross-line explicit value at line {line_no}"));
+        // `- key: value` is a mapping; `- scalar` a scalar. A
+        // glued colon (`- example.com:443`) stays a scalar.
+        return match yaml_whitelist_mapping(rest) {
+            Some(shape) => shape,
+            None => yaml_whitelist_scalar(rest),
+        };
+    }
+    match yaml_whitelist_mapping(body) {
+        Some(shape) => shape,
+        None => Some(yaml_whitelist_scalar(body).unwrap_or("non-generated line")),
+    }
+}
+
+/// Mapping line check: Some(shape) when the line is a mapping
+/// (shape None = clean) or carries a named key-side feature;
+/// None when it is not a mapping line at all.
+fn yaml_whitelist_mapping(body: &str) -> Option<Option<&'static str>> {
+    if let Some(rest) = body.strip_prefix("<<") {
+        if rest.trim_start_matches([' ', '\t']).starts_with(':') {
+            return Some(Some("merge key"));
         }
-        if indent == 0
-            && sbody != "-"
-            && !sbody.starts_with("- ")
-            && yaml_block_key(body).is_none()
-            && !mapping_colon
-        {
-            return Some(format!(
-                "bare top-level scalar / cross-line key at line {line_no}"
-            ));
+    }
+    match body.chars().next() {
+        Some('&') => return Some(Some("anchor")),
+        Some('*') => return Some(Some("alias")),
+        Some('!') => return Some(Some("tag")),
+        Some('?') if body[1..].is_empty() || body[1..].starts_with([' ', '\t']) => {
+            return Some(Some("explicit key"));
         }
-        if yaml_block_scalar_header(body) {
-            block_scalar = Some(indent);
+        Some('{' | '[' | '}' | ']') => return Some(Some("flow collection")),
+        Some('|' | '>') => return Some(Some("block scalar")),
+        _ => {}
+    }
+    let tok = yaml_key_token(body)?;
+    if tok.decoded == "<<" {
+        return Some(Some("merge key"));
+    }
+    if tok.decoded.is_empty()
+        || !tok
+            .decoded
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.' | b'@'))
+    {
+        return None;
+    }
+    let after = tok.rest.trim_start_matches(' ');
+    let value = after.strip_prefix(':')?;
+    if !value.is_empty() && !value.starts_with([' ', '\t']) {
+        return None; // glued colon: plain scalar, not a mapping
+    }
+    Some(yaml_whitelist_scalar(value.trim_start_matches(' ')))
+}
+
+/// Single-line scalar value check (the text after `key:` or
+/// `- `): plain or quoted, optional trailing comment.
+fn yaml_whitelist_scalar(v: &str) -> Option<&'static str> {
+    if v.is_empty() || v.starts_with('#') {
+        return None;
+    }
+    // Generated empty flow (`userpass: {}`) with optional comment.
+    for empty in ["{}", "[]"] {
+        if let Some(rest) = v.strip_prefix(empty) {
+            let rest = rest.trim_start_matches(' ');
+            if rest.is_empty() || rest.starts_with('#') {
+                return None;
+            }
         }
+    }
+    match v.chars().next() {
+        Some('&') => return Some("anchor"),
+        Some('*') => return Some("alias"),
+        Some('!') => return Some("tag"),
+        Some('|' | '>') => return Some("block scalar"),
+        Some('{' | '[' | '}' | ']') => return Some("flow collection"),
+        Some('?') if v[1..].is_empty() || v[1..].starts_with([' ', '\t']) => {
+            return Some("explicit key");
+        }
+        Some('-') if v[1..].starts_with(' ') => return Some("non-generated line"),
+        Some(',' | '@' | '`') => return Some("non-generated line"),
+        Some(':') if v[1..].is_empty() || v[1..].starts_with([' ', '\t']) => {
+            return Some("non-generated line");
+        }
+        Some(q @ ('"' | '\'')) => {
+            let parsed = if q == '"' {
+                yaml_double_quoted(v).map(|(_, rest, _)| rest)
+            } else {
+                yaml_single_quoted(v).map(|(_, rest)| rest)
+            };
+            let Some(rest) = parsed else {
+                return Some("multi-line quoted scalar");
+            };
+            let rest = rest.trim_start_matches(' ');
+            if rest.is_empty() || rest.starts_with('#') {
+                return None;
+            }
+            return Some(match rest.chars().next() {
+                Some('&') => "anchor",
+                Some('*') => "alias",
+                Some('!') => "tag",
+                Some('{' | '[' | '}' | ']') => "flow collection",
+                _ => "non-generated line",
+            });
+        }
+        _ => {}
+    }
+    // Plain scalar: no flow brackets, no tab, no `: ` (a nested
+    // mapping in plain clothing); ` #` starts the comment and
+    // comment bytes never count.
+    let v = match v.find(" #") {
+        Some(i) => &v[..i],
+        None => v,
+    };
+    for c in v.chars() {
+        match c {
+            '{' | '[' | '}' | ']' => return Some("flow collection"),
+            '\t' => return Some("tab in plain scalar"),
+            _ => {}
+        }
+    }
+    if v.contains(": ") || (v.trim_end().ends_with(':') && !v.starts_with(':')) {
+        return Some("non-generated line");
     }
     None
 }

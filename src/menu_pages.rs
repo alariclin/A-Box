@@ -1200,6 +1200,28 @@ pub fn cn_block(lang: &str, status: Text) -> Page {
             (4, key("cn_block_tier_toggle_item")),
             (5, key("cn_block_hktwmo_toggle_item")),
             (6, key("cn_block_ip_merge_toggle_item")),
+            (
+                7,
+                table([
+                    "可选白名单包开关（全部）",
+                    "可選白名單包開關（全部）",
+                    "Optional whitelist packs (all) on/off",
+                    "任意ホワイトリストパック（全部）切替",
+                    "Дополнительные пакеты белого списка (все)",
+                    "بسته‌های اختیاری فهرست سفید (همه)",
+                ]),
+            ),
+            (
+                8,
+                table([
+                    "广告域名拦截开关（仅 Xray）",
+                    "廣告域名攔截開關（僅 Xray）",
+                    "Ads domain block on/off (Xray only)",
+                    "広告ドメイン遮断切替（Xrayのみ）",
+                    "Блокировка рекламы (только Xray)",
+                    "مسدودسازی تبلیغات (فقط Xray)",
+                ]),
+            ),
         ],
     )
     .notes(vec![key("cn_block_explain"), status])

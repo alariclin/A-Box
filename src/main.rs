@@ -328,6 +328,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--outbound",
     "--owner",
     "--packs",
+    "--ads",
     "--pass",
     "--password",
     "--path",
@@ -1665,7 +1666,7 @@ fn deploy_converge(
     // partial failure (N-04): the deploy committed but the
     // mainland block may not be enforced -- never report ordinary
     // success. With cn-block off it stays a note.
-    match cnblock::sync_configs(root) {
+    match cnblock::sync_configs_dialect(root, crate::state::xray_dialect_at(root)) {
         Ok(notes) => changed.extend(notes),
         Err(e) if cn_on => {
             // b23-4: aggregate and keep going (units/prune/
@@ -12736,7 +12737,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             state,
                             schema::whitelist_tier(&policy),
                             schema::policy_bool(&policy, "block_hktwmo", false),
-                            schema::policy_bool(&policy, "ip_merge_apnic", true),
+                            schema::policy_bool(&policy, "ip_merge_apnic", false),
                             cnblock::effective_whitelist(&policy).len()
                         )])
                     }
@@ -12761,6 +12762,18 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                     return Err(std::io::Error::new(
                                         std::io::ErrorKind::InvalidInput,
                                         "bad --hktwmo (want on|off)",
+                                    ))
+                                }
+                            }
+                        }
+                        if let Some(v) = arg("--ads") {
+                            match v.as_str() {
+                                "on" | "true" => updates["block_ads"] = json!(true),
+                                "off" | "false" => updates["block_ads"] = json!(false),
+                                _ => {
+                                    return Err(std::io::Error::new(
+                                        std::io::ErrorKind::InvalidInput,
+                                        "bad --ads (want on|off)",
                                     ))
                                 }
                             }
@@ -12843,7 +12856,10 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             &["xray", "sing-box", "hysteria", "shadowsocks"],
                         );
                         schema::merge_policy(&g.root, &updates, now_epoch())?;
-                        match cnblock::sync_configs(&g.root) {
+                        match cnblock::sync_configs_dialect(
+                            &g.root,
+                            state::xray_dialect_at(&g.root),
+                        ) {
                             Ok(n) => {
                                 notes.extend(n);
                                 // N-15: the switch must reach
@@ -12897,7 +12913,10 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                             &g.root,
                             &["xray", "sing-box", "hysteria", "shadowsocks"],
                         );
-                        let mut notes = cnblock::sync_configs(&g.root)?;
+                        let mut notes = cnblock::sync_configs_dialect(
+                            &g.root,
+                            state::xray_dialect_at(&g.root),
+                        )?;
                         restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
                         Ok(notes)
                     }
@@ -13832,7 +13851,7 @@ fn inspect(g: &Global) -> i32 {
                     st.cn_block_enabled(),
                     st.whitelist_tier(),
                     st.policy_bool("block_hktwmo", false),
-                    st.policy_bool("ip_merge_apnic", true)
+                    st.policy_bool("ip_merge_apnic", false)
                 );
                 println!(
                     "Specified IP (SS_WHITELIST_IP): {}",
@@ -18222,7 +18241,7 @@ impl MenuCtx<'_> {
                 schema::policy_enabled(&policy),
                 schema::whitelist_tier(&policy),
                 schema::policy_bool(&policy, "block_hktwmo", false),
-                schema::policy_bool(&policy, "ip_merge_apnic", true),
+                schema::policy_bool(&policy, "ip_merge_apnic", false),
                 cnblock::effective_whitelist(&policy).len(),
                 cn_whitelist::WHITELIST_ESSENTIAL.len(),
                 cn_whitelist::WHITELIST_SUGGESTED.len(),
@@ -18265,11 +18284,45 @@ impl MenuCtx<'_> {
                         true,
                     );
                 }
+                Flow::Choice(7) => {
+                    let on = if schema::policy_enabled(&policy) {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    let has = policy
+                        .get("optional_packs")
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|a| !a.is_empty());
+                    let packs = if has {
+                        ""
+                    } else {
+                        "kaspersky,lenovo,hoyoverse,geetest,cnai"
+                    };
+                    self.run_phase("cn-block", &[on, "--packs", packs], true);
+                }
+                Flow::Choice(8) => {
+                    let on = if schema::policy_enabled(&policy) {
+                        "on"
+                    } else {
+                        "off"
+                    };
+                    let cur = schema::policy_bool(&policy, "block_ads", false);
+                    self.run_phase(
+                        "cn-block",
+                        &[on, "--ads", if cur { "off" } else { "on" }],
+                        true,
+                    );
+                }
                 Flow::Choice(_) => {
                     if self.gate_refused() {
                         continue;
                     }
-                    let cur = schema::policy_bool(&policy, "ip_merge_apnic", true);
+                    // v229 B4: same write lock as other menu writes.
+                    let Some(_lock) = self.menu_write_lock() else {
+                        continue;
+                    };
+                    let cur = schema::policy_bool(&policy, "ip_merge_apnic", false);
                     let r = schema::merge_policy(
                         self.root(),
                         &json!({"ip_merge_apnic": !cur}),

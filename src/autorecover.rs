@@ -1319,7 +1319,7 @@ pub fn run(root: &Path, exec: &mut dyn Executor, live: bool) -> Outcome {
     // verdict; corrupt policy must not fail open to rc0.
     let cn_on = crate::schema::cn_block_state(root) != "false";
     let mut sync_failed = false;
-    match crate::cnblock::sync_configs(root) {
+    match crate::cnblock::sync_configs_dialect(root, crate::cnblock::xray_dialect_at(root)) {
         Ok(notes) => {
             for n in notes {
                 lines.push(format!("cn-block sync: {n}"));

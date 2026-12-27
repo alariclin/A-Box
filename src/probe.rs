@@ -1775,7 +1775,13 @@ fn reality_probe_client_config_inner(
                     format!("reality probe: xray transport {transport} not probeable"),
                 ));
             }
-            let mut user = serde_json::json!({"id": uuid, "encryption": "none"});
+            // Flat VLESS outbound settings (v228): the legacy
+            // settings.vnext[] shape was REMOVED in xray
+            // 26.12.22; the flat address/port/id shape loads on
+            // both 26.11.9 and 26.12.22 (measured run -test).
+            let mut user = serde_json::json!({
+                "address": "127.0.0.1", "port": inbound_port,
+                "id": uuid, "encryption": "none"});
             // M18: raw is the new Xray name for tcp; Vision
             // inbounds expect the flow under either spelling.
             if matches!(transport, "tcp" | "raw") {
@@ -1805,8 +1811,7 @@ fn reality_probe_client_config_inner(
                 "inbounds": [{"tag": "probe-in", "listen": "127.0.0.1", "port": socks_port,
                     "protocol": "socks", "settings": settings}],
                 "outbounds": [{"tag": "probe-out", "protocol": "vless",
-                    "settings": {"vnext": [{"address": "127.0.0.1", "port": inbound_port,
-                        "users": [user]}]},
+                    "settings": user,
                     "streamSettings": ss}]
             })
         }
@@ -2537,6 +2542,9 @@ while True:
         .unwrap()
         .config;
         assert!(cfg.contains("xtls-rprx-vision") && cfg.contains("www.example.com"));
+        // v228: flat VLESS settings, no removed vnext shape.
+        assert!(!cfg.contains("vnext"), "{cfg}");
+        assert!(cfg.contains("\"address\":\"127.0.0.1\""), "{cfg}");
         // M18: xray raw (= tcp) also carries the Vision flow.
         let cfg = reality_probe_client_config_auth(
             "xray",

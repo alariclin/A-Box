@@ -307,7 +307,7 @@ fn policy_merge_bash_shape() {
     assert_eq!(policy["updated_at"], json!(12345));
     assert_eq!(policy["custom"], json!(7));
     assert!(policy.get("rules").is_none());
-    assert_eq!(policy["whitelist"].as_array().unwrap().len(), 198);
+    assert_eq!(policy["whitelist"].as_array().unwrap().len(), 220);
     assert!(schema::policy_enabled(&policy));
     // Second merge preserves custom + cn_block.
     let policy = schema::merge_policy(&r, &json!({"whitelist_tier": "essential"}), 12346).unwrap();
@@ -321,7 +321,7 @@ fn policy_merge_bash_shape() {
         &json!({"whitelist_tier": "full", "optional_packs": ["lenovo"]}),
         1,
     );
-    assert_eq!(cnblock::effective_whitelist(&packs).len(), 198 + 7);
+    assert_eq!(cnblock::effective_whitelist(&packs).len(), 220 + 7);
 }
 
 #[test]
@@ -345,8 +345,8 @@ fn cnblock_inject_strip_idempotent() {
     // geoip:cn, google
     assert_eq!(rules.len(), 7);
     assert_eq!(rules[0], cnblock::xray_local_dns_rule());
-    // 60 exact full: + 23 shared suffix domain: exemptions.
-    assert_eq!(rules[3]["domain"].as_array().unwrap().len(), 60 + 23);
+    // 60 exact full: + 29 shared suffix domain: exemptions.
+    assert_eq!(rules[3]["domain"].as_array().unwrap().len(), 60 + 29);
     assert!(rules[3]["domain"][0].as_str().unwrap().starts_with("full:"));
     assert_eq!(
         rules[3]["domain"]
@@ -355,7 +355,7 @@ fn cnblock_inject_strip_idempotent() {
             .iter()
             .filter(|d| d.as_str().unwrap().starts_with("domain:"))
             .count(),
-        23
+        29
     );
     assert_eq!(cfg["routing"]["domainStrategy"], json!("IPOnDemand"));
     cnblock::inject_xray(&mut cfg, false, &policy).unwrap();
@@ -375,8 +375,8 @@ fn cnblock_inject_strip_idempotent() {
     assert_eq!(sb, once);
     assert_eq!(sb["route"]["rule_set"][0]["tag"], json!("abox-cn"));
     cnblock::inject_singbox(&mut sb, false, &policy, "/etc/ddr/cn-block").unwrap();
-    // stub+private head + original sniff rule survive cn-off.
-    assert_eq!(sb["route"]["rules"].as_array().unwrap().len(), 3);
+    // stub+private head + sniff/quic-sniff survive cn-off.
+    assert_eq!(sb["route"]["rules"].as_array().unwrap().len(), 4);
     assert!(sb["route"].get("rule_set").is_none());
 
     let yaml = "listen: :443\nauth:\n  type: password\n  password: 'x'\n";
@@ -580,7 +580,7 @@ fn deploy_stack_cli_end_to_end() {
         serde_json::from_str(&fs::read_to_string(r.join("etc/ddr/.cn-block-policy.json")).unwrap())
             .unwrap();
     assert_eq!(policy["cn_block"], json!(true));
-    assert_eq!(policy["whitelist"].as_array().unwrap().len(), 198);
+    assert_eq!(policy["whitelist"].as_array().unwrap().len(), 220);
     let cfg: serde_json::Value = serde_json::from_str(
         &fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap(),
     )

@@ -50,7 +50,7 @@ A-Box развёртывает и обслуживает прокси и сет�
 Выполните на вашем VPS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/8b3fa5082d71d4ad7f92fd32ee9183f1eb25850a/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/82dc1d0f0460293fab1cba30d2a2721929b6c57d/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 - Сторонние зеркала — только канал доставки, а не официальный адрес: скачайте файл, побайтово сверьте его с официальным источником выше (`cmp`) и только потом запускайте. Установщик проверяет подписанную загрузку перед запуском и сообщает на экране, если проверку приходится понизить (нет `python3`/`openssl`).

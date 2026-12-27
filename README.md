@@ -50,7 +50,7 @@ A-Box deploys and maintains proxy and network services on a Linux VPS: it instal
 Run this on your VPS:
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/82dc1d0f0460293fab1cba30d2a2721929b6c57d/install.sh -o A-Box.sh && sudo bash A-Box.sh
+curl -fsSL https://raw.githubusercontent.com/alariclin/A-Box/d29e31723c1f5d009d479f50950560731dd5fa88/install.sh -o A-Box.sh && sudo bash A-Box.sh
 ```
 
 - Third-party mirrors are transport only, not an official endpoint: download, byte-compare against the official source above (`cmp`), and only then run. The installer verifies the signed download before running it, and says so on screen if it must downgrade the check (missing `python3`/`openssl`).

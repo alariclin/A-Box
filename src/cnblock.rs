@@ -191,6 +191,103 @@ pub fn xray_local_dns_rule() -> Value {
 pub fn xray_local_dns_final_rule() -> Value {
     json!({"action":"allow","ip":["127.0.0.53/32"],"port":"53"})
 }
+
+/// Xray outbound dialect (v227): 26.12.22 renamed freedom
+/// `finalRules` to `firewall`, merged blackhole into
+/// freedom+firewall-block, and moved domainStrategy to
+/// streamSettings.sockopt (upstream PR #7281; old spellings
+/// warn, removal version unpublished). CRITICAL: pre-26.12.22
+/// cores silently IGNORE `firewall`, so a new-dialect block
+/// outbound on an old core is plain freedom and leaks every
+/// blocked destination. Generation therefore splits on the
+/// INSTALLED core version; unknown/unparseable = Legacy
+/// (extra warnings, never a leak).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum XrayDialect {
+    Legacy,
+    Firewall,
+}
+
+pub fn xray_dialect_for_version(version: Option<&str>) -> XrayDialect {
+    // First dotted triple in the string ("Xray 26.12.22 ...",
+    // "v26.12.22"); anything else is unknown = Legacy.
+    let parse = |v: &str| -> Option<(u64, u64, u64)> {
+        let b = v.as_bytes();
+        let mut i = 0;
+        while i < b.len() {
+            if b[i].is_ascii_digit() {
+                let mut parts: Vec<u64> = Vec::new();
+                let mut cur = String::new();
+                let mut j = i;
+                while j < b.len() && (b[j].is_ascii_digit() || b[j] == b'.') {
+                    if b[j] == b'.' {
+                        parts.push(cur.parse().ok()?);
+                        cur.clear();
+                    } else {
+                        cur.push(b[j] as char);
+                    }
+                    j += 1;
+                }
+                if !cur.is_empty() {
+                    parts.push(cur.parse().ok()?);
+                }
+                if parts.len() == 3 && parts[0] < 1900 {
+                    return Some((parts[0], parts[1], parts[2]));
+                }
+                i = if j > i + 1 { j } else { i + 1 };
+            } else {
+                i += 1;
+            }
+        }
+        None
+    };
+    match version.and_then(parse) {
+        Some(v) if v >= (26, 12, 22) => XrayDialect::Firewall,
+        _ => XrayDialect::Legacy,
+    }
+}
+
+pub fn xray_direct_outbound(dialect: XrayDialect) -> Value {
+    match dialect {
+        XrayDialect::Legacy => json!({"tag":"direct","protocol":"freedom",
+            "settings":{"domainStrategy":"UseIPv4v6",
+                        "finalRules":[xray_local_dns_final_rule()]}}),
+        XrayDialect::Firewall => json!({"tag":"direct","protocol":"freedom",
+            "settings":{"firewall":[xray_local_dns_final_rule()]},
+            "streamSettings":{"sockopt":{"domainStrategy":"UseIPv4v6"}}}),
+    }
+}
+
+pub fn xray_block_outbound(dialect: XrayDialect) -> Value {
+    match dialect {
+        XrayDialect::Legacy => json!({"tag":"block","protocol":"blackhole"}),
+        XrayDialect::Firewall => json!({"tag":"block","protocol":"freedom",
+            "settings":{"firewall":[{"action":"block","delay":"0","logLevel":"none"}]}}),
+    }
+}
+
+/// True when `o` is a block outbound that actually drops on
+/// SOME core: legacy blackhole, or freedom whose firewall
+/// holds an unconditional block rule (no ip/port/domain
+/// matchers). A freedom "block" without that rule forwards
+/// blocked traffic and must be refused, never kept.
+fn is_valid_block_outbound(o: &Value) -> bool {
+    match o.get("protocol").and_then(|v| v.as_str()) {
+        Some("blackhole") => true,
+        Some("freedom") => o
+            .pointer("/settings/firewall")
+            .and_then(|v| v.as_array())
+            .is_some_and(|rules| {
+                rules.iter().any(|r| {
+                    r.get("action").and_then(|v| v.as_str()) == Some("block")
+                        && r.get("ip").is_none()
+                        && r.get("port").is_none()
+                        && r.get("domain").is_none()
+                })
+            }),
+        _ => false,
+    }
+}
 pub fn sb_local_dns_rule() -> Value {
     json!({"ip_cidr":["127.0.0.53/32"],"port":[53],"outbound":"direct"})
 }
@@ -487,10 +584,20 @@ fn shape_gate(cfg: &Value, path: &[&str], want_array: bool, what: &str) -> io::R
 /// config value. Pure function; caller persists.
 /// Patch the managed direct freedom outbound: UseIPv4v6 plus
 /// the stub finalRules allow (foreign keys/rules preserved).
-fn patch_direct_outbound(cfg: &mut Value) -> io::Result<()> {
+fn patch_direct_outbound(cfg: &mut Value, dialect: XrayDialect) -> io::Result<()> {
     // Existing direct freedom: IPv4-preferred dual-stack egress
-    // (UseIPv4v6, v211; mirrors Hy2 mode 46). Only the managed
-    // direct tag is patched; foreign settings keys survive.
+    // (UseIPv4v6, v211; mirrors Hy2 mode 46) + stub allow, in
+    // the installed core's dialect (v227). Only the managed
+    // direct tag is patched; foreign keys/rules survive --
+    // rules written in the OTHER dialect are migrated into
+    // this one (a new core ignores finalRules once firewall
+    // is non-empty; an old core ignores firewall entirely),
+    // so a half-migrated hand edit never silently loses or
+    // leaks a rule.
+    let (keep, drop) = match dialect {
+        XrayDialect::Legacy => ("finalRules", "firewall"),
+        XrayDialect::Firewall => ("firewall", "finalRules"),
+    };
     if let Some(outs) = cfg.get_mut("outbounds").and_then(|v| v.as_array_mut()) {
         for o in outs.iter_mut() {
             if o.get("tag").and_then(|v| v.as_str()) == Some("direct")
@@ -510,24 +617,67 @@ fn patch_direct_outbound(cfg: &mut Value) -> io::Result<()> {
                     ));
                     }
                 }
-                o["settings"]["domainStrategy"] = json!("UseIPv4v6");
-                // v214: stub allow in freedom finalRules,
-                // foreign finalRules preserved after it.
-                match o["settings"].get("finalRules") {
-                    None => {
-                        o["settings"]["finalRules"] = json!([xray_local_dns_final_rule()]);
-                    }
-                    Some(Value::Array(rules)) => {
-                        if !rules.contains(&xray_local_dns_final_rule()) {
-                            let mut merged = vec![xray_local_dns_final_rule()];
-                            merged.extend(rules.iter().cloned());
-                            o["settings"]["finalRules"] = json!(merged);
+                let mut rules: Vec<Value> = Vec::new();
+                for key in [keep, drop] {
+                    match o["settings"].get(key) {
+                        None => {}
+                        Some(Value::Array(rs)) => {
+                            for r in rs {
+                                if !rules.contains(r) {
+                                    rules.push(r.clone());
+                                }
+                            }
+                        }
+                        Some(_) => {
+                            return Err(invalid(format!(
+                                "xray direct outbound settings.{key} is not an array; refusing cn-block inject"
+                            )));
                         }
                     }
-                    Some(_) => {
-                        return Err(invalid(
-                        "xray direct outbound settings.finalRules is not an array; refusing cn-block inject",
-                    ));
+                }
+                if !rules.contains(&xray_local_dns_final_rule()) {
+                    rules.insert(0, xray_local_dns_final_rule());
+                }
+                o["settings"][keep] = json!(rules);
+                if let Some(obj) = o["settings"].as_object_mut() {
+                    obj.remove(drop);
+                }
+                match dialect {
+                    XrayDialect::Legacy => {
+                        o["settings"]["domainStrategy"] = json!("UseIPv4v6");
+                    }
+                    XrayDialect::Firewall => {
+                        if let Some(obj) = o["settings"].as_object_mut() {
+                            if obj.get("domainStrategy") == Some(&json!("UseIPv4v6")) {
+                                obj.remove("domainStrategy");
+                            }
+                        }
+                        match o.get("streamSettings") {
+                            None => {
+                                o["streamSettings"] =
+                                    json!({"sockopt":{"domainStrategy":"UseIPv4v6"}});
+                            }
+                            Some(v) if v.is_object() => match o["streamSettings"].get("sockopt") {
+                                None => {
+                                    o["streamSettings"]["sockopt"] =
+                                        json!({"domainStrategy":"UseIPv4v6"});
+                                }
+                                Some(sv) if sv.is_object() => {
+                                    o["streamSettings"]["sockopt"]["domainStrategy"] =
+                                        json!("UseIPv4v6");
+                                }
+                                Some(_) => {
+                                    return Err(invalid(
+                                            "xray direct outbound streamSettings.sockopt is not an object; refusing cn-block inject",
+                                        ));
+                                }
+                            },
+                            Some(_) => {
+                                return Err(invalid(
+                                    "xray direct outbound streamSettings is not an object; refusing cn-block inject",
+                                ));
+                            }
+                        }
                     }
                 }
             }
@@ -536,7 +686,60 @@ fn patch_direct_outbound(cfg: &mut Value) -> io::Result<()> {
     Ok(())
 }
 
+/// Ensure the managed block outbound exists AND matches the
+/// installed core's dialect. A valid other-dialect block
+/// (blackhole on a new core, freedom+firewall on an old one)
+/// is converted in place -- the tag is managed and the intent
+/// (drop) is unambiguous. A freedom "block" with no
+/// unconditional firewall block rule forwards blocked traffic:
+/// refuse, never keep (shard-29 #9, extended v227).
+fn ensure_block_outbound(cfg: &mut Value, dialect: XrayDialect, create: bool) -> io::Result<()> {
+    let mut outs = cfg
+        .get("outbounds")
+        .and_then(|v| v.as_array())
+        .cloned()
+        .unwrap_or_default();
+    let hits: Vec<usize> = outs
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.get("tag").and_then(|v| v.as_str()) == Some("block"))
+        .map(|(i, _)| i)
+        .collect();
+    if hits.len() > 1 {
+        return Err(invalid(
+            "duplicate outbound tag \"block\"; refusing cn-block inject",
+        ));
+    }
+    match hits.first() {
+        Some(&i) => {
+            if !is_valid_block_outbound(&outs[i]) {
+                return Err(invalid(
+                    "outbound tag \"block\" exists but does not drop traffic                      (not blackhole, no unconditional firewall block rule); refusing to inject",
+                ));
+            }
+            outs[i] = xray_block_outbound(dialect);
+            cfg["outbounds"] = json!(outs);
+        }
+        None if create => {
+            outs.push(xray_block_outbound(dialect));
+            cfg["outbounds"] = json!(outs);
+        }
+        None => {}
+    }
+    Ok(())
+}
+
 pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> {
+    // Unknown installed version: Legacy (safe on every core).
+    inject_xray_dialect(cfg, on, policy, XrayDialect::Legacy)
+}
+
+pub fn inject_xray_dialect(
+    cfg: &mut Value,
+    on: bool,
+    policy: &Value,
+    dialect: XrayDialect,
+) -> io::Result<()> {
     if !cfg.is_object() {
         return Err(invalid("xray config must be an object"));
     }
@@ -610,8 +813,9 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
             cfg["routing"]["domainStrategy"] = json!("AsIs");
         }
         if had_seg || had_dns {
-            patch_direct_outbound(cfg)?;
+            patch_direct_outbound(cfg, dialect)?;
         }
+        ensure_block_outbound(cfg, dialect, false)?;
         return Ok(());
     }
     let wl = effective_whitelist(policy);
@@ -674,21 +878,9 @@ pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> 
     out.extend(rest[priv_at + head_len..].iter().cloned());
     cfg["routing"]["rules"] = json!(out);
     cfg["routing"]["domainStrategy"] = json!("IPOnDemand");
-    ensure_outbound(
-        cfg,
-        "direct",
-        json!({"protocol":"freedom","tag":"direct",
-               "settings":{"domainStrategy":"UseIPv4v6",
-                           "finalRules":[xray_local_dns_final_rule()]}}),
-        true,
-    )?;
-    patch_direct_outbound(cfg)?;
-    ensure_outbound(
-        cfg,
-        "block",
-        json!({"protocol":"blackhole","tag":"block"}),
-        false,
-    )?;
+    ensure_outbound(cfg, "direct", xray_direct_outbound(dialect), true)?;
+    patch_direct_outbound(cfg, dialect)?;
+    ensure_block_outbound(cfg, dialect, true)?;
     Ok(())
 }
 
@@ -4908,6 +5100,120 @@ mod round17_cnblock {
             assert!(inject_hy2_yaml(text, true, &pol()).is_err(), "{text:?}");
             let off = inject_hy2_yaml(text, false, &pol()).unwrap();
             assert!(off.contains("geosite:cn"), "{text:?} off: {off}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod xray_dialect_v227 {
+    use super::*;
+    fn pol() -> Value {
+        json!({"version":1,"cn_block":true,"whitelist_tier":"essential"})
+    }
+    fn out(cfg: &Value, tag: &str) -> Value {
+        cfg["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == tag)
+            .unwrap()
+            .clone()
+    }
+    #[test]
+    fn dialect_splits_on_installed_version() {
+        assert_eq!(xray_dialect_for_version(None), XrayDialect::Legacy);
+        assert_eq!(
+            xray_dialect_for_version(Some("garbage")),
+            XrayDialect::Legacy
+        );
+        assert_eq!(
+            xray_dialect_for_version(Some("26.11.9")),
+            XrayDialect::Legacy
+        );
+        assert_eq!(
+            xray_dialect_for_version(Some("Xray 26.12.22 (Xray, Penetrates Everything.)")),
+            XrayDialect::Firewall
+        );
+        assert_eq!(
+            xray_dialect_for_version(Some("v26.12.22")),
+            XrayDialect::Firewall
+        );
+        assert_eq!(
+            xray_dialect_for_version(Some("27.1.1")),
+            XrayDialect::Firewall
+        );
+    }
+    #[test]
+    fn firewall_inject_shape_and_idempotent() {
+        let mut cfg = json!({"routing":{"rules":[]},"outbounds":[]});
+        inject_xray_dialect(&mut cfg, true, &pol(), XrayDialect::Firewall).unwrap();
+        let direct = out(&cfg, "direct");
+        assert_eq!(
+            direct["settings"]["firewall"][0],
+            xray_local_dns_final_rule()
+        );
+        assert!(direct["settings"].get("finalRules").is_none());
+        assert!(direct["settings"].get("domainStrategy").is_none());
+        assert_eq!(
+            direct["streamSettings"]["sockopt"]["domainStrategy"],
+            json!("UseIPv4v6")
+        );
+        let block = out(&cfg, "block");
+        assert_eq!(block["protocol"], json!("freedom"));
+        assert_eq!(block["settings"]["firewall"][0]["action"], json!("block"));
+        let once = cfg.clone();
+        inject_xray_dialect(&mut cfg, true, &pol(), XrayDialect::Firewall).unwrap();
+        assert_eq!(cfg, once);
+        // Off keeps the new dialect (private head still routes).
+        inject_xray_dialect(&mut cfg, false, &pol(), XrayDialect::Firewall).unwrap();
+        assert_eq!(out(&cfg, "block")["protocol"], json!("freedom"));
+    }
+    #[test]
+    fn dialect_conversion_both_ways_preserves_foreign_rules() {
+        // Legacy config with a foreign finalRule -> Firewall.
+        let foreign = json!({"action":"block","ip":["203.0.113.0/24"]});
+        let mut cfg = json!({"routing":{"rules":[]},
+            "outbounds":[
+                {"tag":"direct","protocol":"freedom",
+                 "settings":{"domainStrategy":"UseIPv4v6",
+                             "finalRules":[xray_local_dns_final_rule(), foreign.clone()]}},
+                {"tag":"block","protocol":"blackhole"}]});
+        inject_xray_dialect(&mut cfg, true, &pol(), XrayDialect::Firewall).unwrap();
+        let direct = out(&cfg, "direct");
+        assert!(direct["settings"]["firewall"]
+            .as_array()
+            .unwrap()
+            .contains(&foreign));
+        assert!(direct["settings"].get("finalRules").is_none());
+        assert_eq!(out(&cfg, "block")["protocol"], json!("freedom"));
+        // Downgrade back: firewall rules migrate to finalRules,
+        // block returns to blackhole (old core ignores firewall).
+        inject_xray_dialect(&mut cfg, true, &pol(), XrayDialect::Legacy).unwrap();
+        let direct = out(&cfg, "direct");
+        assert!(direct["settings"]["finalRules"]
+            .as_array()
+            .unwrap()
+            .contains(&foreign));
+        assert!(direct["settings"].get("firewall").is_none());
+        assert_eq!(direct["settings"]["domainStrategy"], json!("UseIPv4v6"));
+        assert_eq!(out(&cfg, "block")["protocol"], json!("blackhole"));
+    }
+    #[test]
+    fn freedom_block_without_block_rule_refused() {
+        for dialect in [XrayDialect::Legacy, XrayDialect::Firewall] {
+            for block in [
+                json!({"tag":"block","protocol":"freedom"}),
+                json!({"tag":"block","protocol":"freedom",
+                       "settings":{"firewall":[{"action":"block","ip":["10.0.0.0/8"]}]}}),
+                json!({"tag":"block","protocol":"freedom",
+                       "settings":{"firewall":[{"action":"allow"}]}}),
+            ] {
+                let mut cfg = json!({"routing":{"rules":[]},"outbounds":[block]});
+                assert!(
+                    inject_xray_dialect(&mut cfg, true, &pol(), dialect).is_err(),
+                    "{dialect:?} {cfg}"
+                );
+            }
         }
     }
 }

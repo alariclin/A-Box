@@ -1516,7 +1516,12 @@ fn deploy_converge(
                 let text = strict_config_text(rel, data)?;
                 let mut cfg = jsonc::parse_jsonc(&text)
                     .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
-                cnblock::inject_xray(&mut cfg, cn_on, &policy)?;
+                cnblock::inject_xray_dialect(
+                    &mut cfg,
+                    cn_on,
+                    &policy,
+                    state::xray_dialect_at(root),
+                )?;
                 *data = format!(
                     "{}\n",
                     serde_json::to_string_pretty(&cfg).map_err(std::io::Error::other)?
@@ -5796,7 +5801,7 @@ fn winbounds(
     if singbox {
         cnblock::inject_singbox(&mut cfg, cn_on, &policy, "/etc/ddr/cn-block")?;
     } else {
-        cnblock::inject_xray(&mut cfg, cn_on, &policy)?;
+        cnblock::inject_xray_dialect(&mut cfg, cn_on, &policy, state::xray_dialect_at(root))?;
     }
     let mut derived: Vec<(String, Vec<u8>, u32)> = Vec::new();
     if singbox

@@ -658,6 +658,12 @@ fn spawn_probe_reader(
     })
 }
 
+/// Dialect of the xray binary installed under `root`
+/// (safe pinned-fd version probe; absent = Legacy, v227).
+pub fn xray_dialect_at(root: &Path) -> crate::cnblock::XrayDialect {
+    crate::cnblock::xray_dialect_for_version(probe_binary_version(root, "xray", "xray").as_deref())
+}
+
 pub(crate) fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Option<String> {
     use std::os::unix::io::{AsRawFd, FromRawFd};
     use std::os::unix::process::CommandExt;

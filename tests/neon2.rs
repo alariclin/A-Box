@@ -423,7 +423,7 @@ fn ss_acl_sync_wires_unit() {
         unit.contains("--acl /etc/ddr/cn-block/ss-cn.acl"),
         "unit: {unit}"
     );
-    // Off: --acl unwired.
+    // Off: private-only base ACL stays wired (v229 B3).
     write(
         &r,
         "etc/ddr/.cn-block-policy.json",
@@ -432,7 +432,11 @@ fn ss_acl_sync_wires_unit() {
     );
     cnblock::sync_configs(&r).unwrap();
     let unit = fs::read_to_string(r.join("etc/systemd/system/shadowsocks.service")).unwrap();
-    assert!(!unit.contains("--acl"), "unit still wired: {unit}");
+    assert!(
+        unit.contains("--acl /etc/ddr/cn-block/ss-base.acl"),
+        "base acl not wired: {unit}"
+    );
+    assert!(r.join("etc/ddr/cn-block/ss-base.acl").exists());
 }
 
 // 7) hy2 acl markers: Bash-shaped acl blocks (file form / inline

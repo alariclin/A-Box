@@ -245,7 +245,7 @@ fn menu_cli_toolbox_submenu_dispatch() {
     assert!(out.contains("Invalid input: P"), "{out}");
     assert!(out.contains("Status: off; whitelist tier: full"), "{out}");
     assert!(
-        out.contains("whitelist domains: 198 (60 essential + 138 suggested)"),
+        out.contains("whitelist domains: 220 (60 essential + 160 suggested)"),
         "{out}"
     );
     assert!(out.contains("Enable mainland blacklist"), "{out}");

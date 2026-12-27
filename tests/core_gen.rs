@@ -420,7 +420,7 @@ fn xray_config_fields_and_cn_block_whitelist_first() {
     // Phase5: cn-block segment is injected by cnblock (Bash shape);
     // generator emits the api head rule first, then the loopback
     // block rule it inserts after.
-    assert_eq!(rules.len(), 5); // api/stub-dns/private/BT/ads
+    assert_eq!(rules.len(), 4); // api/stub-dns/private/BT (ads opt-in v229)
     assert_eq!(rules[0]["inboundTag"][0], "api");
     assert_eq!(rules[0]["outboundTag"], "api");
     assert_eq!(rules[1], cnblock::xray_local_dns_rule());
@@ -471,9 +471,10 @@ fn singbox_config_fields_and_cn_rulesets() {
     assert_eq!(parsed["inbounds"][1]["method"], "2022-blake3-aes-256-gcm");
     assert_eq!(parsed["inbounds"][2]["listen_port"], 8444);
     let rules = parsed["route"]["rules"].as_array().unwrap();
-    assert_eq!(rules.len(), 5); // sniff/resolve/stub-dns/private/BT
+    assert_eq!(rules.len(), 6); // sniff/quic-sniff/resolve/stub-dns/private/BT
     assert_eq!(rules[0]["action"], "sniff");
-    assert_eq!(rules[2], cnblock::sb_local_dns_rule());
+    assert_eq!(rules[1]["sniffer"][0], "quic");
+    assert_eq!(rules[3], cnblock::sb_local_dns_rule());
     assert!(parsed["route"].get("rule_set").is_none());
 }
 

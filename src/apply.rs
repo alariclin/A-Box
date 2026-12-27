@@ -588,7 +588,7 @@ pub fn apply_config(root: &Path, cmd: &str, m: &Value) -> io::Result<Vec<String>
                 // live xray/sing-box/hysteria/ss configs. A sync
                 // failure is reported as committed-but-not-synced,
                 // never as rolled back and never as success.
-                match cnblock::sync_configs(root) {
+                match cnblock::sync_configs_dialect(root, cnblock::xray_dialect_at(root)) {
                     Ok(notes) => changed.extend(notes),
                     Err(e) => {
                         return Err(io::Error::new(

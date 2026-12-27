@@ -198,7 +198,10 @@ fn leg1_xray_config_bash_shape() {
     let cfg = read(&r, "usr/local/etc/xray/config.json");
     assert!(cfg.contains("\"IPOnDemand\""), "domainStrategy: {cfg}");
     assert!(cfg.contains("bittorrent"), "BT block rule");
-    assert!(cfg.contains("geosite:category-ads-all"), "ads block rule");
+    assert!(
+        !cfg.contains("geosite:category-ads-all"),
+        "ads opt-in default off v229"
+    );
     assert!(cfg.contains("\"target\""), "reality target");
     assert!(cfg.contains("\"minClientVer\""), "reality minClientVer");
     assert!(

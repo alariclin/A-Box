@@ -796,6 +796,13 @@ pub fn apply_units(root: &Path, cores: &[&str], init: Init) -> io::Result<Vec<St
     }
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
+        if cores.contains(&"shadowsocks") {
+            tx.write(
+                crate::cnblock::SS_BASE_ACL_REL,
+                crate::cnblock::ss_base_acl_text().as_bytes(),
+                0o644,
+            )?;
+        }
         for core in cores {
             let svc = core_service(core)?;
             // shadowsocks cn-block: --acl wiring comes from policy at
@@ -820,7 +827,9 @@ pub fn apply_units(root: &Path, cores: &[&str], init: Init) -> io::Result<Vec<St
                     args_owned = format!("{} --acl {acl}", svc.args);
                     &args_owned
                 } else {
-                    svc.args
+                    // v229 B3: private-only base ACL stays wired.
+                    args_owned = format!("{} --acl /etc/ddr/cn-block/ss-base.acl", svc.args);
+                    &args_owned
                 }
             } else {
                 svc.args

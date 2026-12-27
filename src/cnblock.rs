@@ -34,6 +34,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeSet;
 #[cfg(test)]
 use std::fs;
+use std::fs::File;
 use std::io;
 use std::path::Path;
 
@@ -454,6 +455,12 @@ pub const EXEMPT_SUFFIXES: &[&str] = &[
     "apple-mapkit.com",
     "itunes.apple.com",
     "download.prss.microsoft.com",
+    "downloads.prss.microsoft.com",
+    "dl.playstation.net",
+    "update.playstation.net",
+    "globalsign.net",
+    "globalsigncdn.com",
+    "alphassl.com",
     "dl.delivery.mp.microsoft.com",
     "windowsupdate.com",
     "cdn.office.net",
@@ -729,6 +736,7 @@ fn ensure_block_outbound(cfg: &mut Value, dialect: XrayDialect, create: bool) ->
     Ok(())
 }
 
+#[cfg(test)]
 pub fn inject_xray(cfg: &mut Value, on: bool, policy: &Value) -> io::Result<()> {
     // Unknown installed version: Legacy (safe on every core).
     inject_xray_dialect(cfg, on, policy, XrayDialect::Legacy)
@@ -767,9 +775,14 @@ pub fn inject_xray_dialect(
         })
         .collect();
     if !on {
+        let mut rest = rest;
+        if !schema::policy_bool(policy, "block_ads", false) {
+            rest.retain(|r| {
+                *r != json!({"type":"field","domain":["geosite:category-ads-all"],"outboundTag":"block"})
+            });
+        }
         // Private-space depth (v211): stripping cn-block leaves
         // the full private reject behind, after the head rules.
-        let mut rest = rest;
         if had_seg && !rest.iter().any(|r| *r == seg[0]) {
             let at = rest
                 .iter()
@@ -825,7 +838,7 @@ pub fn inject_xray_dialect(
     // the whitelist rule, never before it.
     let ads_rule =
         json!({"type":"field","domain":["geosite:category-ads-all"],"outboundTag":"block"});
-    let had_ads = rest.contains(&ads_rule);
+    let _had_ads = rest.contains(&ads_rule);
     let rest: Vec<Value> = rest.into_iter().filter(|r| *r != ads_rule).collect();
     let priv_at = rest
         .iter()
@@ -866,7 +879,10 @@ pub fn inject_xray_dialect(
             "domain": domains,
             "outboundTag":"direct"}));
     }
-    if had_ads {
+    // v229 B7: ads block is opt-in (policy block_ads, default
+    // off, parity with the other cores); legacy had_ads alone
+    // no longer keeps 218k ads rules silently in force.
+    if schema::policy_bool(policy, "block_ads", false) {
         out.push(ads_rule);
     }
     out.push(seg[1].clone());
@@ -1042,6 +1058,8 @@ pub fn inject_singbox(
         if had_seg && !rest.iter().any(|r| *r == seg[0]) {
             let is_head = |r: &Value| {
                 *r == json!({"network":["tcp"],"action":"sniff"})
+                    || *r
+                        == json!({"network":["udp"],"port":[443],"action":"sniff","sniffer":["quic"]})
                     || *r == json!({"action":"resolve"})
                     || *r == json!({"ip_cidr":["127.0.0.0/8","::1/128"],"action":"reject"})
                     || *r == seg[0]
@@ -1070,6 +1088,7 @@ pub fn inject_singbox(
     let hktwmo = schema::policy_bool(policy, "block_hktwmo", false);
     let is_head = |r: &Value| {
         *r == json!({"network":["tcp"],"action":"sniff"})
+            || *r == json!({"network":["udp"],"port":[443],"action":"sniff","sniffer":["quic"]})
             || *r == json!({"action":"resolve"})
             || *r == json!({"ip_cidr":["127.0.0.0/8","::1/128"],"action":"reject"})
             || *r == json!({"ip_cidr":SB_PRIVATE_CIDRS,"action":"reject"})
@@ -1080,6 +1099,17 @@ pub fn inject_singbox(
         .position(|r| *r != json!({"protocol":"bittorrent","action":"reject"}))
         .unwrap_or(rest.len() - priv_at);
     let mut out: Vec<Value> = rest[..priv_at].to_vec();
+    // v229 B5: QUIC/HTTP3 SNI sniff (udp:443 only) so IP-form
+    // destinations get whitelist/cn domain judgement too.
+    let quic_sniff = json!({"network":["udp"],"port":[443],"action":"sniff","sniffer":["quic"]});
+    if !out.contains(&quic_sniff) {
+        let at = out
+            .iter()
+            .position(|r| *r == json!({"network":["tcp"],"action":"sniff"}))
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        out.insert(at, quic_sniff);
+    }
     // v213: 127.0.0.53:53 direct before the private reject
     // (after sniff/resolve heads).
     let dns_at = out
@@ -1796,9 +1826,11 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
                         match (dno, dwire) {
                             (1, 0) => ty = varint_value(dp),
                             (2, 2) => val = String::from_utf8_lossy(dp).into_owned(),
-                            // Domain attribute (@cn etc.): conditional
-                            // entry; unconditional inclusion widens
-                            // the set (B-C27). Drop + count below.
+                            // Domain attribute (@cn etc.) is an
+                            // optional filter tag: bare geosite:<cat>
+                            // matches ALL entries incl. attributed
+                            // ones (Xray/Hy2 semantics, v229 B2).
+                            // Dropping them emptied geosite-tiktok.
                             (3, 2) => has_attr = true,
                             _ => {}
                         }
@@ -1814,7 +1846,8 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
                         } else {
                             val.to_ascii_lowercase()
                         };
-                        domains.push((if has_attr { u64::MAX } else { ty }, val));
+                        let _ = has_attr;
+                        domains.push((ty, val));
                     }
                 }
                 _ => {}
@@ -2342,7 +2375,7 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
         ));
     }
     let policy = schema::load_policy(root);
-    let ip_merge = schema::policy_bool(&policy, "ip_merge_apnic", true);
+    let ip_merge = schema::policy_bool(&policy, "ip_merge_apnic", false);
     let mut apnic_note = "apnic=off".to_string();
     if ip_merge {
         let apnic_path = root.join(geo_dir_rel).join("delegated-apnic-latest");
@@ -2411,6 +2444,10 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
             .into_bytes(),
         ),
         (format!("{dir}/ss-cn.acl"), ss_cn.into_bytes()),
+        (
+            format!("{dir}/ss-base.acl"),
+            ss_base_acl_text().into_bytes(),
+        ),
         (format!("{dir}/ss-cn-hktwmo.acl"), ss_hktwmo.into_bytes()),
         (
             format!("{dir}/full.txt"),
@@ -2465,6 +2502,15 @@ pub fn derive_artifacts(root: &Path, geo_dir_rel: &str) -> io::Result<Vec<String
     let notes = schema::record_family(root, "cn-block", schema::Init::detect(root))?;
     changed.extend(notes);
     Ok(changed)
+}
+
+pub const SS_BASE_ACL_REL: &str = "etc/ddr/cn-block/ss-base.acl";
+
+/// v229 B3: private-space-only ACL, always wired for native
+/// shadowsocks-rust even with cn-block off (SSRF/IMDS guard,
+/// parity with the other three cores since v211).
+pub fn ss_base_acl_text() -> String {
+    ss_acl_text_exempt(&GeoSets::default(), &BTreeSet::new(), &[], &[], &[]).0
 }
 
 /// SS ACL file for the current policy (hktwmo variant when on).
@@ -2750,7 +2796,383 @@ pub fn check_hy2_geo_readable(root: &Path) -> io::Result<()> {
 /// artifacts), then all writes land in ONE Tx. A failure on any
 /// core leaves every config byte-identical -- never xray synced
 /// and hy2 not.
+fn parse_version_probe(v: &str) -> Option<(u64, u64, u64)> {
+    // core_binary_version greps v?[0-9]+\.[0-9]+\.[0-9]+
+    let bytes = v.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            let mut parts = Vec::new();
+            let mut cur = String::new();
+            let mut j = i;
+            while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'.') {
+                if bytes[j] == b'.' {
+                    parts.push(cur.clone());
+                    cur.clear();
+                } else {
+                    cur.push(bytes[j] as char);
+                }
+                j += 1;
+            }
+            parts.push(cur);
+            // B-C25: exactly 3 parts (a 4-part run is an IP),
+            // first component not a calendar year (a date), and
+            // overflow continues the scan instead of giving up.
+            if parts.len() == 3 && parts.iter().all(|p| !p.is_empty() && p.len() <= 6) {
+                if let (Ok(a), Ok(b), Ok(c)) = (
+                    parts[0].parse::<u64>(),
+                    parts[1].parse::<u64>(),
+                    parts[2].parse::<u64>(),
+                ) {
+                    if a < 1900 {
+                        return Some((a, b, c));
+                    }
+                }
+            }
+            // Skip the whole digit/dot run: rescanning inside
+            // an IP/date finds a spurious 3-part tail.
+            i = if j > start + 1 { j } else { start + 1 };
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+/// Pinned-fd binary probe (moved from state.rs v229 B1 so
+/// every sync caller shares the installed-core dialect).
+fn open_pinned_binary(fs_root: &Path, bin: &str) -> Option<File> {
+    use std::ffi::CString;
+    use std::io::{Read as _, Seek as _};
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    let prod = fs_root == Path::new("/");
+    let euid = unsafe { libc::geteuid() };
+    let owner_ok = |uid: u32| uid == 0 || (!prod && uid == euid);
+    let fstat = |fd: i32| -> Option<libc::stat> {
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstat(fd, &mut st) } != 0 {
+            return None;
+        }
+        Some(st)
+    };
+    // fs_root itself is the operator-chosen root ("/" in
+    // production, a sandbox dir in tests) and is not
+    // second-guessed for symlink-ness; everything under it is.
+    let c = CString::new(fs_root.as_os_str().as_bytes()).ok()?;
+    let fd = unsafe {
+        libc::open(
+            c.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut cur = unsafe { File::from_raw_fd(fd) };
+    for comp in ["usr", "local", "bin"] {
+        let c = CString::new(comp).ok()?;
+        let fd = unsafe {
+            libc::openat(
+                cur.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return None;
+        }
+        cur = unsafe { File::from_raw_fd(fd) };
+        let st = fstat(cur.as_raw_fd())?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFDIR || !owner_ok(st.st_uid) {
+            return None;
+        }
+    }
+    let c = CString::new(bin).ok()?;
+    let fd = unsafe {
+        libc::openat(
+            cur.as_raw_fd(),
+            c.as_ptr(),
+            // v207: O_NONBLOCK so a planted FIFO cannot hang the
+            // open before the regular-file check rejects it.
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
+        )
+    };
+    if fd < 0 {
+        return None;
+    }
+    let mut file = unsafe { File::from_raw_fd(fd) };
+    let st = fstat(file.as_raw_fd())?;
+    // N-23: only a real ELF binary, executable, not
+    // group/other-writable, acceptably owned, is executed; a
+    // script or writable/foreign-owned file reports no version.
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG
+        || st.st_mode & 0o111 == 0
+        || st.st_mode & 0o022 != 0
+        || !owner_ok(st.st_uid)
+    {
+        return None;
+    }
+    let mut magic = [0u8; 4];
+    file.read_exact(&mut magic).ok()?;
+    if &magic != b"\x7fELF" {
+        return None;
+    }
+    file.seek(std::io::SeekFrom::Start(0)).ok()?;
+    Some(file)
+}
+
+/// Reader thread for one probe pipe (ds109): non-blocking reads
+/// so the thread always observes `cancel` and can be joined --
+/// a grandchild inheriting the pipe and staying silent must
+/// not leak the thread/fd. Forwarding is budget-capped across
+/// both streams (`forwarded` never lets more than the retain
+/// cap plus one chunk into the bounded channel), excess output
+/// is read and dropped, and a full channel drops rather than
+/// blocks. Spawn failure is an error, never a panic.
+pub(crate) fn spawn_probe_reader(
+    pipe: Box<dyn std::io::Read + Send>,
+    pipe_fd: i32,
+    tx: std::sync::mpsc::SyncSender<Vec<u8>>,
+    forwarded: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    cap: usize,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    use std::sync::atomic::Ordering;
+    // O_NONBLOCK on the read end; the child's write end is a
+    // separate file description and is unaffected.
+    let flags = unsafe { libc::fcntl(pipe_fd, libc::F_GETFL) };
+    if flags < 0 || unsafe { libc::fcntl(pipe_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    std::thread::Builder::new().spawn(move || {
+        let mut pipe = pipe;
+        let mut buf = [0u8; 8192];
+        let mut pending: Vec<u8> = Vec::new();
+        let mut pending_since = std::time::Instant::now();
+        let flush = |pending: &mut Vec<u8>| {
+            if pending.is_empty() {
+                return;
+            }
+            // Budget: stop forwarding once the retain cap has
+            // been sent; the rest is drained and dropped.
+            if forwarded.fetch_add(pending.len(), Ordering::Relaxed) < cap {
+                // Bounded channel: drop on full instead of
+                // blocking past cancel.
+                let _ = tx.try_send(std::mem::take(pending));
+            } else {
+                pending.clear();
+            }
+        };
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                break;
+            }
+            match pipe.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if pending.is_empty() {
+                        pending_since = std::time::Instant::now();
+                    }
+                    pending.extend_from_slice(&buf[..n]);
+                    if pending.len() >= 4096 {
+                        flush(&mut pending);
+                    }
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if !pending.is_empty()
+                        && pending_since.elapsed() >= std::time::Duration::from_millis(50)
+                    {
+                        flush(&mut pending);
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(1));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        if !cancel.load(Ordering::Relaxed) {
+            flush(&mut pending);
+        }
+    })
+}
+
+/// Dialect of the xray binary installed under `root`
+/// (safe pinned-fd version probe; absent = Legacy, v227).
+pub fn xray_dialect_at(root: &Path) -> XrayDialect {
+    xray_dialect_for_version(probe_binary_version(root, "xray", "xray").as_deref())
+}
+
+pub fn probe_binary_version(fs_root: &Path, core: &str, bin: &str) -> Option<String> {
+    use std::os::unix::io::{AsRawFd, FromRawFd};
+    use std::os::unix::process::CommandExt;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::sync::Arc;
+    // N31/N-23 checks happen on the pinned fd; exec goes
+    // through /proc/self/fd/<fd> (CLOEXEC cleared in the child
+    // via pre_exec) so the validated inode is what runs.
+    let pinned = open_pinned_binary(fs_root, bin)?;
+    // v207: dup to >=3 -- if a std descriptor was closed before
+    // the open, the pinned fd can be 0/1/2 and child stdio setup
+    // would overwrite it, exec'ing the wrong file.
+    let dup_fd = unsafe { libc::fcntl(pinned.as_raw_fd(), libc::F_DUPFD_CLOEXEC, 3) };
+    if dup_fd < 0 {
+        return None;
+    }
+    let pinned = unsafe { std::fs::File::from_raw_fd(dup_fd) };
+    let pinned_fd = pinned.as_raw_fd();
+    let prog = format!("/proc/self/fd/{pinned_fd}");
+    let arg_sets: &[&[&str]] = if core == "shadowsocks" {
+        &[&["--version"], &["-V"], &["version"]]
+    } else {
+        &[&["version"], &["--version"], &["-version"]]
+    };
+    const RETAIN_CAP: usize = 128 * 1024;
+    for args in arg_sets {
+        let mut cmd = crate::safe_open::hardened_command(&prog);
+        cmd.args(*args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            // Own process group: timeout killpg reaches
+            // grandchildren holding the pipes too (H-04 shape).
+            .process_group(0);
+        unsafe {
+            cmd.pre_exec(move || {
+                let flags = libc::fcntl(pinned_fd, libc::F_GETFD);
+                if flags < 0 || libc::fcntl(pinned_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0
+                {
+                    return Err(std::io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn().ok()?;
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<u8>>(64);
+        let forwarded = Arc::new(AtomicUsize::new(0));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut readers = Vec::new();
+        let mut spawn_failed = false;
+        for pipe in [
+            child.stdout.take().map(|p| {
+                let fd = p.as_raw_fd();
+                (Box::new(p) as Box<dyn std::io::Read + Send>, fd)
+            }),
+            child.stderr.take().map(|p| {
+                let fd = p.as_raw_fd();
+                (Box::new(p) as Box<dyn std::io::Read + Send>, fd)
+            }),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            match spawn_probe_reader(
+                pipe.0,
+                pipe.1,
+                tx.clone(),
+                Arc::clone(&forwarded),
+                Arc::clone(&cancel),
+                RETAIN_CAP,
+            ) {
+                Ok(h) => readers.push(h),
+                Err(_) => spawn_failed = true,
+            }
+        }
+        drop(tx);
+        if spawn_failed {
+            unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+            let _ = child.kill();
+            let _ = child.wait();
+            cancel.store(true, Ordering::Relaxed);
+            for h in readers {
+                let _ = h.join();
+            }
+            return None;
+        }
+        let mut retained: Vec<u8> = Vec::new();
+        let drain_available = |retained: &mut Vec<u8>| {
+            while let Ok(chunk) = rx.try_recv() {
+                if retained.len() < RETAIN_CAP {
+                    let take = (RETAIN_CAP - retained.len()).min(chunk.len());
+                    retained.extend_from_slice(&chunk[..take]);
+                }
+            }
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        let status = loop {
+            drain_available(&mut retained);
+            match child.try_wait() {
+                Ok(Some(st)) => break Some(st),
+                Ok(None) if std::time::Instant::now() >= deadline => {
+                    // Kill the whole group before reaping: the
+                    // un-reaped child pins the pgid against reuse.
+                    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
+                Err(_) => {
+                    unsafe { libc::killpg(child.id() as libc::pid_t, libc::SIGKILL) };
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+            }
+        };
+        // N-60: a non-zero exit (glibc/loader error printing a
+        // version-looking string) is not a version.
+        let mut found = None;
+        if status.is_some_and(|st| st.success()) {
+            // Collect the tail the readers already pulled from
+            // the pipes; one idle grace at most, never a hang.
+            let grace_end = std::time::Instant::now() + std::time::Duration::from_millis(500);
+            loop {
+                let remain = grace_end.saturating_duration_since(std::time::Instant::now());
+                if remain.is_zero() {
+                    break;
+                }
+                match rx.recv_timeout(remain.min(std::time::Duration::from_millis(100))) {
+                    Ok(chunk) => {
+                        if retained.len() < RETAIN_CAP {
+                            let take = (RETAIN_CAP - retained.len()).min(chunk.len());
+                            retained.extend_from_slice(&chunk[..take]);
+                        }
+                    }
+                    Err(_) => break, // Disconnected or Timeout
+                }
+            }
+            // Probe stdout is not a file: lossy decode for the
+            // version grep is intended here.
+            let text = String::from_utf8_lossy(&retained);
+            if let Some((a, b, c)) = parse_version_probe(&text) {
+                found = Some(format!("{a}.{b}.{c}"));
+            }
+        }
+        // Always cancel + join: no detached reader threads or
+        // pipe fds survive the probe, even if a grandchild
+        // still holds a pipe open.
+        cancel.store(true, Ordering::Relaxed);
+        for h in readers {
+            let _ = h.join();
+        }
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+#[cfg(test)]
 pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
+    sync_configs_dialect(root, XrayDialect::Legacy)
+}
+
+/// v229 B1: production callers pass the installed-core dialect;
+/// the Legacy wrapper above is only for standalone tests. A
+/// hardcoded Legacy here silently rolled Firewall configs back.
+pub fn sync_configs_dialect(root: &Path, dialect: XrayDialect) -> io::Result<Vec<String>> {
     // A policy file that exists but cannot be read/parsed is
     // "unknown", never "off": load_policy alone would strip the
     // block from every core on a corrupt policy (arena-c).
@@ -2822,7 +3244,7 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
         )?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         let before = cfg.clone();
-        inject_xray(&mut cfg, on, &policy)?;
+        inject_xray_dialect(&mut cfg, on, &policy, dialect)?;
         if cfg != before {
             writes.push((
                 xray_rel.to_string(),
@@ -2898,11 +3320,23 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
             }
             notes.push(format!("{ss_rel}: cn-block on (acl {acl_arg})"));
         } else {
-            for (rel, data, mode, note) in ss_unit_wiring(root, None)? {
+            // v229 B3: off still wires the private-only base ACL.
+            let base = ss_base_acl_text().into_bytes();
+            let current = crate::safe_open::read_capped(
+                root.join(SS_BASE_ACL_REL),
+                crate::safe_open::CAP_LARGE_BYTES,
+            )
+            .ok();
+            if current.as_deref() != Some(base.as_slice()) {
+                writes.push((SS_BASE_ACL_REL.to_string(), base, 0o644));
+            }
+            for (rel, data, mode, note) in
+                ss_unit_wiring(root, Some("/etc/ddr/cn-block/ss-base.acl"))?
+            {
                 writes.push((rel, data, mode));
                 notes.push(note);
             }
-            notes.push(format!("{ss_rel}: cn-block off"));
+            notes.push(format!("{ss_rel}: cn-block off (base acl)"));
         }
     }
     if notes.is_empty() {
@@ -3231,9 +3665,9 @@ mod shard29_cnblock {
         // Strip removes the cn segment; v211 private depth stays.
         inject_singbox(&mut cfg, false, &policy, "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 2, "{cfg}");
-        assert_eq!(rules[0], sb_local_dns_rule());
-        assert_eq!(rules[1]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules.len(), 3, "{cfg}"); // quic sniff + dns + private
+        assert_eq!(rules[1], sb_local_dns_rule());
+        assert_eq!(rules[2]["ip_cidr"], json!(PRIVATE_CIDRS));
         let mut legacy = json!({"route":{"rules":[
             {"ip_cidr":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16",
                         "169.254.0.0/16","100.64.0.0/10","fc00::/7","fe80::/10"],
@@ -3341,6 +3775,12 @@ mod shard29_cnblock {
     fn s29_7_apnic_unreadable_not_absent() {
         let r = root("apnicbad");
         write_dat_pair(&r, &geoip_entry("CN", &[([1, 2, 3, 0], 24)]));
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        fs::write(
+            r.join("etc/ddr/.cn-block-policy.json"),
+            "{\"version\":1,\"cn_block\":true,\"ip_merge_apnic\":true}",
+        )
+        .unwrap();
         // Present but not a readable regular file.
         fs::create_dir_all(r.join("usr/local/share/xray/delegated-apnic-latest")).unwrap();
         assert!(
@@ -3352,7 +3792,8 @@ mod shard29_cnblock {
         let r = root("apnicabsent");
         write_dat_pair(&r, &geoip_entry("CN", &[([1, 2, 3, 0], 24)]));
         let (_, summary) = derived_files(&r, "usr/local/share/xray").unwrap();
-        assert!(summary.contains("apnic=absent"), "{summary}");
+        // v229 B4: default off, no fake fusion claim.
+        assert!(summary.contains("apnic=off"), "{summary}");
         let _ = fs::remove_dir_all(&r);
     }
 
@@ -3760,7 +4201,7 @@ mod exempt_suffix_tests {
     use super::*;
 
     fn full() -> Value {
-        json!({"version":1,"cn_block":true,"whitelist_tier":"full"})
+        json!({"version":1,"cn_block":true,"whitelist_tier":"full","block_ads":true})
     }
     fn off() -> Value {
         json!({"version":1,"cn_block":true,"whitelist_tier":"off"})
@@ -3862,7 +4303,7 @@ mod exempt_suffix_tests {
             assert!(PRIVATE_CIDRS.contains(&cidr), "missing {cidr}");
         }
         assert_eq!(PRIVATE_CIDRS.len(), 33); // B-S02 IPv4-mapped expansion
-        assert_eq!(EXEMPT_SUFFIXES.len(), 23); // +.cn functional families
+        assert_eq!(EXEMPT_SUFFIXES.len(), 29); // v229 +downloads/playstation/globalsign/alphassl // +.cn functional families
     }
 
     #[test]
@@ -3997,9 +4438,10 @@ mod exempt_suffix_tests {
         let mut cfg = json!({"route":{"rules":[]},"outbounds":[]});
         inject_singbox(&mut cfg, true, &full(), "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[0], sb_local_dns_rule());
-        assert_eq!(rules[1]["ip_cidr"], json!(PRIVATE_CIDRS));
-        assert_eq!(rules[1]["action"], json!("reject"));
+        assert_eq!(rules[0]["sniffer"], json!(["quic"])); // v229 B5
+        assert_eq!(rules[1], sb_local_dns_rule());
+        assert_eq!(rules[2]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules[2]["action"], json!("reject"));
         let wl_at = rules
             .iter()
             .position(|r| r.get("domain_suffix").is_some())
@@ -4386,8 +4828,8 @@ mod exempt_suffix_tests {
         inject_xray(&mut cfg, false, &full()).unwrap();
         let rules = cfg["routing"]["rules"].as_array().unwrap();
         // v211: private depth stays; stub exception, private
-        // reject and the foreign rule remain.
-        assert_eq!(rules.len(), 3, "strip left managed residue: {rules:?}");
+        // reject, opt-in ads (block_ads in full()) and foreign.
+        assert_eq!(rules.len(), 4, "strip left managed residue: {rules:?}");
         assert_eq!(rules[0], xray_local_dns_rule());
         assert_eq!(rules[1]["ip"], json!(XRAY_PRIVATE_CIDRS));
         assert!(rules.iter().any(|r| r.to_string().contains("example.org")));
@@ -4402,8 +4844,9 @@ mod exempt_suffix_tests {
         ]},"outbounds":[]});
         inject_singbox(&mut cfg, true, &full(), "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[0], sb_local_dns_rule());
-        assert_eq!(rules[1]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules[0]["sniffer"], json!(["quic"]));
+        assert_eq!(rules[1], sb_local_dns_rule());
+        assert_eq!(rules[2]["ip_cidr"], json!(PRIVATE_CIDRS));
         assert_eq!(
             rules
                 .iter()
@@ -4414,8 +4857,8 @@ mod exempt_suffix_tests {
         );
         inject_singbox(&mut cfg, false, &full(), "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 2, "v211 private depth stays: {cfg}");
-        assert_eq!(rules[1]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules.len(), 3, "v211 private depth stays: {cfg}");
+        assert_eq!(rules[2]["ip_cidr"], json!(PRIVATE_CIDRS));
     }
 
     #[test]
@@ -5215,5 +5658,71 @@ mod xray_dialect_v227 {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod v229_audit_tests {
+    use super::*;
+    fn fld(no: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![(no << 3) | 2, payload.len() as u8];
+        v.extend(payload);
+        v
+    }
+    #[test]
+    fn b2_attr_domains_kept() {
+        // Domain with attribute field 3 (@cn) must be kept:
+        // bare geosite:<cat> matches attributed entries too.
+        let mut dom = vec![0x08, 2u8];
+        dom.extend(fld(2, b"tiktok.example"));
+        dom.extend(fld(3, &fld(1, b"cn")));
+        let mut entry = fld(1, b"TIKTOK");
+        entry.extend(fld(2, &dom));
+        let sets = parse_geosite(&fld(1, &entry), "TIKTOK").unwrap();
+        assert!(sets.suffix.contains("tiktok.example"), "{sets:?}");
+        assert_eq!(sets.dropped, 0);
+    }
+    #[test]
+    fn b3_ss_base_acl_private_only() {
+        let acl = ss_base_acl_text();
+        assert!(acl.contains("[outbound_block_list]"));
+        assert!(acl.contains("169.254.0.0/16"));
+        assert!(acl.contains("10.0.0.0/8"));
+        assert!(!acl.contains("baidu"));
+    }
+    #[test]
+    fn b7_ads_default_off_opt_in_on() {
+        let mut cfg = json!({"routing":{"rules":[
+            {"type":"field","domain":["geosite:category-ads-all"],"outboundTag":"block"}]},
+            "outbounds":[]});
+        inject_xray(&mut cfg, true, &json!({"cn_block":true})).unwrap();
+        assert!(!cfg.to_string().contains("category-ads-all"), "{cfg}");
+        inject_xray(&mut cfg, true, &json!({"cn_block":true,"block_ads":true})).unwrap();
+        assert!(cfg.to_string().contains("category-ads-all"), "{cfg}");
+    }
+    #[test]
+    fn b1_sync_dialect_firewall_not_rolled_back() {
+        // sync_configs_dialect(Firewall) on a sandbox root with
+        // only an xray config: no finalRules/blackhole appears.
+        let r = std::env::temp_dir().join(format!("abox-v229-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&r);
+        fs::create_dir_all(r.join("usr/local/etc/xray")).unwrap();
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        fs::write(
+            r.join("etc/ddr/.cn-block-policy.json"),
+            "{\"version\":1,\"cn_block\":true}",
+        )
+        .unwrap();
+        fs::write(
+            r.join("usr/local/etc/xray/config.json"),
+            "{\"routing\":{\"rules\":[]},\"outbounds\":[]}",
+        )
+        .unwrap();
+        sync_configs_dialect(&r, XrayDialect::Firewall).unwrap();
+        let text = fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(text.contains("firewall"), "{text}");
+        assert!(!text.contains("finalRules"), "{text}");
+        assert!(!text.contains("blackhole"), "{text}");
+        let _ = fs::remove_dir_all(&r);
     }
 }

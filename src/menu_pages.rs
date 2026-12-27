@@ -1200,6 +1200,28 @@ pub fn cn_block(lang: &str, status: Text) -> Page {
             (4, key("cn_block_tier_toggle_item")),
             (5, key("cn_block_hktwmo_toggle_item")),
             (6, key("cn_block_ip_merge_toggle_item")),
+            (
+                7,
+                table([
+                    "可选白名单包开关（全部）",
+                    "可選白名單包開關（全部）",
+                    "Optional whitelist packs (all) on/off",
+                    "任意ホワイトリストパック（全部）切替",
+                    "Дополнительные пакеты белого списка (все)",
+                    "بسته‌های اختیاری فهرست سفید (همه)",
+                ]),
+            ),
+            (
+                8,
+                table([
+                    "广告域名拦截开关（仅 Xray）",
+                    "廣告域名攔截開關（僅 Xray）",
+                    "Ads domain block on/off (Xray only)",
+                    "広告ドメイン遮断切替（Xrayのみ）",
+                    "Блокировка рекламы (только Xray)",
+                    "مسدودسازی تبلیغات (فقط Xray)",
+                ]),
+            ),
         ],
     )
     .notes(vec![key("cn_block_explain"), status])
@@ -1405,28 +1427,28 @@ mod tests {
             xhttp_cdn_status("zh", true, "cdn.example.invalid", 2083, "/xhttp-cdn")
                 .contains("已启用")
         );
-        // CN block: 198 = 60 essential + 138 suggested composition
+        // CN block: 220 = 60 essential + 160 suggested composition
         // in every language; no raw cn_block=/tier= keys.
         for lang in ["zh", "zh-tw", "en", "ja", "ru", "fa"] {
-            let s = cn_block_status(lang, false, "full", false, true, 198, 60, 138);
-            assert!(s.contains("198"), "{lang}: {s}");
+            let s = cn_block_status(lang, false, "full", false, true, 220, 60, 160);
+            assert!(s.contains("220"), "{lang}: {s}");
             assert!(s.contains("60"), "{lang}: {s}");
-            assert!(s.contains("138"), "{lang}: {s}");
+            assert!(s.contains("160"), "{lang}: {s}");
             assert!(!s.contains("cn_block="), "{lang}: {s}");
             assert!(!s.contains("tier="), "{lang}: {s}");
             assert!(!s.contains("whitelist="), "{lang}: {s}");
         }
         assert!(
-            cn_block_status("en", true, "full", false, true, 198, 60, 138)
-                .contains("(60 essential + 138 suggested)")
+            cn_block_status("en", true, "full", false, true, 220, 60, 160)
+                .contains("(60 essential + 160 suggested)")
         );
         assert!(
-            cn_block_status("zh", true, "full", false, true, 198, 60, 138)
-                .contains("198 (60 必需 + 138 建议)")
+            cn_block_status("zh", true, "full", false, true, 220, 60, 160)
+                .contains("220 (60 必需 + 160 建议)")
         );
         // Optional packs on top of full are named, not hidden.
         assert!(
-            cn_block_status("en", true, "full", false, true, 210, 60, 138)
+            cn_block_status("en", true, "full", false, true, 232, 60, 160)
                 .contains("+ 12 optional packs")
         );
         // fa page render isolates the Latin domain fragment.

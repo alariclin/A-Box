@@ -2785,8 +2785,6 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
                "outboundTag": "block"}),
         json!({"type": "field", "protocol": ["bittorrent"],
                "outboundTag": "block"}),
-        json!({"type": "field", "domain": ["geosite:category-ads-all"],
-               "outboundTag": "block"}),
     ];
     Ok(json!({
         "log": {"loglevel": "none"},
@@ -2927,6 +2925,7 @@ pub fn singbox_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value>
     // reject also covers domains), loopback reject, BT reject.
     let route = json!({"final": "direct", "auto_detect_interface": true,
         "rules": [{"network": ["tcp"], "action": "sniff"},
+                  {"network": ["udp"], "port": [443], "action": "sniff", "sniffer": ["quic"]},
                   {"action": "resolve"},
                   crate::cnblock::sb_local_dns_rule(),
                   {"ip_cidr": crate::cnblock::PRIVATE_CIDRS, "action": "reject"},

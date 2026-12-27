@@ -42,6 +42,7 @@ pub const POLICY_KNOWN: &[&str] = &[
     "whitelist_enabled",
     "suggested_enabled",
     "block_hktwmo",
+    "block_ads",
     "ip_merge_apnic",
     "whitelist_tier",
     "optional_packs",
@@ -399,6 +400,7 @@ pub fn validate(m: &Value) -> (Vec<String>, Vec<String>) {
         "whitelist_enabled",
         "suggested_enabled",
         "block_hktwmo",
+        "block_ads",
         "ip_merge_apnic",
     ] {
         if !is_null_or_bool(policy.get(k)) {

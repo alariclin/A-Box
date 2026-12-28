@@ -171,14 +171,22 @@ jobs:
             # v219 round7 measured 5,200,904 B in CI
             # (2026-12-26); gate 5,200,000 -> 5,300,000
             # (user-approved).
-            max_size: 5300000
+            # v231: v230 switched opt-level to z to fit this
+            # gate; user rejected z (v210 direction: opt=s,
+            # size is not a constraint, raise the gate).
+            # Restored opt=s, measured 5,335,624 B local musl
+            # (2026-12-28); gate 5,300,000 -> 5,600,000.
+            max_size: 5600000
           - arch: aarch64
             target: aarch64-unknown-linux-musl
             # v211 opt=s: sweep fixes measured 4,407,128 B in CI
             # (2026-12-25); gate 4,400,000 -> 4,500,000.
             # v225 R13-R29 sweep measured 4,512,832 B in CI
             # (2026-12-26); gate 4,500,000 -> 4,600,000.
-            max_size: 4600000
+            # v231 opt=s restored (see x86_64 note), measured
+            # 4,577,200 B local musl (2026-12-28); gate
+            # 4,600,000 -> 4,900,000.
+            max_size: 4900000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:

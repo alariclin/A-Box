@@ -375,8 +375,8 @@ fn cnblock_inject_strip_idempotent() {
     assert_eq!(sb, once);
     assert_eq!(sb["route"]["rule_set"][0]["tag"], json!("abox-cn"));
     cnblock::inject_singbox(&mut sb, false, &policy, "/etc/ddr/cn-block").unwrap();
-    // stub+private head + sniff/quic-sniff survive cn-off.
-    assert_eq!(sb["route"]["rules"].as_array().unwrap().len(), 4);
+    // stub+private head + tcp/quic sniff + resolve survive cn-off.
+    assert_eq!(sb["route"]["rules"].as_array().unwrap().len(), 5);
     assert!(sb["route"].get("rule_set").is_none());
 
     let yaml = "listen: :443\nauth:\n  type: password\n  password: 'x'\n";

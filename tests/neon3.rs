@@ -252,8 +252,9 @@ fn test_keys() -> Vec<ed25519::SigningKey> {
 }
 fn signed_meta(seq: i64, expires: i64, sha: &str) -> serde_json::Value {
     let mut meta = serde_json::json!({
-        "version": "999.0.0", "seq": seq, "expires": expires,
-        "arch": std::env::consts::ARCH, "sha256": sha,
+        "protocol": "abox-ota-meta-v1", "version": "999.0.0",
+        "build_epoch": 5, "seq": seq, "expires": expires,
+        "arch": std::env::consts::ARCH, "sha256": sha, "size": 7,
     });
     let bytes = ed25519::ota_meta_signing_bytes(&meta).unwrap();
     let sig = ed25519::sign(&[7u8; 32], &bytes);

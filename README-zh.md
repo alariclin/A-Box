@@ -112,7 +112,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 | 17 | 自定义快捷键 | 18 | SSH 只用密钥登录（关密码） |
 | 19 | 屏蔽大陆域名与 IP | 0 | 返回主菜单 |
 
-第 2、3 项的测试脚本默认拉取上游最新版并做结构校验；拉取或校验失败时，回退到经校验的 `test-tools-mirror` 发布中的钉版备份（Ed25519 签名与 SHA-256 双重校验）；两者都不可用时不执行任何脚本。第 1 项 A-Check 则只运行经校验的 `test-tools-mirror` 发布中的钉版备份（Ed25519 签名 SHA256SUMS + SHA-256 + 结构校验）；任一校验失败即不执行，不实时拉取、也不回退本机缓存。
+第 2、3 项的测试脚本先拉取上游副本，但仅当其 SHA-256 与二进制内钉版摘要一致时才运行上游副本（另加结构校验与 `bash -n`）；拉取失败或摘要不符时，回退到经校验的 `test-tools-mirror` 发布中的钉版备份（Ed25519 签名与 SHA-256 双重校验）；两者都不可用时不执行任何脚本。第 1 项 A-Check 则只运行经校验的 `test-tools-mirror` 发布中的钉版备份（Ed25519 签名 SHA256SUMS + SHA-256 + 结构校验）；任一校验失败即不执行，不实时拉取、也不回退本机缓存。
 
 第 1 项 **A-Check** 是配套项目 [A-Check](https://github.com/alariclin/A-Check) 的 IP 纯净度检测工具。它只运行经校验的 `test-tools-mirror` 发布中的钉版 Rust 二进制（`acheck-rs-x86_64` / `acheck-rs-aarch64`，取自上游 A-Check 发布包）：须与 Ed25519 签名的 SHA256SUMS 条目一致、签名清单须标明其版本，并通过 ELF 结构校验后才运行；从校验过的临时文件执行，不走共享缓存路径（校验副本同时装入 `/etc/ddr/tools`）。任一校验失败都不执行——不实时拉取 A-Check 仓库，也不回退到旧缓存。无需 Python。
 

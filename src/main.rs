@@ -1099,6 +1099,8 @@ fn deploy_converge(
     let m_owned = normalize_deploy_manifest(m);
     let m = &m_owned;
     let root: &std::path::Path = &g.root;
+    // v230 C3: recover crashed journals before reading state.
+    tx::recover(root)?;
     let mut changed: Vec<String> = Vec::new();
     // ds76-6: a pre-existing .env that is not valid UTF-8 (or is
     // otherwise unreadable) must abort before any write. The
@@ -2570,6 +2572,12 @@ fn domain_cmd_inner(cmd: &str, args: &[String], g: &Global, lock_held: bool) -> 
                                     init,
                                 ) {
                                     Ok(rb) => {
+                                        // v230 C2: dialect-convert
+                                        // for the rolled-back binary.
+                                        let _ = cnblock::sync_after_core_swap(
+                                            &g.root,
+                                            kind.name(),
+                                        );
                                         let unit =
                                             service::unit_name(kind.name()).unwrap_or(kind.name());
                                         let argv = core_restart_argv(init, unit);
@@ -4259,6 +4267,16 @@ fn restart_core_after_swap(
     kind: core::CoreKind,
 ) -> std::io::Result<Vec<String>> {
     let unit = service::unit_name(kind.name()).unwrap_or(kind.name());
+    // v230 C2: convert config to the swapped binary's dialect
+    // before restart -- and before returning the offline
+    // restart-required note, so a later manual restart cannot
+    // leak through a Firewall config on an old core.
+    cnblock::sync_after_core_swap(&g.root, kind.name()).map_err(|e| {
+        wop(format!(
+            "cn-block dialect sync after {} swap failed: {e}; do not restart {unit} until resolved",
+            kind.name()
+        ))
+    })?;
     if !live_allowed(g) {
         return Ok(vec![format!(
             "note: {unit} binary swapped on disk only; a running {unit} process still executes the old binary -- restart required (re-run with --live + ABOX_RS_ALLOW_LIVE=1, or systemctl restart {unit})"
@@ -4357,6 +4375,37 @@ fn core_upgrade_guarded(
             kind.name()
         )]);
     }
+    // v230 C2: dialect-convert config for the new binary
+    // before restarting it (downgrade leak otherwise).
+    if let Err(e) = cnblock::sync_after_core_swap(root, kind.name()) {
+        // Fall through to the rollback closure below by
+        // returning its verdict directly.
+        let why = format!("cn-block dialect sync after upgrade failed: {e}");
+        if rep.unchanged || rep.history_rel.is_none() {
+            return Err(wop(format!(
+                "{why}; binary installed but {unit} not restarted"
+            )));
+        }
+        let selector = rep
+            .history_rel
+            .as_deref()
+            .and_then(|h| h.split('/').nth(4))
+            .map(String::from);
+        return Err(match service::rollback_core(root, kind.name(), selector.as_deref(), init) {
+            Ok(notes) => {
+                let _ = cnblock::sync_after_core_swap(root, kind.name());
+                wop(format!(
+                    "{why}; rolled back {} ({}) without restart",
+                    kind.name(),
+                    notes.join("; ")
+                ))
+            }
+            Err(e2) => wop(format!(
+                "{why}; ROLLBACK FAILED ({e2}) -- new {} binary is still installed, manual recovery required",
+                kind.name()
+            )),
+        });
+    }
     let restart_argv = core_restart_argv(init, unit);
     let restart_refs: Vec<&str> = restart_argv.iter().map(|s| s.as_str()).collect();
     // Failure after the swap: roll back to the retained
@@ -4383,6 +4432,9 @@ fn core_upgrade_guarded(
             .map(String::from);
         match service::rollback_core(root, kind.name(), selector.as_deref(), init) {
             Ok(notes) => {
+                // v230 C2: rolled-back binary may speak the
+                // other dialect; convert before restarting it.
+                let _ = cnblock::sync_after_core_swap(root, kind.name());
                 let re = exec
                     .run(&restart_refs)
                     .map(|_| "restarted".to_string())
@@ -16400,10 +16452,10 @@ impl MenuCtx<'_> {
                     }
                 }
                 Flow::Choice(4) => {
-                    let Some(v4) = self.ask("IPv4 DNS: ") else {
+                    let Some(v4) = self.ask(i18n::tr(&self.lang, "dns_manual_v4")) else {
                         return true;
                     };
-                    let Some(v6) = self.ask("IPv6 DNS (optional): ") else {
+                    let Some(v6) = self.ask(i18n::tr(&self.lang, "dns_manual_v6")) else {
                         return true;
                     };
                     let mut args = vec!["set", "--v4", &v4];

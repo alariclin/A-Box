@@ -353,7 +353,18 @@ fn skeleton(core: CoreKind) -> Value {
             // S2: sing-box block outbound is deprecated/removed
             // upstream and unreferenced (reject action instead).
             "outbounds": [{"type": "direct", "tag": "direct"}],
-            "route": {"final": "direct", "auto_detect_interface": true, "rules": []}
+            // v230 C1: private-space depth from birth (sniff +
+            // resolve + stub exception + private reject), same
+            // head as the generated main config. A bare skeleton
+            // was an SSRF-open direct outbound.
+            "route": {"final": "direct", "auto_detect_interface": true, "rules": [
+                {"network": ["tcp"], "action": "sniff"},
+                {"network": ["udp"], "port": [443], "action": "sniff", "sniffer": ["quic"]},
+                {"action": "resolve"},
+                crate::cnblock::sb_local_dns_rule(),
+                {"ip_cidr": crate::cnblock::PRIVATE_CIDRS, "action": "reject"},
+                {"protocol": "bittorrent", "action": "reject"}
+            ]}
         }),
         _ => json!({
             "log": {"loglevel": "none"},
@@ -363,7 +374,13 @@ fn skeleton(core: CoreKind) -> Value {
             // core's dialect (v227).
             "outbounds": [crate::cnblock::xray_direct_outbound(crate::cnblock::XrayDialect::Legacy),
                           crate::cnblock::xray_block_outbound(crate::cnblock::XrayDialect::Legacy)],
-            "routing": {"domainStrategy": "AsIs", "rules": []}
+            // v230 C1: private reject + IPOnDemand from birth.
+            "routing": {"domainStrategy": "IPOnDemand", "rules": [
+                crate::cnblock::xray_local_dns_rule(),
+                {"type": "field", "ip": crate::cnblock::XRAY_PRIVATE_CIDRS,
+                 "outboundTag": "block"},
+                {"type": "field", "protocol": ["bittorrent"], "outboundTag": "block"}
+            ]}
         }),
     }
 }
@@ -820,6 +837,8 @@ fn apply_addon_preserving(
     preserve_tag: Option<&str>,
 ) -> io::Result<Vec<String>> {
     let rel = core.config_rel().to_string();
+    // v230 C3: recover crashed journals before reading state.
+    tx::recover(root)?;
     check_cross_core_collision(root, core, &inbound)?;
     let mut cfg = load_or_skeleton(root, core)?;
     // v207: extra clients are preserved from THIS snapshot (the
@@ -861,6 +880,29 @@ fn apply_addon_preserving(
         strip_routing_refs(&mut cfg, tag);
     }
     let replaced = merge_inbound(&mut cfg, inbound)?;
+    // v230 C1: converge routing with cn-block policy in the
+    // same Tx (skeleton or existing config alike). Unknown
+    // policy fails closed; cn-on derived artifacts are synced
+    // post-commit below, before any caller restart.
+    if crate::schema::cn_block_state(root) == "unknown" {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "cn-block policy exists but is unreadable/corrupt; refusing add-on deploy",
+        ));
+    }
+    let policy = crate::schema::load_policy(root);
+    let cn_on = crate::schema::policy_enabled(&policy);
+    match core {
+        CoreKind::SingBox => {
+            crate::cnblock::inject_singbox(&mut cfg, cn_on, &policy, "/etc/ddr/cn-block")?
+        }
+        _ => crate::cnblock::inject_xray_dialect(
+            &mut cfg,
+            cn_on,
+            &policy,
+            crate::cnblock::xray_dialect_at(root),
+        )?,
+    }
     let cfg_text = format!(
         "{}\n",
         serde_json::to_string_pretty(&cfg).map_err(io::Error::other)?
@@ -906,7 +948,7 @@ fn apply_addon_preserving(
     if core == CoreKind::Xray {
         crate::tx::publish_xray_desired(root);
     }
-    Ok(vec![format!(
+    let mut notes = vec![format!(
         "{label} {} in {rel}; .env updated; subscription {}",
         if replaced { "updated" } else { "added" },
         if link.is_some() {
@@ -914,7 +956,23 @@ fn apply_addon_preserving(
         } else {
             "no link (--server unset)"
         }
-    )])
+    )];
+    if cn_on {
+        // Derived artifacts (abox-cn.json / ss ACL) + every
+        // core converged before the caller restarts anything.
+        // Failure = committed-but-not-synced, never success:
+        // the caller must not restart into an unblocked config.
+        match crate::cnblock::sync_configs_dialect(root, crate::cnblock::xray_dialect_at(root)) {
+            Ok(sync_notes) => notes.extend(sync_notes),
+            Err(e) => {
+                return Err(io::Error::new(
+                    e.kind(),
+                    format!("add-on committed but cn-block sync failed: {e}"),
+                ));
+            }
+        }
+    }
+    Ok(notes)
 }
 
 pub fn apply_trojan(root: &Path, spec: &TrojanSpec) -> io::Result<Vec<String>> {
@@ -1033,6 +1091,8 @@ pub fn apply_socks(root: &Path, spec: &SocksSpec) -> io::Result<Vec<String>> {
 /// Remove trojan-landing (+ legacy trojan-in) / socks-in, clear
 /// its .env port and drop its link.
 pub fn remove_addon(root: &Path, core: CoreKind, kind: &str) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     let (tags, mut env_pairs, prefix): (&[&str], Vec<(String, String)>, &str) = match kind {
         "trojan" => (
             &[TROJAN_TAG, TROJAN_LEGACY_TAG],
@@ -1377,6 +1437,8 @@ fn registry_user_count(root: &Path, core_name: &str, tag: &str) -> io::Result<us
 ///
 /// Service restart is the caller's live step.
 pub fn remove_main_inbound(root: &Path, core: CoreKind, tag: &str) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     if tag == "api" {
         return Err(invalid(
             "inbound 'api' is the loopback management inbound, not a node; refusing to delete it",
@@ -2423,5 +2485,145 @@ mod sweep_v210_b_proto {
             {"inbound":["vless-in"]}]}});
         assert_eq!(strip_routing_refs(&mut cfg, "hy2-in"), 1);
         assert_eq!(cfg["route"]["rules"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[cfg(test)]
+mod v230_tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn v230_root(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-v230-proto-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("etc/ddr")).unwrap();
+        d
+    }
+    fn trojan(core: CoreKind) -> TrojanSpec {
+        TrojanSpec {
+            core,
+            port: 8443,
+            password: "pw".into(),
+            sni: "example.com".into(),
+            reality_private_key: "A".repeat(43),
+            reality_public_key: "B".repeat(43),
+            short_id: "0123abcd".into(),
+            listen: "::".into(),
+            server: "203.0.113.7".into(),
+        }
+    }
+    fn socks(core: CoreKind) -> SocksSpec {
+        SocksSpec {
+            core,
+            port: 1080,
+            user: "main".into(),
+            password: "pw".into(),
+            proto: "socks".into(),
+            listen: "::".into(),
+            server: "203.0.113.7".into(),
+        }
+    }
+    fn read_cfg(r: &Path, rel: &str) -> Value {
+        serde_json::from_str(&fs::read_to_string(r.join(rel)).unwrap()).unwrap()
+    }
+    fn fld(no: u8, payload: &[u8]) -> Vec<u8> {
+        let mut v = vec![(no << 3) | 2, payload.len() as u8];
+        v.extend_from_slice(payload);
+        v
+    }
+    fn write_dat_pair(r: &Path) {
+        let dir = r.join("usr/local/share/xray");
+        fs::create_dir_all(&dir).unwrap();
+        let mut dom = vec![0x08, 2];
+        dom.extend(fld(2, b"example.cn"));
+        let mut entry = fld(1, b"CN");
+        entry.extend(fld(2, &dom));
+        fs::write(dir.join("geosite.dat"), fld(1, &entry)).unwrap();
+        let mut cidr = fld(1, &[1, 2, 3, 0]);
+        cidr.extend([0x10, 24]);
+        let mut gentry = fld(1, b"CN");
+        gentry.extend(fld(2, &cidr));
+        fs::write(dir.join("geoip.dat"), fld(1, &gentry)).unwrap();
+    }
+
+    #[test]
+    fn v230_c1_trojan_skeleton_xray_private_cn_off_and_on() {
+        // cn off (no policy file): private depth must be present.
+        let r = v230_root("c1-off");
+        apply_trojan(&r, &trojan(CoreKind::Xray)).unwrap();
+        let cfg = read_cfg(&r, "usr/local/etc/xray/config.json");
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        assert!(
+            rules
+                .iter()
+                .any(|x| x["ip"] == json!(crate::cnblock::XRAY_PRIVATE_CIDRS)
+                    && x["outboundTag"] == json!("block")),
+            "skeleton xray has no private reject: {cfg}"
+        );
+        assert_eq!(cfg["routing"]["domainStrategy"], json!("IPOnDemand"));
+        let _ = fs::remove_dir_all(&r);
+        // cn on: geosite/geoip segment must be injected too.
+        let r = v230_root("c1-on");
+        fs::write(
+            r.join("etc/ddr/.cn-block-policy.json"),
+            "{\"version\":1,\"cn_block\":true,\"whitelist_tier\":\"off\"}",
+        )
+        .unwrap();
+        apply_trojan(&r, &trojan(CoreKind::Xray)).unwrap();
+        let cfg = read_cfg(&r, "usr/local/etc/xray/config.json");
+        let text = cfg.to_string();
+        assert!(text.contains("geosite:cn"), "cn segment missing: {cfg}");
+        assert!(text.contains("127.0.0.0/8"), "private missing: {cfg}");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn v230_c1_socks_skeleton_singbox_private_and_cn() {
+        let r = v230_root("c1-sb-off");
+        apply_socks(&r, &socks(CoreKind::SingBox)).unwrap();
+        let cfg = read_cfg(&r, "etc/sing-box/config.json");
+        let rules = cfg["route"]["rules"].as_array().unwrap().clone();
+        assert!(
+            rules.contains(&json!({"network":["tcp"],"action":"sniff"})),
+            "no tcp sniff: {cfg}"
+        );
+        assert!(
+            rules.contains(&json!({"action":"resolve"})),
+            "no resolve: {cfg}"
+        );
+        assert!(
+            rules.iter().any(|x| x["action"] == json!("reject")
+                && x["ip_cidr"]
+                    .as_array()
+                    .is_some_and(|a| a.iter().any(|c| c == "169.254.0.0/16"))),
+            "no private reject: {cfg}"
+        );
+        let _ = fs::remove_dir_all(&r);
+        // cn on with geo present: rule_set wired + derived file.
+        let r = v230_root("c1-sb-on");
+        write_dat_pair(&r);
+        fs::write(
+            r.join("etc/ddr/.cn-block-policy.json"),
+            "{\"version\":1,\"cn_block\":true,\"whitelist_tier\":\"off\"}",
+        )
+        .unwrap();
+        apply_socks(&r, &socks(CoreKind::SingBox)).unwrap();
+        let cfg = read_cfg(&r, "etc/sing-box/config.json");
+        assert!(
+            cfg.to_string().contains("abox-cn"),
+            "cn rule_set missing: {cfg}"
+        );
+        assert!(
+            r.join("etc/ddr/cn-block/abox-cn.json").is_file(),
+            "derived abox-cn.json missing"
+        );
+        let _ = fs::remove_dir_all(&r);
     }
 }

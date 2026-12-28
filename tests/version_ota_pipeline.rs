@@ -165,3 +165,22 @@ fn pipeline_meta_canonical_golden_and_roundtrip() {
         serde_json::Value::String(ed25519::base64_encode(&ed25519::sign(&seed, noprefix)));
     assert!(!ed25519::verify_ota_meta(&keys, &legacy));
 }
+
+#[test]
+fn v230_install_sh_home_and_size_gates() {
+    let sh = fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh")).unwrap();
+    // C8: no predictable /tmp fallback when HOME is unset.
+    assert!(
+        !sh.contains("${HOME:-/tmp}"),
+        "install.sh still falls back to /tmp/.local/bin"
+    );
+    assert!(sh.contains("home_install_dir"), "HOME gate helper missing");
+    // C9: 64MiB package ceiling parity with the Rust OTA path.
+    assert!(sh.contains("67108864"), "install.sh size ceiling missing");
+    // S4 hardening: trap must not embed WORKDIR in a re-evaluated
+    // double-quoted string.
+    assert!(
+        sh.contains("trap 'rm -rf \"$WORKDIR\"' EXIT"),
+        "trap still expands WORKDIR into the trap string"
+    );
+}

@@ -539,6 +539,8 @@ pub fn config_state_files(
 /// after the state Tx commits -- persisting the policy file
 /// alone never changed the running rules.
 pub fn apply_config(root: &Path, cmd: &str, m: &Value) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     match cmd {
         "upgrade" => {
             return Err(io::Error::new(
@@ -1926,6 +1928,8 @@ pub fn backup_restore_with_auth(
     src: &Path,
     opts: &BackupAuthOpts,
 ) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     let staged = stage_backup(src)?;
     if staged.version == 4 {
         backup_authenticate(root, src, &staged.manifest_bytes, opts)?;
@@ -2846,6 +2850,19 @@ pub fn verify_ota_meta_with_keys(
 /// verify_ota_meta alone these branches were unreachable in
 /// tests (ds117: expiry/replay/sha had zero regression cover).
 fn verify_ota_meta_fields(root: &Path, meta: &Value, now_epoch: i64) -> io::Result<OtaMetaInfo> {
+    // v230 C10: offline apply enforces the same meta contract
+    // as the downloader/install.sh (protocol + build_epoch +
+    // size), not just the signature-covered subset.
+    if meta.get("protocol").and_then(|v| v.as_str()) != Some("abox-ota-meta-v1") {
+        return Err(ota_invalid(
+            "ota meta protocol is not abox-ota-meta-v1; refusing",
+        ));
+    }
+    if meta["build_epoch"].as_i64().filter(|n| *n > 0).is_none() {
+        return Err(ota_invalid(
+            "ota requires build_epoch>0 (missing/malformed build_epoch refused)",
+        ));
+    }
     let seq = meta["seq"]
         .as_i64()
         .filter(|n| *n > 0)
@@ -2879,14 +2896,14 @@ fn verify_ota_meta_fields(root: &Path, meta: &Value, now_epoch: i64) -> io::Resu
     if want_sha.len() != 64 || hex_decode(&want_sha).is_none() {
         return Err(ota_invalid("ota sha256 malformed (want 64 hex)"));
     }
-    let size = match meta.get("size") {
-        None => None,
-        Some(v) => Some(
-            v.as_u64()
-                .filter(|n| *n > 0)
-                .ok_or_else(|| ota_invalid("ota size malformed (want positive integer)"))?,
-        ),
-    };
+    // v230 C10: size is required and capped at the same 64MiB
+    // ceiling as the downloader (ota_download::OTA_PKG_MAX_BYTES).
+    let size = Some(
+        meta.get("size")
+            .and_then(|v| v.as_u64())
+            .filter(|n| *n > 0 && *n <= 64 * 1024 * 1024)
+            .ok_or_else(|| ota_invalid("ota size malformed (want positive integer <= 64MiB)"))?,
+    );
     // A generation the operator rolled back from is blocklisted by
     // content hash: re-applying the same bad binary is refused even
     // if repackaged with a higher seq (rollback_to_legacy writes it).
@@ -2919,6 +2936,14 @@ fn ota_pkg_gate(info: &OtaMetaInfo, data: &[u8]) -> io::Result<()> {
     if !ct_eq(&tx::sha256_hex(data), &info.sha256.to_ascii_lowercase()) {
         return Err(ota_invalid("ota sha256 mismatch"));
     }
+    // v230 C10: signed size must equal the actual package size.
+    if info.size.is_some_and(|n| n != data.len() as u64) {
+        return Err(ota_invalid(format!(
+            "ota size mismatch: meta {} != package {}",
+            info.size.unwrap_or(0),
+            data.len()
+        )));
+    }
     if info.seq <= info.cur_seq {
         return Err(ota_invalid(format!(
             "ota seq {} <= current {} (rollback refused)",
@@ -2943,6 +2968,8 @@ pub fn apply_ota_with_keys(
     now_epoch: i64,
     keys: &[ed25519::SigningKey],
 ) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     let info = verify_ota_meta_with_keys(root, meta, now_epoch, keys)?;
     let (seq, version, cur_seq, cur_version) = (
         info.seq,
@@ -3024,6 +3051,8 @@ pub fn apply_ota_with_keys(
 /// the generation predates version recording -- never left
 /// claiming the bad version).
 pub fn rollback_to_legacy(root: &Path) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     let hist = root.join("etc/ddr/core-history/abox");
     // Arena-A: only a missing history dir reads as no
     // generations; other read errors fail closed.
@@ -3421,8 +3450,9 @@ mod leg_b_tests {
             pubkey: ed25519::public_key(&seed),
         }];
         let signed = |seq: i64, expires: i64| {
-            let mut m = json!({"version":"2.0.0","seq":seq,"expires":expires,
-                "arch":std::env::consts::ARCH,"sha256":sha});
+            let mut m = json!({"protocol":"abox-ota-meta-v1","version":"2.0.0",
+                "build_epoch":5,"seq":seq,"expires":expires,
+                "arch":std::env::consts::ARCH,"sha256":sha,"size":10});
             let sig = ed25519::sign(&seed, &ed25519::ota_meta_signing_bytes(&m).unwrap());
             m["signature"] = json!(ed25519::base64_encode(&sig));
             m
@@ -3458,8 +3488,9 @@ mod leg_b_tests {
         let r = root("ota-fields");
         let sha = tx::sha256_hex(b"new-binary");
         let base = |seq: i64, expires: i64, sha: &str| {
-            json!({"version":"999.0.0","seq":seq,"expires":expires,
-                   "arch":std::env::consts::ARCH,"sha256":sha})
+            json!({"protocol":"abox-ota-meta-v1","version":"999.0.0",
+                   "build_epoch":5,"seq":seq,"expires":expires,
+                   "arch":std::env::consts::ARCH,"sha256":sha,"size":10})
         };
         // Valid fields pass.
         let info = verify_ota_meta_fields(&r, &base(5, 9999999999, &sha), 1000).unwrap();
@@ -4320,5 +4351,63 @@ mod sweep_v210_b_apply {
         assert!(backup_create(&root, &dest).is_err());
         assert!(!dest.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod v230_tests {
+    use super::*;
+
+    #[test]
+    fn v230_c10_ota_meta_protocol_epoch_size_gates() {
+        let r = std::env::temp_dir().join(format!(
+            "abox-v230-ota-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(&r).unwrap();
+        let sha = tx::sha256_hex(b"new-binary");
+        let good = json!({"protocol":"abox-ota-meta-v1","version":"999.0.0",
+            "build":"2099-01-01-rust-v999","build_epoch":20990101999i64,
+            "seq":20990101999i64,"expires":9999999999i64,
+            "arch":std::env::consts::ARCH,"sha256":sha,"size":10});
+        let info = verify_ota_meta_fields(&r, &good, 1000).unwrap();
+        ota_pkg_gate(&info, b"new-binary").unwrap();
+        // Wrong/missing protocol refused (offline path parity).
+        for bad in [json!({"protocol":"other-v9"}), json!({})] {
+            let mut m = good.clone();
+            if bad.get("protocol").is_some() {
+                m["protocol"] = bad["protocol"].clone();
+            } else {
+                m.as_object_mut().unwrap().remove("protocol");
+            }
+            let e = verify_ota_meta_fields(&r, &m, 1000).unwrap_err();
+            assert!(e.to_string().contains("protocol"), "{e}");
+        }
+        // Missing/non-positive build_epoch refused.
+        for v in [json!(0), json!(-1), json!("20990101999")] {
+            let mut m = good.clone();
+            m["build_epoch"] = v;
+            assert!(verify_ota_meta_fields(&r, &m, 1000).is_err());
+        }
+        let mut m = good.clone();
+        m.as_object_mut().unwrap().remove("build_epoch");
+        assert!(verify_ota_meta_fields(&r, &m, 1000).is_err());
+        // Size: required, <=64MiB, and must equal package length.
+        let mut m = good.clone();
+        m.as_object_mut().unwrap().remove("size");
+        assert!(verify_ota_meta_fields(&r, &m, 1000).is_err());
+        let mut m = good.clone();
+        m["size"] = json!(64 * 1024 * 1024 + 1);
+        assert!(verify_ota_meta_fields(&r, &m, 1000).is_err());
+        let mut m = good.clone();
+        m["size"] = json!(11);
+        let info = verify_ota_meta_fields(&r, &m, 1000).unwrap();
+        let e = ota_pkg_gate(&info, b"new-binary").unwrap_err();
+        assert!(e.to_string().contains("size"), "{e}");
+        let _ = std::fs::remove_dir_all(&r);
     }
 }

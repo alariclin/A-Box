@@ -1323,6 +1323,8 @@ fn install_core_inner(
     expected_sha256: Option<&str>,
     unzip: &str,
 ) -> io::Result<InstallReport> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     // Verify-and-stage in one pass; extract only the staged
     // private copy (deepseek-31 #1 TOCTOU).
     let (_stage_dir, staged) = stage_verified_archive(spec, archive, expected_sha256)?;
@@ -4289,6 +4291,8 @@ pub fn apply_configs(
     spec: &DeploySpec,
     secrets: &mut Secrets,
 ) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     let filled = secrets.fill_missing()?;
     // Fail before touching the cert pair when links cannot be built.
     spec.validate()?;

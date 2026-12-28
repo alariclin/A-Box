@@ -38,9 +38,9 @@
 set -u
 
 # shellcheck disable=SC2034  # compat surface: read by old client OTA + CI gates
-ABOX_BUILD='2026-12-27-rust-v229'
+ABOX_BUILD='2026-12-28-rust-v230'
 # shellcheck disable=SC2034  # compat surface: version-direction check
-ABOX_BUILD_EPOCH=20261227229
+ABOX_BUILD_EPOCH=20261228230
 # Verified fallback floor for cloudflared (read by
 # scripts/update-core-mirror.sh via sed; keep this exact format).
 # shellcheck disable=SC2034  # compat surface: sed-read by update-core-mirror.sh
@@ -443,6 +443,15 @@ verify_installed() {
 attempt_install() {
     _dir="$1"
     mkdir -p "$_dir" 2>/dev/null || return 1
+    # v230 C8: refuse a pre-planted dir owned by someone else
+    # (symlink target included): staged rename into it would
+    # hand the binary to that owner.
+    _uid=$(id -u 2>/dev/null || printf '')
+    _owner=$(stat -c %u "$_dir" 2>/dev/null || stat -f %u "$_dir" 2>/dev/null || printf '')
+    if [ -n "$_uid" ] && [ -n "$_owner" ] && [ "$_owner" != "$_uid" ]; then
+        log "install dir $_dir owned by uid $_owner, not $_uid; refusing"
+        return 1
+    fi
     # G7: unpredictable staged name, created O_EXCL by mktemp --
     # a pre-planted symlink at a guessed name is never followed.
     _staged=$(mktemp "$_dir/.abox-rs.tmp.XXXXXX" 2>/dev/null) || return 1
@@ -460,6 +469,17 @@ attempt_install() {
     return 1
 }
 
+# v230 C8: the per-user install dir needs a real HOME. The old
+# The old tmp fallback installed into the predictable,
+# world-writable /tmp/.local/bin (pre-plantable symlink/dir).
+# Fail closed: set HOME or ABOX_INSTALL_DIR explicitly.
+home_install_dir() {
+    case "${HOME:-}" in
+        /*) printf '%s/.local/bin' "$HOME" ;;
+        *) return 1 ;;
+    esac
+}
+
 main() {
     ARCH=''
     case "$(uname -m 2>/dev/null)" in
@@ -472,8 +492,9 @@ main() {
         || die "cannot create temp dir"
     # EXIT cleans up; INT/TERM exit with the conventional
     # 128+signal status (which then runs the EXIT cleanup).
-    # shellcheck disable=SC2064  # expand WORKDIR now, on purpose
-    trap "rm -rf \"$WORKDIR\"" EXIT
+    # Single-quoted: WORKDIR is read at exit, never embedded in
+    # a re-evaluated string (TMPDIR quote/$(...) injection).
+    trap 'rm -rf "$WORKDIR"' EXIT
     trap 'exit 130' INT
     trap 'exit 143' TERM
 
@@ -525,6 +546,11 @@ main() {
     case "$META_SIZE" in
         ''|*[!0-9]*) die "meta size malformed: '$META_SIZE'" ;;
     esac
+    # v230 C9: same 64MiB ceiling as the Rust OTA downloader;
+    # a signed-but-absurd size must not fill the disk first.
+    if [ "${#META_SIZE}" -gt 8 ] || [ "$META_SIZE" -gt 67108864 ] || [ "$META_SIZE" -lt 1 ]; then
+        die "meta size $META_SIZE outside 1..67108864 (64MiB ceiling); refusing"
+    fi
     _now=$(date +%s 2>/dev/null || printf '')
     case "$_now" in
         ''|*[!0-9]*) die "cannot read current time (date +%s failed); refusing meta" ;;
@@ -571,7 +597,8 @@ main() {
     elif [ "$(id -u 2>/dev/null || printf '1000')" = '0' ]; then
         INSTALL_DIR='/usr/local/bin'
     else
-        INSTALL_DIR="${HOME:-/tmp}/.local/bin"
+        INSTALL_DIR=$(home_install_dir) \
+            || die "HOME is unset or not absolute; set HOME or ABOX_INSTALL_DIR (refusing predictable /tmp install dir)"
     fi
     DEST="$INSTALL_DIR/abox-rs"
     # -d follows symlinks: a directory (or symlink to one) at DEST
@@ -609,8 +636,8 @@ main() {
     # never falls back.
     if attempt_install "$INSTALL_DIR"; then
         log "installed $DEST (abox-rs $META_VERSION)"
-    elif [ -z "${ABOX_INSTALL_DIR:-}" ] && [ "$INSTALL_DIR" != "${HOME:-/tmp}/.local/bin" ]; then
-        INSTALL_DIR="${HOME:-/tmp}/.local/bin"
+    elif [ -z "${ABOX_INSTALL_DIR:-}" ] && _home_dir=$(home_install_dir) && [ "$INSTALL_DIR" != "$_home_dir" ]; then
+        INSTALL_DIR="$_home_dir"
         DEST="$INSTALL_DIR/abox-rs"
         [ ! -d "$DEST" ] || die "$DEST is a directory; refusing to install over it"
         attempt_install "$INSTALL_DIR" \

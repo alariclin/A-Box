@@ -556,7 +556,7 @@ fn is_xray_head(r: &Value) -> bool {
         || *r == json!({"type":"field","ip":["127.0.0.0/8","::1/128"],"outboundTag":"block"})
         || *r == json!({"type":"field","ip":XRAY_PRIVATE_CIDRS,"outboundTag":"block"})
         || *r == json!({"type":"field","ip":PRIVATE_CIDRS,"outboundTag":"block"})
-        || (r.get("inboundTag").is_some() && r.get("outboundTag") == r.pointer("/inboundTag/0"))
+        || *r == json!({"type":"field","inboundTag":["api"],"outboundTag":"api"})
 }
 fn is_xray_bittorrent_head(r: &Value) -> bool {
     *r == json!({"type":"field","protocol":["bittorrent"],"outboundTag":"block"})
@@ -825,7 +825,21 @@ pub fn inject_xray_dialect(
         if had_seg && !loopback_head && cfg["routing"]["domainStrategy"] == json!("IPOnDemand") {
             cfg["routing"]["domainStrategy"] = json!("AsIs");
         }
-        if had_seg || had_dns {
+        // v230 C2: also convert a direct outbound that carries
+        // either dialect's keys (core downgrade/upgrade with
+        // cn-block off): an old core silently ignores `firewall`,
+        // a new core ignores `finalRules` once firewall exists.
+        let direct_carries_dialect =
+            cfg.get("outbounds")
+                .and_then(|v| v.as_array())
+                .is_some_and(|outs| {
+                    outs.iter().any(|o| {
+                        o.get("tag").and_then(|v| v.as_str()) == Some("direct")
+                            && (o.pointer("/settings/firewall").is_some()
+                                || o.pointer("/settings/finalRules").is_some())
+                    })
+                });
+        if had_seg || had_dns || direct_carries_dialect {
             patch_direct_outbound(cfg, dialect)?;
         }
         ensure_block_outbound(cfg, dialect, false)?;
@@ -1002,6 +1016,41 @@ fn is_sb_wl_rule(r: &Value, universe: &BTreeSet<&str>) -> bool {
     matches!((has_domain, has_suffix), (Some(a), Some(b)) if a || b)
 }
 
+/// v230 C4: the managed head trio (tcp sniff, QUIC sniff,
+/// resolve) must all be present before the private/cn segment:
+/// without tcp sniff an IP-form TCP destination gets no SNI
+/// domain judgement, and without resolve a domain-form
+/// destination never matches the ip_cidr private/cn rules.
+/// Skeleton/foreign configs lacking them are completed here;
+/// generated configs already carry all three (no-op).
+fn sb_ensure_heads(rules: &mut Vec<Value>, seg0: &Value) {
+    let tcp = json!({"network":["tcp"],"action":"sniff"});
+    let quic = json!({"network":["udp"],"port":[443],"action":"sniff","sniffer":["quic"]});
+    let resolve = json!({"action":"resolve"});
+    if !rules.contains(&tcp) {
+        rules.insert(0, tcp.clone());
+    }
+    if !rules.contains(&quic) {
+        let at = rules
+            .iter()
+            .position(|r| *r == tcp)
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        rules.insert(at, quic.clone());
+    }
+    if !rules.contains(&resolve) {
+        let at = rules
+            .iter()
+            .position(|r| {
+                *r == *seg0
+                    || *r == sb_local_dns_rule()
+                    || *r == json!({"ip_cidr":["127.0.0.0/8","::1/128"],"action":"reject"})
+            })
+            .unwrap_or(rules.len());
+        rules.insert(at, resolve);
+    }
+}
+
 pub fn inject_singbox(
     cfg: &mut Value,
     on: bool,
@@ -1067,6 +1116,9 @@ pub fn inject_singbox(
             let at = rest.iter().position(|r| !is_head(r)).unwrap_or(rest.len());
             rest.insert(at, seg[0].clone());
         }
+        if had_seg || had_dns {
+            sb_ensure_heads(&mut rest, &seg[0]);
+        }
         // v213: stub-resolver exception rides with the private
         // reject, after sniff/resolve heads.
         if had_seg || had_dns {
@@ -1099,17 +1151,9 @@ pub fn inject_singbox(
         .position(|r| *r != json!({"protocol":"bittorrent","action":"reject"}))
         .unwrap_or(rest.len() - priv_at);
     let mut out: Vec<Value> = rest[..priv_at].to_vec();
-    // v229 B5: QUIC/HTTP3 SNI sniff (udp:443 only) so IP-form
-    // destinations get whitelist/cn domain judgement too.
-    let quic_sniff = json!({"network":["udp"],"port":[443],"action":"sniff","sniffer":["quic"]});
-    if !out.contains(&quic_sniff) {
-        let at = out
-            .iter()
-            .position(|r| *r == json!({"network":["tcp"],"action":"sniff"}))
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        out.insert(at, quic_sniff);
-    }
+    // v229 B5 + v230 C4: full head trio (tcp sniff, QUIC sniff,
+    // resolve) before the segment.
+    sb_ensure_heads(&mut out, &seg[0]);
     // v213: 127.0.0.53:53 direct before the private reject
     // (after sniff/resolve heads).
     let dns_at = out
@@ -3169,10 +3213,32 @@ pub fn sync_configs(root: &Path) -> io::Result<Vec<String>> {
     sync_configs_dialect(root, XrayDialect::Legacy)
 }
 
+/// v230 C2: after an xray binary swap (install / downgrade /
+/// rollback), convert the on-disk config to the NEW binary's
+/// dialect before any restart (or manual restart later). A
+/// Firewall-dialect config on a pre-26.12.22 core leaks every
+/// blocked destination (freedom+firewall ignored); the reverse
+/// only warns. No config = nothing to convert. Other cores
+/// have no dialect split.
+pub fn sync_after_core_swap(root: &Path, core_name: &str) -> io::Result<Vec<String>> {
+    if core_name != "xray" {
+        return Ok(Vec::new());
+    }
+    if !root.join("usr/local/etc/xray/config.json").is_file() {
+        return Ok(Vec::new());
+    }
+    sync_configs_dialect(root, xray_dialect_at(root))
+}
+
 /// v229 B1: production callers pass the installed-core dialect;
 /// the Legacy wrapper above is only for standalone tests. A
 /// hardcoded Legacy here silently rolled Firewall configs back.
 pub fn sync_configs_dialect(root: &Path, dialect: XrayDialect) -> io::Result<Vec<String>> {
+    // v230 C3: recover any crashed tx journal BEFORE reading
+    // policy/configs. Tx::begin also recovers, but that is too
+    // late: writes computed from the half-applied state would
+    // land after the rollback and desync policy from configs.
+    tx::recover(root)?;
     // A policy file that exists but cannot be read/parsed is
     // "unknown", never "off": load_policy alone would strip the
     // block from every core on a corrupt policy (arena-c).
@@ -3394,6 +3460,7 @@ mod leg_d_tests {
         assert!(cidrs.contains("2001:200::/32"), "{cidrs:?}");
         assert_eq!(cidrs.len(), 4, "{cidrs:?}");
     }
+
     use std::os::unix::fs::PermissionsExt;
 
     fn temp_root(tag: &str) -> std::path::PathBuf {
@@ -3665,17 +3732,17 @@ mod shard29_cnblock {
         // Strip removes the cn segment; v211 private depth stays.
         inject_singbox(&mut cfg, false, &policy, "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 3, "{cfg}"); // quic sniff + dns + private
-        assert_eq!(rules[1], sb_local_dns_rule());
-        assert_eq!(rules[2]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules.len(), 5, "{cfg}"); // tcp+quic sniff + resolve + dns + private
+        assert_eq!(rules[3], sb_local_dns_rule());
+        assert_eq!(rules[4]["ip_cidr"], json!(PRIVATE_CIDRS));
         let mut legacy = json!({"route":{"rules":[
             {"ip_cidr":["10.0.0.0/8","172.16.0.0/12","192.168.0.0/16",
                         "169.254.0.0/16","100.64.0.0/10","fc00::/7","fe80::/10"],
              "action":"reject"}]},"outbounds":[]});
         inject_singbox(&mut legacy, false, &policy, "/etc/ddr/cn-block").unwrap();
         let rules = legacy["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 2, "legacy upgraded to depth: {legacy}");
-        assert_eq!(rules[1]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules.len(), 5, "legacy upgraded to depth: {legacy}");
+        assert_eq!(rules[4]["ip_cidr"], json!(PRIVATE_CIDRS));
     }
 
     #[test]
@@ -4438,10 +4505,14 @@ mod exempt_suffix_tests {
         let mut cfg = json!({"route":{"rules":[]},"outbounds":[]});
         inject_singbox(&mut cfg, true, &full(), "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[0]["sniffer"], json!(["quic"])); // v229 B5
-        assert_eq!(rules[1], sb_local_dns_rule());
-        assert_eq!(rules[2]["ip_cidr"], json!(PRIVATE_CIDRS));
-        assert_eq!(rules[2]["action"], json!("reject"));
+        // v230 C4 head trio: tcp sniff, quic sniff, resolve,
+        // then stub exception + private reject.
+        assert_eq!(rules[0], json!({"network":["tcp"],"action":"sniff"}));
+        assert_eq!(rules[1]["sniffer"], json!(["quic"])); // v229 B5
+        assert_eq!(rules[2], json!({"action":"resolve"}));
+        assert_eq!(rules[3], sb_local_dns_rule());
+        assert_eq!(rules[4]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules[4]["action"], json!("reject"));
         let wl_at = rules
             .iter()
             .position(|r| r.get("domain_suffix").is_some())
@@ -4844,9 +4915,11 @@ mod exempt_suffix_tests {
         ]},"outbounds":[]});
         inject_singbox(&mut cfg, true, &full(), "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules[0]["sniffer"], json!(["quic"]));
-        assert_eq!(rules[1], sb_local_dns_rule());
-        assert_eq!(rules[2]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules[0], json!({"network":["tcp"],"action":"sniff"}));
+        assert_eq!(rules[1]["sniffer"], json!(["quic"]));
+        assert_eq!(rules[2], json!({"action":"resolve"}));
+        assert_eq!(rules[3], sb_local_dns_rule());
+        assert_eq!(rules[4]["ip_cidr"], json!(PRIVATE_CIDRS));
         assert_eq!(
             rules
                 .iter()
@@ -4857,8 +4930,8 @@ mod exempt_suffix_tests {
         );
         inject_singbox(&mut cfg, false, &full(), "/etc/ddr/cn-block").unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
-        assert_eq!(rules.len(), 3, "v211 private depth stays: {cfg}");
-        assert_eq!(rules[2]["ip_cidr"], json!(PRIVATE_CIDRS));
+        assert_eq!(rules.len(), 5, "v211 private depth stays: {cfg}");
+        assert_eq!(rules[4]["ip_cidr"], json!(PRIVATE_CIDRS));
     }
 
     #[test]
@@ -5723,6 +5796,157 @@ mod v229_audit_tests {
         assert!(text.contains("firewall"), "{text}");
         assert!(!text.contains("finalRules"), "{text}");
         assert!(!text.contains("blackhole"), "{text}");
+        let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod v230_tests {
+    use super::*;
+
+    fn v230_root(tag: &str) -> std::path::PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-v230-{tag}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        fs::create_dir_all(&r).unwrap();
+        r
+    }
+
+    #[test]
+    fn v230_c4_singbox_inject_adds_tcp_sniff_and_resolve() {
+        let policy = json!({"version":1,"cn_block":true,"whitelist_tier":"off"});
+        let mut cfg = json!({"route":{"rules":[]},"outbounds":[]});
+        inject_singbox(&mut cfg, true, &policy, "/etc/ddr/cn-block").unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap().clone();
+        let pos = |want: &Value| rules.iter().position(|r| r == want);
+        let tcp = pos(&json!({"network":["tcp"],"action":"sniff"}));
+        let quic =
+            pos(&json!({"network":["udp"],"port":[443],"action":"sniff","sniffer":["quic"]}));
+        let resolve = pos(&json!({"action":"resolve"}));
+        let private = rules
+            .iter()
+            .position(|r| r["ip_cidr"] == json!(PRIVATE_CIDRS));
+        assert!(
+            tcp.is_some() && quic.is_some() && resolve.is_some(),
+            "missing tcp sniff/resolve: {rules:?}"
+        );
+        assert!(
+            tcp < quic && quic < resolve && resolve < private,
+            "head order wrong: {rules:?}"
+        );
+        // Strip keeps sniff/resolve + dns + private depth.
+        inject_singbox(&mut cfg, false, &policy, "/etc/ddr/cn-block").unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules.len(), 5, "{cfg}");
+        assert_eq!(rules[0], json!({"network":["tcp"],"action":"sniff"}));
+        assert_eq!(rules[2], json!({"action":"resolve"}));
+        assert_eq!(rules[3], sb_local_dns_rule());
+        assert_eq!(rules[4]["ip_cidr"], json!(PRIVATE_CIDRS));
+    }
+
+    #[test]
+    fn v230_c5_xray_head_only_exact_api_rule() {
+        let policy = json!({"version":1,"cn_block":true,"whitelist_tier":"off"});
+        let foreign = json!({"type":"field","inboundTag":["direct"],"outboundTag":"direct"});
+        let api = json!({"type":"field","inboundTag":["api"],"outboundTag":"api"});
+        let mut cfg = json!({
+            "inbounds":[],
+            "outbounds":[xray_direct_outbound(XrayDialect::Legacy),
+                         xray_block_outbound(XrayDialect::Legacy),
+                         {"tag":"api","protocol":"freedom"}],
+            "routing":{"domainStrategy":"IPOnDemand","rules":[api.clone(), foreign.clone()]}
+        });
+        inject_xray_dialect(&mut cfg, true, &policy, XrayDialect::Legacy).unwrap();
+        let rules = cfg["routing"]["rules"].as_array().unwrap();
+        let at = |want: &Value| rules.iter().position(|r| r == want).unwrap();
+        let private = rules
+            .iter()
+            .position(|r| r["ip"] == json!(XRAY_PRIVATE_CIDRS))
+            .unwrap();
+        assert!(at(&api) < private, "api head must stay first: {rules:?}");
+        assert!(
+            private < at(&foreign),
+            "foreign inboundTag==outboundTag rule bypasses private: {rules:?}"
+        );
+    }
+
+    #[test]
+    fn v230_c2_sync_after_core_swap_converts_dialect() {
+        // Firewall-dialect config, no xray binary under root
+        // (dialect probe = Legacy): sync-after-swap must convert
+        // block to blackhole and direct to finalRules.
+        let r = v230_root("c2");
+        let policy = json!({"version":1,"cn_block":true,"whitelist_tier":"off"});
+        let mut cfg = json!({"inbounds":[],"outbounds":[],"routing":{"rules":[]}});
+        inject_xray_dialect(&mut cfg, true, &policy, XrayDialect::Firewall).unwrap();
+        assert!(cfg.to_string().contains("firewall"));
+        fs::create_dir_all(r.join("usr/local/etc/xray")).unwrap();
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        fs::write(
+            r.join("usr/local/etc/xray/config.json"),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            r.join("etc/ddr/.cn-block-policy.json"),
+            "{\"version\":1,\"cn_block\":true,\"whitelist_tier\":\"off\"}",
+        )
+        .unwrap();
+        sync_after_core_swap(&r, "xray").unwrap();
+        let text = fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(text.contains("blackhole"), "block not converted: {text}");
+        assert!(text.contains("finalRules"), "direct not converted: {text}");
+        assert!(!text.contains("\"firewall\""), "firewall residue: {text}");
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn v230_c3_sync_recovers_journal_before_reading_policy() {
+        // Crashed tx: policy flipped on->off on disk, journal
+        // (backup = on) uncommitted, config still has segment.
+        // Sync must recover FIRST, then read policy=on and keep
+        // the segment; reading the half-applied off first strips
+        // the segment and then recovers policy back to on.
+        let r = v230_root("c3");
+        let policy = json!({"version":1,"cn_block":true,"whitelist_tier":"off"});
+        let mut cfg = json!({"inbounds":[],"outbounds":[],"routing":{"rules":[]}});
+        inject_xray_dialect(&mut cfg, true, &policy, XrayDialect::Legacy).unwrap();
+        fs::create_dir_all(r.join("usr/local/etc/xray")).unwrap();
+        fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        fs::write(
+            r.join("usr/local/etc/xray/config.json"),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            r.join("etc/ddr/.cn-block-policy.json"),
+            "{\"version\":1,\"cn_block\":true,\"whitelist_tier\":\"off\"}",
+        )
+        .unwrap();
+        let mut tx = tx::Tx::begin(&r).unwrap();
+        tx.write(
+            "etc/ddr/.cn-block-policy.json",
+            b"{\"version\":1,\"cn_block\":false}",
+            0o600,
+        )
+        .unwrap();
+        std::mem::forget(tx); // crash: journal left uncommitted
+        sync_configs(&r).unwrap();
+        let pol = fs::read_to_string(r.join("etc/ddr/.cn-block-policy.json")).unwrap();
+        assert!(
+            pol.contains("\"cn_block\":true"),
+            "policy not recovered: {pol}"
+        );
+        let text = fs::read_to_string(r.join("usr/local/etc/xray/config.json")).unwrap();
+        assert!(
+            text.contains("geosite:cn"),
+            "segment stripped under recovered-on policy: {text}"
+        );
         let _ = fs::remove_dir_all(&r);
     }
 }

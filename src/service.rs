@@ -783,6 +783,8 @@ pub fn check_argo_unit_ours(root: &Path, rel: &str) -> io::Result<bool> {
 /// plus ownership notes. Live daemon-reload/enable/start is the
 /// caller's executor step (live::systemctl/openrc).
 pub fn apply_units(root: &Path, cores: &[&str], init: Init) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     // N-03: identity + log pre-creation BEFORE any unit is written.
     // A unit naming a nonexistent User=abox-* (217/USER) or a log
     // the service user cannot create in root-owned /var/log is a
@@ -794,6 +796,31 @@ pub fn apply_units(root: &Path, cores: &[&str], init: Init) -> io::Result<Vec<St
         changed.extend(notes);
         changed.push(ensure_service_log(root, &svc, gid)?);
     }
+    // v230 C11: cn-on SS unit points at ss-cn(-hktwmo).acl;
+    // guarantee that file exists (derive it) before writing a
+    // unit that would crash-loop on a missing --acl file.
+    // Underivable (geo absent) fails closed before any write.
+    let mut derived_acl: Option<(String, Vec<u8>)> = None;
+    if cores.contains(&"shadowsocks") && schema::cn_block_state(root) == "true" {
+        let policy = schema::load_policy(root);
+        let acl_rel = crate::cnblock::ss_acl_rel(&policy);
+        if !root.join(acl_rel).is_file() {
+            let (files, _summary) = crate::cnblock::derived_files(root, "usr/local/share/xray")
+                .map_err(|e| {
+                    io::Error::new(
+                        e.kind(),
+                        format!("ss cn-block ACL {acl_rel} missing and underivable: {e}"),
+                    )
+                })?;
+            derived_acl = files.into_iter().find(|(rel, _)| rel == acl_rel);
+            if derived_acl.is_none() {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    format!("ss cn-block ACL {acl_rel} missing and underivable"),
+                ));
+            }
+        }
+    }
     let mut tx = Tx::begin(root)?;
     let r = (|| -> io::Result<()> {
         if cores.contains(&"shadowsocks") {
@@ -802,6 +829,9 @@ pub fn apply_units(root: &Path, cores: &[&str], init: Init) -> io::Result<Vec<St
                 crate::cnblock::ss_base_acl_text().as_bytes(),
                 0o644,
             )?;
+            if let Some((rel, data)) = &derived_acl {
+                tx.write(rel, data, 0o644)?;
+            }
         }
         for core in cores {
             let svc = core_service(core)?;
@@ -1599,5 +1629,81 @@ mod sweep_v210_b_service {
         let root = std::env::temp_dir();
         assert!(history_generations(&root, "../etc").is_empty());
         assert!(history_generations(&root, "bogus").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod v230_tests {
+    use super::*;
+
+    #[test]
+    fn v230_c11_apply_units_ss_cn_acl_guaranteed() {
+        // cn on, derived ACL missing, geo present: apply_units
+        // must derive ss-cn.acl (unit points at it), not write a
+        // unit that crash-loops on a missing --acl file.
+        let r = std::env::temp_dir().join(format!(
+            "abox-v230-svc-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        std::fs::write(
+            r.join("etc/ddr/.cn-block-policy.json"),
+            "{\"version\":1,\"cn_block\":true}",
+        )
+        .unwrap();
+        // Minimal geo dat pair so derivation can succeed.
+        fn fld(no: u8, payload: &[u8]) -> Vec<u8> {
+            let mut v = vec![(no << 3) | 2, payload.len() as u8];
+            v.extend_from_slice(payload);
+            v
+        }
+        let dir = r.join("usr/local/share/xray");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut dom = vec![0x08, 2];
+        dom.extend(fld(2, b"example.cn"));
+        let mut entry = fld(1, b"CN");
+        entry.extend(fld(2, &dom));
+        std::fs::write(dir.join("geosite.dat"), fld(1, &entry)).unwrap();
+        let mut cidr = fld(1, &[1, 2, 3, 0]);
+        cidr.extend([0x10, 24]);
+        let mut gentry = fld(1, b"CN");
+        gentry.extend(fld(2, &cidr));
+        std::fs::write(dir.join("geoip.dat"), fld(1, &gentry)).unwrap();
+
+        apply_units(&r, &["shadowsocks"], Init::Systemd).unwrap();
+        assert!(
+            r.join("etc/ddr/cn-block/ss-cn.acl").is_file(),
+            "ss-cn.acl not derived by apply_units"
+        );
+        let unit =
+            std::fs::read_to_string(r.join("etc/systemd/system/shadowsocks.service")).unwrap();
+        assert!(unit.contains("--acl /etc/ddr/cn-block/ss-cn.acl"), "{unit}");
+        let _ = std::fs::remove_dir_all(&r);
+
+        // cn on, geo absent: fail closed, no unit written.
+        let r = std::env::temp_dir().join(format!(
+            "abox-v230-svc2-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        std::fs::write(
+            r.join("etc/ddr/.cn-block-policy.json"),
+            "{\"version\":1,\"cn_block\":true}",
+        )
+        .unwrap();
+        assert!(apply_units(&r, &["shadowsocks"], Init::Systemd).is_err());
+        assert!(
+            !r.join("etc/systemd/system/shadowsocks.service").exists(),
+            "unit written despite underivable ACL"
+        );
+        let _ = std::fs::remove_dir_all(&r);
     }
 }

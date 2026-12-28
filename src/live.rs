@@ -2980,23 +2980,27 @@ pub fn generate_remove(backend: FwBackend, spec: &FwSpec) -> Vec<FwStep> {
             for (p, sources) in &spec.port_sources {
                 for proto in ["tcp", "udp"] {
                     for s in sources {
-                        steps.push(
-                            FwStep::new(&[
-                                "ufw",
-                                "--force",
-                                "delete",
-                                "allow",
-                                "proto",
-                                proto,
-                                "from",
-                                s,
-                                "to",
-                                "any",
-                                "port",
-                                &p.to_string(),
-                            ])
-                            .tolerated_not_exist(),
-                        );
+                        // Two copies may exist (original +
+                        // v230 C7 reassert); delete both.
+                        for _ in 0..2 {
+                            steps.push(
+                                FwStep::new(&[
+                                    "ufw",
+                                    "--force",
+                                    "delete",
+                                    "allow",
+                                    "proto",
+                                    proto,
+                                    "from",
+                                    s,
+                                    "to",
+                                    "any",
+                                    "port",
+                                    &p.to_string(),
+                                ])
+                                .tolerated_not_exist(),
+                            );
+                        }
                     }
                     if sources.is_empty() {
                         continue;
@@ -3612,6 +3616,8 @@ pub fn apply_firewall_live(
     spec: &FwSpec,
     exec: &mut dyn Executor,
 ) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     let existing = read_registry_text(root)?.unwrap_or_default();
     let old = parse_registry(&existing);
     let mut merged_map = old.port_sources.clone();
@@ -3920,6 +3926,8 @@ pub fn remove_firewall_live(
     spec: &FwSpec,
     exec: &mut dyn Executor,
 ) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     let existing = read_registry_text(root)?.unwrap_or_default();
     let reg = parse_registry(&existing);
     let backend = reg.backend.unwrap_or(backend);
@@ -4090,15 +4098,6 @@ pub fn remove_firewall_live(
     }
 }
 
-/// R2-3: restricted ports = registry ports with sources.
-fn restricted_ports(reg: &Registry) -> Vec<u16> {
-    reg.port_sources
-        .iter()
-        .filter(|(_, srcs)| !srcs.is_empty())
-        .map(|(p, _)| *p)
-        .collect()
-}
-
 /// R2-3 + S3-1 + R4-1: `-S ABOX` proves presence only if,
 /// per restricted port/proto, the generated unconditional DROP
 /// is reached before anything that could let traffic past it.
@@ -4114,8 +4113,9 @@ fn restricted_ports(reg: &Registry) -> Vec<u16> {
 /// removes the foreign rule) rather than blessing it.
 #[derive(PartialEq)]
 enum FwRule<'a> {
-    /// Source-restricted ACCEPT (the allowlist itself).
-    Allow(&'a str, u16),
+    /// Source-restricted ACCEPT (the allowlist itself), with
+    /// its source set for registry comparison (v230 C6).
+    Allow(&'a str, u16, Vec<String>),
     /// Unconditional ACCEPT (generated ssh shape).
     Accept(&'a str, u16),
     Drop(&'a str, u16),
@@ -4124,13 +4124,44 @@ enum FwRule<'a> {
     Other,
 }
 
-fn fw_present(rules: &[FwRule], ports: &[u16], ssh_ports: &[u16]) -> bool {
-    ports.iter().all(|port| {
+/// Normalise a source spelling for set comparison: host =
+/// /32|/128, CIDR masked. Backends echo host sources with an
+/// explicit prefix (iptables) or bare (nft); registry stores
+/// the canonical_source form. Unparseable = None (never equal).
+fn norm_source(s: &str) -> Option<String> {
+    canonical_source(s).ok().map(|c| match c.split_once('/') {
+        Some((addr, p)) => {
+            let max = if addr.contains(':') { "128" } else { "32" };
+            if p == max {
+                addr.to_string()
+            } else {
+                c
+            }
+        }
+        None => c,
+    })
+}
+
+fn fw_present(rules: &[FwRule], allowed: &[(u16, Vec<String>)], ssh_ports: &[u16]) -> bool {
+    allowed.iter().all(|(port, sources)| {
+        let want: Vec<String> = sources.iter().filter_map(|s| norm_source(s)).collect();
         ["tcp", "udp"].iter().all(|proto| {
             for rule in rules {
                 match rule {
-                    FwRule::Allow(rp, rd) if rp == proto && rd == port => {}
-                    FwRule::Allow(_, _) => {}
+                    // v230 C6: an Allow counts only if every one
+                    // of its sources is in the registry set for
+                    // this port. A wide ACCEPT (0.0.0.0/1 pair)
+                    // ahead of the DROP is a bypass, not presence.
+                    FwRule::Allow(rp, rd, srcs) if rp == proto && rd == port => {
+                        if srcs.is_empty()
+                            || !srcs
+                                .iter()
+                                .all(|src| norm_source(src).is_some_and(|n| want.contains(&n)))
+                        {
+                            return false;
+                        }
+                    }
+                    FwRule::Allow(_, _, _) => {}
                     FwRule::Accept(rp, rd) => {
                         // Generated ssh accept: tcp, ssh port.
                         // Any other unconditional ACCEPT ahead of
@@ -4212,7 +4243,7 @@ fn iptables_rule(toks: &[&str]) -> FwRule<'static> {
         (Some(p), Some(d), Some("DROP")) if src.is_none() => FwRule::Drop(p, d),
         (Some(p), Some(d), Some("ACCEPT")) => match src {
             None => FwRule::Accept(p, d),
-            Some(s) if s != "0.0.0.0/0" && s != "::/0" => FwRule::Allow(p, d),
+            Some(s) if s != "0.0.0.0/0" && s != "::/0" => FwRule::Allow(p, d, vec![s.to_string()]),
             Some(_) => FwRule::Accept(p, d),
         },
         (None, None, Some("RETURN")) if src.is_none() => FwRule::Other,
@@ -4220,7 +4251,7 @@ fn iptables_rule(toks: &[&str]) -> FwRule<'static> {
     }
 }
 
-fn iptables_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
+fn iptables_chain_present(out: &str, allowed: &[(u16, Vec<String>)], ssh_ports: &[u16]) -> bool {
     let mut rules: Vec<FwRule> = Vec::new();
     for l in out.lines() {
         let toks: Vec<&str> = l.split_whitespace().collect();
@@ -4229,7 +4260,7 @@ fn iptables_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
         }
         rules.push(iptables_rule(&toks));
     }
-    fw_present(&rules, ports, ssh_ports)
+    fw_present(&rules, allowed, ssh_ports)
 }
 
 /// R6-1: exact generated nft rule line, as `nft list table
@@ -4274,6 +4305,7 @@ fn nft_addr_ok(addr: &str, v6: bool) -> bool {
 fn nft_rule_exact(line: &str) -> Option<Vec<FwRule<'static>>> {
     let mut rest = line;
     let mut allow = false;
+    let mut srcs: Vec<String> = Vec::new();
     // Generated set form, or the bare single-address form nft
     // may print for a one-element source.
     for (family, v6) in [("ip6 saddr ", true), ("ip saddr ", false)] {
@@ -4284,12 +4316,14 @@ fn nft_rule_exact(line: &str) -> Option<Vec<FwRule<'static>>> {
                 {
                     return None;
                 }
+                srcs = set[..close].split(", ").map(str::to_string).collect();
                 rest = &set[close + 3..];
             } else {
                 let (addr, r2) = r.split_once(' ')?;
                 if !nft_addr_ok(addr, v6) {
                     return None;
                 }
+                srcs = vec![addr.to_string()];
                 rest = r2;
             }
             allow = true;
@@ -4341,7 +4375,12 @@ fn nft_rule_exact(line: &str) -> Option<Vec<FwRule<'static>>> {
     };
     match (verdict, allow, comment) {
         ("drop", false, false) => Some(ports.iter().map(|p| FwRule::Drop(proto, *p)).collect()),
-        ("accept", true, false) => Some(ports.iter().map(|p| FwRule::Allow(proto, *p)).collect()),
+        ("accept", true, false) => Some(
+            ports
+                .iter()
+                .map(|p| FwRule::Allow(proto, *p, srcs.clone()))
+                .collect(),
+        ),
         // The only generated unconditional accept carries the
         // abox-ssh comment; a bare accept is foreign.
         ("accept", false, true) => Some(ports.iter().map(|p| FwRule::Accept(proto, *p)).collect()),
@@ -4360,7 +4399,8 @@ fn nft_rule_exact(line: &str) -> Option<Vec<FwRule<'static>>> {
 /// the restricted ports (ssh tcp accept excepted), so a
 /// foreign accept/drop for an unrelated port cannot ride
 /// along as "present".
-fn nft_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
+fn nft_chain_present(out: &str, allowed: &[(u16, Vec<String>)], ssh_ports: &[u16]) -> bool {
+    let ports: Vec<u16> = allowed.iter().map(|(p, _)| *p).collect();
     let lines: Vec<&str> = out.lines().collect();
     // nft prints one tab per level; the space scheme is the
     // same content at one/two spaces. Either scheme must be
@@ -4392,7 +4432,7 @@ fn nft_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
         };
         for rule in &parsed {
             let ok = match rule {
-                FwRule::Allow(_, p) | FwRule::Drop(_, p) => ports.contains(p),
+                FwRule::Allow(_, p, _) | FwRule::Drop(_, p) => ports.contains(p),
                 // The only generated unconditional accept is
                 // the ssh tcp accept (comment shape enforced
                 // in nft_rule_exact; port checked here).
@@ -4405,7 +4445,7 @@ fn nft_chain_present(out: &str, ports: &[u16], ssh_ports: &[u16]) -> bool {
         }
         rules.extend(parsed);
     }
-    fw_present(&rules, ports, ssh_ports)
+    fw_present(&rules, allowed, ssh_ports)
 }
 
 /// M14 probe reconciliation: iptables/nft rules do not survive
@@ -4435,10 +4475,15 @@ pub fn fw_reconcile(root: &Path, exec: &mut dyn Executor) -> Vec<String> {
             // table / emptied chain still lists. The registry
             // names restricted ports, so the live chain must
             // still carry a drop rule (sweep-v210).
-            let ports = restricted_ports(&reg);
+            let allowed: Vec<(u16, Vec<String>)> = reg
+                .port_sources
+                .iter()
+                .filter(|(_, s)| !s.is_empty())
+                .map(|(p, s)| (*p, s.clone()))
+                .collect();
             let present = exec
                 .run_status(&["nft", "list", "table", "inet", "abox"], b"")
-                .map(|(ok, out)| ok && nft_chain_present(&out, &ports, &reg.ssh_ports))
+                .map(|(ok, out)| ok && nft_chain_present(&out, &allowed, &reg.ssh_ports))
                 .unwrap_or(false);
             if !present {
                 let f = rooted("etc/ddr/fw/abox.nft");
@@ -4462,10 +4507,15 @@ pub fn fw_reconcile(root: &Path, exec: &mut dyn Executor) -> Vec<String> {
                 if bin == v6 && !ipv6_enabled(root) {
                     continue;
                 }
-                let ports = restricted_ports(&reg);
+                let allowed: Vec<(u16, Vec<String>)> = reg
+                    .port_sources
+                    .iter()
+                    .filter(|(_, s)| !s.is_empty())
+                    .map(|(p, s)| (*p, s.clone()))
+                    .collect();
                 let chain = exec
                     .run_status(&[bin, "-S", "ABOX"], b"")
-                    .map(|(ok, out)| ok && iptables_chain_present(&out, &ports, &reg.ssh_ports))
+                    .map(|(ok, out)| ok && iptables_chain_present(&out, &allowed, &reg.ssh_ports))
                     .unwrap_or(false);
                 // Jump existence is not enough (N-02): an
                 // ACCEPT head-inserted before the jump bypasses
@@ -4773,6 +4823,8 @@ pub fn allow_ports_live(
     allows: &[(String, String)],
     exec: &mut dyn Executor,
 ) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     if backend == FwBackend::Nftables {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -4942,7 +4994,42 @@ pub fn allow_ports_live(
                     steps.extend(firewalld_legacy_drop_removes(&overlap));
                 }
             }
-            _ => {}
+            FwBackend::Ufw => {
+                // v230 C7: re-assert the restriction before the
+                // appended allow (registry/live divergence after
+                // an external ufw flush previously opened the
+                // port to the world). Prepend denies first
+                // (fail-closed instant), then source allows with
+                // a reassert comment so they land ABOVE the deny
+                // even when originals exist below it (ufw skips
+                // exact duplicates instead of moving them).
+                let overlap_map: std::collections::BTreeMap<u16, Vec<String>> = restricted_overlap
+                    .iter()
+                    .filter_map(|p| reg.port_sources.get(p).map(|s| (*p, s.clone())))
+                    .collect();
+                if let Ok(overlap) = FwSpec::from_port_sources(&overlap_map, &[22]) {
+                    let cmds = ufw_final_cmds(&overlap);
+                    for want_deny in [true, false] {
+                        for c in &cmds {
+                            let is_deny = c.get(1).map(String::as_str) == Some("deny");
+                            if is_deny != want_deny || c.len() < 4 {
+                                continue; // skip ssh allows
+                            }
+                            let mut v = c.clone();
+                            v.insert(1, "prepend".into());
+                            if !is_deny {
+                                if let Some(last) = v.last_mut() {
+                                    *last = format!("{last}-reassert");
+                                }
+                            }
+                            steps.push(FwStep::new(
+                                &v.iter().map(String::as_str).collect::<Vec<_>>(),
+                            ));
+                        }
+                    }
+                }
+            }
+            FwBackend::Nftables => unreachable!(),
         }
     }
     for (spec, proto) in &norm {
@@ -7131,31 +7218,35 @@ mod round2_live {
     use super::*;
     #[test]
     fn r2_3_empty_abox_chain_not_present() {
-        assert!(!iptables_chain_present("-N ABOX\n", &[443], &[22]));
+        assert!(!iptables_chain_present(
+            "-N ABOX\n",
+            &[(443, vec!["203.0.113.7".to_string()])],
+            &[22]
+        ));
         assert!(!iptables_chain_present(
             "-N ABOX\n-A ABOX -p tcp --dport 443 -j DROP\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         assert!(iptables_chain_present(
             "-N ABOX\n-A ABOX -p tcp -m tcp --dport 443 -j DROP\n-A ABOX -p udp -m udp --dport 443 -j DROP\n-A ABOX -j RETURN\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         assert!(!nft_chain_present(
             "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n }\n}\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         // drop only in a comment / accept verdict does not count
         assert!(!nft_chain_present(
             "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport { 443 } accept comment \"drop\"\n  udp dport { 443 } accept\n }\n}\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         assert!(nft_chain_present(
             "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
     }
@@ -7172,46 +7263,46 @@ mod round2_live {
         // Unconditional ACCEPT ahead of DROP bypasses restriction.
         assert!(!iptables_chain_present(
             "-N ABOX\n-A ABOX -p tcp --dport 443 -j ACCEPT\n-A ABOX -p tcp --dport 443 -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         // RETURN ahead of DROP likewise; source-restricted DROP
         // is not an unconditional drop.
         assert!(!iptables_chain_present(
             "-N ABOX\n-A ABOX -j RETURN\n-A ABOX -p tcp --dport 443 -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         assert!(!iptables_chain_present(
             "-N ABOX\n-A ABOX -p tcp -s 203.0.113.7/32 --dport 443 -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         // Generated shape: allowlist ACCEPTs, then DROPs, RETURN.
         assert!(iptables_chain_present(
             "-N ABOX\n-A ABOX -p tcp -s 203.0.113.7/32 --dport 443 -j ACCEPT\n-A ABOX -p udp -s 203.0.113.7/32 --dport 443 -j ACCEPT\n-A ABOX -p tcp --dport 443 -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n-A ABOX -j RETURN\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         // ssh tcp accept exempt only for the ssh port.
         assert!(iptables_chain_present(
             "-N ABOX\n-A ABOX -p tcp --dport 22 -j ACCEPT\n-A ABOX -p tcp --dport 22 -j DROP\n-A ABOX -p udp --dport 22 -j DROP\n",
-            &[22],
+            &[(22, vec![])],
             &[22]
         ));
         assert!(!nft_chain_present(
             "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         assert!(!nft_chain_present(
             "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  ip saddr { 203.0.113.7 } tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         assert!(nft_chain_present(
             "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport 22 accept comment \"abox-ssh\"\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
     }
@@ -7225,7 +7316,7 @@ mod round4_live {
         // iface-restricted DROP is not the unconditional drop.
         assert!(!iptables_chain_present(
             "-N ABOX\n-A ABOX -p tcp --dport 443 -i lo -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         // dest/sport/conntrack-restricted DROP likewise.
@@ -7239,7 +7330,7 @@ mod round4_live {
                     &format!(
                         "-N ABOX\n-A ABOX -p tcp {extra} --dport 443 -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n"
                     ),
-                    &[443],
+                    &[(443, vec!["203.0.113.7".to_string()])],
                     &[22]
                 ),
                 "{extra}"
@@ -7248,41 +7339,41 @@ mod round4_live {
         // Foreign jump/goto ahead of the DROP can ACCEPT first.
         assert!(!iptables_chain_present(
             "-N ABOX\n-A ABOX -p tcp --dport 443 -j OTHER\n-A ABOX -p tcp --dport 443 -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         assert!(!iptables_chain_present(
             "-N ABOX\n-A ABOX -p tcp --dport 443 -g OTHER\n-A ABOX -p tcp --dport 443 -j DROP\n-A ABOX -p udp --dport 443 -j DROP\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         // Generated shape (-m tcp spelling from -S) still present.
         assert!(iptables_chain_present(
             "-N ABOX\n-A ABOX -p tcp -m tcp --dport 22 -j ACCEPT\n-A ABOX -p tcp -s 203.0.113.7/32 -m tcp --dport 443 -j ACCEPT\n-A ABOX -p udp -s 203.0.113.7/32 -m udp --dport 443 -j ACCEPT\n-A ABOX -p tcp -m tcp --dport 443 -j DROP\n-A ABOX -p udp -m udp --dport 443 -j DROP\n-A ABOX -j RETURN\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         // nft: iifname-restricted drop, jump-before-drop, and
         // drop only in a later chain are not present.
         assert!(!nft_chain_present(
             "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  iifname \"lo\" tcp dport 443 drop\n  udp dport 443 drop\n }\n}\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         assert!(!nft_chain_present(
             "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport 443 jump other\n  tcp dport 443 drop\n  udp dport 443 drop\n }\n chain other {\n  accept\n }\n}\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         assert!(!nft_chain_present(
             "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n }\n chain other {\n  tcp dport 443 drop\n  udp dport 443 drop\n }\n}\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
         // nft generated shape still present.
         assert!(nft_chain_present(
             "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  tcp dport 22 accept comment \"abox-ssh\"\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  ip saddr { 203.0.113.7 } udp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n",
-            &[443],
+            &[(443, vec!["203.0.113.7".to_string()])],
             &[22]
         ));
     }
@@ -7301,7 +7392,10 @@ mod round5_live {
             let out = format!(
                 "table inet abox {{\n chain {other} {{\n{DROPS} }}\n chain input {{\n{HDR} }}\n}}\n"
             );
-            assert!(!nft_chain_present(&out, &[443], &[22]), "{other}: {out}");
+            assert!(
+                !nft_chain_present(&out, &[(443, vec!["203.0.113.7".to_string()])], &[22]),
+                "{other}: {out}"
+            );
         }
         // Hook moved off input, or priority changed: not the
         // generated base chain, replay must run.
@@ -7312,15 +7406,24 @@ mod round5_live {
             "  type filter hook input priority -100; policy accept;\n",
         ] {
             let out = format!("table inet abox {{\n chain input {{\n{hdr}{DROPS} }}\n}}\n");
-            assert!(!nft_chain_present(&out, &[443], &[22]), "{hdr}: {out}");
+            assert!(
+                !nft_chain_present(&out, &[(443, vec!["203.0.113.7".to_string()])], &[22]),
+                "{hdr}: {out}"
+            );
         }
         // No base-chain header at all: a regular chain named
         // input is not hooked into the packet path.
         let out = format!("table inet abox {{\n chain input {{\n{DROPS} }}\n}}\n");
-        assert!(!nft_chain_present(&out, &[443], &[22]), "{out}");
+        assert!(
+            !nft_chain_present(&out, &[(443, vec!["203.0.113.7".to_string()])], &[22]),
+            "{out}"
+        );
         // Generated shape still present.
         let out = format!("table inet abox {{\n chain input {{\n{HDR}{DROPS} }}\n}}\n");
-        assert!(nft_chain_present(&out, &[443], &[22]), "{out}");
+        assert!(
+            nft_chain_present(&out, &[(443, vec!["203.0.113.7".to_string()])], &[22]),
+            "{out}"
+        );
     }
 }
 
@@ -7338,16 +7441,25 @@ mod round6_live {
         let out = wrap(&format!(
             "{HDR}  tcp dport 443 accept comment \"x type filter hook input priority -10 y\"\n  udp dport 443 accept comment \"x type filter hook input priority -10 y\"\n{DROPS}"
         ));
-        assert!(!nft_chain_present(&out, &[443], &[22]), "{out}");
+        assert!(
+            !nft_chain_present(&out, &[(443, vec!["203.0.113.7".to_string()])], &[22]),
+            "{out}"
+        );
         // No real header; comment alone must not mint header_ok.
         let out = wrap(&format!(
             "  tcp dport 443 accept comment \"x type filter hook input priority -10 y\"\n{DROPS}"
         ));
-        assert!(!nft_chain_present(&out, &[443], &[22]), "{out}");
+        assert!(
+            !nft_chain_present(&out, &[(443, vec!["203.0.113.7".to_string()])], &[22]),
+            "{out}"
+        );
         // Dormant table: restriction not evaluated.
         let out =
             format!("table inet abox {{\n flags dormant\n chain input {{\n{HDR}{DROPS} }}\n}}\n");
-        assert!(!nft_chain_present(&out, &[443], &[22]), "{out}");
+        assert!(
+            !nft_chain_present(&out, &[(443, vec!["203.0.113.7".to_string()])], &[22]),
+            "{out}"
+        );
         // Any unknown/comment/extra line anywhere: not present.
         for out in [
             wrap(&format!("{HDR}  tcp dport 443 drop comment \"mine\"\n  udp dport 443 drop\n")),
@@ -7359,18 +7471,116 @@ mod round6_live {
             format!("table inet abox {{\n chain input {{\n{HDR}{DROPS} }}\n}}\njunk\n"),
             format!("chain input {{\n{HDR}{DROPS}}}\n"),
         ] {
-            assert!(!nft_chain_present(&out, &[443], &[22]), "{out}");
+            assert!(!nft_chain_present(&out, &[(443, vec!["203.0.113.7".to_string()])], &[22]), "{out}");
         }
         // Exact generated shape still present.
         let out = wrap(&format!(
             "{HDR}  tcp dport 22 accept comment \"abox-ssh\"\n  ip saddr {{ 203.0.113.7 }} tcp dport {{ 443 }} accept\n  ip saddr {{ 203.0.113.7 }} udp dport {{ 443 }} accept\n{DROPS}"
         ));
-        assert!(nft_chain_present(&out, &[443], &[22]), "{out}");
+        assert!(
+            nft_chain_present(&out, &[(443, vec!["203.0.113.7".to_string()])], &[22]),
+            "{out}"
+        );
         // Real nft tab-per-level indent, bare saddr form.
         let out = "table inet abox {\n\tchain input {\n\t\ttype filter hook input priority -10; policy accept;\n\t\ttcp dport 22 accept comment \"abox-ssh\"\n\t\tip saddr 203.0.113.7 tcp dport { 443 } accept\n\t\tudp dport { 443 } drop\n\t\ttcp dport { 443 } drop\n\t}\n}\n";
-        assert!(nft_chain_present(out, &[443], &[22]), "{out}");
+        assert!(
+            nft_chain_present(out, &[(443, vec!["203.0.113.7".to_string()])], &[22]),
+            "{out}"
+        );
         // Mixed indent schemes are unknown: not present.
         let mixed = out.replace("\t\ttcp dport { 443 } drop", "  tcp dport { 443 } drop");
-        assert!(!nft_chain_present(&mixed, &[443], &[22]), "{mixed}");
+        assert!(
+            !nft_chain_present(&mixed, &[(443, vec!["203.0.113.7".to_string()])], &[22]),
+            "{mixed}"
+        );
+    }
+}
+
+#[cfg(test)]
+mod v230_tests {
+    use super::*;
+
+    fn allowed443() -> Vec<(u16, Vec<String>)> {
+        vec![(443, vec!["203.0.113.7".to_string()])]
+    }
+
+    #[test]
+    fn v230_c6_wide_allow_not_present() {
+        // Two /1 ACCEPTs cover the world; registry allows only
+        // 203.0.113.7. Presence must fail so reconcile replays.
+        let ipt = "-N ABOX\n\
+            -A ABOX -p tcp -s 0.0.0.0/1 --dport 443 -j ACCEPT\n\
+            -A ABOX -p tcp -s 128.0.0.0/1 --dport 443 -j ACCEPT\n\
+            -A ABOX -p udp -s 0.0.0.0/1 --dport 443 -j ACCEPT\n\
+            -A ABOX -p tcp --dport 443 -j DROP\n\
+            -A ABOX -p udp --dport 443 -j DROP\n\
+            -A ABOX -j RETURN\n";
+        assert!(!iptables_chain_present(ipt, &allowed443(), &[22]));
+        // Exact generated shape still present (/32 echo of host).
+        let ok = "-N ABOX\n\
+            -A ABOX -p tcp -s 203.0.113.7/32 --dport 443 -j ACCEPT\n\
+            -A ABOX -p udp -s 203.0.113.7/32 --dport 443 -j ACCEPT\n\
+            -A ABOX -p tcp --dport 443 -j DROP\n\
+            -A ABOX -p udp --dport 443 -j DROP\n\
+            -A ABOX -j RETURN\n";
+        assert!(iptables_chain_present(ok, &allowed443(), &[22]));
+        // nft wide set likewise.
+        let nft = "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  ip saddr { 0.0.0.0/1, 128.0.0.0/1 } tcp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n";
+        assert!(!nft_chain_present(nft, &allowed443(), &[22]));
+        let nft_ok = "table inet abox {\n chain input {\n  type filter hook input priority -10; policy accept;\n  ip saddr { 203.0.113.7 } tcp dport { 443 } accept\n  ip saddr { 203.0.113.7 } udp dport { 443 } accept\n  tcp dport { 443 } drop\n  udp dport { 443 } drop\n }\n}\n";
+        assert!(nft_chain_present(nft_ok, &allowed443(), &[22]));
+    }
+
+    #[test]
+    fn v230_c7_ufw_allow_port_reasserts_deny() {
+        let r = std::env::temp_dir().join(format!(
+            "abox-v230-ufw-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(r.join("etc/ddr")).unwrap();
+        std::fs::write(
+            r.join(REGISTRY_REL),
+            "# backend=ufw\nspecified-ip|ufw|443|tcp|203.0.113.7\n",
+        )
+        .unwrap();
+        // Live ufw flushed externally: status active, no rules.
+        let mut rec = RecordExecutor::new().respond("ufw status", "Status: active\n");
+        allow_ports_live(
+            &r,
+            FwBackend::Ufw,
+            &[("443".to_string(), "tcp".to_string())],
+            &mut rec,
+        )
+        .unwrap();
+        let log = rec.log();
+        let deny_at = log
+            .iter()
+            .position(|l| l.contains("prepend deny") && l.contains("443"));
+        let allow_at = log
+            .iter()
+            .position(|l| l.contains("allow") && l.contains("A-Box-443-tcp"));
+        assert!(
+            deny_at.is_some(),
+            "ufw deny not re-asserted before allowPort: {log:?}"
+        );
+        assert!(
+            deny_at < allow_at,
+            "deny re-assert must precede appended allow: {log:?}"
+        );
+        // Source allows re-asserted above the deny (prepended
+        // after it), so specified IPs are not locked out.
+        let src_at = log
+            .iter()
+            .position(|l| l.contains("prepend allow") && l.contains("203.0.113.7"));
+        assert!(
+            src_at.is_some() && deny_at < src_at,
+            "source allow not re-asserted above deny: {log:?}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
     }
 }

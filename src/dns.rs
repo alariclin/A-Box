@@ -1549,6 +1549,8 @@ fn dnscrypt_is_ours(root: &Path, st: &DnsState) -> bool {
 /// (foreign socket drop-in, unmergeable dnscrypt config) run
 /// before the Tx opens, so a refusal writes nothing.
 pub fn apply_dns(root: &Path, spec: &DnsSpec) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     spec.validate()?;
     // Pre-flight the DoH file layer.
     let mut doh_files: Option<(String, u32)> = None; // (merged toml, mode)
@@ -1773,6 +1775,8 @@ fn dropin_is_ours(root: &Path, rel: &str) -> bool {
 }
 
 pub fn dns_off(root: &Path) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     let ours = socket_dropin_is_ours(root);
     let state_text = crate::safe_open::read_capped_string(
         root.join(STATE_REL),
@@ -1848,6 +1852,8 @@ pub fn dns_off(root: &Path) -> io::Result<Vec<String>> {
 /// untouched (they were never captured, so deleting them would
 /// destroy foreign state).
 pub fn dns_rollback(root: &Path) -> io::Result<Vec<String>> {
+    // v230 C3: recover crashed journals before reading state.
+    crate::tx::recover(root)?;
     if !snapshot_complete(root) {
         return Err(invalid(
             "no DNS snapshot to roll back to (dns set was never run)",

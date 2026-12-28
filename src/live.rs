@@ -4996,51 +4996,35 @@ pub fn allow_ports_live(
             }
             FwBackend::Ufw => {
                 // v230 C7: re-assert the restriction before the
-                // appended allow. Registry/live divergence (ufw
-                // flushed externally) previously opened the port
-                // to the world. Prepend deny first (fail-closed
-                // instant), then prepend source allows with a
-                // reassert comment so they land ABOVE the deny
-                // even when the originals still exist below it
-                // (ufw skips exact duplicates instead of moving
-                // them). One extra copy set at most; generate_
-                // remove deletes both copies.
-                for port in &restricted_overlap {
-                    let sources = reg.port_sources.get(port).cloned().unwrap_or_default();
-                    for proto in ["tcp", "udp"] {
-                        steps.push(FwStep::new(&[
-                            "ufw",
-                            "prepend",
-                            "deny",
-                            "proto",
-                            proto,
-                            "from",
-                            "any",
-                            "to",
-                            "any",
-                            "port",
-                            &port.to_string(),
-                            "comment",
-                            &format!("abox-deny-{port}-{proto}"),
-                        ]));
-                    }
-                    for proto in ["tcp", "udp"] {
-                        for src in &sources {
-                            steps.push(FwStep::new(&[
-                                "ufw",
-                                "prepend",
-                                "allow",
-                                "proto",
-                                proto,
-                                "from",
-                                src,
-                                "to",
-                                "any",
-                                "port",
-                                &port.to_string(),
-                                "comment",
-                                &format!("abox-{port}-{proto}-reassert"),
-                            ]));
+                // appended allow (registry/live divergence after
+                // an external ufw flush previously opened the
+                // port to the world). Prepend denies first
+                // (fail-closed instant), then source allows with
+                // a reassert comment so they land ABOVE the deny
+                // even when originals exist below it (ufw skips
+                // exact duplicates instead of moving them).
+                let overlap_map: std::collections::BTreeMap<u16, Vec<String>> = restricted_overlap
+                    .iter()
+                    .filter_map(|p| reg.port_sources.get(p).map(|s| (*p, s.clone())))
+                    .collect();
+                if let Ok(overlap) = FwSpec::from_port_sources(&overlap_map, &[22]) {
+                    let cmds = ufw_final_cmds(&overlap);
+                    for want_deny in [true, false] {
+                        for c in &cmds {
+                            let is_deny = c.get(1).map(String::as_str) == Some("deny");
+                            if is_deny != want_deny || c.len() < 4 {
+                                continue; // skip ssh allows
+                            }
+                            let mut v = c.clone();
+                            v.insert(1, "prepend".into());
+                            if !is_deny {
+                                if let Some(last) = v.last_mut() {
+                                    *last = format!("{last}-reassert");
+                                }
+                            }
+                            steps.push(FwStep::new(
+                                &v.iter().map(String::as_str).collect::<Vec<_>>(),
+                            ));
                         }
                     }
                 }

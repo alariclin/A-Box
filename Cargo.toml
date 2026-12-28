@@ -46,7 +46,7 @@ libc = "0.2"
 # No Tokio: host/network actions go through the Executor argv seam
 # (system curl/openssl), so no HTTP client dependency is needed.
 [profile.release]
-opt-level = "s"  # v210: back to s (user-approved); x86_64 gate raised to 5100000
+opt-level = "z"  # v230: s exceeded the 5.3MB x86_64 gate by 10KB; z restores headroom, self-test time unchanged
 lto = "fat"
 codegen-units = 1
 strip = "symbols"

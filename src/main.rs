@@ -4375,37 +4375,6 @@ fn core_upgrade_guarded(
             kind.name()
         )]);
     }
-    // v230 C2: dialect-convert config for the new binary
-    // before restarting it (downgrade leak otherwise).
-    if let Err(e) = cnblock::sync_after_core_swap(root, kind.name()) {
-        // Fall through to the rollback closure below by
-        // returning its verdict directly.
-        let why = format!("cn-block dialect sync after upgrade failed: {e}");
-        if rep.unchanged || rep.history_rel.is_none() {
-            return Err(wop(format!(
-                "{why}; binary installed but {unit} not restarted"
-            )));
-        }
-        let selector = rep
-            .history_rel
-            .as_deref()
-            .and_then(|h| h.split('/').nth(4))
-            .map(String::from);
-        return Err(match service::rollback_core(root, kind.name(), selector.as_deref(), init) {
-            Ok(notes) => {
-                let _ = cnblock::sync_after_core_swap(root, kind.name());
-                wop(format!(
-                    "{why}; rolled back {} ({}) without restart",
-                    kind.name(),
-                    notes.join("; ")
-                ))
-            }
-            Err(e2) => wop(format!(
-                "{why}; ROLLBACK FAILED ({e2}) -- new {} binary is still installed, manual recovery required",
-                kind.name()
-            )),
-        });
-    }
     let restart_argv = core_restart_argv(init, unit);
     let restart_refs: Vec<&str> = restart_argv.iter().map(|s| s.as_str()).collect();
     // Failure after the swap: roll back to the retained
@@ -4451,6 +4420,15 @@ fn core_upgrade_guarded(
             )),
         }
     };
+    // v230 C2: dialect-convert config for the new binary
+    // before restarting it (downgrade leak otherwise); a sync
+    // failure rolls back like a restart failure.
+    if let Err(e) = cnblock::sync_after_core_swap(root, kind.name()) {
+        return Err(rollback(
+            exec,
+            format!("cn-block dialect sync after upgrade failed: {e}"),
+        ));
+    }
     if let Err(e) = exec.run(&restart_refs) {
         return Err(rollback(
             exec,

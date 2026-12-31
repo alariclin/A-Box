@@ -1858,6 +1858,27 @@ fn bundle_for(
     Ok(arts)
 }
 
+/// Create/tighten every directory level of `rel` under
+/// `base` to exactly 0700, shallow first. `create_dir_all`
+/// plus a leaf chmod left intermediate levels (users/) at
+/// the umask default (0755 under 022), leaking the user
+/// list; ensure_private_dir per prefix fchmods each level
+/// exact and refuses symlinked components.
+fn ensure_private_tree(base: &Path, rel: &Path) -> io::Result<()> {
+    let mut prefix = PathBuf::new();
+    for comp in rel.components() {
+        let std::path::Component::Normal(name) = comp else {
+            return Err(invalid(format!(
+                "export: unsafe artifact path {}; refusing",
+                rel.display()
+            )));
+        };
+        prefix.push(name);
+        crate::safe_open::ensure_private_dir(base, &prefix.to_string_lossy())?;
+    }
+    Ok(())
+}
+
 pub struct ExportReport {
     pub notes: Vec<String>,
     pub omissions: Vec<Omission>,
@@ -1985,9 +2006,11 @@ pub fn run_export(root: &Path, server: &str, only_user: Option<&str>) -> io::Res
         for a in &artifacts {
             let rel = a.rel.strip_prefix("etc/ddr/export/").unwrap_or(&a.rel);
             let dest = staging.join(rel);
-            if let Some(parent) = dest.parent() {
-                fs::create_dir_all(parent)?;
-                fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            // Every level (main/, users/, users/<name>/) exact
+            // 0700 before the file lands; atomic_write's parent
+            // walk then finds them existing and leaves modes.
+            if let Some(parent) = Path::new(rel).parent() {
+                ensure_private_tree(staging, parent)?;
             }
             crate::tx::atomic_write(&dest, &a.bytes, 0o600)?;
         }
@@ -2247,6 +2270,53 @@ mod tests {
             !root.join("etc/ddr/export/users/bob").exists(),
             "stale bob export kept"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v233_export_intermediate_dirs_0700_under_umask022() {
+        // Regression: write_all create_dir_all'ed the leaf
+        // parent and chmod'ed only that leaf, so the
+        // intermediate export/users/ landed at the umask
+        // default (0755 under 022) and leaked the user list.
+        // Every directory in the staging tree (export/,
+        // export/main/, export/users/, export/users/<name>/)
+        // must be exactly 0700 regardless of umask.
+        let root = std::env::temp_dir().join(format!("abox-export-v233-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/ddr/users.d")).unwrap();
+        fs::create_dir_all(root.join("usr/local/etc/xray")).unwrap();
+        fs::write(
+            root.join("etc/ddr/.env"),
+            "LINK_IP=203.0.113.7\nUUID=11111111-1111-4111-8111-111111111111\nPUBLIC_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nSHORT_ID=0123456789abcdef\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("usr/local/etc/xray/config.json"),
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","port":443,"settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"vless-in/main"}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverNames":["www.microsoft.com"],"shortIds":["0123456789abcdef"]}}}]}"#,
+        )
+        .unwrap();
+        let reg = json!({"core":"xray","tag":"vless-in","protocol":"vless","users":[
+            {"name":"alice","uuid":"22222222-2222-4222-8222-222222222222","secret":"alice-secret-1","disabled":false}
+        ]});
+        crate::users::write_registry(&root, &reg).unwrap();
+        // Pin umask 022 for the export itself (process-global;
+        // restored immediately after, and every mode-exact
+        // writer fchmods, so concurrent tests are unaffected
+        // in what they assert).
+        let old_umask = unsafe { libc::umask(0o022) };
+        let result = run_export(&root, "", None);
+        unsafe { libc::umask(old_umask) };
+        result.unwrap();
+        for rel in [
+            "etc/ddr/export",
+            "etc/ddr/export/main",
+            "etc/ddr/export/users",
+            "etc/ddr/export/users/alice",
+        ] {
+            let mode = fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{rel} mode {mode:o}, want 700");
+        }
         let _ = fs::remove_dir_all(&root);
     }
 }

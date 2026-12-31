@@ -506,9 +506,12 @@ impl ShadowTlsSpec {
         ])
     }
 
-    /// ss://base64(method:inner@host:port)
+    /// ss://method:pct(inner)@host:port
     ///   ?shadow-tls=base64({"version":"3","host":sni,"password":pw})
     ///   #ShadowTLS
+    /// v232: plain SIP002 SS2022 userinfo. The `shadow-tls=`
+    /// plugin parameter is the Shadowrocket dialect (other
+    /// clients use plugin=shadow-tls;... or native fields).
     /// The plugin JSON is built by hand to keep Bash's jq key
     /// order (version, host, password) byte-for-byte.
     pub fn link(&self) -> io::Result<Option<String>> {
@@ -516,14 +519,11 @@ impl ShadowTlsSpec {
         if self.server.is_empty() {
             return Ok(None);
         }
-        let user_b64 = base64_encode(
-            format!(
-                "{SHADOWTLS_SS_METHOD}:{}@{}:{}",
-                self.inner_password,
-                uri_host(&self.server)?,
-                self.port
-            )
-            .as_bytes(),
+        let userinfo = format!(
+            "{}@{}:{}",
+            crate::core::ss_link_userinfo(SHADOWTLS_SS_METHOD, &self.inner_password),
+            uri_host(&self.server)?,
+            self.port
         );
         let plugin_json = format!(
             "{{\"version\":\"3\",\"host\":{},\"password\":{}}}",
@@ -532,7 +532,7 @@ impl ShadowTlsSpec {
         );
         let plugin_b64 = base64_encode(plugin_json.as_bytes());
         Ok(Some(format!(
-            "ss://{user_b64}?shadow-tls={plugin_b64}#ShadowTLS"
+            "ss://{userinfo}?shadow-tls={plugin_b64}#ShadowTLS"
         )))
     }
 
@@ -1408,15 +1408,16 @@ mod tests {
         assert_eq!(v[1]["multiplex"], json!({"enabled": true, "padding": true}));
         // Decode the link back: userinfo and plugin JSON.
         let link = s.link().unwrap().unwrap();
-        let (user_b64, rest) = link
+        let (userinfo, rest) = link
             .strip_prefix("ss://")
             .unwrap()
             .split_once("?shadow-tls=")
             .unwrap();
         let plugin_b64 = rest.strip_suffix("#ShadowTLS").unwrap();
+        // v232 plain SIP002: method:pct(psk)@host:port (== -> %3D%3D)
         assert_eq!(
-            String::from_utf8(base64_decode(user_b64).unwrap()).unwrap(),
-            "2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA==@203.0.113.7:443"
+            userinfo,
+            "2022-blake3-aes-128-gcm:AAAAAAAAAAAAAAAAAAAAAA%3D%3D@203.0.113.7:443"
         );
         assert_eq!(
             String::from_utf8(base64_decode(plugin_b64).unwrap()).unwrap(),

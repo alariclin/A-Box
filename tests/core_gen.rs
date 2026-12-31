@@ -531,11 +531,14 @@ fn subscription_link_formats() {
     let ss = &links[1];
     assert!(ss.starts_with("ss://"));
     assert!(ss.contains("@203.0.113.7:8443#A-Box-SS2022"));
+    // v232 SIP002 plain SS2022 userinfo: method:pct(psk).
     let userinfo = ss.strip_prefix("ss://").unwrap().split('@').next().unwrap();
-    let decoded = String::from_utf8(core::base64_decode(userinfo).unwrap()).unwrap();
     assert_eq!(
-        decoded,
-        format!("2022-blake3-aes-256-gcm:{}", secrets().password)
+        userinfo,
+        format!(
+            "2022-blake3-aes-256-gcm:{}",
+            core::pct_encode(&secrets().password)
+        )
     );
     let hy2 = &links[2];
     assert!(hy2.starts_with("hysteria2://"));

@@ -30,6 +30,7 @@ mod dns;
 mod domain;
 mod ed25519;
 mod envfile;
+mod export;
 mod health;
 mod i18n;
 mod i18n_data;
@@ -232,7 +233,7 @@ fn help_text() -> String {
          abox-rs argo status|temp|fixed|remove|install|upa|register [--from-file F --version V --sha256 H] | xhttp-cdn status|on|off --domain D --cert F --key F\n\
          abox-rs warp status|deploy|register [--yes] [--preset global|streaming] | warp preset NAME|split NAME|rule --match CSV --outbound TAG [--profile wgcf.conf]\n\
          abox-rs guard tick|probe|geo|traffic|periodic|patrol [--force]|hy2-quota|autoupdate status|on|off|trial-begin|trial-confirm|trial-check|trial-rollback-now|ssh-key-only-trial\n\
-         abox-rs health diag|gate|sni-rank|traffic|speed | ops clash|qr [--qr-light]|swap|audit|cron|notify\n\
+         abox-rs health diag|gate|sni-rank|traffic|speed | ops clash|export [--server HOST] [--user NAME]|qr [--qr-light]|swap|audit|cron|notify\n\
          ops qr renders for a dark terminal by default; --qr-light keeps the light-terminal polarity\n\
          abox-rs health probe-sni --domain D [--ip IP] [--timeout S] [--no-asn] | health sni-run [--mini] [--write] [--candidates FILE] [--limit N] [--concurrency N] [--timeout S] [--verify N] [--top N] [--no-asn]\n\
          abox-rs inbound list | inbound remove --core xray|sing-box|hysteria --tag vless-in|xhttp|ss-in|hy2-in\n\
@@ -10165,40 +10166,72 @@ fn wired_cmd(
                     // -> skip-cert-verify + fingerprint (sni None),
                     // plus salamander obfs when configured.
                     if want_hy2 && !secrets.hy2_password.is_empty() {
+                        // v232 explicit trust: ACME (domain +
+                        // native core, or sing-box with
+                        // HY2_ACME_TYPE set) -> sni, no skip,
+                        // server=domain. Self-signed -> sni
+                        // (domain or localhost) +
+                        // skip-cert-verify + fingerprint pin;
+                        // no readable pin = omit, never an
+                        // unauthenticated export.
                         let hy2_domain = env.get("HY2_DOMAIN").to_string();
-                        let (sni, fingerprint) = if !hy2_domain.is_empty() {
-                            (Some(hy2_domain), None)
-                        } else {
-                            (
-                                None,
-                                cert::hy2_cert_pin_colon(&root.join(core::HY2_CERT_REL)),
+                        let core_env = env.get("CORE").to_ascii_lowercase();
+                        let acme = !hy2_domain.is_empty()
+                            && (core_env != "singbox" && core_env != "sing-box"
+                                || !env.get("HY2_ACME_TYPE").is_empty());
+                        let ports = ops::hy2_hop_ports(
+                            env.get("HY2_CLASH_PORTS"),
+                            &crate::safe_open::read_capped_string(
+                                root.join("etc/hysteria/config.yaml"),
+                                crate::safe_open::CAP_CONFIG_BYTES,
                             )
-                        };
-                        // b28-1: no domain + no readable pin =
-                        // omit the node (like TUIC below), never
-                        // an unauthenticated skip-cert-verify
-                        // export; render_clash_yaml would refuse
-                        // the whole file, losing the other nodes.
-                        if sni.is_none() && fingerprint.is_none() {
-                            clash_notes.push(
-                                "hy2 node omitted: HY2_DOMAIN empty and no readable certificate fingerprint pin"
-                                    .into(),
-                            );
-                        } else {
+                            .unwrap_or_default(),
+                        );
+                        if acme {
                             nodes.push(ops::ClashNode::Hy2 {
                                 name: "Hysteria2".into(),
-                                server: server.clone(),
+                                server: hy2_domain.clone(),
                                 port: port_of("HY2_BASE_PORT", 443)?,
                                 password: secrets.hy2_password.clone(),
-                                sni,
-                                fingerprint,
-                                ports: None,
+                                sni: Some(hy2_domain),
+                                fingerprint: None,
+                                insecure: false,
+                                ports,
                                 obfs_password: if secrets.hy2_obfs.is_empty() {
                                     None
                                 } else {
                                     Some(secrets.hy2_obfs.clone())
                                 },
                             });
+                        } else {
+                            let fingerprint =
+                                cert::hy2_cert_pin_colon(&root.join(core::HY2_CERT_REL));
+                            if fingerprint.is_none() {
+                                clash_notes.push(
+                                    "hy2 node omitted: self-signed certificate fingerprint pin unreadable"
+                                        .into(),
+                                );
+                            } else {
+                                nodes.push(ops::ClashNode::Hy2 {
+                                    name: "Hysteria2".into(),
+                                    server: server.clone(),
+                                    port: port_of("HY2_BASE_PORT", 443)?,
+                                    password: secrets.hy2_password.clone(),
+                                    sni: Some(if hy2_domain.is_empty() {
+                                        "localhost".into()
+                                    } else {
+                                        hy2_domain
+                                    }),
+                                    fingerprint,
+                                    insecure: true,
+                                    ports,
+                                    obfs_password: if secrets.hy2_obfs.is_empty() {
+                                        None
+                                    } else {
+                                        Some(secrets.hy2_obfs.clone())
+                                    },
+                                });
+                            }
                         }
                     }
                     // TUIC node (v206): from the live sing-box
@@ -10303,6 +10336,25 @@ fn wired_cmd(
                     ));
                     Ok(notes)
                 }
+                "export" => {
+                    // v232 unified export bundle under
+                    // etc/ddr/export/ (main/ + users/<name>/).
+                    // Prints paths + omission summary only;
+                    // credentials never echo to the terminal.
+                    let report = export::run_export(
+                        root,
+                        arg("--server").as_deref().unwrap_or(""),
+                        arg("--user").as_deref(),
+                    )
+                    .map_err(|e| werr(format!("ops export: {e}")))?;
+                    let mut notes = report.notes;
+                    notes.push(format!(
+                        "export artifacts={} omissions={}",
+                        report.artifacts,
+                        report.omissions.len()
+                    ));
+                    Ok(notes)
+                }
                 "qr" => {
                     let text = match arg("--text") {
                         Some(t) => t,
@@ -10321,6 +10373,13 @@ fn wired_cmd(
                             .ok_or_else(|| werr("no subscription link at --link-index"))?
                         }
                     };
+                    if ops::qr_too_long_for_terminal(&text) {
+                        return Ok(vec![format!(
+                            "link is {} bytes (> {}): too dense for a terminal QR; copy the link or use `ops export` instead",
+                            text.len(),
+                            ops::QR_TERMINAL_MAX_BYTES
+                        )]);
+                    }
                     let m = ops::qr_encode(&text).map_err(werr)?;
                     // N-61: dark-terminal polarity by default,
                     // --qr-light keeps the old light polarity.
@@ -14625,6 +14684,61 @@ impl MenuCtx<'_> {
                             "{}",
                             self.theme.yellow(i18n::tr(&self.lang, "v202_no_sub_links"))
                         ),
+                    }
+                    self.pause();
+                }
+                Flow::Choice(4) => {
+                    // v232 export bundle; notes carry paths +
+                    // omissions only, never credentials.
+                    match export::run_export(self.root(), "", None) {
+                        Ok(report) => {
+                            for line in &report.notes {
+                                println!("{line}");
+                            }
+                        }
+                        Err(e) => println!("{}", self.theme.red(&e.to_string())),
+                    }
+                    self.pause();
+                }
+                Flow::Choice(5) => {
+                    // QR display: pick a link, refuse >900B.
+                    let f = self.root().join("etc/ddr/subscribe/uri-list.txt");
+                    let text = crate::safe_open::read_capped_string(
+                        &f,
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    )
+                    .unwrap_or_default();
+                    let links: Vec<&str> = text.lines().filter(|l| !l.trim().is_empty()).collect();
+                    if links.is_empty() {
+                        println!(
+                            "{}",
+                            self.theme.yellow(i18n::tr(&self.lang, "v202_no_sub_links"))
+                        );
+                    } else {
+                        for (i, l) in links.iter().enumerate() {
+                            let name = l.rsplit('#').next().unwrap_or("");
+                            println!("{}  {}", i + 1, name);
+                        }
+                        if let Some(ans) = self.ask_plain("QR #: ") {
+                            if let Ok(idx) = ans.trim().parse::<usize>() {
+                                if let Some(link) = links.get(idx.saturating_sub(1)) {
+                                    if ops::qr_too_long_for_terminal(link) {
+                                        println!(
+                                            "link {} bytes > {}: too dense for terminal QR; copy it or use the export bundle",
+                                            link.len(),
+                                            ops::QR_TERMINAL_MAX_BYTES
+                                        );
+                                    } else {
+                                        match ops::qr_encode(link) {
+                                            Ok(m) => print!("{}", m.to_utf8()),
+                                            Err(e) => {
+                                                println!("{}", self.theme.red(&e))
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                     self.pause();
                 }

@@ -124,7 +124,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）與
 
 ## 子系統
 
-**用戶端配置。** 每次部署都會列印分享連結和 QR 碼。選單 12 隨時可重看全部節點參數與連結——包括選單 18 的獨立協議——並匯出 Clash / Mihomo YAML、sing-box JSON 與 v2rayN / v2rayNG 配置。支援在伺服器端新增或撤銷多個 UUID，並按用戶分別匯出。匯出檔案中的節點名在雙核心都提供該協定時帶核心後綴，例如 `Trojan-Reality-sing-box`、`Trojan-Reality-Xray`、`SOCKS5-Xray`、`SOCKS5-sing-box`，單核心協定保留協定名（`TUIC`、`AnyTLS-Reality`、`ShadowTLS`）；獨立節點分享連結的片段為協定名，按用戶組合連結為 `#<標籤>-<用戶>`。
+**用戶端配置。** 每次部署都會列印分享連結和 QR 碼（超過 900 位元組的連結不在終端繪製 QR，請複製連結或用匯出包）。選單 12 可重看節點參數與連結、顯示連結 QR 碼，並產生統一匯出包到 `/etc/ddr/export/`（`main/` 管理員全量包 + 隔離的 `users/<name>/` 單用戶包；也可用 `ops export [--server HOST] [--user NAME]`）。每包含 `nodes.uri.txt`、`subscription.base64.txt`、`mihomo-proxies.yaml`、`mihomo.yaml`、`sing-box-outbounds.json`、`sing-box.json`、`surge.conf`、`quantumultx.conf`，以及不含憑據的 `manifest.json` 記錄各格式省略項（例如 AnyTLS+Reality 不進 Mihomo、XHTTP 不進 sing-box/Quantumult X、Snell v6 僅 Surge/Mihomo）。本版不含線上訂閱服務，匯出僅為本地檔案。單用戶節點名帶用戶前綴，雙核心同名帶核心後綴。Xray 核心釘版已在配置與真連跨版本實測後升至 v26.12.31；上游發布說明尚未補，48 小時後複查 issue。
 
 **VLESS 原生加密（opt-in）。** Xray 的 VLESS 原生加密僅作為顯式 opt-in 提供，使用獨立入站，不改動現有 REALITY/TLS 入站。用 `--vless-enc enable|disable|status` 管理。僅 Xray 用戶端可連接此類入站。
 

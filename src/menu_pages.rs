@@ -426,6 +426,28 @@ pub fn view_nodes() -> Page {
                     "به‌روزرسانی IP عمومی",
                 ]),
             ),
+            (
+                4,
+                table([
+                    "导出客户端配置包 (Mihomo/sing-box/Surge/Quantumult X)",
+                    "匯出客戶端配置包 (Mihomo/sing-box/Surge/Quantumult X)",
+                    "Export client config bundle (Mihomo/sing-box/Surge/Quantumult X)",
+                    "クライアント設定バンドルを書き出し (Mihomo/sing-box/Surge/Quantumult X)",
+                    "Экспорт пакета клиентских конфигураций (Mihomo/sing-box/Surge/Quantumult X)",
+                    "خروجی بسته پیکربندی کلاینت (Mihomo/sing-box/Surge/Quantumult X)",
+                ]),
+            ),
+            (
+                5,
+                table([
+                    "显示节点链接 QR 码",
+                    "顯示節點連結 QR 碼",
+                    "Show node link QR code",
+                    "ノードリンクの QR コードを表示",
+                    "Показать QR-код ссылки узла",
+                    "نمایش کد QR لینک گره",
+                ]),
+            ),
         ],
     )
     .back(key("back_main"))

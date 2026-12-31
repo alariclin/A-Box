@@ -574,6 +574,7 @@ pub fn managed_dir_mode(rel: &str) -> Option<u32> {
             // dirs. Root processes only; no abox-* reader.
             const PRIVATE: &[&str] = &[
                 "etc/ddr/users.d",
+                "etc/ddr/export",
                 "etc/ddr/subscribe",
                 "etc/ddr/warp",
                 "etc/ddr/xhttp-cdn",

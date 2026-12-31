@@ -224,16 +224,13 @@ fn n31_qr_fits_enc_sized_uri() {
         "A".repeat(2290)
     );
     assert_eq!(text.len(), 2331);
+    // v232: >900-byte links are refused as terminal QR
+    // (unscannable density); copy/export instead.
     let o = run(&r, &["ops", "qr", "--text", &text]);
     assert!(o.status.success(), "{}", out(&o));
     let art = String::from_utf8_lossy(&o.stdout);
-    let lines: Vec<&str> = art.lines().collect();
-    assert_eq!(lines.len(), 91, "QR rows != v40 geometry: {}", lines.len());
-    assert!(
-        lines.iter().all(|l| l.chars().count() == 181),
-        "QR width != v40 geometry: {:?}",
-        lines.iter().map(|l| l.chars().count()).collect::<Vec<_>>()
-    );
+    assert!(art.contains("too dense for a terminal QR"), "{art}");
+    assert!(art.contains("ops export"), "{art}");
     let _ = fs::remove_dir_all(&r);
 }
 

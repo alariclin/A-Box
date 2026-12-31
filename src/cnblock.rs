@@ -5655,6 +5655,10 @@ mod xray_dialect_v227 {
             XrayDialect::Firewall
         );
         assert_eq!(
+            xray_dialect_for_version(Some("v26.12.31")),
+            XrayDialect::Firewall
+        );
+        assert_eq!(
             xray_dialect_for_version(Some("27.1.1")),
             XrayDialect::Firewall
         );

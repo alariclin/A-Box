@@ -1771,6 +1771,72 @@ fn xhttp_cdn_link_parts(root: &Path) -> io::Result<(String, String, String)> {
     Ok((cfg.domain, cfg.alpn, cfg.path))
 }
 
+/// v232 Argo multi-user link: the WS inbounds sit behind
+/// cloudflared, so the client dials the .argo-state domain on
+/// 443 with the MAIN uuid in the ws path; the per-user uuid is
+/// only the credential. Missing/corrupt .argo-state is an
+/// explicit error -- never a fabricated direct link. The live
+/// sing-box transport path wins when present.
+fn argo_user_link(
+    root: &Path,
+    tag: &str,
+    ib: Option<&Value>,
+    user_uuid: &str,
+    name: &str,
+) -> io::Result<String> {
+    let text = crate::safe_open::read_capped_string(
+        root.join("etc/ddr/.argo-state"),
+        crate::safe_open::CAP_CONFIG_BYTES,
+    )
+    .map_err(|e| {
+        invalid(format!(
+            "argo user link refused: etc/ddr/.argo-state unreadable ({e}); refusing to mint a direct link"
+        ))
+    })?;
+    let cfg = crate::argo_cdn::ArgoConfig::parse_state(&text, crate::argo_cdn::CfProtocol::Http2)
+        .map_err(|e| invalid(format!("argo user link refused: .argo-state invalid ({e})")))?;
+    let is_vmess = tag == "vmess-ws-in";
+    let domain = match cfg.mode {
+        crate::argo_cdn::ArgoMode::Temp => {
+            if is_vmess {
+                cfg.vmess_domain.clone()
+            } else {
+                cfg.vless_domain.clone()
+            }
+        }
+        crate::argo_cdn::ArgoMode::Fixed => cfg.fixed_domain.clone(),
+    }
+    .ok_or_else(|| invalid("argo user link refused: no domain in .argo-state"))?;
+    let live_path = ib
+        .and_then(|i| i.pointer("/transport/path"))
+        .and_then(|v| v.as_str())
+        .filter(|p| p.starts_with('/'))
+        .map(String::from);
+    let path = live_path
+        .unwrap_or_else(|| format!("/{}-{}", cfg.uuid, if is_vmess { "vmess" } else { "vless" }));
+    let frag = core::pct_encode(name);
+    if is_vmess {
+        let vm = json!({
+            "v": "2", "ps": format!("A-Box-{name}"), "add": domain,
+            "port": "443", "id": user_uuid, "aid": "0", "scy": "auto",
+            "net": "ws", "type": "none", "host": domain, "path": path,
+            "tls": "tls", "sni": domain, "fp": "chrome"
+        });
+        Ok(format!(
+            "vmess://{}",
+            core::base64_encode(vm.to_string().as_bytes())
+        ))
+    } else {
+        Ok(format!(
+            "vless://{}@{domain}:443?encryption=none&security=tls&sni={}&fp=chrome&type=ws&host={}&path={}#A-Box-{frag}",
+            core::pct_encode(user_uuid),
+            core::pct_encode(&domain),
+            core::pct_encode(&domain),
+            core::pct_encode(&format!("{path}?ed=2560"))
+        ))
+    }
+}
+
 /// Subscription links for enabled users of a registry, for every
 /// protocol a registry can carry. Caller supplies server host +
 /// reality public key/short id/sni fallbacks; port, SNI and SS
@@ -1845,6 +1911,7 @@ pub fn user_links_filtered(
     // H-09: enc registries are supported via the live inbound's
     // decryption descriptor (fail-closed in the branch below).
     let supported = protocol.contains("vless")
+        || protocol.contains("vmess")
         || protocol.contains("hysteria")
         || protocol.contains("hy2")
         || protocol.contains("shadowsocks")
@@ -1885,7 +1952,15 @@ pub fn user_links_filtered(
         }
         let frag = core::pct_encode(name);
         let uuid = &core::pct_encode(uuid);
-        let link = if protocol.contains("vless") {
+        let link = if matches!(tag, "vless-ws-in" | "vmess-ws-in") {
+            argo_user_link(
+                root,
+                tag,
+                ib.as_ref(),
+                u.get("uuid").and_then(|v| v.as_str()).unwrap_or(""),
+                name,
+            )?
+        } else if protocol.contains("vless") {
             // H-09: dispatch on the LIVE inbound (network /
             // security / decryption), never tag/protocol
             // substrings: xhttp-cdn is TLS+packet-up via the CF
@@ -2096,6 +2171,17 @@ pub fn user_links_filtered(
             } else {
                 String::new()
             };
+            let mport_q = {
+                let yaml = crate::safe_open::read_capped_string(
+                    root.join("etc/hysteria/config.yaml"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .unwrap_or_default();
+                match crate::ops::hy2_hop_ports(env.get("HY2_CLASH_PORTS"), &yaml) {
+                    Some(r) => format!("&mport={r}"),
+                    None => String::new(),
+                }
+            };
             let obfs_q = if env.get("HY2_OBFS").is_empty() {
                 String::new()
             } else {
@@ -2108,8 +2194,9 @@ pub fn user_links_filtered(
                 && (core_name != "sing-box" || !env.get("HY2_ACME_TYPE").is_empty());
             if acme {
                 format!(
-                    "hysteria2://{}@{}:{port}?sni={}&insecure=0{obfs_q}#A-Box-{frag}",
-                    core::pct_encode(&format!("{login}:{secret}")),
+                    "hysteria2://{}:{}@{}:{port}?sni={}&insecure=0{obfs_q}{mport_q}#A-Box-{frag}",
+                    core::pct_encode(login),
+                    core::pct_encode(secret),
                     domain,
                     core::pct_encode(&domain)
                 )
@@ -2122,8 +2209,9 @@ pub fn user_links_filtered(
                 };
                 match pin {
                     Some(pin) => format!(
-                        "hysteria2://{}@{host}:{port}?sni={}&insecure=1&pinSHA256={}{obfs_q}#A-Box-{frag}",
-                        core::pct_encode(&format!("{login}:{secret}")),
+                        "hysteria2://{}:{}@{host}:{port}?sni={}&insecure=1&pinSHA256={}{obfs_q}{mport_q}#A-Box-{frag}",
+                        core::pct_encode(login),
+                        core::pct_encode(secret),
                         core::pct_encode(&link_sni),
                         core::pct_encode(&pin)
                     ),
@@ -2155,11 +2243,8 @@ pub fn user_links_filtered(
             } else {
                 secret.to_string()
             };
-            let userinfo = core::base64_encode(format!("{method}:{pass}").as_bytes())
-                .replace('+', "-")
-                .replace('/', "_")
-                .trim_end_matches('=')
-                .to_string();
+            // v232 SIP002: SS2022 plain method:pct(iPSK):pct(uPSK).
+            let userinfo = core::ss_link_userinfo(&method, &pass);
             format!("ss://{userinfo}@{host}:{port}#A-Box-{frag}")
         } else if protocol.contains("trojan") {
             format!(
@@ -2269,11 +2354,9 @@ pub fn user_links_filtered(
             } else {
                 secret.to_string()
             };
-            let ub = core::base64_encode(format!("{method}:{eff}@{host}:{oport}").as_bytes())
-                .replace('+', "-")
-                .replace('/', "_")
-                .trim_end_matches('=')
-                .to_string();
+            // v232: plain SS2022 userinfo (Shadowrocket
+            // shadow-tls dialect; see proto2::ShadowTlsSpec::link).
+            let ub = format!("{}@{host}:{oport}", core::ss_link_userinfo(&method, &eff));
             let plugin = core::pct_encode(&core::base64_encode(
                 json!({"version": "3", "host": osni, "password": opass})
                     .to_string()
@@ -2600,20 +2683,14 @@ mod neon_ch_tests {
         // Sync + link carry iPSK:uPSK.
         sync_users(&root, "xray", "ss-in").unwrap();
         let links = user_links(&root, "xray", "ss-in", "203.0.113.7", 8443, "", "", "").unwrap();
-        let userinfo = links[0]
-            .strip_prefix("ss://")
-            .unwrap()
-            .split('@')
-            .next()
-            .unwrap()
-            .replace('-', "+")
-            .replace('_', "/");
-        let decoded = String::from_utf8(core::base64_decode(&userinfo).unwrap()).unwrap();
-        assert_eq!(
-            decoded,
-            format!("2022-blake3-aes-256-gcm:{B64_32}:{secret}"),
-            "link must carry iPSK:uPSK"
+        // v232 SIP002 plain form: method:pct(iPSK):pct(uPSK),
+        // colon separator kept, +/= percent-encoded.
+        let want = format!(
+            "ss://2022-blake3-aes-256-gcm:{}:{}@203.0.113.7:8443#",
+            core::pct_encode(B64_32),
+            core::pct_encode(secret)
         );
+        assert!(links[0].starts_with(&want), "{} vs {want}", links[0]);
         let _ = fs::remove_dir_all(&root);
     }
 

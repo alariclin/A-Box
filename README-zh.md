@@ -124,7 +124,7 @@ Xray 三合一包含 Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）与
 
 ## 子系统
 
-**客户端配置。** 每次部署都会打印分享链接和二维码。菜单 12 随时可重看全部节点参数与链接——包括菜单 18 的独立协议——并导出 Clash / Mihomo YAML、sing-box JSON 与 v2rayN / v2rayNG 配置。支持在服务端添加或吊销多个 UUID，并按用户分别导出。导出文件中的节点名在双核心都提供该协议时带核心后缀，例如 `Trojan-Reality-sing-box`、`Trojan-Reality-Xray`、`SOCKS5-Xray`、`SOCKS5-sing-box`，单核心协议保留协议名（`TUIC`、`AnyTLS-Reality`、`ShadowTLS`）；独立节点分享链接的片段为协议名，按用户组合链接为 `#<标签>-<用户>`。
+**客户端配置。** 每次部署都会打印分享链接和二维码（超过 900 字节的链接不在终端绘制 QR，请复制链接或用导出包）。菜单 12 可重看节点参数与链接、显示链接 QR 码，并生成统一导出包到 `/etc/ddr/export/`（`main/` 管理员全量包 + 隔离的 `users/<name>/` 单用户包；也可用 `ops export [--server HOST] [--user NAME]`）。每包含 `nodes.uri.txt`、`subscription.base64.txt`、`mihomo-proxies.yaml`、`mihomo.yaml`、`sing-box-outbounds.json`、`sing-box.json`、`surge.conf`、`quantumultx.conf`，以及不含凭据的 `manifest.json` 记录各格式省略项（例如 AnyTLS+Reality 不进 Mihomo、XHTTP 不进 sing-box/Quantumult X、Snell v6 仅 Surge/Mihomo）。本版不含在线订阅服务，导出仅为本地文件。单用户节点名带用户前缀，双核心同名带核心后缀。Xray 核心钉版已在配置与真连跨版本实测后升至 v26.12.31；上游发布说明尚未补，48 小时后复查 issue。
 
 **VLESS 原生加密（opt-in）。** Xray 的 VLESS 原生加密仅作为显式 opt-in 提供，使用独立入站，不改动现有 REALITY/TLS 入站。用 `--vless-enc enable|disable|status` 管理。仅 Xray 客户端可连接此类入站。
 

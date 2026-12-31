@@ -190,8 +190,11 @@ pub enum ClashNode {
         /// Port-hopping range ("20000-30000"); None = plain node.
         ports: Option<String>,
         password: String,
-        /// Domain nodes carry a real cert (sni set, no pin);
-        /// IP nodes are self-signed (skip-cert-verify + fingerprint).
+        /// Explicit trust decision (v232): true = self-signed
+        /// (render sni + skip-cert-verify + fingerprint, pin
+        /// mandatory); false = ACME/publicly trusted (sni, no
+        /// skip). Never inferred from sni presence alone.
+        insecure: bool,
         sni: Option<String>,
         fingerprint: Option<String>,
         obfs_password: Option<String>,
@@ -302,6 +305,7 @@ impl ClashNode {
                 ports,
                 sni,
                 fingerprint,
+                insecure,
                 ..
             } => {
                 if password.is_empty() {
@@ -331,15 +335,19 @@ impl ClashNode {
                         return Err(format!("node {}: empty sni", self.name()));
                     }
                     Some(_) => {}
-                    None => match fingerprint {
-                        Some(fp) if !fp.trim().is_empty() => {}
-                        _ => {
-                            return Err(format!(
-                                "node {}: self-signed Hy2 node without fingerprint pin",
-                                self.name()
-                            ));
-                        }
-                    },
+                    None => {
+                        return Err(format!("node {}: Hy2 node without sni", self.name()));
+                    }
+                }
+                // v232: self-signed (insecure) must carry the
+                // fingerprint pin; Mihomo checks the leaf
+                // fingerprint, and skip+fp together is the
+                // stable shape. ACME needs no pin.
+                if *insecure && !matches!(fingerprint, Some(fp) if !fp.trim().is_empty()) {
+                    return Err(format!(
+                        "node {}: self-signed Hy2 node without fingerprint pin",
+                        self.name()
+                    ));
                 }
             }
             ClashNode::Tuic {
@@ -456,6 +464,7 @@ impl ClashNode {
                 password,
                 sni,
                 fingerprint,
+                insecure,
                 obfs_password,
             } => {
                 out.push_str(&format!(
@@ -477,14 +486,12 @@ impl ClashNode {
                 ));
                 if let Some(sni) = sni {
                     out.push_str(&format!("    sni: {}\n", yaml_quote(sni)));
-                    if let Some(fp) = fingerprint {
-                        if !fp.trim().is_empty() {
-                            out.push_str(&format!("    fingerprint: {}\n", yaml_quote(fp)));
-                        }
-                    }
-                } else {
+                }
+                if *insecure {
                     out.push_str("    skip-cert-verify: true\n");
-                    if let Some(fp) = fingerprint {
+                }
+                if let Some(fp) = fingerprint {
+                    if !fp.trim().is_empty() {
                         out.push_str(&format!("    fingerprint: {}\n", yaml_quote(fp)));
                     }
                 }
@@ -557,6 +564,60 @@ pub fn valid_hop_ports(s: &str) -> bool {
         },
         _ => false,
     }
+}
+
+/// v232: links longer than this are not printed as terminal QR
+/// (unscannable density); callers prompt copy/export instead.
+/// Shared by `ops qr` and the menu QR display.
+pub const QR_TERMINAL_MAX_BYTES: usize = 900;
+pub fn qr_too_long_for_terminal(text: &str) -> bool {
+    text.len() > QR_TERMINAL_MAX_BYTES
+}
+
+/// Hy2 port-hopping range from `.env` HY2_CLASH_PORTS or the
+/// hysteria yaml top-level `listen:` (`:20000-30000`,
+/// `0.0.0.0:20000-30000`, `[::]:20000-30000`). A range whose
+/// start==end, a plain port, or an invalid value yields None
+/// (no hopping). Env wins over yaml.
+pub fn hy2_hop_ports(env_val: &str, yaml_text: &str) -> Option<String> {
+    let norm = |v: &str| -> Option<String> {
+        let v = v.trim().trim_matches(|c| c == '"' || c == '\'');
+        if !valid_hop_ports(v) {
+            return None;
+        }
+        let (a, b) = v.split_once('-')?;
+        if a == b {
+            return None;
+        }
+        Some(v.to_string())
+    };
+    if let Some(p) = norm(env_val) {
+        return Some(p);
+    }
+    for line in yaml_text.lines() {
+        if line.starts_with(|c: char| c.is_whitespace()) {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("listen:") {
+            let v = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+            // host:range -- range is after the last ':' that is
+            // not inside brackets; a bare range has no host.
+            let cand = match v.rsplit_once(':') {
+                Some((_, tail)) => tail,
+                None => v,
+            };
+            // listen may be ":443,20000-30000" (anchor + range)
+            for part in cand.split(',') {
+                if let Some(p) = norm(part) {
+                    return Some(p);
+                }
+            }
+            if let Some(p) = norm(v) {
+                return Some(p);
+            }
+        }
+    }
+    None
 }
 
 /// Render a complete Clash/Mihomo subscription YAML.
@@ -666,7 +727,7 @@ fn qr_alignment_positions(ver: usize) -> Vec<i32> {
 
 /// A finished QR symbol: `size` x `size` modules, row-major,
 /// true = dark. No quiet zone; renderers add the margin
-/// (qrencode used -m 2).
+/// (renderers add the 4-module quiet zone).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QrMatrix {
     pub version: u8,
@@ -679,7 +740,7 @@ impl QrMatrix {
     pub fn get(&self, x: usize, y: usize) -> bool {
         self.modules[y * self.size + x]
     }
-    /// Terminal rendering with a 2-module quiet zone, two vertical
+    /// Terminal rendering with a 4-module quiet zone, two vertical
     /// modules per character cell (like qrencode -t UTF8).
     ///
     /// N-61 polarity: the default targets a dark terminal, the
@@ -699,8 +760,24 @@ impl QrMatrix {
         self.render_utf8(true)
     }
 
+    /// Render with an explicit column budget: 4-module ISO
+    /// quiet zone when it fits, else 2; never wraps.
+    pub fn to_utf8_width(&self, max_cols: usize, light_terminal: bool) -> String {
+        let m = if self.size + 8 <= max_cols { 4 } else { 2 };
+        self.render_utf8_margin(light_terminal, m)
+    }
+
     fn render_utf8(&self, light_terminal: bool) -> String {
-        let m = 2usize;
+        // v232: ISO quiet zone is 4 modules (was 2), adaptive
+        // to the terminal width when COLUMNS is known.
+        let cols = std::env::var("COLUMNS")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(usize::MAX);
+        self.to_utf8_width(cols, light_terminal)
+    }
+
+    fn render_utf8_margin(&self, light_terminal: bool, m: usize) -> String {
         let n = self.size + 2 * m;
         let dark = |x: usize, y: usize| -> bool {
             x >= m && y >= m && x < m + self.size && y < m + self.size && self.get(x - m, y - m)
@@ -3437,8 +3514,9 @@ mod tests {
                 port: 443,
                 ports: Some("20000-30000".into()),
                 password: "secret".into(),
-                sni: None,
+                sni: Some("localhost".into()),
                 fingerprint: Some("AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA".into()),
+                insecure: true,
                 obfs_password: Some("obfs".into()),
             },
         ];
@@ -3555,7 +3633,7 @@ mod tests {
         assert_eq!(rem, 0, "format BCH remainder must be zero");
         // UTF8 render has quiet zone and sane dimensions.
         let art = qr.to_utf8();
-        assert!(art.lines().count() >= (qr.size + 4) / 2);
+        assert!(art.lines().count() >= (qr.size + 8) / 2);
     }
 
     #[test]
@@ -3719,6 +3797,7 @@ mod tests {
                 password: "pw".into(),
                 sni: Some("example.com".into()),
                 fingerprint: None,
+                insecure: false,
                 obfs_password: None,
             };
             let y = render_clash_yaml(&[node], None).unwrap();
@@ -4496,15 +4575,16 @@ mod v199_batch1_tests {
         let dl: Vec<&str> = dark.lines().collect();
         let ll: Vec<&str> = light.lines().collect();
         assert_eq!(dl.len(), ll.len());
-        // Quiet zone rows (2 modules = first line) are uniform.
+        // Quiet zone rows (4 modules = first two lines) uniform.
         assert!(dl[0].chars().all(|c| c == '\u{2588}'), "{:?}", dl[0]);
         assert!(ll[0].chars().all(|c| c == ' '), "{:?}", ll[0]);
+        assert!(ll[1].chars().all(|c| c == ' '), "{:?}", ll[1]);
         // Finder pattern corner: module (0,0) is dark, so in the
         // dark-terminal render its cell half is blank while the
-        // light render fills it. Cell x=2 (after quiet zone),
-        // line 1 covers module rows 0..1 (y=2..3 with margin).
-        assert_eq!(ll[1].chars().nth(2), Some('\u{2588}'));
-        assert_eq!(dl[1].chars().nth(2), Some(' '));
+        // light render fills it. Cell x=4 (after quiet zone),
+        // line 2 covers module rows 0..1 (y=4..5 with margin).
+        assert_eq!(ll[2].chars().nth(4), Some('\u{2588}'));
+        assert_eq!(dl[2].chars().nth(4), Some(' '));
         for (d, l) in dl.iter().zip(&ll) {
             assert_eq!(d.chars().count(), l.chars().count());
             for (dc, lc) in d.chars().zip(l.chars()) {
@@ -4554,6 +4634,13 @@ mod v199_batch1_tests {
 
     // ds95 (shard-95 DeepSeek): Hy2 skip-cert-verify needs a pin.
     fn ds95_hy2(sni: Option<String>, fingerprint: Option<String>) -> ClashNode {
+        // v232: insecure is explicit; a fingerprint-less node
+        // with a real domain sni is ACME, everything else here
+        // is the self-signed shape.
+        let insecure = !(fingerprint.is_none()
+            && sni
+                .as_deref()
+                .is_some_and(|d| d.contains('.') && d != "localhost"));
         ClashNode::Hy2 {
             name: "Hy2".into(),
             server: "203.0.113.7".into(),
@@ -4562,6 +4649,7 @@ mod v199_batch1_tests {
             password: "pw".into(),
             sni,
             fingerprint,
+            insecure,
             obfs_password: None,
         }
     }
@@ -4572,7 +4660,9 @@ mod v199_batch1_tests {
         assert!(render_clash_yaml(&[ds95_hy2(None, Some(String::new()))], None).is_err());
         assert!(render_clash_yaml(&[ds95_hy2(None, Some("  ".into()))], None).is_err());
         assert!(render_clash_yaml(&[ds95_hy2(Some(String::new()), None)], None).is_err());
-        assert!(render_clash_yaml(&[ds95_hy2(None, Some("AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA".into()))], None).is_ok());
+        // v232: sni is always rendered; self-signed carries
+        // sni + skip-cert-verify + fingerprint together.
+        assert!(render_clash_yaml(&[ds95_hy2(Some("localhost".into()), Some("AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA:AA".into()))], None).is_ok());
         assert!(render_clash_yaml(&[ds95_hy2(Some("hy2.example.com".into()), None)], None).is_ok());
     }
 
@@ -4706,5 +4796,69 @@ mod sweep_v210_b_ops {
             password: "p".into(),
         };
         assert!(render_clash_yaml(&[bad_ss], None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod v232_red {
+    use super::*;
+    #[test]
+    fn v232_qr_quiet_zone_four() {
+        let qr = qr_encode("https://example.com").unwrap();
+        let art = qr.to_utf8_light();
+        let lines: Vec<&str> = art.lines().collect();
+        // 4-module quiet zone = 2 blank lines top, width size+8
+        assert!(lines[0].chars().all(|c| c == ' '), "{:?}", lines[0]);
+        assert!(lines[1].chars().all(|c| c == ' '), "{:?}", lines[1]);
+        assert_eq!(lines[0].chars().count(), qr.size + 8);
+        assert!(qr_too_long_for_terminal(&"x".repeat(901)));
+        assert!(!qr_too_long_for_terminal(&"x".repeat(900)));
+    }
+    #[test]
+    fn v232_clash_hy2_self_signed_sni_skip_fp() {
+        let fp = vec!["AA"; 32].join(":");
+        let node = ClashNode::Hy2 {
+            name: "H".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            ports: Some("20000-30000".into()),
+            password: "pw".into(),
+            sni: Some("localhost".into()),
+            fingerprint: Some(fp.clone()),
+            insecure: true,
+            obfs_password: None,
+        };
+        let y = render_clash_yaml(&[node], None).unwrap();
+        assert!(y.contains("sni: \"localhost\""), "{y}");
+        assert!(y.contains("skip-cert-verify: true"), "{y}");
+        assert!(y.contains(&format!("fingerprint: \"{fp}\"")), "{y}");
+        assert!(y.contains("ports: \"20000-30000\""), "{y}");
+        // self-signed without fp refused even with sni
+        let bad = ClashNode::Hy2 {
+            name: "H".into(),
+            server: "203.0.113.7".into(),
+            port: 443,
+            ports: None,
+            password: "pw".into(),
+            sni: Some("localhost".into()),
+            fingerprint: None,
+            insecure: true,
+            obfs_password: None,
+        };
+        assert!(render_clash_yaml(&[bad], None).is_err());
+        // ACME: sni, no skip
+        let acme = ClashNode::Hy2 {
+            name: "H".into(),
+            server: "hy2.example.com".into(),
+            port: 443,
+            ports: None,
+            password: "pw".into(),
+            sni: Some("hy2.example.com".into()),
+            fingerprint: None,
+            insecure: false,
+            obfs_password: None,
+        };
+        let y = render_clash_yaml(&[acme], None).unwrap();
+        assert!(!y.contains("skip-cert-verify"), "{y}");
     }
 }

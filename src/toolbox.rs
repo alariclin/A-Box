@@ -560,6 +560,15 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
         },
         server: server.to_string(),
         listen: "::".into(),
+        hy2_hop_ports: crate::ops::hy2_hop_ports(
+            env.get("HY2_CLASH_PORTS"),
+            &crate::safe_open::read_capped_string(
+                root.join("etc/hysteria/config.yaml"),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            )
+            .unwrap_or_default(),
+        )
+        .unwrap_or_default(),
     };
     if spec.mode.is_empty() {
         spec.mode = "ALL".into();
@@ -725,8 +734,8 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
             if l.starts_with("hysteria2://") {
                 if let Some((_, rest)) = l.split_once('@') {
                     *l = format!(
-                        "hysteria2://{}@{rest}",
-                        core::pct_encode(&format!("main:{}", secrets.hy2_password))
+                        "hysteria2://main:{}@{rest}",
+                        core::pct_encode(&secrets.hy2_password)
                     );
                 }
             }
@@ -824,7 +833,7 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
         return Err(err_with_rollback(e, "subscription", failures));
     }
     notes.push(format!(
-        "subscription rebuilt: {total} link(s) -> etc/ddr/subscribe/uri-list.txt (+ subscription.base64)"
+        "subscription rebuilt: {total} link(s) -> etc/ddr/subscribe/uri-list.txt (+ subscription.base64); client export bundle: run `ops export` -> etc/ddr/export/ (main/ + users/<name>/)"
     ));
     Ok(notes)
 }

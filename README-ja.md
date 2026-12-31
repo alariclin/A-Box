@@ -124,7 +124,7 @@ Xray の 3-in-1 は Vision（TCP 443）、Shadowsocks-2022（TCP/UDP 8443）、H
 
 ## サブシステム
 
-**クライアント設定。** 導入のたびに共有リンクと QR コードを表示します。メニュー 12 では、メニュー 18 の単体プロトコルを含め、すべてのノードパラメータとリンクをいつでも再表示でき、Clash / Mihomo YAML、sing-box JSON、v2rayN / v2rayNG 設定をエクスポートできます。サーバー側で複数の UUID を追加・失効でき、ユーザーごとにエクスポートできます。エクスポートファイルのノード名は、両コアで提供されるプロトコルではコアの接尾辞が付きます（例：`Trojan-Reality-sing-box`、`Trojan-Reality-Xray`、`SOCKS5-Xray`、`SOCKS5-sing-box`）。単独コアのプロトコルはプロトコル名のままです（`TUIC`、`AnyTLS-Reality`、`ShadowTLS`）。単体ノードの共有リンクのフラグメントはプロトコル名のままで、ユーザー別コンボリンクは `#<タグ>-<ユーザー>` です。
+**クライアント設定。** 導入のたびに共有リンクと QR コードを表示します（900 バイト超のリンクはターミナル QR を描かず、リンクのコピーかエクスポートバンドルを使ってください）。メニュー 12 ではノードパラメータとリンクの再表示、リンク QR 表示、統一エクスポートバンドルの生成（`/etc/ddr/export/` の `main/` 管理者バンドルと隔離された `users/<name>/` バンドル、`ops export [--server HOST] [--user NAME]` でも可）ができます。各バンドルには `nodes.uri.txt`、`subscription.base64.txt`、`mihomo-proxies.yaml`、`mihomo.yaml`、`sing-box-outbounds.json`、`sing-box.json`、`surge.conf`、`quantumultx.conf` と、認証情報を含まない `manifest.json`（形式ごとの省略を記録。例：AnyTLS+Reality は Mihomo 対象外、XHTTP は sing-box/Quantumult X 対象外、Snell v6 は Surge/Mihomo のみ）が入ります。本バージョンにオンライン購読サーバーは含まれず、エクスポートはローカルファイルのみです。ユーザー別ノード名にはユーザープレフィックス、両コア同名にはコア接尾辞が付きます。Xray コアのピンは設定と実接続のクロスバージョンテスト後に v26.12.31 へ上げました。上流リリースノートは未公開で、48 時間後に issue を再確認します。
 
 **VLESS ネイティブ暗号化（opt-in）。** Xray の VLESS ネイティブ暗号化は明示的な opt-in としてのみ提供され、独立したインバウンドを使用します。既存の REALITY/TLS インバウンドは変更されません。管理は `--vless-enc enable|disable|status` で行います。このインバウンドに接続できるのは Xray クライアントのみです。
 

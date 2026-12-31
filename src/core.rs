@@ -1434,6 +1434,10 @@ pub struct DeploySpec {
     pub xhttp_port: u16,
     pub ss_port: u16,
     pub hy2_port: u16,
+    /// Hy2 port-hopping range "20000-30000" (HY2_CLASH_PORTS /
+    /// hysteria listen range); empty = no hopping. Links carry
+    /// it as &mport= (Shadowrocket/v2rayN/Surge extension).
+    pub hy2_hop_ports: String,
     /// Xray loopback management API port (dokodemo-door).
     /// Default 10085 (Bash); configurable so a second xray on
     /// the same host (sandbox/migration parallel run) does not
@@ -1474,6 +1478,7 @@ impl Default for DeploySpec {
             xhttp_port: 2053,
             ss_port: 8443,
             hy2_port: 443,
+            hy2_hop_ports: String::new(),
             api_port: XRAY_API_PORT,
             sni: "www.microsoft.com".to_string(),
             hy2_domain: String::new(),
@@ -2470,6 +2475,21 @@ pub fn pct_encode(s: &str) -> String {
     out
 }
 
+/// SIP002 userinfo for an ss:// link (v232). SS2022 methods
+/// MUST use the plain form `method:pct(psk)` -- base64 userinfo
+/// is rejected/misparsed by SS2022 clients; a multi-user
+/// password `iPSK:uPSK` keeps its colon separator with each
+/// part percent-encoded (+/= encoded). Non-2022 methods keep
+/// the classic base64url(method:password) userinfo.
+pub fn ss_link_userinfo(method: &str, password: &str) -> String {
+    if method.starts_with("2022-") {
+        let parts: Vec<String> = password.split(':').map(pct_encode).collect();
+        format!("{method}:{}", parts.join(":"))
+    } else {
+        base64url_nopad(format!("{method}:{password}").as_bytes())
+    }
+}
+
 /// Subscription file ownership/merge rules (leg3). subscribe/uri-list.txt
 /// is shared by every protocol leg and the multi-user registries;
 /// no writer may replace it wholesale. A link's identity is
@@ -3224,7 +3244,7 @@ pub fn shadowsocks_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Va
 }
 
 /// Subscription links for the inbounds this core/mode actually serves:
-/// vless:// (Reality+Vision), ss:// (SIP002 base64url userinfo),
+/// vless:// (Reality+Vision), ss:// (SIP002 plain SS2022 userinfo),
 /// hysteria2://. Requires spec.server. Legacy pin-less form; prefer
 /// `subscription_links_with_pin` whenever hy2 is self-signed.
 pub fn subscription_links(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Vec<String>> {
@@ -3298,9 +3318,7 @@ pub fn subscription_links_with_pin(
         ));
     }
     if serve_ss {
-        let userinfo = base64url_nopad(
-            format!("{}:{}", secrets.ss_method()?, secrets.ss_password()?).as_bytes(),
-        );
+        let userinfo = ss_link_userinfo(secrets.ss_method()?, &secrets.ss_password()?);
         links.push(format!(
             "ss://{userinfo}@{host}:{}#A-Box-SS2022",
             spec.ss_port
@@ -3314,11 +3332,24 @@ pub fn subscription_links_with_pin(
         } else {
             format!("&obfs=salamander&obfs-password={}", pct_encode(obfs))
         };
+        // Port hopping extension (lossy on the official Hy2
+        // CLI, which ignores mport): only a valid range rides.
+        let hop_ok = spec.hy2_hop_ports.split_once('-').is_some_and(|(a, b)| {
+            matches!(
+                (a.parse::<u32>(), b.parse::<u32>()),
+                (Ok(lo), Ok(hi)) if lo >= 1 && lo < hi && hi <= 65535
+            )
+        });
+        let mport_q = if hop_ok {
+            format!("&mport={}", spec.hy2_hop_ports)
+        } else {
+            String::new()
+        };
         if spec.acme_active() {
             // Publicly trusted cert for the domain: connect to the
             // domain itself (Bash host priority), never pin/insecure.
             links.push(format!(
-                "hysteria2://{pass}@{}:{}?sni={}&insecure=0{obfs_q}#A-Box-Hy2",
+                "hysteria2://{pass}@{}:{}?sni={}&insecure=0{obfs_q}{mport_q}#A-Box-Hy2",
                 host_for_link(&spec.hy2_domain),
                 spec.hy2_port,
                 pct_encode(&spec.hy2_domain)
@@ -3332,7 +3363,7 @@ pub fn subscription_links_with_pin(
                 &spec.hy2_domain
             };
             links.push(format!(
-                "hysteria2://{pass}@{host}:{}?sni={}&insecure=1&pinSHA256={}{obfs_q}#A-Box-Hy2",
+                "hysteria2://{pass}@{host}:{}?sni={}&insecure=1&pinSHA256={}{obfs_q}{mport_q}#A-Box-Hy2",
                 spec.hy2_port,
                 pct_encode(sni),
                 pct_encode(pin)
@@ -3343,7 +3374,7 @@ pub fn subscription_links_with_pin(
             // insecure=0 publishes a link that can never verify.
             let insecure = 1;
             links.push(format!(
-                "hysteria2://{pass}@{host}:{}?sni={}&insecure={insecure}{obfs_q}#A-Box-Hy2",
+                "hysteria2://{pass}@{host}:{}?sni={}&insecure={insecure}{obfs_q}{mport_q}#A-Box-Hy2",
                 spec.hy2_port,
                 pct_encode(&hy2_server_name(spec))
             ));

@@ -183,6 +183,7 @@ pub const SERVICE_USERS: &[&str] = &[
     "abox-hysteria",
     "abox-shadowsocks",
     "abox-argo",
+    "abox-ui",
 ];
 
 const NOLOGIN_SHELLS: &[&str] = &["/usr/sbin/nologin", "/sbin/nologin", "/bin/false"];

@@ -20,6 +20,7 @@
 
 mod apply;
 mod argo_cdn;
+mod aui;
 mod autorecover;
 mod bootstrap_guard;
 mod cert;
@@ -222,6 +223,7 @@ fn help_text() -> String {
          abox-rs core-rollback --name xray [--to SHA16|VERSION]\n\
          abox-rs cn-block on|off|status|derive|sync [--tier full|essential|off] [--hktwmo on|off]\n\
          abox-rs users list|add|remove|disable|enable|sync|links --core xray --tag vless-in --name alice\n\
+         abox-rs ui status|install|uninstall|enroll [--role viewer|operator|owner]|core (A-UI core plane; panel page in P2)\n\
          abox-rs deploy-stack --core xray --mode ALL|XHTTP --server HOST [--sni D] [--xhttp-port N] [--init systemd|openrc]\n\
          abox-rs tr --key KEY [--lang L] [args...] | lang [get|set L]\n\
          abox-rs dns status|providers|auto [plain|dot|doh] [--apply]|set --provider cloudflare|google|quad9|adguard|opendns [--dot|--doh] | dns set --v4 A,B [--v6 C] [--dot --dot-name D] | dns off|rollback\n\
@@ -268,6 +270,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--arch",
     "--archive",
     "--backend",
+    "--bin",
     "--bind",
     "--bind6",
     "--body",
@@ -348,6 +351,7 @@ const VALUE_FLAGS: &[&str] = &[
     "--pubport",
     "--quota-gb",
     "--release-json",
+    "--role",
     "--samples",
     "--seconds",
     "--secret",
@@ -3391,52 +3395,7 @@ fn wsvc_live(
     // H12: a unit file written/changed on disk is not the loaded
     // definition until daemon-reload; restart/enable/disable must
     // reload first or systemd acts on the stale ExecStart/User.
-    let argvs: Vec<Vec<String>> = match (init, action) {
-        (schema::Init::Systemd, "restart") => vec![
-            vec!["systemctl".into(), "daemon-reload".into()],
-            vec!["systemctl".into(), "restart".into(), unit.into()],
-        ],
-        (schema::Init::Systemd, "enable-now") => vec![
-            vec!["systemctl".into(), "daemon-reload".into()],
-            vec![
-                "systemctl".into(),
-                "enable".into(),
-                "--now".into(),
-                unit.into(),
-            ],
-        ],
-        (schema::Init::Systemd, "disable-now") => vec![
-            vec!["systemctl".into(), "daemon-reload".into()],
-            vec![
-                "systemctl".into(),
-                "disable".into(),
-                "--now".into(),
-                unit.into(),
-            ],
-        ],
-        (schema::Init::OpenRc, "restart") => {
-            vec![vec!["rc-service".into(), unit.into(), "restart".into()]]
-        }
-        (schema::Init::OpenRc, "enable-now") => vec![
-            vec![
-                "rc-update".into(),
-                "add".into(),
-                unit.into(),
-                "default".into(),
-            ],
-            vec!["rc-service".into(), unit.into(), "start".into()],
-        ],
-        (schema::Init::OpenRc, "disable-now") => vec![
-            vec!["rc-service".into(), unit.into(), "stop".into()],
-            vec![
-                "rc-update".into(),
-                "del".into(),
-                unit.into(),
-                "default".into(),
-            ],
-        ],
-        _ => return Err(werr(format!("bad service action {action}"))),
-    };
+    let argvs: Vec<Vec<String>> = aui::service_argvs(init, action, unit)?;
     // OpenRC two-step actions must not leave partial state:
     // enable-now start failure undoes the rc-update add;
     // disable-now stop failure still removes autostart, then
@@ -3686,25 +3645,13 @@ fn service_group_removable(primary_gid: Option<u32>, group_gid: Option<u32>) -> 
 /// the refresh (a revoked user's link would keep serving from
 /// the subscription), and a refresh failure must not hide the
 /// restart result. Both are always attempted; errors aggregate.
+#[cfg(test)]
 fn restart_then_refresh(
     notes: &mut Vec<String>,
     restart: impl FnOnce(&mut Vec<String>) -> std::io::Result<()>,
     refresh: impl FnOnce(&mut Vec<String>) -> std::io::Result<()>,
 ) -> std::io::Result<()> {
-    let restart_res = restart(notes);
-    let refresh_res = refresh(notes);
-    match (restart_res, refresh_res) {
-        (Ok(()), Ok(())) => Ok(()),
-        (Err(e), Ok(())) => Err(std::io::Error::new(
-            e.kind(),
-            format!("{e}; subscription was refreshed"),
-        )),
-        (Ok(()), Err(e)) => Err(e),
-        (Err(re), Err(fe)) => Err(std::io::Error::new(
-            re.kind(),
-            format!("{re}; subscription refresh also failed: {fe}"),
-        )),
-    }
+    aui::restart_then_refresh(notes, restart, refresh)
 }
 
 /// Restore the exact prior cn-block policy bytes (or absence).
@@ -12409,7 +12356,8 @@ fn dns_benchmark_lines(res: &dns::BenchResult) -> Vec<String> {
 /// dns auto --apply) is excluded explicitly (M04).
 fn phase5_read_only(cmd: &str, args: &[String]) -> bool {
     let has = |flag: &str| args.iter().any(|a| a == flag);
-    cmd == "tr"
+    cmd == "ui"
+        || cmd == "tr"
         || (cmd == "lang" && args.first().map(|s| s.as_str()) != Some("set"))
         || (cmd == "cn-block" && args.first().map(|s| s.as_str()) == Some("status"))
         || (cmd == "users" && matches!(args.first().map(|s| s.as_str()), Some("list" | "links")))
@@ -13038,6 +12986,66 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                     )),
                 }
             }
+            "ui" => {
+                // A-UI P1 core plane. No web page yet (P2);
+                // units are written disabled, nothing listens
+                // until explicitly enabled.
+                let sub = args.first().map(|s| s.as_str()).unwrap_or("status");
+                let gate = |g: &Global| -> std::io::Result<()> {
+                    if prod_apply_allowed(g) {
+                        Ok(())
+                    } else {
+                        Err(werr(
+                            "writing to the live host root (/) requires ABOX_RS_ALLOW_PROD_APPLY=1 (or use --root DIR for a staging root)",
+                        ))
+                    }
+                };
+                match sub {
+                    "status" => Ok(vec![
+                        "A-UI P1 core plane; panel page lands in P2".into(),
+                        format!(
+                            "units installed: {}",
+                            g.root
+                                .join(match init {
+                                    schema::Init::Systemd => "etc/systemd/system/a-ui.service",
+                                    schema::Init::OpenRc => "etc/init.d/a-ui",
+                                })
+                                .exists()
+                        ),
+                    ]),
+                    "install" => {
+                        gate(g)?;
+                        let bin = arg("--bin").unwrap_or_else(|| "/usr/local/bin/abox-rs".into());
+                        aui::install_files(&g.root, init, &bin)
+                    }
+                    "uninstall" => {
+                        gate(g)?;
+                        aui::uninstall_files(&g.root, init, has("--drop-audit"))
+                    }
+                    "enroll" => {
+                        gate(g)?;
+                        let role =
+                            aui::Role::parse(&arg("--role").unwrap_or_else(|| "owner".into()))?;
+                        let token = aui::create_enroll(&g.root, role, now_epoch())?;
+                        Ok(vec![format!(
+                            "enroll token ({}; shown once, 10 min): {token}",
+                            role.name()
+                        )])
+                    }
+                    "core" => {
+                        gate(g)?;
+                        let mut core = aui::Core::new(g.root.clone());
+                        core.allowed_uid = tx::service_account("abox-ui").map(|(uid, _)| uid);
+                        let sock = g.root.join("run/abox-ui/core.sock");
+                        aui::serve_socket(&sock, core)?;
+                        Ok(vec!["a-ui core stopped".into()])
+                    }
+                    "serve" => Err(werr(
+                        "A-UI panel page lands in P2; P1 ships the core plane only",
+                    )),
+                    _ => Err(werr("ui status|install|uninstall|enroll|core")),
+                }
+            }
             "users" => {
                 let sub = args.first().map(|s| s.as_str()).unwrap_or("list");
                 let core_name = arg("--core").unwrap_or_else(|| "xray".into());
@@ -13172,15 +13180,10 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // subscription refresh (revoked links
                         // would keep serving); both attempted,
                         // errors aggregated.
-                        restart_then_refresh(
+                        aui::after_user_change(
+                            &core_name,
                             &mut notes,
-                            |notes| {
-                                if core_name != "shadowsocks" {
-                                    restart_changed_cores(g, &mut *exec, init, &before, notes)
-                                } else {
-                                    Ok(())
-                                }
-                            },
+                            |notes| restart_changed_cores(g, &mut *exec, init, &before, notes),
                             |notes| refresh(notes),
                         )?;
                         Ok(notes)
@@ -13229,15 +13232,10 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // subscription refresh (revoked links
                         // would keep serving); both attempted,
                         // errors aggregated.
-                        restart_then_refresh(
+                        aui::after_user_change(
+                            &core_name,
                             &mut notes,
-                            |notes| {
-                                if core_name != "shadowsocks" {
-                                    restart_changed_cores(g, &mut *exec, init, &before, notes)
-                                } else {
-                                    Ok(())
-                                }
-                            },
+                            |notes| restart_changed_cores(g, &mut *exec, init, &before, notes),
                             |notes| refresh(notes),
                         )?;
                         Ok(notes)
@@ -13288,15 +13286,10 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // subscription refresh (revoked links
                         // would keep serving); both attempted,
                         // errors aggregated.
-                        restart_then_refresh(
+                        aui::after_user_change(
+                            &core_name,
                             &mut notes,
-                            |notes| {
-                                if core_name != "shadowsocks" {
-                                    restart_changed_cores(g, &mut *exec, init, &before, notes)
-                                } else {
-                                    Ok(())
-                                }
-                            },
+                            |notes| restart_changed_cores(g, &mut *exec, init, &before, notes),
                             |notes| refresh(notes),
                         )?;
                         Ok(notes)
@@ -13328,15 +13321,10 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                 .to_string();
                                 !link.is_empty() && link != "N/A"
                             };
-                        restart_then_refresh(
+                        aui::after_user_change(
+                            &core_name,
                             &mut notes,
-                            |notes| {
-                                if core_name != "shadowsocks" {
-                                    restart_changed_cores(g, &mut *exec, init, &before, notes)
-                                } else {
-                                    Ok(())
-                                }
-                            },
+                            |notes| restart_changed_cores(g, &mut *exec, init, &before, notes),
                             |notes| {
                                 if server_resolvable {
                                     refresh(notes)
@@ -17707,165 +17695,47 @@ impl MenuCtx<'_> {
                         } else {
                             None
                         };
-                        let unit = service::unit_name(core).ok_or_else(|| {
-                            werr(format!("unknown core {core}; change not applied"))
-                        })?;
+                        let change = match n {
+                            3 => aui::LimitChange::Quota(
+                                quota.ok_or_else(|| werr("quota not parsed"))?,
+                            ),
+                            4 => aui::LimitChange::Expire(
+                                expire_at.ok_or_else(|| werr("expiry not parsed"))?,
+                            ),
+                            5 => aui::LimitChange::Window(
+                                window.ok_or_else(|| werr("window not parsed"))?,
+                            ),
+                            _ => aui::LimitChange::ResetUsage,
+                        };
                         let _lock = tx::acquire_lock(&root)?;
-                        let mut reg = users::load_registry(&root, core, tag)?.ok_or_else(|| {
-                            std::io::Error::new(std::io::ErrorKind::NotFound, "registry")
-                        })?;
-                        // b34: pre-change snapshot for rollback if
-                        // sync/restart fails after the registry
-                        // commit (running core would otherwise
-                        // keep enforcing the old, more permissive
-                        // limits with no way back).
-                        let prev_reg = reg.clone();
-                        let mut found = false;
-                        let mut hy2_login = String::new();
-                        if let Some(us) = reg["users"].as_array_mut() {
-                            for u in us.iter_mut() {
-                                if u.get("name").and_then(|v| v.as_str()) == Some(name.as_str()) {
-                                    found = true;
-                                    hy2_login = u
-                                        .get("login")
-                                        .and_then(|v| v.as_str())
-                                        .filter(|l| !l.is_empty())
-                                        .unwrap_or(&name)
-                                        .to_string();
-                                    match n {
-                                        3 => {
-                                            u["quota_gb"] =
-                                                json!(quota
-                                                    .ok_or_else(|| werr("quota not parsed"))?)
-                                        }
-                                        4 => {
-                                            u["expire_at"] = json!(expire_at
-                                                .ok_or_else(|| werr("expiry not parsed"))?)
-                                        }
-                                        5 => {
-                                            u["window"] = json!(window
-                                                .clone()
-                                                .ok_or_else(|| werr("window not parsed"))?)
-                                        }
-                                        _ => {
-                                            u["used_up"] = json!(0);
-                                            u["used_down"] = json!(0);
-                                            // N-57: re-baseline on the
-                                            // next stats sighting instead
-                                            // of re-billing old counters.
-                                            u["baseline_stale"] = json!(true);
-                                        }
-                                    }
-                                    // N-57: resetting traffic or
-                                    // raising quota above usage
-                                    // clears a quota block in the
-                                    // same period (expired/window/
-                                    // disabled untouched).
-                                    if matches!(n, 3 | 6)
-                                        && u.get("blocked").and_then(|v| v.as_str())
-                                            == Some("quota")
-                                    {
-                                        let used = u
-                                            .get("used_up")
-                                            .and_then(|v| v.as_i64())
-                                            .unwrap_or(0)
-                                            .saturating_add(
-                                                u.get("used_down")
-                                                    .and_then(|v| v.as_i64())
-                                                    .unwrap_or(0),
-                                            );
-                                        let quota_gb = u
-                                            .get("quota_gb")
-                                            .and_then(|v| v.as_f64())
-                                            .unwrap_or(0.0);
-                                        if quota_gb <= 0.0
-                                            || (used as f64) < quota_gb * 1073741824.0
-                                        {
-                                            u["blocked"] = json!("");
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        if !found {
-                            return Err(std::io::Error::new(
-                                std::io::ErrorKind::NotFound,
-                                format!("user {name}"),
-                            ));
-                        }
-                        users::write_registry(&root, &reg)?;
-                        // b34: from here on, any failure rolls
-                        // the registry (and live config, via a
-                        // re-sync) back to prev_reg, so the
-                        // reported failure matches reality and a
-                        // lowered quota / shortened expiry never
-                        // silently leaves old limits enforced
-                        // under a "saved" registry. On restart
-                        // failure the running core still enforces
-                        // the old limits, which the rolled-back
-                        // config again matches.
-                        let rollback = |root: &std::path::Path| -> String {
-                            let mut extra = String::new();
-                            if let Err(re) = users::write_registry(root, &prev_reg) {
-                                extra.push_str(&format!("; registry rollback also failed: {re}"));
-                            } else if let Err(re) = users::sync_users(root, core, tag) {
-                                extra.push_str(&format!(
-                                    "; live-config rollback sync also failed: {re}"
-                                ));
-                            }
-                            extra
-                        };
-                        let mut notes = match users::sync_users(&root, core, tag) {
-                            Ok(notes) => notes,
-                            Err(e) => {
-                                let extra = rollback(&root);
-                                return Err(werr(format!(
-                                    "sync to live config failed, change rolled back: {e}{extra}"
-                                )));
-                            }
-                        };
-                        // Restart the core so quota/expiry/
-                        // window/reset take effect now, not at
-                        // the next unrelated restart. Offline
-                        // wsvc reports the exact would-run
-                        // argv instead of claiming a restart.
-                        let mut exec = make_executor(g);
-                        if let Err(e) = wsvc(
-                            g,
-                            &mut *exec,
-                            schema::Init::detect(&root),
-                            "restart",
-                            unit,
-                            &mut notes,
-                        ) {
-                            let extra = rollback(&root);
-                            return Err(werr(format!(
-                                "restarting {unit} failed, change rolled back (running core still enforces old limits): {e}{extra}"
-                            )));
-                        }
-                        // N-57: menu reset also clears the hy2
-                        // cumulative ledger for this user. b34:
-                        // LAST, after registry+sync+restart all
-                        // succeeded -- clearing it first lost the
-                        // accounting when a later step failed and
-                        // the reset never persisted. If this final
-                        // clear fails, baseline_stale (set above)
-                        // re-baselines on next sighting instead
-                        // of re-billing the old counters.
-                        if n == 6 && core == "hy2" {
-                            bootstrap_guard::hy2_traffic_reset_user(
-                                &root,
-                                &[hy2_login.as_str(), name.as_str()],
+                        let mut restart = |unit: &str, notes: &mut Vec<String>| {
+                            let mut exec = make_executor(g);
+                            wsvc(
+                                g,
+                                &mut *exec,
+                                schema::Init::detect(&root),
+                                "restart",
+                                unit,
+                                notes,
                             )
-                            .map_err(|e| {
-                                werr(i18n::trf(
-                                    &self.lang,
-                                    "v202_hy2_reset_fail",
-                                    &[&(e).to_string()],
-                                ))
-                            })?;
-                        }
-                        Ok(notes)
+                        };
+                        let lang = self.lang.clone();
+                        let mut hy2_reset = |logins: &[&str]| {
+                            bootstrap_guard::hy2_traffic_reset_user(&root, logins)
+                                .map(|_| ())
+                                .map_err(|e| {
+                                    werr(i18n::trf(&lang, "v202_hy2_reset_fail", &[&e.to_string()]))
+                                })
+                        };
+                        aui::set_user_limit(
+                            &root,
+                            core,
+                            tag,
+                            &name,
+                            &change,
+                            &mut restart,
+                            &mut hy2_reset,
+                        )
                     })();
                     self.report(r);
                 }
@@ -20188,7 +20058,7 @@ fn run() -> i32 {
         | "tr" | "lang" | "geo-update" | "subscription" | "shortcut" | "ssh-key-only" | "dns"
         | "trojan" | "socks5" | "socks" | "tuic" | "anytls" | "shadowtls" | "snell"
         | "vless-enc" | "argo" | "xhttp-cdn" | "warp" | "health" | "ops" | "wallos" | "acme"
-        | "guard" | "inbound" => phase5_cmd(cmd, &rest[1..], &g),
+        | "guard" | "inbound" | "ui" => phase5_cmd(cmd, &rest[1..], &g),
         "--user-guard-tick"
         | "--cn-block-refresh"
         | "upa"

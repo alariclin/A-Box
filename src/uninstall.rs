@@ -373,24 +373,32 @@ fn stop_service(
     exec: &mut dyn Executor,
     report: &mut UninstallReport,
 ) {
-    match init {
-        Init::Systemd => {
-            for action in ["stop", "disable"] {
-                match live::systemctl(root, exec, action, Some(srv)) {
-                    Ok(rep) => report
-                        .notes
-                        .push(format!("{srv}:{action}={:?}", rep.outcome)),
-                    Err(e) => report.notes.push(format!("{srv}:{action} failed: {e}")),
+    // A-UI owns two units (panel + core); stop both.
+    let units: Vec<&str> = if srv == "a-ui" {
+        vec!["a-ui", "a-ui-core"]
+    } else {
+        vec![srv]
+    };
+    for unit in units {
+        match init {
+            Init::Systemd => {
+                for action in ["stop", "disable"] {
+                    match live::systemctl(root, exec, action, Some(unit)) {
+                        Ok(rep) => report
+                            .notes
+                            .push(format!("{unit}:{action}={:?}", rep.outcome)),
+                        Err(e) => report.notes.push(format!("{unit}:{action} failed: {e}")),
+                    }
                 }
             }
-        }
-        Init::OpenRc => {
-            for action in ["stop", "disable"] {
-                match live::openrc(root, exec, action, srv) {
-                    Ok(rep) => report
-                        .notes
-                        .push(format!("{srv}:{action}={:?}", rep.outcome)),
-                    Err(e) => report.notes.push(format!("{srv}:{action} failed: {e}")),
+            Init::OpenRc => {
+                for action in ["stop", "disable"] {
+                    match live::openrc(root, exec, action, unit) {
+                        Ok(rep) => report
+                            .notes
+                            .push(format!("{unit}:{action}={:?}", rep.outcome)),
+                        Err(e) => report.notes.push(format!("{unit}:{action} failed: {e}")),
+                    }
                 }
             }
         }
@@ -1241,6 +1249,7 @@ pub fn uninstall_full(
         "shadowsocks",
         "xray-latest",
         "cn-block",
+        "a-ui",
     ] {
         match uninstall_family(root, srv, init, opts, exec) {
             Ok(rep) => {
@@ -1725,6 +1734,7 @@ pub fn uninstall_plan(
             "shadowsocks",
             "xray-latest",
             "cn-block",
+            "a-ui",
         ],
         srv if schema::FAMILIES.contains(&srv) => vec![srv],
         other => return Err(invalid(format!("unknown family {other}"))),

@@ -24,3 +24,7 @@ button,select{padding:8px 16px;font-size:15px;border:1px solid #ccc;border-radiu
 .kv b{font-size:24px;display:block;text-align:center}
 .kv span{color:#666;font-size:14px}
 @media(max-width:480px){main{padding:10px}section{padding:12px}body{font-size:15px}th,td{padding:6px 5px;font-size:13.5px}}
+.act{white-space:normal;min-width:190px}
+#addbox{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:12px}
+#addbox input{margin:0}
+@media(max-width:480px){#addbox{grid-template-columns:1fr}.act{min-width:150px}}

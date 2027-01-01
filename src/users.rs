@@ -186,27 +186,53 @@ pub(crate) fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
             // with no credential at all is a quota-only row and
             // is refused at sync time, not load time.
             if enabled {
-                // Real hy2 registries in the field carry
-                // secret="" with a uuid (legacy row shape).
-                // Load-compat only for hy2: status/users reads
-                // must not die on it, while hy2 sync still
-                // refuses an empty secret fail-closed, so no
-                // empty credential can go live. Other cores
-                // keep the strict rule.
-                let hy2_legacy = obj.get("core").and_then(|v| v.as_str()) == Some("hy2")
-                    && r.get("secret").and_then(|v| v.as_str()) == Some("")
-                    && r.get("uuid")
-                        .and_then(|v| v.as_str())
-                        .is_some_and(|u| !u.is_empty() && !u.chars().any(|c| c.is_control()));
+                // Field registries carry ONE credential: the
+                // other field is an empty placeholder (hy2/ss
+                // main rows: secret set, uuid=""; legacy hy2:
+                // secret="", uuid set; xray main: secret holds
+                // the uuid, uuid=""). Load-compat: at least
+                // one of secret/uuid non-empty. Control chars
+                // stay corrupt, both-empty stays corrupt, and
+                // each sync path still validates its own
+                // credential fail-closed before going live.
+                let cred = |f: &str| r.get(f).and_then(|v| v.as_str());
                 for f in ["secret", "uuid"] {
-                    if f == "secret" && hy2_legacy {
-                        continue;
-                    }
-                    if let Some(v) = r.get(f).and_then(|v| v.as_str()) {
-                        if v.is_empty() || v.chars().any(|c| c.is_control()) {
+                    if let Some(v) = cred(f) {
+                        if v.chars().any(|c| c.is_control()) {
                             return Err(bad("enabled user empty secret/uuid"));
                         }
                     }
+                }
+                // Empty uuid placeholder is fine when secret
+                // carries the credential (field shape). Empty
+                // secret is only tolerated on hy2 with a uuid
+                // (legacy row); xray/sing-box keep strict.
+                let secret_ok = cred("secret").is_some_and(|v| !v.is_empty());
+                let uuid_ok = cred("uuid").is_some_and(|v| !v.is_empty());
+                let hy2 = obj.get("core").and_then(|v| v.as_str()) == Some("hy2");
+                if cred("secret") == Some("") && !(hy2 && uuid_ok) {
+                    return Err(bad("enabled user empty secret/uuid"));
+                }
+                // Empty uuid placeholder only for the field
+                // shapes: password_only rows (hy2/ss main,
+                // secret is the password) or vless rows whose
+                // secret itself is the uuid. A bare secret="s",
+                // uuid="" row stays corrupt.
+                let uuid_shaped = cred("secret").is_some_and(|v| {
+                    v.len() == 36
+                        && v.bytes().enumerate().all(|(i, b)| {
+                            if [8, 13, 18, 23].contains(&i) {
+                                b == b'-'
+                            } else {
+                                b.is_ascii_hexdigit()
+                            }
+                        })
+                });
+                let placeholder_ok = secret_ok
+                    && (r.get("password_only").and_then(|v| v.as_bool()) == Some(true)
+                        || uuid_shaped);
+                if cred("uuid") == Some("") && !placeholder_ok {
+                    return Err(bad("enabled user empty secret/uuid"));
                 }
             }
             // Duplicate identity inside one list aliases two rows
@@ -2549,10 +2575,23 @@ mod ds115_users {
         .unwrap();
         let regs = list_registries(&root).unwrap();
         assert_eq!(regs.len(), 1);
-        // Same shape on xray stays corrupt.
+        // Real field shape: secret set, uuid="" placeholder,
+        // on hy2 and xray alike.
+        fs::write(
+            dir.join("hy2__hy2-official.json"),
+            r#"{"core":"hy2","tag":"hy2-official","protocol":"hysteria2","users":[{"name":"main","secret":"hy2pw","uuid":"","login":"main","password_only":true,"disabled":false,"blocked":""}]}"#,
+        )
+        .unwrap();
         fs::write(
             dir.join("xray__vless-in.json"),
-            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"main","secret":"","uuid":"11111111-1111-4111-8111-111111111111","disabled":false,"blocked":""}]}"#,
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"main","secret":"11111111-1111-4111-8111-111111111111","uuid":"","disabled":false,"blocked":""}]}"#,
+        )
+        .unwrap();
+        assert_eq!(list_registries(&root).unwrap().len(), 2);
+        // Both credentials empty stays corrupt.
+        fs::write(
+            dir.join("xray__vless-in.json"),
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"main","secret":"","uuid":"","disabled":false,"blocked":""}]}"#,
         )
         .unwrap();
         assert!(list_registries(&root).is_err());

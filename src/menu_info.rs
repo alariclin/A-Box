@@ -363,6 +363,42 @@ fn service_running(root: &Path, name: &str) -> bool {
     }
 }
 
+/// Batched service_running: one `systemctl is-active a b c`
+/// spawn (one state line per unit, in order) instead of one
+/// spawn per unit on every menu redraw. OpenRC has no batch
+/// form, so its rc-service probes run concurrently. Same
+/// timeout/failure semantics: spawn failure/timeout = not
+/// running. Sandbox root never spawns.
+fn services_running(root: &Path, names: &[&str]) -> Vec<bool> {
+    if root != Path::new("/") || names.is_empty() {
+        return vec![false; names.len()];
+    }
+    if Path::new("/run/systemd/system").is_dir() {
+        let mut args: Vec<&str> = vec!["is-active"];
+        args.extend_from_slice(names);
+        if let Some((_, out)) = cmd_run("systemctl", &args, CMD_TIMEOUT, true) {
+            let lines: Vec<&str> = out.lines().collect();
+            if lines.len() == names.len() {
+                return lines.iter().map(|l| l.trim() == "active").collect();
+            }
+        }
+        return vec![false; names.len()];
+    }
+    if in_path("rc-service") {
+        return std::thread::scope(|scope| {
+            let handles: Vec<_> = names
+                .iter()
+                .map(|n| scope.spawn(move || cmd_ok("rc-service", &[n, "status"])))
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().unwrap_or(false))
+                .collect()
+        });
+    }
+    vec![false; names.len()]
+}
+
 /// Bash abox_owns_service: unit file with the exact marker line.
 fn owns_service(root: &Path, name: &str) -> bool {
     for rel in [
@@ -538,13 +574,19 @@ pub fn fmt_bytes(b: u64) -> String {
     }
 }
 
-fn core_cell(root: &Path, bin: &str, cfg: &str, svc: &str) -> (CellState, bool) {
+fn core_cell_running(
+    root: &Path,
+    bin: &str,
+    cfg: &str,
+    svc: &str,
+    svc_running: bool,
+) -> (CellState, bool) {
     let bin_path = rp(root, bin);
     // Sandbox: a planted link anywhere in the chain (final
     // included) must not borrow a host binary; production keeps
     // following an admin-placed binary symlink.
     let has_bin = chain_no_symlink(root, &bin_path) && bin_path.is_file();
-    let running = has_bin && service_running(root, svc);
+    let running = has_bin && svc_running;
     let mut st = Off;
     if has_bin {
         if nonempty_state(root, cfg) || owns_service(root, svc) {
@@ -1037,31 +1079,76 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     let env = crate::envfile::parse_env(&read_state(root, "etc/ddr/.env"));
 
     // --- status matrix ---
-    let (xst, xrun) = core_cell(
+    // Probe parallelization: one batched systemctl call for all
+    // units, and the independent host probes (ss, fail2ban,
+    // docker x2, firewall) run concurrently -- redraw wall time
+    // is the slowest probe, not the sum. Each probe keeps its
+    // own 2s timeout and failure semantics; results are
+    // assigned in the original order.
+    let svc = services_running(
+        root,
+        &[
+            "xray",
+            "sing-box",
+            "hysteria",
+            "shadowsocks",
+            "argo",
+            "argo-vmess",
+            "argo-vless",
+            "abox-wallos-cftunnel",
+        ],
+    );
+    let (listen, fail2ban_run, wallos_docker, docker_run, fw_cell) = std::thread::scope(|scope| {
+        let listen = scope.spawn(|| listening(root));
+        let fail2ban = scope
+            .spawn(|| prod && in_path("fail2ban-client") && cmd_ok("fail2ban-client", &["ping"]));
+        let wallos = scope.spawn(|| {
+            // (container exists, container running)
+            if prod && in_path("docker") && cmd_ok("docker", &["container", "inspect", "wallos"]) {
+                (
+                    true,
+                    cmd_out("docker", &["inspect", "-f", "{{.State.Running}}", "wallos"]).trim()
+                        == "true",
+                )
+            } else {
+                (false, false)
+            }
+        });
+        let docker = scope.spawn(|| prod && in_path("docker") && cmd_ok("docker", &["info"]));
+        let fw = scope.spawn(|| firewall_cell(root, prod));
+        (
+            listen.join().unwrap_or_default(),
+            fail2ban.join().unwrap_or(false),
+            wallos.join().unwrap_or((false, false)),
+            docker.join().unwrap_or(false),
+            fw.join().unwrap_or(Off),
+        )
+    });
+    let (xst, xrun) = core_cell_running(
         root,
         "usr/local/bin/xray",
         "usr/local/etc/xray/config.json",
         "xray",
+        svc[0],
     );
-    let (sst, srun) = core_cell(
+    let (sst, srun) = core_cell_running(
         root,
         "usr/local/bin/sing-box",
         "etc/sing-box/config.json",
         "sing-box",
+        svc[1],
     );
-    let (hst, hrun) = core_cell(
+    let (hst, hrun) = core_cell_running(
         root,
         "usr/local/bin/hysteria",
         "etc/hysteria/config.yaml",
         "hysteria",
+        svc[2],
     );
     d.cells[0] = xst;
     d.cells[1] = sst;
     d.cells[2] = hst;
 
-    // Standalone protocol listeners from the sing-box config tags,
-    // Trojan also from the xray config (Bash order).
-    let listen = listening(root);
     let proto_cell = |tag_prefix: &str, proto: &str| -> CellState {
         let mut st = Off;
         for ib in inbounds(&sb_cfg) {
@@ -1160,9 +1247,7 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
         .trim()
         .trim_matches('\'');
     let cf_present = is_file_state(root, "etc/ddr/.argo-state") || wallos_mode == "cftunnel";
-    let cf_run = ["argo", "argo-vmess", "argo-vless", "abox-wallos-cftunnel"]
-        .iter()
-        .any(|s| service_running(root, s));
+    let cf_run = svc[4..8].iter().any(|r| *r);
     d.cells[9] = if cf_run {
         Run
     } else if cf_present {
@@ -1173,7 +1258,7 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
 
     // Fail2ban / Docker / Wallos container: live-host probes only.
     d.cells[10] = if prod && in_path("fail2ban-client") {
-        if cmd_ok("fail2ban-client", &["ping"]) {
+        if fail2ban_run {
             Run
         } else {
             Stop
@@ -1181,11 +1266,8 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     } else {
         Off
     };
-    d.cells[11] = if prod
-        && in_path("docker")
-        && cmd_ok("docker", &["container", "inspect", "wallos"])
-    {
-        if cmd_out("docker", &["inspect", "-f", "{{.State.Running}}", "wallos"]).trim() == "true" {
+    d.cells[11] = if wallos_docker.0 {
+        if wallos_docker.1 {
             Run
         } else {
             Stop
@@ -1212,7 +1294,7 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
         Run
     };
     d.cells[13] = if prod && in_path("docker") {
-        if cmd_ok("docker", &["info"]) {
+        if docker_run {
             Run
         } else {
             Stop
@@ -1229,16 +1311,17 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     } else {
         Off
     };
-    d.cells[15] = firewall_cell(root, prod);
+    d.cells[15] = fw_cell;
 
     collect_system(&mut d);
     collect_network(root, lang, &env, &mut d);
     // M17: standalone shadowsocks is a node too.
-    let (_, ssrun) = core_cell(
+    let (_, ssrun) = core_cell_running(
         root,
         "usr/local/bin/ssserver",
         "etc/shadowsocks/config.json",
         "shadowsocks",
+        svc[3],
     );
     collect_nodes(
         root, lang, &xr_cfg, &sb_cfg, &env, xrun, srun, hrun, ssrun, &mut d,
@@ -2683,6 +2766,16 @@ mod n28_tests {
         assert!(!cmd_ok("false", &[]));
         assert!(!cmd_ok("abox-no-such-prog-xyz", &[]));
         assert_eq!(cmd_out("abox-no-such-prog-xyz", &[]), "");
+    }
+
+    #[test]
+    fn services_running_sandbox_never_spawns() {
+        // Sandbox root: all false, no systemctl/rc-service spawn.
+        assert_eq!(
+            services_running(Path::new("/nonexistent"), &["xray", "sing-box"]),
+            vec![false, false]
+        );
+        assert_eq!(services_running(Path::new("/"), &[]), Vec::<bool>::new());
     }
 }
 

@@ -1813,8 +1813,10 @@ impl DeploySpec {
                 self.listen
             )));
         }
-        if self.hy2_up_mbps == 0 || self.hy2_down_mbps == 0 {
-            return Err(invalid("hy2 bandwidth caps must be >= 1 mbps"));
+        if !(1..=100_000).contains(&self.hy2_up_mbps)
+            || !(1..=100_000).contains(&self.hy2_down_mbps)
+        {
+            return Err(invalid("hy2 bandwidth caps must be 1-100000 mbps"));
         }
         if self.hy2_masq_url.len() > 512 || !valid_https_url(&self.hy2_masq_url) {
             return Err(invalid(format!(

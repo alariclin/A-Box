@@ -100,6 +100,12 @@ pub struct CanonicalNode {
     pub obfs_password: String,
     /// Hy2 port-hopping range "20000-30000".
     pub ports: String,
+    /// Hy2 client-perspective bandwidth caps (Mbps): up =
+    /// client->server, down = server->client. 0 = unknown.
+    /// Server-side sources cross: sing-box inbound / native
+    /// yaml `up` is server->client, so it lands in down here.
+    pub hy2_up_mbps: u32,
+    pub hy2_down_mbps: u32,
     pub congestion_control: String,
     /// ShadowTLS outer password / handshake SNI.
     pub shadow_password: String,
@@ -513,10 +519,55 @@ fn build_node(
         }
     } else if proto.contains("hysteria") || proto == "hy2" {
         n.kind = Kind::Hy2;
+        // Native Hy2: the live yaml listen port wins over a
+        // stale .env HY2_BASE_PORT.
         n.port = ib
             .as_ref()
             .and_then(ib_port)
+            .or_else(|| {
+                (core_name == "hy2")
+                    .then(|| crate::ops::hy2_yaml_listen_port(&ctx.hy2_yaml))
+                    .flatten()
+            })
             .unwrap_or(ctx.env_port("HY2_BASE_PORT", 443));
+        // Client-perspective bandwidth. Live server config
+        // first, .env fallback per direction. Server-side
+        // up/down cross: sing-box inbound up_mbps and native
+        // yaml bandwidth.up are server->client (= client
+        // download); their down is client upload. .env
+        // HY2_UP/HY2_DOWN are already client-perspective.
+        let valid = |v: Option<u64>| v.filter(|n| (1..=100_000).contains(n)).map(|n| n as u32);
+        if let Some(ib) = &ib {
+            n.hy2_down_mbps = valid(ib.get("up_mbps").and_then(|v| v.as_u64())).unwrap_or(0);
+            n.hy2_up_mbps = valid(ib.get("down_mbps").and_then(|v| v.as_u64())).unwrap_or(0);
+        }
+        if core_name == "hy2" {
+            let (yaml_up, yaml_down) = crate::ops::hy2_yaml_bandwidth(&ctx.hy2_yaml);
+            if let Some(v) = yaml_up {
+                n.hy2_down_mbps = v;
+            }
+            if let Some(v) = yaml_down {
+                n.hy2_up_mbps = v;
+            }
+        }
+        if n.hy2_up_mbps == 0 {
+            n.hy2_up_mbps = ctx
+                .env
+                .get("HY2_UP")
+                .parse::<u64>()
+                .ok()
+                .and_then(|v| valid(Some(v)))
+                .unwrap_or(0);
+        }
+        if n.hy2_down_mbps == 0 {
+            n.hy2_down_mbps = ctx
+                .env
+                .get("HY2_DOWN")
+                .parse::<u64>()
+                .ok()
+                .and_then(|v| valid(Some(v)))
+                .unwrap_or(0);
+        }
         n.obfs_password = ctx.env.get("HY2_OBFS").to_string();
         n.ports = ctx.hop_ports.clone();
         let domain = ctx.env.get("HY2_DOMAIN").to_string();
@@ -754,7 +805,8 @@ pub fn collect(root: &Path, server: &str) -> io::Result<Collected> {
 
     // 2) Live inbound main/add-on nodes not covered by a
     // registry row (standalone protocols, main legs).
-    let mut live_rows: Vec<(String, String, String, String, String, String)> = Vec::new();
+    // (core, tag, protocol, owner, uuid, secret, login)
+    let mut live_rows: Vec<(String, String, String, String, String, String, String)> = Vec::new();
     for (core_name, list) in [("xray", &ctx.xray), ("sing-box", &ctx.singbox)] {
         for ib in list {
             let tag = s(ib.get("tag"));
@@ -801,6 +853,18 @@ pub fn collect(root: &Path, server: &str) -> io::Result<Collected> {
                     ));
                 }
             }
+            // Xray socks/mixed accounts: user/pass, no owner
+            // identity; the login must survive to the node.
+            if let Some(accounts) = ib.pointer("/settings/accounts").and_then(|v| v.as_array()) {
+                for a in accounts {
+                    rows.push((
+                        "main".into(),
+                        String::new(),
+                        s(a.get("pass")),
+                        s(a.get("user")),
+                    ));
+                }
+            }
             if rows.is_empty() {
                 let secret = s(ib.get("password"))
                     .if_empty_then(|| s(ib.get("psk")))
@@ -830,8 +894,8 @@ pub fn collect(root: &Path, server: &str) -> io::Result<Collected> {
                     } else {
                         secret
                     },
+                    login,
                 ));
-                let _ = login;
             }
         }
     }
@@ -839,7 +903,9 @@ pub fn collect(root: &Path, server: &str) -> io::Result<Collected> {
     // sing-box hy2-in covered it.
     if ctx.hy2_yaml.contains("listen:")
         && !covered.iter().any(|(c, _, _)| c == "hy2")
-        && !live_rows.iter().any(|(_, _, p, _, _, _)| p == "hysteria2")
+        && !live_rows
+            .iter()
+            .any(|(_, _, p, _, _, _, _)| p == "hysteria2")
     {
         live_rows.push((
             "hy2".into(),
@@ -848,13 +914,14 @@ pub fn collect(root: &Path, server: &str) -> io::Result<Collected> {
             "main".into(),
             String::new(),
             ctx.secrets.hy2_password.clone(),
+            String::new(),
         ));
     }
     // Standalone shadowsocks-rust config.
     if let Some(cfg) = read_config(root, "etc/shadowsocks/config.json")? {
         if !live_rows
             .iter()
-            .any(|(_, _, p, _, _, _)| p == "shadowsocks")
+            .any(|(_, _, p, _, _, _, _)| p == "shadowsocks")
         {
             let secret = s(cfg.get("password"));
             note_secret(&secret, &mut secret_subs);
@@ -865,10 +932,11 @@ pub fn collect(root: &Path, server: &str) -> io::Result<Collected> {
                 "main".into(),
                 String::new(),
                 secret,
+                String::new(),
             ));
         }
     }
-    for (core_name, tag, protocol, owner, uuid, secret) in live_rows {
+    for (core_name, tag, protocol, owner, uuid, secret, login) in live_rows {
         if covered
             .iter()
             .any(|(c, t, o)| c == &core_name && t == &tag && o == &owner)
@@ -878,7 +946,7 @@ pub fn collect(root: &Path, server: &str) -> io::Result<Collected> {
         note_secret(&uuid, &mut secret_subs);
         note_secret(&secret, &mut secret_subs);
         match build_node(
-            &ctx, &core_name, &tag, &protocol, &owner, &uuid, &secret, "", None,
+            &ctx, &core_name, &tag, &protocol, &owner, &uuid, &secret, &login, None,
         ) {
             Ok(n) => {
                 // Dedup identical credential+kind+server nodes.
@@ -890,6 +958,7 @@ pub fn collect(root: &Path, server: &str) -> io::Result<Collected> {
                         && x.port == n.port
                         && x.uuid == n.uuid
                         && x.secret == n.secret
+                        && x.login == n.login
                 }) {
                     continue;
                 }
@@ -904,15 +973,57 @@ pub fn collect(root: &Path, server: &str) -> io::Result<Collected> {
         }
     }
 
-    // Disambiguate duplicate names within an owner (both cores
-    // offering one protocol): suffix the core.
-    let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
-    for n in &nodes {
-        *counts.entry((n.owner.clone(), n.name.clone())).or_default() += 1;
-    }
+    // Disambiguate duplicate names within an owner: suffix
+    // the core (both cores offering one protocol), then the
+    // inbound tag (same owner+kind+core, e.g. two VLESS
+    // inbounds on xray), then a sequence number. Client
+    // formats key nodes by name; duplicates are ambiguous.
+    let dup_names = |nodes: &[CanonicalNode]| -> Vec<(String, String)> {
+        let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+        for n in nodes {
+            *counts.entry((n.owner.clone(), n.name.clone())).or_default() += 1;
+        }
+        counts
+            .into_iter()
+            .filter(|(_, c)| *c > 1)
+            .map(|(k, _)| k)
+            .collect()
+    };
+    let dups = dup_names(&nodes);
     for n in &mut nodes {
-        if counts[&(n.owner.clone(), n.name.clone())] > 1 {
+        if dups.contains(&(n.owner.clone(), n.name.clone())) {
             n.name = format!("{}-{}", n.name, n.core);
+        }
+    }
+    let dups = dup_names(&nodes);
+    for n in &mut nodes {
+        if dups.contains(&(n.owner.clone(), n.name.clone())) && !n.tag.is_empty() {
+            n.name = format!("{}-{}", n.name, n.tag);
+        }
+    }
+    // Final pass: sequence-number any still-duplicate names
+    // (same tag, different credentials), skipping names that
+    // already exist for the owner.
+    let mut taken: Vec<(String, String)> = nodes
+        .iter()
+        .map(|n| (n.owner.clone(), n.name.clone()))
+        .collect();
+    let mut seen: BTreeMap<(String, String), usize> = BTreeMap::new();
+    for n in &mut nodes {
+        let key = (n.owner.clone(), n.name.clone());
+        let count = seen.entry(key).or_default();
+        *count += 1;
+        if *count > 1 {
+            let mut seq = *count;
+            loop {
+                let cand = format!("{}-{seq}", n.name);
+                if !taken.contains(&(n.owner.clone(), cand.clone())) {
+                    taken.push((n.owner.clone(), cand.clone()));
+                    n.name = cand;
+                    break;
+                }
+                seq += 1;
+            }
         }
     }
     if nodes.is_empty() {
@@ -1007,6 +1118,9 @@ pub fn render_uri(n: &ExportNode) -> Result<(String, Vec<String>), String> {
             // colon suits two-field parsers (Shadowrocket /
             // v2rayN class); opaque-auth clients differ.
             lossy.push("hy2_auth_client_difference".into());
+            if n.hy2_up_mbps > 0 || n.hy2_down_mbps > 0 {
+                lossy.push("hy2_bandwidth_not_in_uri".into());
+            }
             if !n.ports.is_empty() {
                 lossy.push("mport_lossy_official_cli".into());
             }
@@ -1080,7 +1194,7 @@ pub fn render_uri(n: &ExportNode) -> Result<(String, Vec<String>), String> {
 
 pub fn render_mihomo_node(n: &ExportNode) -> Result<(String, Vec<String>), String> {
     let mut out = String::new();
-    let lossy = Vec::new();
+    let mut lossy = Vec::new();
     let head = |out: &mut String, ty: &str| {
         out.push_str(&format!(
             "  - name: {}\n    type: {ty}\n    server: {}\n    port: {}\n",
@@ -1157,11 +1271,29 @@ pub fn render_mihomo_node(n: &ExportNode) -> Result<(String, Vec<String>), Strin
             ));
         }
         Kind::Hy2 => {
+            // Same auth-form caveat as every other format:
+            // Mihomo Hy2 must not report Exact.
+            lossy.push("hy2_auth_client_difference".into());
+            if n.hy2_up_mbps == 0 && n.hy2_down_mbps == 0 {
+                lossy.push("hy2_bandwidth_unknown".into());
+            }
             head(&mut out, "hysteria2");
             if !n.ports.is_empty() {
                 out.push_str(&format!(
                     "    ports: {}\n    hop-interval: 30\n",
                     yaml_quote(&n.ports)
+                ));
+            }
+            if n.hy2_up_mbps > 0 {
+                out.push_str(&format!(
+                    "    up: {}\n",
+                    yaml_quote(&format!("{} Mbps", n.hy2_up_mbps))
+                ));
+            }
+            if n.hy2_down_mbps > 0 {
+                out.push_str(&format!(
+                    "    down: {}\n",
+                    yaml_quote(&format!("{} Mbps", n.hy2_down_mbps))
                 ));
             }
             // Multi-user auth rides as login:secret password.
@@ -1406,6 +1538,17 @@ pub fn render_singbox_outbounds(
                 if !n.obfs_password.is_empty() {
                     v["obfs"] = json!({"type":"salamander","password":n.obfs_password});
                 }
+                // Outbound up/down are client-perspective
+                // (no cross on this side).
+                if n.hy2_up_mbps > 0 {
+                    v["up_mbps"] = json!(n.hy2_up_mbps);
+                }
+                if n.hy2_down_mbps > 0 {
+                    v["down_mbps"] = json!(n.hy2_down_mbps);
+                }
+                if n.hy2_up_mbps == 0 && n.hy2_down_mbps == 0 {
+                    lossy.push("hy2_bandwidth_unknown".into());
+                }
                 lossy.push("hy2_auth_client_difference".into());
                 (vec![v], lossy)
             }
@@ -1557,6 +1700,15 @@ pub fn render_surge_node(n: &ExportNode) -> Result<(String, Vec<String>), String
                     n.obfs_password
                 ));
             }
+            if n.hy2_down_mbps > 0 {
+                l.push_str(&format!(", download-bandwidth={}", n.hy2_down_mbps));
+            }
+            if n.hy2_up_mbps > 0 {
+                l.push_str(&format!(", upload-bandwidth={}", n.hy2_up_mbps));
+            }
+            if n.hy2_up_mbps == 0 && n.hy2_down_mbps == 0 {
+                lossy.push("hy2_bandwidth_unknown".into());
+            }
             l.push_str(", udp-relay=true");
             l
         }
@@ -1621,6 +1773,9 @@ pub fn render_qx_node(n: &ExportNode) -> Result<(String, Vec<String>), String> {
         }
         Kind::Hy2 => {
             lossy.push("hy2_auth_client_difference".into());
+            if n.hy2_up_mbps > 0 || n.hy2_down_mbps > 0 {
+                lossy.push("hy2_bandwidth_not_in_qx".into());
+            }
             let mut l = format!(
                 "hysteria2={}:{}, password={}:{}, obfs-host={}",
                 n.server, n.port, n.login, n.secret, n.sni
@@ -1885,13 +2040,56 @@ pub struct ExportReport {
     pub artifacts: usize,
 }
 
+/// Copy an existing export tree into staging for a
+/// single-user merge export. Symlinks and non-regular files
+/// refuse (never follow a planted link out of the tree);
+/// modes are tightened to 0700/0600 on the copies.
+fn copy_export_tree(src: &Path, staging: &Path, rel: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let child_rel = rel.join(&name);
+        let md = fs::symlink_metadata(entry.path())?;
+        if md.file_type().is_symlink() {
+            return Err(invalid(format!(
+                "export: {} is a symlink; refusing merge export",
+                child_rel.display()
+            )));
+        }
+        if md.is_dir() {
+            ensure_private_tree(staging, &child_rel)?;
+            copy_export_tree(&entry.path(), staging, &child_rel)?;
+        } else if md.is_file() {
+            if let Some(parent) = child_rel.parent() {
+                if !parent.as_os_str().is_empty() {
+                    ensure_private_tree(staging, parent)?;
+                }
+            }
+            let bytes =
+                crate::safe_open::read_capped(entry.path(), crate::safe_open::CAP_CONFIG_BYTES)?;
+            crate::tx::atomic_write(&staging.join(&child_rel), &bytes, 0o600)?;
+        } else {
+            return Err(invalid(format!(
+                "export: {} is not a regular file; refusing merge export",
+                child_rel.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Generate the full export tree under etc/ddr/export/:
 /// main/ for the administrator (all nodes), users/<name>/
 /// per user (isolated). Staging directory + atomic replace;
 /// manifest.json written last inside staging, carrying
-/// schema/tool version and per-file SHA-256. Stale users /
-/// protocols disappear with the replaced tree (full
-/// reconciliation, revoked users lose their exports).
+/// schema/tool version and per-file SHA-256. A full export
+/// reconciles the whole tree (stale users / protocols
+/// disappear, revoked users lose their exports). A
+/// single-user export (`only_user`) merges: every other
+/// bundle (including main) is preserved byte-for-byte and
+/// only the target bundle is replaced; an existing tree
+/// whose manifest is missing/corrupt refuses rather than
+/// guessing which bundles to keep.
 pub fn run_export(root: &Path, server: &str, only_user: Option<&str>) -> io::Result<ExportReport> {
     let collected = collect(root, server)?;
     let mut omissions = collected.omissions.clone();
@@ -1948,6 +2146,97 @@ pub fn run_export(root: &Path, server: &str, only_user: Option<&str>) -> io::Res
         a.owner == b.owner && a.node == b.node && a.format == b.format && a.reason == b.reason
     });
 
+    // Single-user merge: preserved manifest entries for every
+    // other owner. The old manifest is the inventory of what
+    // must survive; without a readable one, refuse.
+    let export_dir = root.join("etc/ddr/export");
+    let mut preserved_artifacts: Vec<Value> = Vec::new();
+    let mut merge_existing = false;
+    if let Some(u) = only_user {
+        match fs::symlink_metadata(&export_dir) {
+            Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                let text = crate::safe_open::read_capped_string(
+                    export_dir.join("manifest.json"),
+                    crate::safe_open::CAP_CONFIG_BYTES,
+                )
+                .map_err(|e| {
+                    invalid(format!(
+                        "export: existing etc/ddr/export/manifest.json unreadable ({e}); \
+                         refusing single-user export that would drop other bundles \
+                         (run a full export to reconcile)"
+                    ))
+                })?;
+                let old: Value = serde_json::from_str(&text).map_err(|e| {
+                    invalid(format!(
+                        "export: existing manifest.json corrupt ({e}); refusing \
+                         single-user export (run a full export to reconcile)"
+                    ))
+                })?;
+                let old_arts =
+                    old.get("artifacts")
+                        .and_then(|v| v.as_array())
+                        .ok_or_else(|| {
+                            invalid(
+                                "export: existing manifest.json has no artifacts array; \
+                             refusing single-user export",
+                            )
+                        })?;
+                preserved_artifacts = old_arts
+                    .iter()
+                    .filter(|a| a.get("owner").and_then(|v| v.as_str()) != Some(u))
+                    .cloned()
+                    .collect();
+                if let Some(old_omissions) = old.get("omissions").and_then(|v| v.as_array()) {
+                    for o in old_omissions {
+                        let owner = s(o.get("owner"));
+                        if owner != u && !owner.is_empty() {
+                            omissions.push(Omission {
+                                owner,
+                                node: s(o.get("node")),
+                                format: s(o.get("format")),
+                                reason: s(o.get("reason")),
+                            });
+                        }
+                    }
+                    omissions.sort_by(|a, b| {
+                        (&a.owner, &a.node, &a.format, &a.reason)
+                            .cmp(&(&b.owner, &b.node, &b.format, &b.reason))
+                    });
+                    omissions.dedup_by(|a, b| {
+                        a.owner == b.owner
+                            && a.node == b.node
+                            && a.format == b.format
+                            && a.reason == b.reason
+                    });
+                }
+                merge_existing = true;
+            }
+            Ok(_) => {
+                return Err(invalid(
+                    "export: etc/ddr/export is not a real directory; refusing",
+                ));
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let mut manifest_artifacts: Vec<Value> = artifacts
+        .iter()
+        .map(|a| {
+            json!({
+                "path": a.rel,
+                "format": a.format,
+                "owner": a.owner,
+                "nodes": a.node_count,
+                "outcome": a.outcome.label(),
+                "bytes": a.bytes.len(),
+                "sha256": crate::tx::sha256_hex(&a.bytes)
+            })
+        })
+        .collect();
+    manifest_artifacts.extend(preserved_artifacts);
+    let total_artifacts = manifest_artifacts.len() + 1;
+
     let generated_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
@@ -1967,15 +2256,7 @@ pub fn run_export(root: &Path, server: &str, only_user: Option<&str>) -> io::Res
             "ShadowTLS ss:// shadow-tls= parameter is the Shadowrocket dialect",
             "Xray core pin raised to v26.12.31 after config + live cross-version tests; upstream release notes still pending, recheck issues after 48h"
         ],
-        "artifacts": artifacts.iter().map(|a| json!({
-            "path": a.rel,
-            "format": a.format,
-            "owner": a.owner,
-            "nodes": a.node_count,
-            "outcome": a.outcome.label(),
-            "bytes": a.bytes.len(),
-            "sha256": crate::tx::sha256_hex(&a.bytes)
-        })).collect::<Vec<_>>(),
+        "artifacts": manifest_artifacts,
         "omissions": omissions.iter().map(|o| json!({
             "owner": o.owner, "node": o.node, "format": o.format, "reason": o.reason
         })).collect::<Vec<_>>()
@@ -2002,6 +2283,34 @@ pub fn run_export(root: &Path, server: &str, only_user: Option<&str>) -> io::Res
         generated_at
     );
     let staging = crate::safe_open::ensure_private_dir(root, &staging_rel)?;
+    if merge_existing {
+        // Preserve every other bundle byte-for-byte; drop
+        // only the target bundle so stale files inside it
+        // cannot survive the replacement.
+        let merged = (|| -> io::Result<()> {
+            copy_export_tree(&export_dir, &staging, Path::new(""))?;
+            let u = only_user.unwrap_or_default();
+            let target = if u == "main" {
+                staging.join("main")
+            } else {
+                staging.join("users").join(u)
+            };
+            match fs::symlink_metadata(&target) {
+                Ok(md) if md.is_dir() && !md.file_type().is_symlink() => {
+                    fs::remove_dir_all(&target)
+                }
+                Ok(_) => Err(invalid(
+                    "export: existing target bundle is not a real directory; refusing",
+                )),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+                Err(e) => Err(e),
+            }
+        })();
+        if let Err(e) = merged {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(e);
+        }
+    }
     let write_all = |staging: &Path| -> io::Result<()> {
         for a in &artifacts {
             let rel = a.rel.strip_prefix("etc/ddr/export/").unwrap_or(&a.rel);
@@ -2024,7 +2333,6 @@ pub fn run_export(root: &Path, server: &str, only_user: Option<&str>) -> io::Res
         let _ = fs::remove_dir_all(&staging);
         return Err(e);
     }
-    let export_dir = root.join("etc/ddr/export");
     let old_rel = format!(
         "etc/ddr/.export-old-{}-{}",
         std::process::id(),
@@ -2061,12 +2369,19 @@ pub fn run_export(root: &Path, server: &str, only_user: Option<&str>) -> io::Res
     let mut notes = vec![
         format!(
             "export written: etc/ddr/export/ ({} artifacts, {} omissions)",
-            artifacts.len() + 1,
+            total_artifacts,
             omissions.len()
         ),
         "export/main/ = administrator bundle; export/users/<name>/ = per-user bundle".into(),
         "online subscription: disabled (not included in this version)".into(),
     ];
+    if merge_existing {
+        notes.push(format!(
+            "single-user export for {:?}: other bundles preserved as-is \
+             (run a full export to refresh the administrator bundle / reconcile revoked users)",
+            only_user.unwrap_or_default()
+        ));
+    }
     for o in &omissions {
         notes.push(format!(
             "omission: {}/{} [{}] {}",
@@ -2076,7 +2391,7 @@ pub fn run_export(root: &Path, server: &str, only_user: Option<&str>) -> io::Res
     Ok(ExportReport {
         notes,
         omissions,
-        artifacts: artifacts.len() + 1,
+        artifacts: total_artifacts,
     })
 }
 
@@ -2110,6 +2425,8 @@ mod tests {
             fingerprint: vec!["AA"; 32].join(":"),
             obfs_password: String::new(),
             ports: "20000-30000".into(),
+            hy2_up_mbps: 0,
+            hy2_down_mbps: 0,
             congestion_control: "bbr".into(),
             shadow_password: "shadowpw".into(),
             shadow_sni: "example.com".into(),
@@ -2317,6 +2634,224 @@ mod tests {
             let mode = fs::metadata(root.join(rel)).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o700, "{rel} mode {mode:o}, want 700");
         }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "abox-export-{name}-{}-{:x}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("etc/ddr/users.d")).unwrap();
+        root
+    }
+
+    fn write(root: &Path, rel: &str, text: &str) {
+        let p = root.join(rel);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(p, text).unwrap();
+    }
+
+    const FAKE_CERT: &str =
+        "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmgAwIBAgIUFAKE\n-----END CERTIFICATE-----\n";
+
+    #[test]
+    fn hy2_bandwidth_collected_crossed_and_rendered() {
+        // sing-box inbound up_mbps is server->client (= client
+        // download), down_mbps client->server (= client upload):
+        // collection must cross them. Live inbound beats .env.
+        let root = scratch("hy2bw");
+        write(
+            &root,
+            "etc/ddr/.env",
+            "LINK_IP=203.0.113.7\nHY2_PASS=hy2-secret-1\nHY2_UP=100\nHY2_DOWN=1000\n",
+        );
+        write(&root, "etc/hysteria/server.crt", FAKE_CERT);
+        write(
+            &root,
+            "etc/sing-box/config.json",
+            r#"{"inbounds":[{"type":"hysteria2","tag":"hy2-in","listen_port":8443,"up_mbps":500,"down_mbps":50,"users":[{"name":"main","password":"hy2-secret-1"}]}]}"#,
+        );
+        let collected = collect(&root, "").unwrap();
+        let n = collected
+            .nodes
+            .iter()
+            .find(|n| n.kind == Kind::Hy2)
+            .expect("hy2 node");
+        assert_eq!(n.hy2_up_mbps, 50, "client up = inbound down_mbps");
+        assert_eq!(n.hy2_down_mbps, 500, "client down = inbound up_mbps");
+        let (mihomo, lossy) = render_mihomo_node(n).unwrap();
+        assert!(mihomo.contains("up: \"50 Mbps\""), "{mihomo}");
+        assert!(mihomo.contains("down: \"500 Mbps\""), "{mihomo}");
+        assert!(
+            lossy.iter().any(|r| r == "hy2_auth_client_difference"),
+            "mihomo hy2 must not claim Exact: {lossy:?}"
+        );
+        let (outs, _, _) = render_singbox_outbounds(std::slice::from_ref(n));
+        assert_eq!(outs[0]["up_mbps"], 50);
+        assert_eq!(outs[0]["down_mbps"], 500);
+        let (surge, _) = render_surge_node(n).unwrap();
+        assert!(surge.contains("download-bandwidth=500"), "{surge}");
+        assert!(surge.contains("upload-bandwidth=50"), "{surge}");
+        let (_, uri_lossy) = render_uri(n).unwrap();
+        assert!(
+            uri_lossy.iter().any(|r| r == "hy2_bandwidth_not_in_uri"),
+            "{uri_lossy:?}"
+        );
+        let (_, qx_lossy) = render_qx_node(n).unwrap();
+        assert!(
+            qx_lossy.iter().any(|r| r == "hy2_bandwidth_not_in_qx"),
+            "{qx_lossy:?}"
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn hy2_bandwidth_from_env_and_native_yaml_port_wins() {
+        // Native Hy2: yaml listen port beats stale .env
+        // HY2_BASE_PORT; bandwidth from yaml (up=server->client
+        // = client download) beats .env.
+        let root = scratch("hy2native");
+        write(
+            &root,
+            "etc/ddr/.env",
+            "LINK_IP=203.0.113.7\nHY2_PASS=hy2-secret-1\nHY2_BASE_PORT=443\nHY2_UP=100\nHY2_DOWN=1000\n",
+        );
+        write(&root, "etc/hysteria/server.crt", FAKE_CERT);
+        write(
+            &root,
+            "etc/hysteria/config.yaml",
+            "listen: :8443\nbandwidth:\n  up: 500 mbps\n  down: 50 mbps\n",
+        );
+        let collected = collect(&root, "").unwrap();
+        let n = collected
+            .nodes
+            .iter()
+            .find(|n| n.kind == Kind::Hy2)
+            .expect("hy2 node");
+        assert_eq!(n.port, 8443, "yaml listen wins over .env");
+        assert_eq!(n.hy2_up_mbps, 50);
+        assert_eq!(n.hy2_down_mbps, 500);
+        let _ = fs::remove_dir_all(&root);
+
+        // No yaml bandwidth: .env HY2_UP/HY2_DOWN are already
+        // client-perspective.
+        let root = scratch("hy2env");
+        write(
+            &root,
+            "etc/ddr/.env",
+            "LINK_IP=203.0.113.7\nHY2_PASS=hy2-secret-1\nHY2_UP=80\nHY2_DOWN=500\n",
+        );
+        write(&root, "etc/hysteria/server.crt", FAKE_CERT);
+        write(&root, "etc/hysteria/config.yaml", "listen: :443\n");
+        let collected = collect(&root, "").unwrap();
+        let n = collected
+            .nodes
+            .iter()
+            .find(|n| n.kind == Kind::Hy2)
+            .expect("hy2 node");
+        assert_eq!((n.hy2_up_mbps, n.hy2_down_mbps), (80, 500));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn export_only_user_preserves_other_bundles() {
+        let root = scratch("onlyuser");
+        write(
+            &root,
+            "etc/ddr/.env",
+            "LINK_IP=203.0.113.7\nUUID=11111111-1111-4111-8111-111111111111\nPUBLIC_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nSHORT_ID=0123456789abcdef\n",
+        );
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","port":443,"settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"vless-in/main"}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverNames":["www.microsoft.com"],"shortIds":["0123456789abcdef"]}}}]}"#,
+        );
+        let reg = json!({"core":"xray","tag":"vless-in","protocol":"vless","users":[
+            {"name":"alice","uuid":"22222222-2222-4222-8222-222222222222","secret":"alice-secret-1","disabled":false},
+            {"name":"bob","uuid":"33333333-3333-4333-8333-333333333333","secret":"bob-secret-22","disabled":false}
+        ]});
+        crate::users::write_registry(&root, &reg).unwrap();
+        run_export(&root, "", None).unwrap();
+        let bob_before =
+            fs::read_to_string(root.join("etc/ddr/export/users/bob/nodes.uri.txt")).unwrap();
+        let main_before =
+            fs::read_to_string(root.join("etc/ddr/export/main/nodes.uri.txt")).unwrap();
+        run_export(&root, "", Some("alice")).unwrap();
+        assert_eq!(
+            fs::read_to_string(root.join("etc/ddr/export/users/bob/nodes.uri.txt")).unwrap(),
+            bob_before,
+            "--user alice deleted/changed bob bundle"
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("etc/ddr/export/main/nodes.uri.txt")).unwrap(),
+            main_before,
+            "--user alice deleted/changed main bundle"
+        );
+        let manifest = fs::read_to_string(root.join("etc/ddr/export/manifest.json")).unwrap();
+        let mv: Value = serde_json::from_str(&manifest).unwrap();
+        let owners: Vec<&str> = mv["artifacts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["owner"].as_str())
+            .collect();
+        for want in ["main", "alice", "bob"] {
+            assert!(owners.contains(&want), "manifest lost {want}: {owners:?}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn live_inbound_login_preserved() {
+        // sing-box socks users carry username; xray socks
+        // accounts carry user. Neither may collapse to owner.
+        let root = scratch("login");
+        write(&root, "etc/ddr/.env", "LINK_IP=203.0.113.7\n");
+        write(
+            &root,
+            "etc/sing-box/config.json",
+            r#"{"inbounds":[{"type":"socks","tag":"socks-in","listen_port":1080,"users":[{"username":"sockuser","password":"sock-secret-1"}]}]}"#,
+        );
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[{"tag":"socks-x","protocol":"socks","port":1081,"settings":{"auth":"password","accounts":[{"user":"xrayuser","pass":"xray-secret-1"}]}}]}"#,
+        );
+        let collected = collect(&root, "").unwrap();
+        let logins: Vec<&str> = collected.nodes.iter().map(|n| n.login.as_str()).collect();
+        assert!(logins.contains(&"sockuser"), "{logins:?}");
+        assert!(logins.contains(&"xrayuser"), "{logins:?}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn duplicate_names_same_owner_kind_core_disambiguated() {
+        let root = scratch("dupname");
+        write(
+            &root,
+            "etc/ddr/.env",
+            "LINK_IP=203.0.113.7\nUUID=11111111-1111-4111-8111-111111111111\nPUBLIC_KEY=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA\nSHORT_ID=0123456789abcdef\n",
+        );
+        write(
+            &root,
+            "usr/local/etc/xray/config.json",
+            r#"{"inbounds":[
+              {"tag":"vless-in","protocol":"vless","port":443,"settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"vless-in/main"}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverNames":["www.microsoft.com"],"shortIds":["0123456789abcdef"]}}},
+              {"tag":"vless-alt","protocol":"vless","port":8443,"settings":{"clients":[{"id":"11111111-1111-4111-8111-111111111111","email":"vless-alt/main"}]},"streamSettings":{"network":"tcp","security":"reality","realitySettings":{"serverNames":["www.microsoft.com"],"shortIds":["0123456789abcdef"]}}}
+            ]}"#,
+        );
+        let collected = collect(&root, "").unwrap();
+        let mut names: Vec<&str> = collected.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "{names:?}");
+        names.sort_unstable();
+        names.dedup();
+        assert_eq!(names.len(), 2, "duplicate names survive: {names:?}");
         let _ = fs::remove_dir_all(&root);
     }
 }

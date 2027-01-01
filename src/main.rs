@@ -1148,18 +1148,29 @@ fn deploy_converge(
             }
         };
         let env = crate::envfile::parse_env(&env_text);
-        if dep.and_then(|d| d.get("hy2_up_mbps")).is_none() {
-            if let Ok(n) = env.get("HY2_UP").parse::<u32>() {
-                if n > 0 {
-                    spec.hy2_up_mbps = n;
-                }
-            }
-        }
-        if dep.and_then(|d| d.get("hy2_down_mbps")).is_none() {
-            if let Ok(n) = env.get("HY2_DOWN").parse::<u32>() {
-                if n > 0 {
-                    spec.hy2_down_mbps = n;
-                }
+        // A present-but-invalid HY2_UP/HY2_DOWN must abort,
+        // never silently fall back to defaults and then
+        // overwrite the operator's value in .env below.
+        for (key, manifest_key, slot) in [
+            ("HY2_UP", "hy2_up_mbps", &mut spec.hy2_up_mbps),
+            ("HY2_DOWN", "hy2_down_mbps", &mut spec.hy2_down_mbps),
+        ] {
+            if dep.and_then(|d| d.get(manifest_key)).is_none() && !env.get(key).is_empty() {
+                let v = env.get(key);
+                *slot = v
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=100_000).contains(n))
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            format!(
+                                "etc/ddr/.env {key}={v:?} is not an integer 1-100000 (Mbps); \
+                                 deploy aborted before any write, .env left untouched \
+                                 (fix {key} or set deploy.{manifest_key} in the manifest)"
+                            ),
+                        )
+                    })?;
             }
         }
         if dep.and_then(|d| d.get("hy2_masq_url")).is_none() && !env.get("HY2_MASQ_URL").is_empty()
@@ -12998,15 +13009,27 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         Ok(notes)
                     }
                     "sync" => {
+                        // sync re-derives the cn-block artifacts
+                        // too: an artifact-only change (geo
+                        // update) must restart the consuming
+                        // cores, not just config changes (b30-4).
                         let before = core_config_snapshot(
                             &g.root,
                             &["xray", "sing-box", "hysteria", "shadowsocks"],
                         );
+                        let before_artifacts = cn_artifact_snapshot(&g.root);
                         let mut notes = cnblock::sync_configs_dialect(
                             &g.root,
                             state::xray_dialect_at(&g.root),
                         )?;
-                        restart_changed_cores(g, &mut *exec, init, &before, &mut notes)?;
+                        restart_cn_changed_cores(
+                            g,
+                            &mut *exec,
+                            init,
+                            &before,
+                            &before_artifacts,
+                            &mut notes,
+                        )?;
                         Ok(notes)
                     }
                     _ => Err(std::io::Error::new(
@@ -13755,6 +13778,18 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         sni_explicit: arg("--sni").is_some(),
                         sni: arg("--sni").unwrap_or_else(|| "www.microsoft.com".into()),
                         hy2_domain: arg("--hy2-domain").unwrap_or_default(),
+                        hy2_up_mbps: match arg("--hy2-up-mbps") {
+                            None => None,
+                            Some(v) => Some(menu::parse_mbps(&v, 100).map_err(|e| {
+                                std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                            })?),
+                        },
+                        hy2_down_mbps: match arg("--hy2-down-mbps") {
+                            None => None,
+                            Some(v) => Some(menu::parse_mbps(&v, 1000).map_err(|e| {
+                                std::io::Error::new(std::io::ErrorKind::InvalidInput, e)
+                            })?),
+                        },
                         acme_type: arg("--acme-type").unwrap_or_default(),
                         acme_provider: arg("--acme-provider").unwrap_or_default(),
                         acme_token: arg("--acme-token").unwrap_or_default(),
@@ -14025,6 +14060,14 @@ fn deploy_stack(
     });
     if let Some(api) = answers.api_port {
         manifest["deploy"]["ports"]["api"] = json!(api);
+    }
+    // Hy2 bandwidth caps only when explicitly answered (menu
+    // Q&A / CLI flags); absent preserves .env / spec defaults.
+    if let Some(n) = answers.hy2_up_mbps {
+        manifest["deploy"]["hy2_up_mbps"] = json!(n);
+    }
+    if let Some(n) = answers.hy2_down_mbps {
+        manifest["deploy"]["hy2_down_mbps"] = json!(n);
     }
     if let Some(cb) = cn_block {
         manifest["deploy"]["cn_block"] = json!(cb);
@@ -18754,6 +18797,70 @@ impl MenuCtx<'_> {
                 }
             }
         }
+        if want_hy2 {
+            // Hy2 bandwidth caps, client perspective. Default =
+            // existing .env value when valid, else 100/1000;
+            // Enter keeps it. 0 cancels like other prompts.
+            let env_text =
+                std::fs::read_to_string(self.root().join("etc/ddr/.env")).unwrap_or_default();
+            let env = crate::envfile::parse_env(&env_text);
+            let cur = |k: &str, dflt: u32| {
+                env.get(k)
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|n| (1..=100_000).contains(n))
+                    .unwrap_or(dflt)
+            };
+            for (key, dflt, slot) in [
+                (
+                    "v202_ask_hy2_up_mbps",
+                    cur("HY2_UP", 100),
+                    &mut ans.hy2_up_mbps,
+                ),
+                (
+                    "v202_ask_hy2_down_mbps",
+                    cur("HY2_DOWN", 1000),
+                    &mut ans.hy2_down_mbps,
+                ),
+            ] {
+                loop {
+                    let prompt = i18n::trf(&self.lang, key, &[&dflt.to_string()]);
+                    let Some(v) = self.ask(&prompt) else {
+                        return true;
+                    };
+                    if v == "0" {
+                        cancelled = true;
+                        break;
+                    }
+                    match menu::parse_mbps(&v, dflt) {
+                        Ok(n) => {
+                            *slot = Some(n);
+                            break;
+                        }
+                        Err(_e) => println!(
+                            "{}",
+                            self.theme.red(&i18n::trf(
+                                &self.lang,
+                                "v202_hy2_bandwidth_invalid",
+                                &[&(v).to_string()]
+                            ))
+                        ),
+                    }
+                }
+                if cancelled {
+                    break;
+                }
+            }
+            if cancelled {
+                println!(
+                    "{}",
+                    self.theme
+                        .yellow(i18n::tr(&self.lang, "v202_deploy_cancelled"))
+                );
+                self.pause();
+                return false;
+            }
+        }
         if want_pw {
             loop {
                 let Some(v) = self.ask_secret(i18n::tr(&self.lang, "v202_ask_ss_hy2_password"))
@@ -18789,7 +18896,7 @@ impl MenuCtx<'_> {
         println!(
             "{}",
             self.theme.lblw(&format!(
-                "deploy {core} {mode} server={} vless={} xhttp={} ss={} hy2={} sni={} hy2_domain={} acme={} password={}",
+                "deploy {core} {mode} server={} vless={} xhttp={} ss={} hy2={} hy2_up={} hy2_down={} sni={} hy2_domain={} acme={} password={}",
                 if ans.server.is_empty() {
                     "placeholder"
                 } else {
@@ -18799,6 +18906,12 @@ impl MenuCtx<'_> {
                 ans.xhttp_port,
                 ans.ss_port,
                 ans.hy2_port,
+                ans.hy2_up_mbps
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "-".into()),
+                ans.hy2_down_mbps
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "-".into()),
                 ans.sni,
                 if ans.hy2_domain.is_empty() {
                     "-"
@@ -22393,6 +22506,72 @@ mod ds78_tests {
                 "sing-box".to_string(),
                 "etc/ddr/cn-block/abox-cn.json".to_string()
             )]
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn cn_sync_artifact_only_change_restarts_consuming_core() {
+        // cn-block sync re-derives artifacts; when only the
+        // artifact bytes change (config untouched) the
+        // consuming core must still restart.
+        struct Rec {
+            log: Vec<String>,
+        }
+        impl apply::Executor for Rec {
+            fn run_stdin(&mut self, argv: &[&str], _stdin: &[u8]) -> std::io::Result<String> {
+                self.log.push(argv.join(" "));
+                Ok(String::new())
+            }
+            fn log(&self) -> Vec<String> {
+                self.log.clone()
+            }
+        }
+        let root = scratch("cn-sync-restart");
+        std::fs::create_dir_all(root.join("etc/ddr/cn-block")).unwrap();
+        std::fs::create_dir_all(root.join("etc/sing-box")).unwrap();
+        std::fs::write(root.join("etc/sing-box/config.json"), "{}").unwrap();
+        std::fs::write(root.join("etc/ddr/cn-block/abox-cn.json"), "v1").unwrap();
+        let g = Global {
+            root: root.clone(),
+            root_explicit: true,
+            state_dir: root.join("etc/ddr"),
+            state_explicit: true,
+            json: false,
+            lang: "en".into(),
+            lang_explicit: false,
+            force_fallback: false,
+            allow_nonroot: true,
+            live: false,
+            suppress_output: true,
+        };
+        let before = core_config_snapshot(&root, &["sing-box"]);
+        let before_artifacts = cn_artifact_snapshot(&root);
+        std::fs::write(root.join("etc/ddr/cn-block/abox-cn.json"), "v2").unwrap();
+        let mut exec = Rec { log: vec![] };
+        let mut notes = Vec::new();
+        restart_cn_changed_cores(
+            &g,
+            &mut exec,
+            schema::Init::Systemd,
+            &before,
+            &before_artifacts,
+            &mut notes,
+        )
+        .unwrap();
+        assert!(
+            notes
+                .iter()
+                .any(|n| n.contains("cn-block artifact changed")),
+            "{notes:?}"
+        );
+        assert!(
+            notes.iter().any(|n| n.contains("sing-box")),
+            "consuming core not restarted: {notes:?}"
+        );
+        assert!(
+            !notes.iter().any(|n| n.contains("restart not needed")),
+            "{notes:?}"
         );
         let _ = std::fs::remove_dir_all(&root);
     }

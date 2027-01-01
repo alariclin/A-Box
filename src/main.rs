@@ -13055,7 +13055,24 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                                 Ok(())
                             });
                             let root = g.root.clone();
+                            // Throttle restarts per unit: rapid
+                            // panel writes must not trip systemd
+                            // start-limit and kill the live core.
+                            let last_restart: std::sync::Mutex<
+                                std::collections::HashMap<String, std::time::Instant>,
+                            > = std::sync::Mutex::new(std::collections::HashMap::new());
                             core.restart = Box::new(move |unit, notes| {
+                                {
+                                    let mut map = last_restart.lock().unwrap();
+                                    if let Some(t) = map.get(unit) {
+                                        let wait = std::time::Duration::from_secs(6)
+                                            .saturating_sub(t.elapsed());
+                                        if !wait.is_zero() {
+                                            std::thread::sleep(wait);
+                                        }
+                                    }
+                                    map.insert(unit.to_string(), std::time::Instant::now());
+                                }
                                 let mut exec = apply::RealExecutor::with_timeout(
                                     std::time::Duration::from_secs(240),
                                 );

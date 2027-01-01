@@ -21,6 +21,7 @@
 mod apply;
 mod argo_cdn;
 mod aui;
+mod aui_web;
 mod autorecover;
 mod bootstrap_guard;
 mod cert;
@@ -13002,7 +13003,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 };
                 match sub {
                     "status" => Ok(vec![
-                        "A-UI P1 core plane; panel page lands in P2".into(),
+                        "A-UI read-only panel on 127.0.0.1:18080 when enabled".into(),
                         format!(
                             "units installed: {}",
                             g.root
@@ -13047,17 +13048,72 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         Ok(vec!["a-ui core stopped".into()])
                     }
                     "serve" => {
-                        // P1 placeholder: the panel page lands in
-                        // P2. Stay resident with NO listener so
-                        // a-ui.service hardening/startup is real
-                        // and testable; nothing is exposed.
+                        // P2 read-only panel: unprivileged UI
+                        // process, loopback only, all data via
+                        // core RPC. Port configurable, bind is
+                        // not (SSH/Tailscale/reverse-proxy for
+                        // remote access).
                         gate(g)?;
-                        eprintln!("A-UI panel page lands in P2; idling without a listener");
-                        loop {
-                            std::thread::sleep(std::time::Duration::from_secs(3600));
-                        }
+                        let port: u16 = arg("--port")
+                            .and_then(|v| v.parse().ok())
+                            .unwrap_or(aui_web::DEFAULT_PORT);
+                        let sock = g.root.join("run/abox-ui/core.sock");
+                        eprintln!("A-UI panel on http://127.0.0.1:{port} (loopback only)");
+                        aui_web::serve(aui_web::WebConfig::new(sock, port))?;
+                        Ok(vec!["a-ui panel stopped".into()])
                     }
-                    _ => Err(werr("ui status|install|uninstall|enroll|core")),
+                    "enable" | "disable" => {
+                        gate(g)?;
+                        let mut notes = Vec::new();
+                        if sub == "enable" {
+                            let bin =
+                                arg("--bin").unwrap_or_else(|| "/usr/local/bin/abox-rs".into());
+                            notes.extend(aui::install_files(&g.root, init, &bin)?);
+                        }
+                        // Core first on enable, panel first on
+                        // disable (panel Requires core).
+                        let units: [&str; 2] = if sub == "enable" {
+                            ["a-ui-core", "a-ui"]
+                        } else {
+                            ["a-ui", "a-ui-core"]
+                        };
+                        let actions: [&str; 2] = if sub == "enable" {
+                            ["enable", "start"]
+                        } else {
+                            ["stop", "disable"]
+                        };
+                        if init == schema::Init::Systemd {
+                            let rep =
+                                apply::live::systemctl(&g.root, &mut *exec, "daemon-reload", None)?;
+                            notes.push(format!("daemon-reload={:?}", rep.outcome));
+                        }
+                        for unit in units {
+                            for action in actions {
+                                let rep = match init {
+                                    schema::Init::Systemd => apply::live::systemctl(
+                                        &g.root,
+                                        &mut *exec,
+                                        action,
+                                        Some(unit),
+                                    )?,
+                                    schema::Init::OpenRc => {
+                                        apply::live::openrc(&g.root, &mut *exec, action, unit)?
+                                    }
+                                };
+                                notes.push(format!("{unit}:{action}={:?}", rep.outcome));
+                            }
+                        }
+                        if sub == "enable" {
+                            notes.push(
+                                "A-UI enabled: http://127.0.0.1:18080 (loopback only; use SSH tunnel/Tailscale remotely)"
+                                    .into(),
+                            );
+                        }
+                        Ok(notes)
+                    }
+                    _ => Err(werr(
+                        "ui status|install|uninstall|enroll|core|serve|enable|disable",
+                    )),
                 }
             }
             "users" => {
@@ -18994,6 +19050,30 @@ impl MenuCtx<'_> {
         false
     }
 
+    // ---- toolbox 20 A-UI panel ----
+    fn page_a_ui(&mut self) -> bool {
+        loop {
+            let installed = self.root().join("etc/systemd/system/a-ui.service").exists()
+                || self.root().join("etc/init.d/a-ui").exists();
+            let status = menu_pages::raw(format!(
+                "A-UI: {} / http://127.0.0.1:18080",
+                if installed {
+                    "installed"
+                } else {
+                    "not installed"
+                }
+            ));
+            match self.choose(&menu_pages::a_ui(status)) {
+                Flow::Eof => return true,
+                Flow::Back => return false,
+                Flow::Choice(1) => self.run_phase("ui", &["enable"], true),
+                Flow::Choice(2) => self.run_phase("ui", &["disable"], true),
+                Flow::Choice(3) => self.run_phase("ui", &["enroll"], true),
+                Flow::Choice(_) => self.run_phase("ui", &["status"], false),
+            }
+        }
+    }
+
     fn toolbox_loop(&mut self) -> bool {
         loop {
             self.clear();
@@ -19029,6 +19109,7 @@ impl MenuCtx<'_> {
                 "shortcut" => self.page_shortcut(),
                 "ssh-key-only" => self.page_ssh(),
                 "cn-block" => self.page_cn_block(),
+                "a-ui" => self.page_a_ui(),
                 _ => false,
             };
             if eof {
@@ -19078,7 +19159,7 @@ fn menu(g: &Global) -> i32 {
                 "main_rows": menu::main_rows(),
                 "toolbox_items": items_json(menu::TOOLBOX_ITEMS),
                 "toolbox_rows": menu::toolbox_rows(),
-                "toolbox": "Bash semantic two-column: main (1,6)..(5,10)/(11,16)..(15,20)/0; toolbox (1,5)..(4,8)/(9,13)..(12,16)/(17,18)/(19,0)",
+                "toolbox": "Bash semantic two-column: main (1,6)..(5,10)/(11,16)..(15,20)/0; toolbox (1,5)..(4,8)/(9,13)..(12,16)/(17,18)/(19,20)/0",
                 "dispatch": "interactive stdin loop; every main/toolbox feature opens its Bash sub-page (menu_pages) and options execute Rust internals under --root / live dual gate",
             }),
         );
@@ -19876,8 +19957,8 @@ fn self_test(g: &Global) -> i32 {
         menu::MAIN_ITEMS.len() == 21,
     );
     check(
-        "toolbox menu 20 items (1-19 + 0)",
-        menu::TOOLBOX_ITEMS.len() == 20,
+        "toolbox menu 21 items (1-20 + 0)",
+        menu::TOOLBOX_ITEMS.len() == 21,
     );
     check("i18n keys per lang > 2000", I18N_KEYS_PER_LANG > 2000);
     for lang in LANGS {

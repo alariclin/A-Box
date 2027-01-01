@@ -469,7 +469,8 @@ pub const MAIN_ITEMS: &[MenuItem] = &[
 /// 1 A-Check, 2 benchmark, 3 IP quality, 4 diagnostics, 5 WARP,
 /// 6 Swap, 7 optimize, 8 host network, 9/10/11 SNI, 12 node SNI,
 /// 13 backup, 14 multi-user, 15 Wallos, 16 specified-IP,
-/// 17 shortcut, 18 SSH key-only, 19 mainland block, 0 back.
+/// 17 shortcut, 18 SSH key-only, 19 mainland block,
+/// 20 A-UI panel (pairs with 19, 0 alone last: symmetry kept).
 pub const TOOLBOX_ITEMS: &[MenuItem] = &[
     item(
         1,
@@ -700,6 +701,18 @@ pub const TOOLBOX_ITEMS: &[MenuItem] = &[
         ],
     ),
     item(
+        20,
+        "a-ui",
+        [
+            "A-UI 网页管理面板（只读）",
+            "A-UI 網頁管理面板（唯讀）",
+            "A-UI web panel (read-only)",
+            "A-UI Webパネル（読み取り専用）",
+            "Веб-панель A-UI (только чтение)",
+            "پنل وب A-UI (فقط خواندنی)",
+        ],
+    ),
+    item(
         0,
         "back",
         [
@@ -746,7 +759,7 @@ pub fn parse_choice<'a>(items: &'a [MenuItem], line: &str) -> Option<&'a MenuIte
 }
 
 /// Two-column symmetric rendering in `lang`: entries in order, left
-/// then right per row, so (17,18) is one row and (19,0) is the
+/// then right per row, so (17,18)/(19,20) are rows and 0 is the
 /// last. No trailing pad on the right cell.
 fn display_width(s: &str) -> usize {
     // CJK wide chars occupy 2 terminal cells; combining marks 0.
@@ -857,7 +870,7 @@ pub fn render_two_column_lang(items: &[MenuItem], lang: &str) -> String {
 /// Same layout as `render_two_column_lang` with the item numbers
 /// in CYAN (Bash `${CYAN}1.${NC} label`); padding is computed on
 /// the plain cell, so stripping escapes yields the plain render
-/// byte-for-byte and 17|18 / 19|0 stay on their rows.
+/// byte-for-byte and 17|18 / 19|20 stay on their rows, 0 alone last.
 #[cfg(test)] // layout reference; semantic renderers are the runtime path
 pub fn render_two_column_themed(items: &[MenuItem], lang: &str, theme: Theme) -> String {
     let plain_cell = |i: &MenuItem| format!("{}.  {}", i.n, i.label_for(lang));
@@ -922,10 +935,10 @@ pub fn deploy_preset(action: &str) -> Option<(&str, &str)> {
 // prompt). Right column starts at display column 40.
 // Toolbox (12-wallos.sh vps_benchmark_menu): =×70, localized title
 // BOLD+GREEN, group titles (right column 42), (1,5)..(4,8), blank,
-// group titles, (9,13)..(12,16), blank, (17,18), (19,0); item
+// group titles, (9,13)..(12,16), blank, (17,18), (19,20), 0 alone; item
 // right column 44; the number column is uniformly right-aligned
 // to width 2 in both columns (single digits carry one leading
-// space, 17/18/19 none) so 17|18 and 19|0 stay symmetric — Bash
+// space, 17/18/19 none) so 17|18 and 19|20 stay symmetric — Bash
 // printed an extra leading space before 17/18, fixed 2026-12-11
 // at the user's request.
 // Numbering: `${CYAN}N.${NC}` + two spaces, except main 10. which
@@ -1034,12 +1047,12 @@ pub const TOOLBOX_GROUPS: [[&str; 4]; 6] = [
 
 /// Toolbox prompt per language (vps_benchmark_menu select_prompt).
 pub const TOOLBOX_PROMPT: [&str; 6] = [
-    "请选择 [0-19]：",
-    "請選擇 [0-19]：",
-    "Select [0-19]: ",
-    "選択してください [0-19]: ",
-    "Выберите [0–19]: ",
-    "انتخاب \u{2067}[۰ تا ۱۹]\u{2069}: ",
+    "请选择 [0-20]：",
+    "請選擇 [0-20]：",
+    "Select [0-20]: ",
+    "選択してください [0-20]: ",
+    "Выберите [0–20]: ",
+    "انتخاب \u{2067}[۰ تا ۲۰]\u{2069}: ",
 ];
 
 pub fn toolbox_prompt(lang: &str) -> &'static str {
@@ -1124,7 +1137,7 @@ fn main_spaces(n: u32) -> usize {
 fn toolbox_lead(n: u32) -> &'static str {
     // Number column is uniformly right-aligned to width 2 in both
     // columns: single digits carry one leading space, two digits
-    // (incl. 17/18/19) carry none, so 17|18 and 19|0 line up.
+    // (incl. 17/18/19/20) carry none, so 17|18 and 19|20 line up.
     if n < 10 {
         " "
     } else {
@@ -1237,7 +1250,7 @@ pub fn render_toolbox_body(lang: &str, theme: Theme) -> String {
         ));
     }
     out.push('\n');
-    for (l, r) in [(17, 18), (19, 0)] {
+    for (l, r) in [(17, 18), (19, 20)] {
         out.push_str(&semantic_row(
             TOOLBOX_ITEMS,
             lang,
@@ -1249,6 +1262,15 @@ pub fn render_toolbox_body(lang: &str, theme: Theme) -> String {
             theme,
         ));
     }
+    let back = TOOLBOX_ITEMS.iter().find(|i| i.n == 0).expect("menu item");
+    out.push_str(&cell_themed(
+        back,
+        lang,
+        toolbox_lead(0),
+        toolbox_spaces(0),
+        theme,
+    ));
+    out.push('\n');
     out
 }
 
@@ -1280,7 +1302,8 @@ pub fn toolbox_rows() -> Vec<Vec<u32>> {
         vec![11, 15],
         vec![12, 16],
         vec![17, 18],
-        vec![19, 0],
+        vec![19, 20],
+        vec![0],
     ]
 }
 
@@ -1509,7 +1532,7 @@ mod legc_tests {
         assert!(colored.blue("x").contains(theme::BLUE));
         assert_eq!(
             rows(TOOLBOX_ITEMS).last().map(|r| r.as_slice()),
-            Some([19, 0].as_slice())
+            Some([0].as_slice())
         );
         let text = render_two_column_lang(TOOLBOX_ITEMS, "zh");
         assert!(text.contains("19."));

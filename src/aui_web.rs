@@ -1,0 +1,937 @@
+//! A-UI P2: read-only panel + strict-subset HTTP/1.1 shell.
+//!
+//! The UI process is unprivileged: it holds no config, no
+//! keys and no state. Every data byte comes from the P1 core
+//! over the Unix socket (typed RPC, session + CSRF verified
+//! in core). Hand-written HTTP is a strict subset: ambiguous
+//! requests are rejected and the connection closed, never
+//! guessed (request-smuggling discipline, P0 threat model §6).
+//! Zero new dependencies; embedded native HTML/CSS/JS, no CDN,
+//! no inline script/style, frontend renders via textContent.
+
+use serde_json::{json, Value};
+use std::io::{self, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_PORT: u16 = 18080;
+const MAX_HEADER: usize = 16 * 1024;
+const MAX_LINE: usize = 8 * 1024;
+const MAX_BODY: usize = 64 * 1024;
+const MAX_HEADERS: usize = 64;
+const MAX_CONN: usize = 64;
+const MAX_RPC_RESP: usize = 4 * 1024 * 1024;
+
+#[derive(Clone)]
+pub struct WebConfig {
+    pub socket_path: PathBuf,
+    /// Port the Host header must name (listener port).
+    pub port: u16,
+    pub read_timeout: Duration,
+    pub total_deadline: Duration,
+}
+
+impl WebConfig {
+    pub fn new(socket_path: PathBuf, port: u16) -> WebConfig {
+        WebConfig {
+            socket_path,
+            port,
+            read_timeout: Duration::from_secs(5),
+            total_deadline: Duration::from_secs(10),
+        }
+    }
+}
+
+/// Bind 127.0.0.1 only and serve forever. Remote access is
+/// SSH tunnel / Tailscale / TLS reverse proxy, never a
+/// public listener by default.
+pub fn serve(cfg: WebConfig) -> io::Result<()> {
+    let listener = TcpListener::bind(("127.0.0.1", cfg.port))?;
+    serve_on(listener, cfg)
+}
+
+pub fn serve_on(listener: TcpListener, cfg: WebConfig) -> io::Result<()> {
+    let active = std::sync::Arc::new(AtomicUsize::new(0));
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                if active.load(Ordering::SeqCst) >= MAX_CONN {
+                    drop(stream); // fast fail, never queue unbounded
+                    continue;
+                }
+                active.fetch_add(1, Ordering::SeqCst);
+                let cfg = cfg.clone();
+                let active = active.clone();
+                std::thread::spawn(move || {
+                    handle_conn(stream, &cfg);
+                    active.fetch_sub(1, Ordering::SeqCst);
+                });
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(50)),
+        }
+    }
+    Ok(())
+}
+
+struct Request {
+    method: String,
+    path: String,
+    query: String,
+    host: String,
+    origin: Option<String>,
+    content_type: Option<String>,
+    csrf_header: Option<String>,
+    cookie: Option<String>,
+    body: Vec<u8>,
+}
+
+struct Response {
+    status: u16,
+    content_type: &'static str,
+    body: Vec<u8>,
+    extra_headers: Vec<String>,
+}
+
+impl Response {
+    fn json(status: u16, v: Value) -> Response {
+        Response {
+            status,
+            content_type: "application/json",
+            body: v.to_string().into_bytes(),
+            extra_headers: Vec::new(),
+        }
+    }
+    fn err(status: u16, msg: &str) -> Response {
+        Response::json(status, json!({"ok": false, "error": msg}))
+    }
+}
+
+fn reason(status: u16) -> &'static str {
+    match status {
+        200 => "OK",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        502 => "Bad Gateway",
+        _ => "Error",
+    }
+}
+
+const SECURITY_HEADERS: &str = "Content-Security-Policy: default-src 'none'; script-src 'self'; \
+style-src 'self'; img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; \
+base-uri 'none'; form-action 'self'\r\n\
+X-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\n\
+Cache-Control: no-store\r\nConnection: close\r\n";
+
+fn write_response(stream: &mut TcpStream, resp: &Response, head_only: bool) {
+    let mut head = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}",
+        resp.status,
+        reason(resp.status),
+        resp.content_type,
+        resp.body.len(),
+        SECURITY_HEADERS
+    );
+    for h in &resp.extra_headers {
+        head.push_str(h);
+        head.push_str("\r\n");
+    }
+    head.push_str("\r\n");
+    let _ = stream.write_all(head.as_bytes());
+    if !head_only {
+        let _ = stream.write_all(&resp.body);
+    }
+    let _ = stream.flush();
+}
+
+/// Read exactly the header block, enforcing size, bare-LF and
+/// deadline rules. Returns (header bytes, already-read body
+/// prefix) or an HTTP status to answer with.
+fn read_headers(
+    stream: &mut TcpStream,
+    cfg: &WebConfig,
+    deadline: Instant,
+) -> Result<(Vec<u8>, Vec<u8>), u16> {
+    let mut buf: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 4096];
+    loop {
+        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
+            let (head, rest) = buf.split_at(pos + 4);
+            return Ok((head.to_vec(), rest.to_vec()));
+        }
+        if buf.len() > MAX_HEADER {
+            return Err(431);
+        }
+        // Bare LF anywhere not preceded by CR is smuggling bait.
+        for i in 0..buf.len() {
+            if buf[i] == b'\n' && (i == 0 || buf[i - 1] != b'\r') {
+                return Err(400);
+            }
+            if buf[i] == 0 {
+                return Err(400);
+            }
+        }
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Err(400);
+        }
+        let _ = stream.set_read_timeout(Some(cfg.read_timeout.min(remain)));
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err(400),
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(_) => return Err(400),
+        }
+    }
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn parse_request(
+    stream: &mut TcpStream,
+    cfg: &WebConfig,
+    deadline: Instant,
+) -> Result<Request, u16> {
+    let (head, mut body) = read_headers(stream, cfg, deadline)?;
+    let text = std::str::from_utf8(&head).map_err(|_| 400u16)?;
+    let mut lines = text.split("\r\n");
+    let request_line = lines.next().ok_or(400u16)?;
+    if request_line.len() > MAX_LINE {
+        return Err(431);
+    }
+    let parts: Vec<&str> = request_line.split(' ').collect();
+    if parts.len() != 3 {
+        return Err(400);
+    }
+    let (method, target, version) = (parts[0], parts[1], parts[2]);
+    if !matches!(method, "GET" | "HEAD" | "POST") {
+        return Err(405);
+    }
+    if version != "HTTP/1.1" && version != "HTTP/1.0" {
+        return Err(400);
+    }
+    // Origin-form only: no absolute URI, no authority form.
+    if !target.starts_with('/') || target.starts_with("//") || target.contains('\\') {
+        return Err(400);
+    }
+    let (path, query) = match target.split_once('?') {
+        Some((p, q)) => (p.to_string(), q.to_string()),
+        None => (target.to_string(), String::new()),
+    };
+    let lower = path.to_ascii_lowercase();
+    if lower.contains("%2f")
+        || lower.contains("%5c")
+        || lower.contains("%00")
+        || path.split('/').any(|seg| seg == ".." || seg == ".")
+        || path.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
+    {
+        return Err(400);
+    }
+    let mut host: Option<String> = None;
+    let mut origin = None;
+    let mut content_type = None;
+    let mut csrf_header = None;
+    let mut cookie = None;
+    let mut content_length: Option<usize> = None;
+    let mut count = 0usize;
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        count += 1;
+        if count > MAX_HEADERS || line.len() > 4096 {
+            return Err(431);
+        }
+        if line.starts_with(' ') || line.starts_with('\t') {
+            return Err(400); // obs-fold
+        }
+        let (name, value) = line.split_once(':').ok_or(400u16)?;
+        if name.is_empty()
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+        {
+            return Err(400);
+        }
+        let value = value.trim();
+        if value.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}') {
+            return Err(400);
+        }
+        match name.to_ascii_lowercase().as_str() {
+            "host" => {
+                if host.is_some() {
+                    return Err(400); // duplicate Host
+                }
+                host = Some(value.to_string());
+            }
+            "origin" => origin = Some(value.to_string()),
+            "content-type" => content_type = Some(value.to_string()),
+            "x-aui-csrf" => csrf_header = Some(value.to_string()),
+            "cookie" => cookie = Some(value.to_string()),
+            "content-length" => {
+                if content_length.is_some() {
+                    return Err(400); // duplicate CL
+                }
+                if value.is_empty() || !value.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(400);
+                }
+                content_length = Some(value.parse::<usize>().map_err(|_| 400u16)?);
+            }
+            "transfer-encoding" | "upgrade" | "te" => return Err(400),
+            _ => {}
+        }
+    }
+    let host = host.ok_or(400u16)?;
+    if !host_allowed(&host, cfg.port) {
+        return Err(403); // DNS rebinding guard
+    }
+    let want = content_length.unwrap_or(0);
+    if want > MAX_BODY {
+        return Err(413);
+    }
+    if method != "POST" && want > 0 {
+        return Err(400);
+    }
+    while body.len() < want {
+        let remain = deadline.saturating_duration_since(Instant::now());
+        if remain.is_zero() {
+            return Err(400);
+        }
+        let _ = stream.set_read_timeout(Some(cfg.read_timeout.min(remain)));
+        let mut chunk = [0u8; 8192];
+        let n = stream.read(&mut chunk).map_err(|_| 400u16)?;
+        if n == 0 {
+            return Err(400);
+        }
+        body.extend_from_slice(&chunk[..n]);
+        if body.len() > MAX_BODY {
+            return Err(413);
+        }
+    }
+    body.truncate(want);
+    Ok(Request {
+        method: method.to_string(),
+        path,
+        query,
+        host,
+        origin,
+        content_type,
+        csrf_header,
+        cookie,
+        body,
+    })
+}
+
+fn host_allowed(host: &str, port: u16) -> bool {
+    let h = host.to_ascii_lowercase();
+    h == format!("127.0.0.1:{port}")
+        || h == format!("localhost:{port}")
+        || (port == 80 && (h == "127.0.0.1" || h == "localhost"))
+}
+
+fn cookie_value(cookie: &Option<String>, name: &str) -> Option<String> {
+    let raw = cookie.as_ref()?;
+    for part in raw.split(';') {
+        let part = part.trim();
+        if let Some((k, v)) = part.split_once('=') {
+            if k.trim() == name {
+                let v = v.trim();
+                if !v.is_empty()
+                    && v.len() <= 256
+                    && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                {
+                    return Some(v.to_string());
+                }
+                return None;
+            }
+        }
+    }
+    None
+}
+
+/// One typed RPC round-trip to the core. The UI never sees
+/// config files; session/CSRF/role checks happen in core.
+fn rpc(cfg: &WebConfig, req: Value) -> Result<Value, u16> {
+    let mut stream = UnixStream::connect(&cfg.socket_path).map_err(|_| 502u16)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let payload = req.to_string();
+    stream
+        .write_all(&(payload.len() as u32).to_be_bytes())
+        .and_then(|_| stream.write_all(payload.as_bytes()))
+        .map_err(|_| 502u16)?;
+    let mut hdr = [0u8; 4];
+    stream.read_exact(&mut hdr).map_err(|_| 502u16)?;
+    let len = u32::from_be_bytes(hdr) as usize;
+    if len == 0 || len > MAX_RPC_RESP {
+        return Err(502);
+    }
+    let mut buf = vec![0u8; len];
+    stream.read_exact(&mut buf).map_err(|_| 502u16)?;
+    serde_json::from_slice(&buf).map_err(|_| 502u16)
+}
+
+fn rpc_read(cfg: &WebConfig, req: &Request, op: &str) -> Response {
+    let (Some(session), Some(csrf)) = (
+        cookie_value(&req.cookie, "a-ui-session"),
+        req.csrf_header.clone().filter(|s| !s.is_empty()),
+    ) else {
+        return Response::err(401, "login required");
+    };
+    match rpc(
+        cfg,
+        json!({"v":1,"op":op,"session":session,"csrf":csrf,"args":{}}),
+    ) {
+        Ok(v) if v["ok"] == true => Response::json(200, v["result"].clone()),
+        Ok(v) => {
+            let e = v["error"].as_str().unwrap_or("");
+            if e.contains("session") || e.contains("csrf") || e.contains("needs") {
+                Response::err(401, "session invalid or expired")
+            } else {
+                Response::err(502, "core error")
+            }
+        }
+        Err(status) => Response::err(status, "core unavailable"),
+    }
+}
+
+fn check_post_guard(req: &Request) -> Result<(), u16> {
+    // CSRF: exact Origin + JSON content type on every POST.
+    let want_origin = format!("http://{}", req.host.to_ascii_lowercase());
+    match &req.origin {
+        Some(o) if o.to_ascii_lowercase() == want_origin => {}
+        _ => return Err(403),
+    }
+    match &req.content_type {
+        Some(ct) if ct.to_ascii_lowercase().starts_with("application/json") => Ok(()),
+        _ => Err(403),
+    }
+}
+
+fn route(cfg: &WebConfig, req: &Request) -> Response {
+    match (req.method.as_str(), req.path.as_str()) {
+        ("GET" | "HEAD", "/") => Response {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: INDEX_HTML.as_bytes().to_vec(),
+            extra_headers: Vec::new(),
+        },
+        ("GET" | "HEAD", "/app.css") => Response {
+            status: 200,
+            content_type: "text/css; charset=utf-8",
+            body: APP_CSS.as_bytes().to_vec(),
+            extra_headers: Vec::new(),
+        },
+        ("GET" | "HEAD", "/app.js") => Response {
+            status: 200,
+            content_type: "text/javascript; charset=utf-8",
+            body: APP_JS.as_bytes().to_vec(),
+            extra_headers: Vec::new(),
+        },
+        ("GET", "/api/status") => rpc_read(cfg, req, "status.read"),
+        ("GET", "/api/users") => rpc_read(cfg, req, "users.list"),
+        ("GET", "/api/certs") => rpc_read(cfg, req, "certs.read"),
+        ("POST", "/api/login") => {
+            if let Err(status) = check_post_guard(req) {
+                return Response::err(status, "origin or content-type rejected");
+            }
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                return Response::err(400, "bad json");
+            };
+            let Some(token) = body.get("token").and_then(|v| v.as_str()) else {
+                return Response::err(400, "token required");
+            };
+            if token.len() > 256 {
+                return Response::err(400, "token too long");
+            }
+            match rpc(
+                cfg,
+                json!({"v":1,"op":"auth.enroll","args":{"token":token}}),
+            ) {
+                Ok(v) if v["ok"] == true => {
+                    let session = v["result"]["session"].as_str().unwrap_or("");
+                    let csrf = v["result"]["csrf"].as_str().unwrap_or("");
+                    let mut resp =
+                        Response::json(200, json!({"ok": true, "role": v["result"]["role"]}));
+                    resp.extra_headers = vec![
+                        format!(
+                            "Set-Cookie: a-ui-session={session}; HttpOnly; SameSite=Strict; Path=/"
+                        ),
+                        format!("Set-Cookie: a-ui-csrf={csrf}; SameSite=Strict; Path=/"),
+                    ];
+                    resp
+                }
+                Ok(_) => Response::err(401, "bad or expired enroll token"),
+                Err(status) => Response::err(status, "core unavailable"),
+            }
+        }
+        ("POST", "/api/logout") => {
+            if let Err(status) = check_post_guard(req) {
+                return Response::err(status, "origin or content-type rejected");
+            }
+            let (Some(session), Some(csrf)) = (
+                cookie_value(&req.cookie, "a-ui-session"),
+                req.csrf_header.clone().filter(|s| !s.is_empty()),
+            ) else {
+                return Response::err(401, "login required");
+            };
+            let _ = rpc(
+                cfg,
+                json!({"v":1,"op":"auth.logout","session":session,"csrf":csrf,"args":{}}),
+            );
+            let mut resp = Response::json(200, json!({"ok": true}));
+            resp.extra_headers = vec![
+                "Set-Cookie: a-ui-session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".into(),
+                "Set-Cookie: a-ui-csrf=; SameSite=Strict; Path=/; Max-Age=0".into(),
+            ];
+            resp
+        }
+        _ => Response::err(404, "not found"),
+    }
+}
+
+fn handle_conn(mut stream: TcpStream, cfg: &WebConfig) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let deadline = Instant::now() + cfg.total_deadline;
+    match parse_request(&mut stream, cfg, deadline) {
+        Ok(req) => {
+            let head_only = req.method == "HEAD";
+            let _ = &req.query;
+            let resp = route(cfg, &req);
+            write_response(&mut stream, &resp, head_only);
+        }
+        Err(status) => {
+            let resp = Response::err(status, reason(status));
+            write_response(&mut stream, &resp, false);
+        }
+    }
+    let _ = stream.shutdown(std::net::Shutdown::Both);
+}
+
+// ---------- embedded frontend (E pure white/grey) ----------
+
+const INDEX_HTML: &str = r##"<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>A-UI</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header>
+<h1>A-UI</h1>
+<div class="bar">
+<select id="lang" aria-label="language">
+<option value="zh">中文</option>
+<option value="zh-tw">繁體中文</option>
+<option value="en">English</option>
+<option value="ja">日本語</option>
+<option value="ru">Русский</option>
+<option value="fa">فارسی</option>
+</select>
+<button id="logout" hidden></button>
+</div>
+</header>
+<main>
+<section id="login" hidden>
+<h2 id="login-title"></h2>
+<p id="login-note" class="muted"></p>
+<input id="token" type="password" autocomplete="off">
+<button id="login-btn"></button>
+<p id="login-err" class="bad"></p>
+</section>
+<div id="panel" hidden>
+<section><h2 id="h-overview"></h2><div id="overview"></div>
+<p id="soft-note" class="muted"></p></section>
+<section><h2 id="h-users"></h2><div id="users" class="scroll"></div></section>
+<section><h2 id="h-certs"></h2><div id="certs"></div></section>
+<section><h2 id="h-cap"></h2><div id="cap"></div></section>
+</div>
+</main>
+<script src="/app.js"></script>
+</body>
+</html>
+"##;
+
+const APP_CSS: &str = r##"*{box-sizing:border-box}
+body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
+background:#fff;color:#1a1a1a;font-size:16px;line-height:1.55}
+header{text-align:center;padding:20px 16px 8px;border-bottom:1px solid #e5e5e5}
+h1{margin:0;font-size:28px;letter-spacing:.04em}
+h2{font-size:19px;text-align:center;margin:0 0 12px}
+.bar{display:flex;gap:8px;justify-content:center;margin-top:10px}
+main{max-width:880px;margin:0 auto;padding:16px}
+section{border:1px solid #e5e5e5;border-radius:10px;padding:16px;margin:0 0 16px;background:#fff}
+.muted{color:#666;font-size:14px}
+.bad{color:#c0392b}
+.warn{color:#9a6b00}
+.info{color:#1d5fa8}
+table{border-collapse:collapse;width:100%;font-size:15px}
+th,td{border-bottom:1px solid #eee;padding:7px 8px;text-align:left;white-space:nowrap}
+.scroll{overflow-x:auto}
+input{width:100%;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:8px;margin:8px 0}
+button,select{padding:8px 16px;font-size:15px;border:1px solid #ccc;border-radius:8px;background:#f7f7f7;cursor:pointer}
+.tag{display:inline-block;padding:1px 9px;border-radius:99px;font-size:13px;border:1px solid #ddd}
+.tag.red{color:#c0392b;border-color:#e6b0aa}
+.tag.yellow{color:#9a6b00;border-color:#e8d28a}
+.tag.blue{color:#1d5fa8;border-color:#a9c8e8}
+.kv{display:flex;gap:24px;justify-content:center;flex-wrap:wrap}
+.kv b{font-size:24px;display:block;text-align:center}
+.kv span{color:#666;font-size:14px}
+@media(max-width:480px){main{padding:10px}section{padding:12px}body{font-size:15px}th,td{padding:6px 5px;font-size:13.5px}}
+"##;
+
+const APP_JS: &str = r##""use strict";
+const T = {
+"zh":{login:"登录",note:"在本机终端生成一次性 enroll 令牌后粘贴到这里。令牌 10 分钟有效、只能用一次。",token:"enroll 令牌",go:"进入面板",bad:"令牌无效或已过期",overview:"状态总览",users:"用户",certs:"证书",cap:"能力说明",regs:"注册表",ucount:"用户数",soft:"配额与到期为软强制：超限或到期后约 5 分钟内由守卫封禁，不是立即断开。",name:"用户",core:"核心/标签",quota:"配额 GB",used:"已用 GB",expire:"到期",state:"状态",on:"正常",disabled:"已停用",blocked:"已封禁",never:"不限",path:"证书",days:"剩余天数",unknown:"未知",logout:"退出",enf:"已强制",obs:"仅观测",uns:"不支持",capAuth:"登录与会话（enroll 令牌、角色、审计）",capQuota:"配额 / 到期封禁（约 5 分钟生效）",capTraffic:"流量统计",capIp:"IP 数量限制 / HWID 绑定"},
+"zh-tw":{login:"登入",note:"在本機終端產生一次性 enroll 令牌後貼到這裡。令牌 10 分鐘有效、只能用一次。",token:"enroll 令牌",go:"進入面板",bad:"令牌無效或已過期",overview:"狀態總覽",users:"用戶",certs:"憑證",cap:"能力說明",regs:"註冊表",ucount:"用戶數",soft:"配額與到期為軟強制：超限或到期後約 5 分鐘內由守衛封禁，不是立即斷開。",name:"用戶",core:"核心/標籤",quota:"配額 GB",used:"已用 GB",expire:"到期",state:"狀態",on:"正常",disabled:"已停用",blocked:"已封禁",never:"不限",path:"憑證",days:"剩餘天數",unknown:"未知",logout:"退出",enf:"已強制",obs:"僅觀測",uns:"不支援",capAuth:"登入與會話（enroll 令牌、角色、審計）",capQuota:"配額 / 到期封禁（約 5 分鐘生效）",capTraffic:"流量統計",capIp:"IP 數量限制 / HWID 綁定"},
+"en":{login:"Sign in",note:"Generate a one-time enroll token in the local terminal and paste it here. Valid 10 minutes, single use.",token:"enroll token",go:"Open panel",bad:"Invalid or expired token",overview:"Overview",users:"Users",certs:"Certificates",cap:"Capabilities",regs:"Registries",ucount:"Users",soft:"Quota and expiry are soft enforcement: the guard blocks within about 5 minutes after the limit, not an instant disconnect.",name:"User",core:"Core / tag",quota:"Quota GB",used:"Used GB",expire:"Expires",state:"State",on:"Active",disabled:"Disabled",blocked:"Blocked",never:"Unlimited",path:"Certificate",days:"Days left",unknown:"Unknown",logout:"Sign out",enf:"Enforced",obs:"Observed only",uns:"Unsupported",capAuth:"Login & sessions (enroll token, roles, audit)",capQuota:"Quota / expiry blocking (~5 min)",capTraffic:"Traffic statistics",capIp:"IP-count limit / HWID binding"},
+"ja":{login:"ログイン",note:"ローカル端末でワンタイム enroll トークンを生成し、ここに貼り付けてください。10分間・1回のみ有効。",token:"enroll トークン",go:"パネルを開く",bad:"トークンが無効または期限切れ",overview:"概要",users:"ユーザー",certs:"証明書",cap:"機能の説明",regs:"レジストリ",ucount:"ユーザー数",soft:"クォータと期限はソフト強制です：超過・期限後約5分以内にガードが遮断します。即時切断ではありません。",name:"ユーザー",core:"コア/タグ",quota:"クォータ GB",used:"使用 GB",expire:"期限",state:"状態",on:"有効",disabled:"無効化",blocked:"遮断中",never:"無制限",path:"証明書",days:"残り日数",unknown:"不明",logout:"ログアウト",enf:"強制",obs:"観測のみ",uns:"未対応",capAuth:"ログインとセッション（enroll、ロール、監査）",capQuota:"クォータ/期限の遮断（約5分）",capTraffic:"トラフィック統計",capIp:"IP数制限 / HWID バインド"},
+"ru":{login:"Вход",note:"Создайте одноразовый enroll-токен в локальном терминале и вставьте сюда. Действует 10 минут, один раз.",token:"enroll-токен",go:"Открыть панель",bad:"Недействительный или просроченный токен",overview:"Обзор",users:"Пользователи",certs:"Сертификаты",cap:"Возможности",regs:"Реестры",ucount:"Пользователи",soft:"Квота и срок — мягкое принуждение: страж блокирует в течение ~5 минут после превышения, не мгновенное отключение.",name:"Пользователь",core:"Ядро / тег",quota:"Квота ГБ",used:"Использовано ГБ",expire:"Истекает",state:"Состояние",on:"Активен",disabled:"Отключён",blocked:"Заблокирован",never:"Безлимит",path:"Сертификат",days:"Осталось дней",unknown:"Неизвестно",logout:"Выйти",enf:"Принудительно",obs:"Только наблюдение",uns:"Не поддерживается",capAuth:"Вход и сессии (enroll, роли, аудит)",capQuota:"Блокировка по квоте/сроку (~5 мин)",capTraffic:"Статистика трафика",capIp:"Лимит IP / привязка HWID"},
+"fa":{login:"ورود",note:"در ترمینال محلی یک توکن enroll یک‌بارمصرف بسازید و اینجا بچسبانید. ۱۰ دقیقه معتبر و فقط یک بار.",token:"توکن enroll",go:"باز کردن پنل",bad:"توکن نامعتبر یا منقضی",overview:"نمای کلی",users:"کاربران",certs:"گواهی‌ها",cap:"قابلیت‌ها",regs:"رجیستری‌ها",ucount:"کاربران",soft:"سهمیه و انقضا اجرای نرم است: نگهبان حدود ۵ دقیقه پس از عبور مسدود می‌کند، قطع فوری نیست.",name:"کاربر",core:"هسته/برچسب",quota:"سهمیه GB",used:"مصرف GB",expire:"انقضا",state:"وضعیت",on:"فعال",disabled:"غیرفعال",blocked:"مسدود",never:"نامحدود",path:"گواهی",days:"روز باقی‌مانده",unknown:"نامشخص",logout:"خروج",enf:"اجباری",obs:"فقط مشاهده",uns:"پشتیبانی نمی‌شود",capAuth:"ورود و نشست (enroll، نقش‌ها، ممیزی)",capQuota:"مسدودسازی سهمیه/انقضا (~۵ دقیقه)",capTraffic:"آمار ترافیک",capIp:"محدودیت IP / اتصال HWID"}
+};
+let lang = new URLSearchParams(location.search).get("lang") || "zh";
+if (!T[lang]) lang = "zh";
+const $ = id => document.getElementById(id);
+function t(k){ return T[lang][k] || T.zh[k] || k; }
+function el(tag, text, cls){ const e=document.createElement(tag); if(text!=null)e.textContent=text; if(cls)e.className=cls; return e; }
+function csrf(){ const m=document.cookie.match(/(?:^|; )a-ui-csrf=([^;]*)/); return m?m[1]:""; }
+async function api(path, opts){
+  opts = opts || {}; opts.headers = Object.assign({"X-AUI-CSRF": csrf()}, opts.headers||{});
+  const r = await fetch(path, opts);
+  if (!r.ok) throw new Error(String(r.status));
+  return r.json();
+}
+function applyText(){
+  document.documentElement.lang = lang;
+  $("lang").value = lang;
+  $("login-title").textContent = t("login");
+  $("login-note").textContent = t("note");
+  $("token").placeholder = t("token");
+  $("login-btn").textContent = t("go");
+  $("h-overview").textContent = t("overview");
+  $("h-users").textContent = t("users");
+  $("h-certs").textContent = t("certs");
+  $("h-cap").textContent = t("cap");
+  $("soft-note").textContent = t("soft");
+  $("logout").textContent = t("logout");
+}
+function table(head, rows){
+  const tb = el("table"); const tr = el("tr");
+  head.forEach(h => tr.appendChild(el("th", h)));
+  tb.appendChild(tr);
+  rows.forEach(r => { const row = el("tr");
+    r.forEach(c => { const td = el("td");
+      if (c && c.tag) { const s = el("span", c.text, "tag " + c.cls); td.appendChild(s); }
+      else td.textContent = c == null ? "" : String(c);
+      row.appendChild(td); });
+    tb.appendChild(row); });
+  return tb;
+}
+async function load(){
+  let status;
+  try { status = await api("/api/status"); }
+  catch(e){ $("login").hidden = false; $("panel").hidden = true; $("logout").hidden = true; return; }
+  $("login").hidden = true; $("panel").hidden = false; $("logout").hidden = false;
+  const ov = $("overview"); ov.textContent = "";
+  const kv = el("div", null, "kv");
+  [[status.registries, t("regs")],[status.users, t("ucount")]].forEach(pair => {
+    const d = el("div"); d.appendChild(el("b", String(pair[0])));
+    d.appendChild(el("span", pair[1])); kv.appendChild(d);
+  });
+  ov.appendChild(kv);
+  const users = (await api("/api/users")).users || [];
+  const urows = users.map(u => {
+    const used = ((u.used_up||0) + (u.used_down||0)) / 1073741824;
+    const state = u.blocked ? {tag:1,text:t("blocked")+" ("+u.blocked+")",cls:"red"}
+      : u.disabled ? {tag:1,text:t("disabled"),cls:"yellow"}
+      : {tag:1,text:t("on"),cls:"blue"};
+    return [u.name, (u.core||"") + " / " + (u.tag||""),
+      u.quota_gb ? String(u.quota_gb) : t("never"), used.toFixed(2),
+      u.expire_at ? new Date(u.expire_at*1000).toLocaleDateString() : t("never"), state];
+  });
+  const u = $("users"); u.textContent = "";
+  u.appendChild(table([t("name"),t("core"),t("quota"),t("used"),t("expire"),t("state")], urows));
+  const certs = (await api("/api/certs")).certs || [];
+  const crows = certs.map(c => [c.path,
+    c.days_remaining == null ? t("unknown")
+      : {tag:1, text:String(c.days_remaining),
+         cls: c.days_remaining < 7 ? "red" : c.days_remaining < 30 ? "yellow" : "blue"}]);
+  const c = $("certs"); c.textContent = "";
+  c.appendChild(table([t("path"), t("days")], crows));
+  const cap = $("cap"); cap.textContent = "";
+  cap.appendChild(table(["", ""], [
+    [t("capAuth"), {tag:1,text:t("enf"),cls:"blue"}],
+    [t("capQuota"), {tag:1,text:t("obs"),cls:"yellow"}],
+    [t("capTraffic"), {tag:1,text:t("obs"),cls:"yellow"}],
+    [t("capIp"), {tag:1,text:t("uns"),cls:"red"}]
+  ]));
+}
+$("login-btn").addEventListener("click", async () => {
+  $("login-err").textContent = "";
+  try {
+    await api("/api/login", {method:"POST",
+      headers:{"Content-Type":"application/json"},
+      body: JSON.stringify({token: $("token").value.trim()})});
+    $("token").value = "";
+    load();
+  } catch(e){ $("login-err").textContent = t("bad"); }
+});
+$("logout").addEventListener("click", async () => {
+  try { await api("/api/logout", {method:"POST",
+    headers:{"Content-Type":"application/json"}, body:"{}"}); } catch(e){}
+  load();
+});
+$("lang").addEventListener("change", () => {
+  lang = $("lang").value; applyText(); load();
+});
+applyText();
+load();
+"##;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::aui;
+    use std::path::Path;
+
+    /// Spin a real core socket + web listener on an ephemeral
+    /// port over a fixture root with one registry user.
+    fn fixture() -> (PathBuf, u16, String) {
+        let root = std::env::temp_dir().join(format!(
+            "abox-aui-web-{}-{}",
+            std::process::id(),
+            aui::random_hex(4).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("etc/ddr/users.d")).unwrap();
+        std::fs::create_dir_all(root.join("usr/local/etc/xray")).unwrap();
+        std::fs::write(
+            root.join("usr/local/etc/xray/config.json"),
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","settings":{"clients":[]}}]}"#,
+        )
+        .unwrap();
+        let reg = json!({"core":"xray","tag":"vless-in","protocol":"vless","users":[
+            {"name":"alice","uuid":"11111111-1111-4111-8111-111111111111",
+             "email":"vless-in/x","secret":"pw","quota_gb":1.0,"blocked":"quota",
+             "used_up":2000000000i64,"used_down":0}
+        ]});
+        crate::users::write_registry(&root, &reg).unwrap();
+        let sock = root.join("run/abox-ui/core.sock");
+        let core = aui::Core::new(root.clone());
+        std::thread::spawn(move || {
+            let _ = aui::serve_socket(&sock, core);
+        });
+        for _ in 0..50 {
+            if root.join("run/abox-ui/core.sock").exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let cfg = WebConfig::new(root.join("run/abox-ui/core.sock"), port);
+        std::thread::spawn(move || {
+            let _ = serve_on(listener, cfg);
+        });
+        let token = aui::create_enroll(
+            &root,
+            aui::Role::Viewer,
+            crate::bootstrap_guard::now_epoch(),
+        )
+        .unwrap();
+        (root, port, token)
+    }
+
+    fn raw(port: u16, req: &[u8]) -> String {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
+        s.write_all(req).unwrap();
+        let mut out = String::new();
+        let _ = s.read_to_string(&mut out);
+        out
+    }
+
+    fn login(port: u16, token: &str) -> (String, String) {
+        let body = json!({"token": token}).to_string();
+        let req = format!(
+            "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Origin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+             Content-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        let resp = raw(port, req.as_bytes());
+        assert!(resp.contains("200"), "login failed: {resp}");
+        let grab = |name: &str| {
+            resp.split(&format!("{name}="))
+                .nth(1)
+                .unwrap()
+                .split(';')
+                .next()
+                .unwrap()
+                .to_string()
+        };
+        (grab("a-ui-session"), grab("a-ui-csrf"))
+    }
+
+    #[test]
+    fn login_flow_and_readonly_apis() {
+        let (_root, port, token) = fixture();
+        // Unauthenticated API is 401.
+        let resp = raw(
+            port,
+            format!("GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        );
+        assert!(resp.contains("401"), "{resp}");
+        // Page + assets carry CSP, no inline script.
+        let resp = raw(
+            port,
+            format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        );
+        assert!(
+            resp.contains("200") && resp.contains("Content-Security-Policy"),
+            "{resp}"
+        );
+        assert!(resp.contains("A-UI"));
+        let (session, csrf) = login(port, &token);
+        let resp = raw(
+            port,
+            format!(
+                "GET /api/users HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Cookie: a-ui-session={session}\r\nX-AUI-CSRF: {csrf}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("200"), "{resp}");
+        assert!(resp.contains("alice"), "{resp}");
+        // XSS: registry valid_name rejects markup names, and
+        // the frontend only assigns data via textContent.
+        assert!(!resp.contains("\"secret\""), "secret leaked: {resp}");
+        assert!(APP_JS.contains("textContent"));
+        assert!(!APP_JS.contains("innerHTML"), "innerHTML in frontend");
+        // Missing CSRF header: 401.
+        let resp = raw(
+            port,
+            format!(
+                "GET /api/users HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Cookie: a-ui-session={session}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("401"), "{resp}");
+    }
+
+    #[test]
+    fn smuggling_and_rebinding_samples_rejected() {
+        let (_root, port, _token) = fixture();
+        let host = format!("Host: 127.0.0.1:{port}");
+        let cases: Vec<(Vec<u8>, &str)> = vec![
+            // Duplicate Content-Length.
+            (format!("POST /api/login HTTP/1.1\r\n{host}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}").into_bytes(), "400"),
+            // TE + CL.
+            (format!("POST /api/login HTTP/1.1\r\n{host}\r\nTransfer-Encoding: chunked\r\nContent-Length: 2\r\n\r\n{{}}").into_bytes(), "400"),
+            // Chunked alone.
+            (format!("POST /api/login HTTP/1.1\r\n{host}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n").into_bytes(), "400"),
+            // obs-fold.
+            (format!("GET / HTTP/1.1\r\n{host}\r\n folded\r\n\r\n").into_bytes(), "400"),
+            // Bare LF.
+            (format!("GET / HTTP/1.1\n{host}\n\n").into_bytes(), "400"),
+            // Absolute URI.
+            (format!("GET http://evil.example/ HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(), "400"),
+            // Path traversal + encoded slash.
+            (format!("GET /../etc/passwd HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(), "400"),
+            (format!("GET /%2e%2e%2fetc HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(), "400"),
+            // DNS rebinding Host.
+            (b"GET / HTTP/1.1\r\nHost: evil.example\r\n\r\n".to_vec(), "403"),
+            // Duplicate Host.
+            (format!("GET / HTTP/1.1\r\n{host}\r\n{host}\r\n\r\n").into_bytes(), "400"),
+            // Bad method.
+            (format!("DELETE / HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(), "405"),
+            // Oversize body.
+            (format!("POST /api/login HTTP/1.1\r\n{host}\r\nContent-Length: 70000\r\n\r\n").into_bytes(), "413"),
+            // Oversize header.
+            (format!("GET / HTTP/1.1\r\n{host}\r\nX-Big: {}\r\n\r\n", "a".repeat(20000)).into_bytes(), "431"),
+        ];
+        for (req, want) in cases {
+            let resp = raw(port, &req);
+            assert!(
+                resp.contains(want),
+                "want {want}, got: {}",
+                resp.lines().next().unwrap_or("")
+            );
+        }
+    }
+
+    #[test]
+    fn csrf_origin_and_content_type_required() {
+        let (_root, port, token) = fixture();
+        let body = json!({"token": token}).to_string();
+        // No Origin: login CSRF rejected.
+        let resp = raw(
+            port,
+            format!(
+                "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("403"), "{resp}");
+        // Cross-site Origin rejected.
+        let resp = raw(
+            port,
+            format!(
+                "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Origin: http://evil.example\r\nContent-Type: application/json\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("403"), "{resp}");
+        // text/plain simple-request forgery rejected.
+        let resp = raw(
+            port,
+            format!(
+                "POST /api/login HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\nContent-Type: text/plain\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("403"), "{resp}");
+    }
+
+    #[test]
+    fn slow_connection_times_out() {
+        let root = std::env::temp_dir().join(format!(
+            "abox-aui-slow-{}-{}",
+            std::process::id(),
+            aui::random_hex(4).unwrap()
+        ));
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cfg = WebConfig::new(root.join("core.sock"), port);
+        cfg.read_timeout = Duration::from_millis(200);
+        cfg.total_deadline = Duration::from_millis(400);
+        std::thread::spawn(move || {
+            let _ = serve_on(listener, cfg);
+        });
+        let start = Instant::now();
+        // Partial header, then silence: server must give up.
+        let resp = raw(port, b"GET / HTTP/1.1\r\nHost: 127.0");
+        assert!(start.elapsed() < Duration::from_secs(3), "slow conn held");
+        assert!(resp.contains("400"), "{resp}");
+        let _ = Path::new(&root);
+    }
+}

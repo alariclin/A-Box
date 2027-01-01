@@ -169,7 +169,7 @@ fn menu_deploy_acme_dns01_and_singbox_optin() {
     // in .env, never echoed.
     let r = root("acme-dns");
     let input = format!(
-        "5\n203.0.113.7\n443\n8443\n443\nwww.microsoft.com\nhy2.example.com\ny\ncf-token-secret-123\n{PW32}\ny\n0\n"
+        "5\n203.0.113.7\n443\n8443\n443\nwww.microsoft.com\nhy2.example.com\ny\ncf-token-secret-123\n\n\n{PW32}\ny\n0\n"
     );
     let out = run_menu(&r, &input);
     assert!(out.contains("部署完成："), "{out}");
@@ -187,8 +187,8 @@ fn menu_deploy_acme_dns01_and_singbox_optin() {
     // sing-box HY2 + domain + ACME declined: self-signed pin
     // stays, no acme block in the sing-box config.
     let r = root("acme-sb-no");
-    // 9=sing-box HY2: server, hy2 port, domain, acme? n, password, y
-    let input = "9\n203.0.113.8\n443\nhy2.example.com\nn\nplain-hy2-pass\ny\n0\n";
+    // 9=sing-box HY2: server, hy2 port, domain, acme? n, hy2 up/down defaults, password, y
+    let input = "9\n203.0.113.8\n443\nhy2.example.com\nn\n\n\nplain-hy2-pass\ny\n0\n";
     let out = run_menu(&r, input);
     assert!(out.contains("部署完成："), "{out}");
     assert!(out.contains("acme=self-signed"), "{out}");

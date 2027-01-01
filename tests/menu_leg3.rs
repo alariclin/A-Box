@@ -166,8 +166,8 @@ fn deploy_qa_validation() {
 #[test]
 fn menu_deploy_all_runs_deploy_stack() {
     let r = root("all");
-    // 5=ALL xray: server, vless, ss, hy2, sni, hy2 domain, password, y, exit
-    let input = format!("5\n203.0.113.7\n443\n8443\n443\nwww.microsoft.com\n\n{PW32}\ny\n0\n");
+    // 5=ALL xray: server, vless, ss, hy2, sni, hy2 domain, hy2 up/down defaults, password, y, exit
+    let input = format!("5\n203.0.113.7\n443\n8443\n443\nwww.microsoft.com\n\n\n\n{PW32}\ny\n0\n");
     let out = run_menu(Some(&r), "zh", &input);
     assert!(out.contains("综合工具箱"), "{out}");
     assert!(out.contains("部署完成："), "{out}");

@@ -1303,6 +1303,11 @@ pub struct DeployAnswers {
     /// never auto-replace it (Bash FAIL-1). Default/accepted = auto.
     pub sni_explicit: bool,
     pub hy2_domain: String,
+    /// Client-perspective Hy2 bandwidth caps (Mbps). None =
+    /// preserve existing .env value / spec default (100/1000);
+    /// the menu Q&A always sets Some after prompting.
+    pub hy2_up_mbps: Option<u32>,
+    pub hy2_down_mbps: Option<u32>,
     pub acme_type: String,
     pub acme_provider: String,
     pub acme_token: String,
@@ -1321,6 +1326,8 @@ impl DeployAnswers {
             sni: "www.microsoft.com".to_string(),
             sni_explicit: false,
             hy2_domain: String::new(),
+            hy2_up_mbps: None,
+            hy2_down_mbps: None,
             acme_type: String::new(),
             acme_provider: String::new(),
             acme_token: String::new(),
@@ -1367,6 +1374,33 @@ pub fn parse_port(line: &str, default: u16) -> Result<u16, String> {
     match t.parse::<u32>() {
         Ok(n) if (1..=65535).contains(&n) => Ok(n as u16),
         _ => Err(format!("port must be 1-65535: {t}")),
+    }
+}
+
+/// Empty = default; else a plain integer 1..=100000 (Mbps).
+/// Persian/Arabic-Indic digits normalized like parse_port.
+pub fn parse_mbps(line: &str, default: u32) -> Result<u32, String> {
+    let normalized: String = line
+        .chars()
+        .map(|c| match c {
+            '\u{06f0}'..='\u{06f9}' => char::from_u32('0' as u32 + c as u32 - 0x06f0).unwrap(),
+            '\u{0660}'..='\u{0669}' => char::from_u32('0' as u32 + c as u32 - 0x0660).unwrap(),
+            _ => c,
+        })
+        .collect();
+    let t = normalized.trim();
+    if t.is_empty() {
+        if (1..=100_000).contains(&default) {
+            return Ok(default);
+        }
+        return Err("bandwidth default must be 1-100000".to_string());
+    }
+    if !t.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(format!("bandwidth must be a number 1-100000: {t}"));
+    }
+    match t.parse::<u32>() {
+        Ok(n) if (1..=100_000).contains(&n) => Ok(n),
+        _ => Err(format!("bandwidth must be 1-100000: {t}")),
     }
 }
 
@@ -1598,5 +1632,19 @@ mod sweep_v210_b_menu {
         assert_eq!(parse_port("\u{06f4}\u{06f4}\u{06f3}", 1).unwrap(), 443);
         assert!(password_ok("HY2", " secret").is_err());
         assert!(password_ok("SS", "AAAAAAAAAAAAAAAAAAAAAA==").is_err());
+    }
+    #[test]
+    fn parse_mbps_edges() {
+        assert_eq!(parse_mbps("", 100).unwrap(), 100);
+        assert_eq!(parse_mbps(" 500 ", 100).unwrap(), 500);
+        assert_eq!(parse_mbps("\u{06f5}\u{06f0}\u{06f0}", 100).unwrap(), 500);
+        assert_eq!(parse_mbps("100000", 100).unwrap(), 100_000);
+        for bad in ["0", "100001", "-5", "10.5", "abc", "1e3"] {
+            assert!(parse_mbps(bad, 100).is_err(), "{bad}");
+        }
+        assert!(parse_mbps("", 0).is_err());
+        let d = DeployAnswers::defaults();
+        assert_eq!(d.hy2_up_mbps, None);
+        assert_eq!(d.hy2_down_mbps, None);
     }
 }

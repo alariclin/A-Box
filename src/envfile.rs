@@ -317,6 +317,22 @@ fn validate_semantics(m: &BTreeMap<String, String>) -> Vec<String> {
             p.push(format!("{k}='{v}' is not a canonical port 1-65535"));
         }
     }
+    // Hy2 bandwidth caps: canonical integer 1..=100000 Mbps.
+    // An invalid/over-limit value must surface here; silently
+    // falling back to defaults downstream would overwrite the
+    // operator's value on the next deploy.
+    for k in ["HY2_UP", "HY2_DOWN"] {
+        let v = g(k);
+        let ok = !v.is_empty()
+            && v.bytes().all(|b| b.is_ascii_digit())
+            && !(v.len() > 1 && v.starts_with('0'))
+            && v.parse::<u32>()
+                .map(|n| (1..=100_000).contains(&n))
+                .unwrap_or(false);
+        if !v.is_empty() && !ok {
+            p.push(format!("{k}='{v}' is not an integer 1-100000 (Mbps)"));
+        }
+    }
     let (rs, re) = (g("HY2_RANGE_START"), g("HY2_RANGE_END"));
     if !rs.is_empty() || !re.is_empty() {
         if !(valid_port(rs) && valid_port(re)) {
@@ -608,5 +624,23 @@ mod sweep_v210_b_envfile {
                 .any(|s| s.contains("SS_PORT collides with HY2_BASE_PORT")),
             "{p:?}"
         );
+    }
+
+    #[test]
+    fn hy2_bandwidth_env_values_validated() {
+        for bad in [
+            "HY2_UP=abc\n",
+            "HY2_UP=0\n",
+            "HY2_DOWN=100001\n",
+            "HY2_DOWN=-5\n",
+        ] {
+            let p = parse_env(bad).problems;
+            assert!(
+                p.iter().any(|s| s.contains("HY2_")),
+                "{bad:?} silently accepted: {p:?}"
+            );
+        }
+        let p = parse_env("HY2_UP=100\nHY2_DOWN=100000\n").problems;
+        assert!(!p.iter().any(|s| s.contains("HY2_")), "{p:?}");
     }
 }

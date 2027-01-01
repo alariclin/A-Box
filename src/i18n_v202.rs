@@ -150,6 +150,22 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Домен Hysteria 2 (Enter = IP + pinSHA256): ",
         "دامنه Hysteria 2 (Enter=IP + pinSHA256): ",
     ]),
+    ("v202_ask_hy2_down_mbps", [
+        "Hysteria 2 客户端下行带宽上限 Mbps [%s]（回车默认）：",
+        "Hysteria 2 用戶端下行頻寬上限 Mbps [%s]（Enter 預設）：",
+        "Hysteria 2 client download bandwidth cap Mbps [%s] (Enter = default): ",
+        "Hysteria 2 クライアント下り帯域上限 Mbps [%s]（Enter=デフォルト）: ",
+        "Лимит входящей полосы клиента Hysteria 2, Mbps [%s] (Enter = по умолчанию): ",
+        "سقف پهنای باند دانلود کاربر Hysteria 2 بر حسب Mbps [%s] (Enter=پیش‌فرض): ",
+    ]),
+    ("v202_ask_hy2_up_mbps", [
+        "Hysteria 2 客户端上行带宽上限 Mbps [%s]（回车默认）：",
+        "Hysteria 2 用戶端上行頻寬上限 Mbps [%s]（Enter 預設）：",
+        "Hysteria 2 client upload bandwidth cap Mbps [%s] (Enter = default): ",
+        "Hysteria 2 クライアント上り帯域上限 Mbps [%s]（Enter=デフォルト）: ",
+        "Лимит исходящей полосы клиента Hysteria 2, Mbps [%s] (Enter = по умолчанию): ",
+        "سقف پهنای باند آپلود کاربر Hysteria 2 بر حسب Mbps [%s] (Enter=پیش‌فرض): ",
+    ]),
     ("v202_ask_index_zero", [
         "编号（0 取消）：",
         "編號（0 取消）：",
@@ -757,6 +773,14 @@ pub static V202_MSGS: &[(&str, [&str; 6])] = &[
         "Geo のオンライン取得には --live + ABOX_RS_ALLOW_LIVE=1 の二重ゲートが必要です。またはこのページでローカル Geo ディレクトリを指定してオフライン更新してください",
         "Онлайн-получение Geo требует двойного доступа --live + ABOX_RS_ALLOW_LIVE=1; или укажите локальный каталог Geo на этой странице для офлайн-обновления",
         "دریافت آنلاین Geo نیازمند دروازه دوگانه --live + ABOX_RS_ALLOW_LIVE=1 است؛ یا در این صفحه پوشه Geo محلی را برای به‌روزرسانی آفلاین وارد کنید",
+    ]),
+    ("v202_hy2_bandwidth_invalid", [
+        "带宽不合法：%s（须为整数 1-100000 Mbps，回车用默认值）",
+        "頻寬不合法：%s（須為整數 1-100000 Mbps，Enter 用預設值）",
+        "Invalid bandwidth: %s (integer 1-100000 Mbps; Enter = default)",
+        "帯域が不正です: %s（整数 1-100000 Mbps。Enter=デフォルト）",
+        "Некорректная полоса: %s (целое число 1-100000 Mbps; Enter = по умолчанию)",
+        "پهنای باند نامعتبر است: %s (عدد صحیح 1-100000 Mbps؛ Enter=پیش‌فرض)",
     ]),
     ("v202_hy2_reset_fail", [
         "hy2 累计流量清零失败，未保存重置：%s",
@@ -1420,10 +1444,12 @@ pub fn lookup(lang: &str, key: &str) -> Option<&'static str> {
         "fa" => 5,
         _ => 0,
     };
+    // Keys are sorted/unique (asserted in tests): binary
+    // search instead of a linear scan on every tr() call.
     V202_MSGS
-        .iter()
-        .find(|(k, _)| *k == key)
-        .map(|(_, v)| v[idx])
+        .binary_search_by(|(k, _)| (*k).cmp(key))
+        .ok()
+        .map(|i| V202_MSGS[i].1[idx])
 }
 
 #[cfg(test)]
@@ -1461,8 +1487,8 @@ mod tests {
             }
         }
         // Union of ds85 (+2), ds87 (+6), ds88 (+3), ds122 (+3)
-        // over the 160 base; key sets are disjoint (verified
-        // 2026-12-22), so the merged table holds 174 keys.
-        assert_eq!(V202_MSGS.len(), 174);
+        // over the 160 base (174, verified 2026-12-22), plus
+        // Hy2 bandwidth prompts (+3, 2027-01-01) = 177 keys.
+        assert_eq!(V202_MSGS.len(), 177);
     }
 }

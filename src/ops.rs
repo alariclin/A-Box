@@ -620,6 +620,63 @@ pub fn hy2_hop_ports(env_val: &str, yaml_text: &str) -> Option<String> {
     None
 }
 
+/// Native Hy2 anchor port from the hysteria yaml top-level
+/// `listen:` (`:8443`, `0.0.0.0:8443`, `[::]:8443`,
+/// `:443,20000-30000`, `:20000-30000` -> range start). The
+/// live yaml wins over a stale .env HY2_BASE_PORT.
+pub fn hy2_yaml_listen_port(yaml_text: &str) -> Option<u16> {
+    for line in yaml_text.lines() {
+        if line.starts_with(|c: char| c.is_whitespace()) {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("listen:") {
+            let v = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+            let tail = v.rsplit(':').next().unwrap_or(v);
+            let first = tail.split(',').next().unwrap_or(tail).trim();
+            let port = first.split('-').next().unwrap_or(first).trim();
+            return port.parse::<u16>().ok().filter(|p| *p > 0);
+        }
+    }
+    None
+}
+
+/// Native Hy2 server-perspective bandwidth caps from the yaml
+/// `bandwidth:` block: (up, down) Mbps where up is
+/// server->client and down is client->server (the reverse of
+/// the client-perspective HY2_UP/HY2_DOWN). Values are
+/// `500 mbps` / `500`; out-of-range (not 1..=100000) or
+/// unparseable entries yield None for that direction.
+pub fn hy2_yaml_bandwidth(yaml_text: &str) -> (Option<u32>, Option<u32>) {
+    let parse = |v: &str| -> Option<u32> {
+        let tok = v
+            .trim()
+            .trim_matches(|c| c == '"' || c == '\'')
+            .split_whitespace()
+            .next()?;
+        tok.parse::<u32>()
+            .ok()
+            .filter(|n| (1..=100_000).contains(n))
+    };
+    let (mut up, mut down) = (None, None);
+    let mut in_block = false;
+    for line in yaml_text.lines() {
+        if !line.starts_with(|c: char| c.is_whitespace()) {
+            in_block = line.starts_with("bandwidth:");
+            continue;
+        }
+        if !in_block {
+            continue;
+        }
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("up:") {
+            up = parse(rest);
+        } else if let Some(rest) = t.strip_prefix("down:") {
+            down = parse(rest);
+        }
+    }
+    (up, down)
+}
+
 /// Render a complete Clash/Mihomo subscription YAML.
 ///
 /// Fail-closed like Bash write_clash_yaml: an empty node list is an

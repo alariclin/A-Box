@@ -13043,6 +13043,41 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         if g.root == std::path::Path::new("/") && core.allowed_uid.is_none() {
                             return Err(werr("abox-ui service user missing; run ui install first"));
                         }
+                        // P3: panel writes must take effect. Wire
+                        // real restart/refresh/service runners
+                        // under the same dual live gate as the
+                        // CLI (unit passes --live + env); without
+                        // it they stay would-run records.
+                        if live_allowed(g) {
+                            let root = g.root.clone();
+                            core.refresh = Box::new(move |notes| {
+                                notes.extend(toolbox::rebuild_subscription(&root, "")?);
+                                Ok(())
+                            });
+                            let root = g.root.clone();
+                            core.restart = Box::new(move |unit, notes| {
+                                let mut exec = apply::RealExecutor::with_timeout(
+                                    std::time::Duration::from_secs(240),
+                                );
+                                wsvc_live(
+                                    true,
+                                    &mut exec,
+                                    schema::Init::detect(&root),
+                                    "restart",
+                                    unit,
+                                    notes,
+                                )
+                            });
+                            core.service_runner = Box::new(|argv, notes| {
+                                let mut exec = apply::RealExecutor::with_timeout(
+                                    std::time::Duration::from_secs(240),
+                                );
+                                let refs: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
+                                apply::Executor::run(&mut exec, &refs)?;
+                                notes.push(format!("ran: {}", argv.join(" ")));
+                                Ok(())
+                            });
+                        }
                         let sock = g.root.join("run/abox-ui/core.sock");
                         aui::serve_socket(&sock, core)?;
                         Ok(vec!["a-ui core stopped".into()])

@@ -1082,8 +1082,8 @@ pub fn serve_socket(path: &Path, core: Core) -> io::Result<()> {
 pub fn systemd_core_unit(bin: &str) -> String {
     format!(
         "[Unit]\nDescription=A-UI core control plane\nAfter=network.target\n\n\
-         [Service]\nType=simple\nExecStart={bin} ui core\n\
-         Environment=ABOX_RS_ALLOW_PROD_APPLY=1\nUMask=0077\n\
+         [Service]\nType=simple\nExecStart={bin} --live ui core\n\
+         Environment=ABOX_RS_ALLOW_PROD_APPLY=1 ABOX_RS_ALLOW_LIVE=1\nUMask=0077\n\
          ProtectHome=true\nPrivateTmp=true\nProtectKernelTunables=true\n\
          ProtectKernelModules=true\nProtectControlGroups=true\n\
          RuntimeDirectory=abox-ui\nRuntimeDirectoryMode=0750\n\

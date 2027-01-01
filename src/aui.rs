@@ -841,17 +841,42 @@ fn handle_conn(mut stream: UnixStream, core: &std::sync::Mutex<Core>) {
 /// Serve the core RPC socket. Caller owns directory/socket
 /// permissions (0750 root:abox-ui, socket 0660) and the
 /// pinned allowed_uid. One request per connection.
+/// chgrp one path to `gid`, owner unchanged. The socket dir
+/// (0750) and socket (0660) must be group abox-ui or the
+/// unprivileged panel cannot even connect (P1 real-device
+/// defect: both were root:root).
+fn chgrp_path(path: &Path, gid: u32) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path has NUL"))?;
+    // SAFETY: c is a valid NUL-terminated path; uid -1 keeps owner.
+    if unsafe { libc::chown(c.as_ptr(), u32::MAX, gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 pub fn serve_socket(path: &Path, core: Core) -> io::Result<()> {
+    // Group the dir+socket to abox-ui when the account exists
+    // (production, after `ui install`); sandbox roots without
+    // the account keep the caller's group.
+    let gid = tx::service_account("abox-ui").map(|(_, gid)| gid);
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o750))?;
+        if let Some(gid) = gid {
+            chgrp_path(parent, gid)?;
+        }
     }
     let _ = std::fs::remove_file(path);
     let listener = UnixListener::bind(path)?;
     {
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+        if let Some(gid) = gid {
+            chgrp_path(path, gid)?;
+        }
     }
     let core = std::sync::Arc::new(std::sync::Mutex::new(core));
     for conn in listener.incoming() {
@@ -871,7 +896,8 @@ pub fn serve_socket(path: &Path, core: Core) -> io::Result<()> {
 pub fn systemd_core_unit(bin: &str) -> String {
     format!(
         "[Unit]\nDescription=A-UI core control plane\nAfter=network.target\n\n\
-         [Service]\nType=simple\nExecStart={bin} ui core\nUMask=0077\n\
+         [Service]\nType=simple\nExecStart={bin} ui core\n\
+         Environment=ABOX_RS_ALLOW_PROD_APPLY=1\nUMask=0077\n\
          ProtectHome=true\nPrivateTmp=true\nProtectKernelTunables=true\n\
          ProtectKernelModules=true\nProtectControlGroups=true\n\
          RuntimeDirectory=abox-ui\nRuntimeDirectoryMode=0750\n\
@@ -886,7 +912,8 @@ pub fn systemd_ui_unit(bin: &str) -> String {
         "[Unit]\nDescription=A-UI panel (unprivileged)\nAfter=a-ui-core.service\n\
          Requires=a-ui-core.service\n\n\
          [Service]\nType=simple\nUser=abox-ui\nGroup=abox-ui\n\
-         ExecStart={bin} ui serve\nUMask=0077\nNoNewPrivileges=true\n\
+         ExecStart={bin} ui serve\n\
+         Environment=ABOX_RS_ALLOW_PROD_APPLY=1\nUMask=0077\nNoNewPrivileges=true\n\
          PrivateTmp=true\nProtectSystem=strict\nProtectHome=true\n\
          PrivateDevices=true\nProtectKernelTunables=true\n\
          ProtectKernelModules=true\nProtectKernelLogs=true\n\
@@ -905,7 +932,7 @@ pub fn openrc_core_script(bin: &str) -> String {
          # namespace/syscall filtering; boundary is file perms +\n\
          # socket 0660 + core authorization. Not equal strength.\n\
          name=\"a-ui-core\"\ncommand=\"{bin}\"\ncommand_args=\"ui core\"\n\
-         command_background=true\npidfile=\"/run/a-ui-core.pid\"\numask=077\n"
+         export ABOX_RS_ALLOW_PROD_APPLY=1\ncommand_background=true\npidfile=\"/run/a-ui-core.pid\"\numask=077\n"
     )
 }
 
@@ -914,7 +941,7 @@ pub fn openrc_ui_script(bin: &str) -> String {
         "#!/sbin/openrc-run\n# A-UI panel (unprivileged abox-ui user). OpenRC isolation\n\
          # is weaker than systemd; see a-ui-core note.\n\
          name=\"a-ui\"\ncommand=\"{bin}\"\ncommand_args=\"ui serve\"\n\
-         command_user=\"abox-ui:abox-ui\"\ncommand_background=true\n\
+         export ABOX_RS_ALLOW_PROD_APPLY=1\ncommand_user=\"abox-ui:abox-ui\"\ncommand_background=true\n\
          pidfile=\"/run/a-ui.pid\"\numask=077\ncapabilities=\"\"\n"
     )
 }
@@ -923,6 +950,11 @@ pub fn openrc_ui_script(bin: &str) -> String {
 /// NOT enabled and nothing listens until the operator
 /// explicitly enables the units (P2 menu).
 pub fn install_files(root: &Path, init: Init, bin: &str) -> io::Result<Vec<String>> {
+    // Create/validate the abox-ui system identity first
+    // (production root only; sandbox roots are a no-op), or
+    // a-ui.service cannot start and the core peer check has
+    // no uid to pin (P1 real-device defect).
+    let (_gid, mut identity_notes) = service::ensure_ui_identity(root)?;
     let files: Vec<(String, String, u32)> = match init {
         Init::Systemd => vec![
             (
@@ -955,7 +987,8 @@ pub fn install_files(root: &Path, init: Init, bin: &str) -> io::Result<Vec<Strin
     tx.commit()?;
     let logical: Vec<String> = files.iter().map(|(rel, _, _)| format!("/{rel}")).collect();
     let refs: Vec<&str> = logical.iter().map(|s| s.as_str()).collect();
-    let mut notes = crate::schema::record_specific_paths(root, "a-ui", &refs)?;
+    let mut notes = std::mem::take(&mut identity_notes);
+    notes.extend(crate::schema::record_specific_paths(root, "a-ui", &refs)?);
     notes.push("A-UI units written, not enabled; nothing is listening".into());
     if init == Init::OpenRc {
         notes.push(
@@ -1261,6 +1294,30 @@ mod tests {
         assert!(notes.iter().any(|n| n.contains("not enabled")), "{notes:?}");
         let ui = std::fs::read_to_string(r.join("etc/systemd/system/a-ui.service")).unwrap();
         assert!(ui.contains("User=abox-ui"));
+        // P1 real-device defect: units must carry the prod
+        // gate env or core exits 4 in a restart loop.
+        assert!(
+            ui.contains("Environment=ABOX_RS_ALLOW_PROD_APPLY=1"),
+            "{ui}"
+        );
+        let core_unit =
+            std::fs::read_to_string(r.join("etc/systemd/system/a-ui-core.service")).unwrap();
+        assert!(
+            core_unit.contains("Environment=ABOX_RS_ALLOW_PROD_APPLY=1"),
+            "{core_unit}"
+        );
+        assert!(openrc_core_script("/bin/x").contains("ABOX_RS_ALLOW_PROD_APPLY=1"));
+        assert!(openrc_ui_script("/bin/x").contains("ABOX_RS_ALLOW_PROD_APPLY=1"));
+        // Socket group helper: chgrp to our own gid works and
+        // is observable (production target is abox-ui's gid).
+        {
+            use std::os::unix::fs::MetadataExt;
+            let f = r.join("grp-probe");
+            std::fs::write(&f, b"x").unwrap();
+            let gid = std::fs::metadata(&f).unwrap().gid();
+            chgrp_path(&f, gid).unwrap();
+            assert_eq!(std::fs::metadata(&f).unwrap().gid(), gid);
+        }
         assert!(ui.contains("NoNewPrivileges=true"));
         assert!(ui.contains("IPAddressDeny=any"));
         let (rows, _) = crate::schema::load_managed(&r).unwrap();

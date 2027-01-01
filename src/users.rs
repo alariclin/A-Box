@@ -186,7 +186,22 @@ pub(crate) fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
             // with no credential at all is a quota-only row and
             // is refused at sync time, not load time.
             if enabled {
+                // Real hy2 registries in the field carry
+                // secret="" with a uuid (legacy row shape).
+                // Load-compat only for hy2: status/users reads
+                // must not die on it, while hy2 sync still
+                // refuses an empty secret fail-closed, so no
+                // empty credential can go live. Other cores
+                // keep the strict rule.
+                let hy2_legacy = obj.get("core").and_then(|v| v.as_str()) == Some("hy2")
+                    && r.get("secret").and_then(|v| v.as_str()) == Some("")
+                    && r.get("uuid")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|u| !u.is_empty() && !u.chars().any(|c| c.is_control()));
                 for f in ["secret", "uuid"] {
+                    if f == "secret" && hy2_legacy {
+                        continue;
+                    }
                     if let Some(v) = r.get(f).and_then(|v| v.as_str()) {
                         if v.is_empty() || v.chars().any(|c| c.is_control()) {
                             return Err(bad("enabled user empty secret/uuid"));
@@ -2516,6 +2531,32 @@ mod ds115_users {
         )
         .unwrap();
         assert_eq!(list_registries(&root).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn hy2_legacy_empty_secret_loads_but_other_cores_refused() {
+        // Field shape (P1 real-device): hy2 row secret="" with
+        // uuid. Loads for status/users; sync still refuses an
+        // empty hy2 secret (separate check), and xray keeps
+        // the strict rule.
+        let root = tmp_root("hy2legacy");
+        let dir = root.join("etc/ddr/users.d");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("hy2__hy2-official.json"),
+            r#"{"core":"hy2","tag":"hy2-official","protocol":"hysteria2","users":[{"name":"main","secret":"","uuid":"11111111-1111-4111-8111-111111111111","login":"main","disabled":false,"blocked":""}]}"#,
+        )
+        .unwrap();
+        let regs = list_registries(&root).unwrap();
+        assert_eq!(regs.len(), 1);
+        // Same shape on xray stays corrupt.
+        fs::write(
+            dir.join("xray__vless-in.json"),
+            r#"{"core":"xray","tag":"vless-in","protocol":"vless","users":[{"name":"main","secret":"","uuid":"11111111-1111-4111-8111-111111111111","disabled":false,"blocked":""}]}"#,
+        )
+        .unwrap();
+        assert!(list_registries(&root).is_err());
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

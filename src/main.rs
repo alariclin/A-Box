@@ -13036,13 +13036,27 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         gate(g)?;
                         let mut core = aui::Core::new(g.root.clone());
                         core.allowed_uid = tx::service_account("abox-ui").map(|(uid, _)| uid);
+                        // Production: no abox-ui account = no uid
+                        // to pin = peer check disabled. Fail
+                        // closed; `ui install` creates it.
+                        if g.root == std::path::Path::new("/") && core.allowed_uid.is_none() {
+                            return Err(werr("abox-ui service user missing; run ui install first"));
+                        }
                         let sock = g.root.join("run/abox-ui/core.sock");
                         aui::serve_socket(&sock, core)?;
                         Ok(vec!["a-ui core stopped".into()])
                     }
-                    "serve" => Err(werr(
-                        "A-UI panel page lands in P2; P1 ships the core plane only",
-                    )),
+                    "serve" => {
+                        // P1 placeholder: the panel page lands in
+                        // P2. Stay resident with NO listener so
+                        // a-ui.service hardening/startup is real
+                        // and testable; nothing is exposed.
+                        gate(g)?;
+                        eprintln!("A-UI panel page lands in P2; idling without a listener");
+                        loop {
+                            std::thread::sleep(std::time::Duration::from_secs(3600));
+                        }
+                    }
                     _ => Err(werr("ui status|install|uninstall|enroll|core")),
                 }
             }

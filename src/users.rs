@@ -228,9 +228,34 @@ pub(crate) fn validate_registry_shape(v: &Value, what: &str) -> io::Result<()> {
                             }
                         })
                 });
+                // Password protocols carry the credential in
+                // secret; uuid="" is their placeholder shape
+                // regardless of the password_only flag (the
+                // legacy bash guard rewrites hy2 rows with
+                // password_only=false every tick).
+                let proto = obj
+                    .get("protocol")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let pw_proto = [
+                    "hysteria",
+                    "hy2",
+                    "shadowsocks",
+                    "trojan",
+                    "anytls",
+                    "tuic",
+                    "socks",
+                    "snell",
+                    "shadowtls",
+                ]
+                .iter()
+                .any(|k| proto.contains(k))
+                    || proto == "ss";
                 let placeholder_ok = secret_ok
                     && (r.get("password_only").and_then(|v| v.as_bool()) == Some(true)
-                        || uuid_shaped);
+                        || uuid_shaped
+                        || pw_proto);
                 if cred("uuid") == Some("") && !placeholder_ok {
                     return Err(bad("enabled user empty secret/uuid"));
                 }

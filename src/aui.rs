@@ -9,7 +9,7 @@
 //! high-entropy enroll token, never a password.
 
 use crate::schema::Init;
-use crate::{bootstrap_guard, cert, service, tx, users};
+use crate::{bootstrap_guard, cert, export, ops, service, tx, users};
 use serde_json::{json, Value};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
@@ -466,8 +466,12 @@ impl Core {
         self.touch_session(&mut state, session, now);
         let need = match op {
             "status.read" | "users.list" | "certs.read" | "auth.logout" => Role::Viewer,
-            "user.add" | "user.disable" | "user.enable" | "user.set_limit" => Role::Operator,
-            "user.remove" | "service.action" => Role::Owner,
+            "user.add" | "user.disable" | "user.enable" | "user.set_limit" | "user.export" => {
+                Role::Operator
+            }
+            "user.remove" | "user.reset_credential" | "user.sub_token" | "service.action" => {
+                Role::Owner
+            }
             _ => return Err(invalid(format!("unknown op {op}"))),
         };
         if role.rank() < need.rank() {
@@ -494,7 +498,7 @@ impl Core {
             // Fail-closed audit before any mutation.
             audit(&self.root, now, role.name(), op, "begin")?;
         }
-        let result = self.dispatch(op, &args, session, &mut state, now);
+        let result = self.dispatch(op, &args, session, role, &mut state, now);
         match &result {
             Ok(v) => {
                 if is_write {
@@ -577,6 +581,7 @@ impl Core {
         op: &str,
         args: &Value,
         session: &str,
+        role: Role,
         state: &mut Value,
         now: i64,
     ) -> io::Result<Value> {
@@ -599,6 +604,7 @@ impl Core {
                 Ok(json!({
                     "registries": regs.len(),
                     "users": user_count,
+                    "role": role.name(),
                     "enforcement": "soft: quota/expiry apply within ~5 minutes via guard",
                 }))
             }
@@ -619,6 +625,7 @@ impl Core {
                             "window": u.get("window"),
                             "used_up": u.get("used_up"),
                             "used_down": u.get("used_down"),
+                            "sub_active": u.get("sub_token_hash").and_then(|v| v.as_str()).is_some_and(|h| !h.is_empty()),
                         }));
                     }
                 }
@@ -644,9 +651,14 @@ impl Core {
                 }
                 Ok(json!({"certs": out}))
             }
-            "user.add" | "user.remove" | "user.disable" | "user.enable" | "user.set_limit" => {
-                self.op_user_write(op, args)
-            }
+            "user.add"
+            | "user.remove"
+            | "user.disable"
+            | "user.enable"
+            | "user.set_limit"
+            | "user.reset_credential"
+            | "user.sub_token"
+            | "user.export" => self.op_user_write(op, args),
             "service.action" => {
                 check_args(args, &["core", "action"])?;
                 let core = arg_str(args, "core")?;
@@ -695,7 +707,12 @@ impl Core {
                 after_user_change(&core, &mut notes, &mut restart, &mut *self.refresh)?;
             }
             "user.remove" | "user.disable" | "user.enable" => {
-                check_args(args, &["core", "tag", "name"])?;
+                check_args(args, &["core", "tag", "name", "confirm"])?;
+                if op == "user.remove"
+                    && args.get("confirm").and_then(|v| v.as_bool()) != Some(true)
+                {
+                    return Err(invalid("user.remove needs confirm=true"));
+                }
                 let (core, tag, name) = (
                     arg_str(args, "core")?,
                     arg_str(args, "tag")?,
@@ -717,6 +734,146 @@ impl Core {
                     (self.restart)(unit, n)
                 };
                 after_user_change(&core, &mut notes, &mut restart, &mut *self.refresh)?;
+            }
+
+            "user.reset_credential" | "user.sub_token" => {
+                check_args(args, &["core", "tag", "name", "action", "confirm"])?;
+                if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+                    return Err(invalid(format!("{op} needs confirm=true")));
+                }
+                let (core, tag, name) = (
+                    arg_str(args, "core")?,
+                    arg_str(args, "tag")?,
+                    arg_str(args, "name")?,
+                );
+                let mut reg = users::load_registry(&root, &core, &tag)?
+                    .ok_or_else(|| invalid(format!("no registry {core}/{tag}")))?;
+                let snapshot = reg.clone();
+                let user = reg["users"]
+                    .as_array_mut()
+                    .and_then(|a| {
+                        a.iter_mut()
+                            .find(|u| u.get("name").and_then(|v| v.as_str()) == Some(&name))
+                    })
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, format!("user {name} not found"))
+                    })?;
+                let mut extra = json!({});
+                if op == "user.reset_credential" {
+                    let old_uuid = user
+                        .get("uuid")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    let old_secret = user
+                        .get("secret")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string();
+                    if old_uuid.is_empty() && old_secret.is_empty() {
+                        return Err(invalid("user has no credential to reset"));
+                    }
+                    if !old_uuid.is_empty() {
+                        let nu = new_uuid()?;
+                        user["uuid"] = json!(nu);
+                        if old_secret == old_uuid {
+                            user["secret"] = json!(nu);
+                        }
+                    }
+                    if !old_secret.is_empty() && old_secret != old_uuid {
+                        user["secret"] = json!(random_hex(16)?);
+                    }
+                    notes.push(format!("credential reset {core}/{tag} {name}"));
+                } else {
+                    match arg_str(args, "action")?.as_str() {
+                        "rotate" => {
+                            let token = random_hex(24)?;
+                            // Optional field, hash only; old records
+                            // without it stay untouched until rotated.
+                            user["sub_token_hash"] = json!(tx::sha256_hex(token.as_bytes()));
+                            extra = json!({"sub_token": token});
+                            notes.push(format!("sub_token rotated {core}/{tag} {name}"));
+                        }
+                        "revoke" => {
+                            if let Some(obj) = user.as_object_mut() {
+                                obj.remove("sub_token_hash");
+                            }
+                            notes.push(format!("sub_token revoked {core}/{tag} {name}"));
+                        }
+                        other => return Err(invalid(format!("bad sub_token action {other}"))),
+                    }
+                }
+                users::write_registry(&root, &reg)?;
+                let sync = users::sync_users(&root, &core, &tag);
+                if let Err(e) = sync {
+                    let _ = users::write_registry(&root, &snapshot);
+                    let _ = users::sync_users(&root, &core, &tag);
+                    return Err(e);
+                }
+                let mut restart = |n: &mut Vec<String>| {
+                    let unit = service::unit_name(&core).unwrap_or("xray");
+                    (self.restart)(unit, n)
+                };
+                after_user_change(&core, &mut notes, &mut restart, &mut *self.refresh)?;
+                return Ok(json!({"notes": notes, "extra": extra}));
+            }
+            "user.export" => {
+                check_args(args, &["core", "tag", "name", "sub_token"])?;
+                let (core, tag, name) = (
+                    arg_str(args, "core")?,
+                    arg_str(args, "tag")?,
+                    arg_str(args, "name")?,
+                );
+                let reg = users::load_registry(&root, &core, &tag)?
+                    .ok_or_else(|| invalid(format!("no registry {core}/{tag}")))?;
+                let user = reg["users"]
+                    .as_array()
+                    .and_then(|a| {
+                        a.iter()
+                            .find(|u| u.get("name").and_then(|v| v.as_str()) == Some(&name))
+                    })
+                    .ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, format!("user {name} not found"))
+                    })?;
+                // A presented sub_token must match the stored hash;
+                // after revoke/rotate the old token is dead.
+                if let Some(tok) = args.get("sub_token").and_then(|v| v.as_str()) {
+                    let hash = user
+                        .get("sub_token_hash")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("");
+                    if hash.is_empty() || !ct_eq(hash, &tx::sha256_hex(tok.as_bytes())) {
+                        return Err(denied("sub_token invalid or revoked"));
+                    }
+                }
+                let collected = export::collect(&root, "")?;
+                let mut links = Vec::new();
+                for n in collected
+                    .nodes
+                    .iter()
+                    .filter(|n| n.owner == name && n.core == core && n.tag == tag)
+                {
+                    match export::render_uri(n) {
+                        Ok((link, lossy)) => links.push(json!({
+                            "name": n.name, "kind": n.kind.label(),
+                            "fidelity": if lossy.is_empty() { "Exact" } else { "Lossy" },
+                            "omissions": lossy, "link": link,
+                            "qr_svg": qr_svg(&link),
+                        })),
+                        Err(reason) => links.push(json!({
+                            "name": n.name, "kind": n.kind.label(),
+                            "fidelity": "Skipped", "omissions": [reason],
+                        })),
+                    }
+                }
+                if links.is_empty() {
+                    return Err(invalid(format!(
+                        "no exportable nodes for {name} in {core}/{tag}"
+                    )));
+                }
+                return Ok(
+                    json!({"links": links, "notes": ["export shown once; treat links as credentials"]}),
+                );
             }
             "user.set_limit" => {
                 check_args(args, &["core", "tag", "name", "kind", "value"])?;
@@ -760,6 +917,35 @@ impl Core {
         }
         Ok(json!({"notes": notes}))
     }
+}
+
+fn new_uuid() -> io::Result<String> {
+    let h = random_hex(16)?;
+    Ok(format!(
+        "{}-{}-4{}-a{}-{}",
+        &h[0..8],
+        &h[8..12],
+        &h[13..16],
+        &h[17..20],
+        &h[20..32]
+    ))
+}
+
+/// QR as compact SVG (frontend shows it once next to the link).
+fn qr_svg(text: &str) -> String {
+    let Ok(m) = ops::qr_encode(text) else {
+        return String::new();
+    };
+    let mut d = String::new();
+    for y in 0..m.size {
+        for x in 0..m.size {
+            if m.get(x, y) {
+                d.push_str(&format!("M{} {}h1v1h-1z", x + 4, y + 4));
+            }
+        }
+    }
+    let s = m.size + 8;
+    format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {s} {s}'><rect width='{s}' height='{s}' fill='#fff'/><path d='{d}' fill='#000'/></svg>")
 }
 
 fn check_args(args: &Value, allowed: &[&str]) -> io::Result<()> {
@@ -1356,5 +1542,103 @@ mod tests {
             vec!["rc-service", "xray", "stop"]
         );
         assert!(service_argvs(Init::Systemd, "exec", "xray").is_err());
+    }
+
+    #[test]
+    fn p3_roles_confirm_subtoken_and_export() {
+        let r = fixture("p3");
+        std::fs::write(r.join("etc/ddr/.env"), "LINK_IP=203.0.113.10\n").unwrap();
+        let mut core = Core::new(r.clone());
+        let now = 1_800_000_000;
+        let call = |core: &mut Core, op: &str, sess: &str, csrf: &str, idem: &str, args: Value| {
+            core.handle(
+                &json!({"v":1,"op":op,"session":sess,"csrf":csrf,"idem":idem,"args":args}),
+                None,
+                now,
+            )
+        };
+        let base = json!({"core":"xray","tag":"vless-in","name":"alice"});
+        // Viewer cannot write.
+        let (vs, vc) = enroll(&mut core, Role::Viewer, now);
+        let resp = call(&mut core, "user.disable", &vs, &vc, "p3-v1", base.clone());
+        assert_eq!(resp["ok"], false, "{resp}");
+        // Operator cannot delete or reset.
+        let (os, oc) = enroll(&mut core, Role::Operator, now);
+        let mut a = base.clone();
+        a["confirm"] = json!(true);
+        assert_eq!(
+            call(&mut core, "user.remove", &os, &oc, "p3-o1", a.clone())["ok"],
+            false
+        );
+        assert_eq!(
+            call(
+                &mut core,
+                "user.reset_credential",
+                &os,
+                &oc,
+                "p3-o2",
+                a.clone()
+            )["ok"],
+            false
+        );
+        // Owner delete without confirm refused, user intact.
+        let (ws, wc) = enroll(&mut core, Role::Owner, now);
+        let resp = call(&mut core, "user.remove", &ws, &wc, "p3-w1", base.clone());
+        assert_eq!(resp["ok"], false, "{resp}");
+        // Sub-token rotate -> export with token ok; revoke -> dead.
+        let mut a = base.clone();
+        a["action"] = json!("rotate");
+        a["confirm"] = json!(true);
+        let resp = call(&mut core, "user.sub_token", &ws, &wc, "p3-w2", a);
+        assert_eq!(resp["ok"], true, "{resp}");
+        let token = resp["result"]["extra"]["sub_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let mut a = base.clone();
+        a["sub_token"] = json!(token);
+        let resp = call(&mut core, "user.export", &os, &oc, "p3-o3", a.clone());
+        assert_eq!(resp["ok"], true, "export: {resp}");
+        let links = resp["result"]["links"].as_array().unwrap();
+        assert!(!links.is_empty());
+        assert!(links
+            .iter()
+            .all(|l| ["Exact", "Lossy", "Skipped"].contains(&l["fidelity"].as_str().unwrap())));
+        // Idempotent replay returns same result, no re-execute.
+        let resp2 = call(&mut core, "user.export", &os, &oc, "p3-o3", a.clone());
+        assert_eq!(resp["result"], resp2["result"]);
+        let mut a = base.clone();
+        a["action"] = json!("revoke");
+        a["confirm"] = json!(true);
+        assert_eq!(
+            call(&mut core, "user.sub_token", &ws, &wc, "p3-w3", a)["ok"],
+            true
+        );
+        let mut a = base.clone();
+        a["sub_token"] = json!(token);
+        let resp = call(&mut core, "user.export", &os, &oc, "p3-o4", a);
+        assert_eq!(resp["ok"], false, "revoked token still works: {resp}");
+        // Reset credential changes uuid, old gone from registry.
+        let mut a = base.clone();
+        a["confirm"] = json!(true);
+        assert_eq!(
+            call(&mut core, "user.reset_credential", &ws, &wc, "p3-w4", a)["ok"],
+            true
+        );
+        let reg = users::load_registry(&r, "xray", "vless-in")
+            .unwrap()
+            .unwrap();
+        assert_ne!(
+            reg["users"][0]["uuid"],
+            "11111111-1111-4111-8111-111111111111"
+        );
+        // users.list never carries secret/uuid/sub_token_hash.
+        let resp = call(&mut core, "users.list", &vs, &vc, "", json!({}));
+        let text = resp.to_string();
+        assert!(
+            !text.contains("alicepw") && !text.contains("sub_token_hash"),
+            "{text}"
+        );
+        let _ = std::fs::remove_dir_all(&r);
     }
 }

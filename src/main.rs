@@ -13003,7 +13003,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 };
                 match sub {
                     "status" => Ok(vec![
-                        "A-UI read-only panel on 127.0.0.1:18080 when enabled".into(),
+                        "A-UI panel on 127.0.0.1:18080 when enabled".into(),
                         format!(
                             "units installed: {}",
                             g.root

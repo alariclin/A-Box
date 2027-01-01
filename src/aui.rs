@@ -1,0 +1,1360 @@
+//! A-UI P1: core control plane (no web page yet).
+//!
+//! The panel (P2) is an unprivileged process; everything that
+//! touches state lives here in the privileged core: typed
+//! operations over a Unix socket, enroll-token auth, sessions,
+//! roles, idempotency and an append-only audit log. Zero new
+//! dependencies (serde_json + libc, same as the rest of A-Box);
+//! no password KDF exists in std, so login is a one-time
+//! high-entropy enroll token, never a password.
+
+use crate::schema::Init;
+use crate::{bootstrap_guard, cert, service, tx, users};
+use serde_json::{json, Value};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::path::{Path, PathBuf};
+
+pub const MAX_FRAME: usize = 64 * 1024;
+const STATE_REL: &str = "etc/ddr/aui-state.json";
+const AUDIT_REL: &str = "etc/ddr/aui-audit.log";
+const ENROLL_TTL: i64 = 600;
+const SESSION_IDLE: i64 = 1800;
+const SESSION_ABS: i64 = 12 * 3600;
+const SESSION_MAX: usize = 5;
+const OPS_KEEP: usize = 128;
+
+fn invalid(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidInput, msg.into())
+}
+fn denied(msg: impl Into<String>) -> io::Error {
+    io::Error::new(io::ErrorKind::PermissionDenied, msg.into())
+}
+
+pub fn random_hex(bytes: usize) -> io::Result<String> {
+    let mut buf = vec![0u8; bytes];
+    std::fs::File::open("/dev/urandom")?.read_exact(&mut buf)?;
+    Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
+}
+
+pub fn ct_eq(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+// ---------- extracted typed API (was main.rs inline) ----------
+
+/// Service argv per init family. Pure: the caller decides
+/// live vs would-run reporting, exactly as wsvc_live did.
+pub fn service_argvs(init: Init, action: &str, unit: &str) -> io::Result<Vec<Vec<String>>> {
+    let v = |parts: &[&str]| parts.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    Ok(match (init, action) {
+        (Init::Systemd, "restart") => vec![
+            v(&["systemctl", "daemon-reload"]),
+            v(&["systemctl", "restart", unit]),
+        ],
+        (Init::Systemd, "start") => vec![
+            v(&["systemctl", "daemon-reload"]),
+            v(&["systemctl", "start", unit]),
+        ],
+        (Init::Systemd, "stop") => vec![v(&["systemctl", "stop", unit])],
+        (Init::Systemd, "enable-now") => vec![
+            v(&["systemctl", "daemon-reload"]),
+            v(&["systemctl", "enable", "--now", unit]),
+        ],
+        (Init::Systemd, "disable-now") => vec![
+            v(&["systemctl", "daemon-reload"]),
+            v(&["systemctl", "disable", "--now", unit]),
+        ],
+        (Init::Systemd, "status") => vec![v(&["systemctl", "is-active", unit])],
+        (Init::OpenRc, "restart") => vec![v(&["rc-service", unit, "restart"])],
+        (Init::OpenRc, "start") => vec![v(&["rc-service", unit, "start"])],
+        (Init::OpenRc, "stop") => vec![v(&["rc-service", unit, "stop"])],
+        (Init::OpenRc, "status") => vec![v(&["rc-service", unit, "status"])],
+        (Init::OpenRc, "enable-now") => vec![
+            v(&["rc-update", "add", unit, "default"]),
+            v(&["rc-service", unit, "start"]),
+        ],
+        (Init::OpenRc, "disable-now") => vec![
+            v(&["rc-service", unit, "stop"]),
+            v(&["rc-update", "del", unit, "default"]),
+        ],
+        _ => return Err(invalid(format!("bad service action {action}"))),
+    })
+}
+
+/// Restart and subscription refresh are both attempted; a
+/// restart failure must not skip the refresh (revoked links
+/// would keep serving), errors aggregate.
+pub fn restart_then_refresh(
+    notes: &mut Vec<String>,
+    restart: impl FnOnce(&mut Vec<String>) -> io::Result<()>,
+    refresh: impl FnOnce(&mut Vec<String>) -> io::Result<()>,
+) -> io::Result<()> {
+    let restart_res = restart(notes);
+    let refresh_res = refresh(notes);
+    match (restart_res, refresh_res) {
+        (Ok(()), Ok(())) => Ok(()),
+        (Err(e), Ok(())) => Err(io::Error::new(
+            e.kind(),
+            format!("{e}; subscription was refreshed"),
+        )),
+        (Ok(()), Err(e)) => Err(e),
+        (Err(re), Err(fe)) => Err(io::Error::new(
+            re.kind(),
+            format!("{re}; subscription refresh also failed: {fe}"),
+        )),
+    }
+}
+
+/// Post-user-change orchestration shared by menu, CLI and the
+/// panel core: restart the changed core (shadowsocks-rust is
+/// registry-only, config untouched) and refresh subscription.
+pub fn after_user_change(
+    core_name: &str,
+    notes: &mut Vec<String>,
+    restart: impl FnOnce(&mut Vec<String>) -> io::Result<()>,
+    refresh: impl FnOnce(&mut Vec<String>) -> io::Result<()>,
+) -> io::Result<()> {
+    restart_then_refresh(
+        notes,
+        |notes| {
+            if core_name != "shadowsocks" {
+                restart(notes)
+            } else {
+                Ok(())
+            }
+        },
+        refresh,
+    )
+}
+
+#[derive(Clone, Debug)]
+pub enum LimitChange {
+    Quota(f64),
+    Expire(i64),
+    Window(String),
+    ResetUsage,
+}
+
+/// Set quota/expiry/window or reset usage for one registry
+/// user, sync live config, restart via callback. Caller must
+/// hold tx::acquire_lock (menu and core both do). Any failure
+/// after the registry commit rolls registry + live config
+/// back to the pre-change snapshot (b34 semantics preserved).
+pub fn set_user_limit(
+    root: &Path,
+    core: &str,
+    tag: &str,
+    name: &str,
+    change: &LimitChange,
+    restart: &mut dyn FnMut(&str, &mut Vec<String>) -> io::Result<()>,
+    hy2_reset: &mut dyn FnMut(&[&str]) -> io::Result<()>,
+) -> io::Result<Vec<String>> {
+    if let LimitChange::Quota(q) = change {
+        if !q.is_finite() || *q < 0.0 {
+            return Err(invalid("quota_gb must be finite and non-negative"));
+        }
+    }
+    let unit = service::unit_name(core)
+        .ok_or_else(|| invalid(format!("unknown core {core}; change not applied")))?;
+    let mut reg = users::load_registry(root, core, tag)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "registry"))?;
+    let prev_reg = reg.clone();
+    let mut found = false;
+    let mut hy2_login = String::new();
+    if let Some(us) = reg["users"].as_array_mut() {
+        for u in us.iter_mut() {
+            if u.get("name").and_then(|v| v.as_str()) == Some(name) {
+                found = true;
+                hy2_login = u
+                    .get("login")
+                    .and_then(|v| v.as_str())
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or(name)
+                    .to_string();
+                match change {
+                    LimitChange::Quota(q) => u["quota_gb"] = json!(q),
+                    LimitChange::Expire(e) => u["expire_at"] = json!(e),
+                    LimitChange::Window(w) => u["window"] = json!(w),
+                    LimitChange::ResetUsage => {
+                        u["used_up"] = json!(0);
+                        u["used_down"] = json!(0);
+                        u["baseline_stale"] = json!(true);
+                    }
+                }
+                // Resetting traffic or raising quota above
+                // usage clears a quota block in the same
+                // period (expired/window/disabled untouched).
+                if matches!(change, LimitChange::Quota(_) | LimitChange::ResetUsage)
+                    && u.get("blocked").and_then(|v| v.as_str()) == Some("quota")
+                {
+                    let used = u
+                        .get("used_up")
+                        .and_then(|v| v.as_i64())
+                        .unwrap_or(0)
+                        .saturating_add(u.get("used_down").and_then(|v| v.as_i64()).unwrap_or(0));
+                    let quota_gb = u.get("quota_gb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+                    if quota_gb <= 0.0 || (used as f64) < quota_gb * 1073741824.0 {
+                        u["blocked"] = json!("");
+                    }
+                }
+            }
+        }
+    }
+    if !found {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("user {name}"),
+        ));
+    }
+    users::write_registry(root, &reg)?;
+    let rollback = |root: &Path| -> String {
+        let mut extra = String::new();
+        if let Err(re) = users::write_registry(root, &prev_reg) {
+            extra.push_str(&format!("; registry rollback also failed: {re}"));
+        } else if let Err(re) = users::sync_users(root, core, tag) {
+            extra.push_str(&format!("; live-config rollback sync also failed: {re}"));
+        }
+        extra
+    };
+    let mut notes = match users::sync_users(root, core, tag) {
+        Ok(notes) => notes,
+        Err(e) => {
+            let extra = rollback(root);
+            return Err(invalid(format!(
+                "sync to live config failed, change rolled back: {e}{extra}"
+            )));
+        }
+    };
+    if let Err(e) = restart(unit, &mut notes) {
+        let extra = rollback(root);
+        return Err(invalid(format!(
+            "restarting {unit} failed, change rolled back (running core still enforces old limits): {e}{extra}"
+        )));
+    }
+    // Hy2 cumulative ledger clear LAST, after registry+sync+
+    // restart succeeded; baseline_stale covers a failure here.
+    if matches!(change, LimitChange::ResetUsage) && core == "hy2" {
+        hy2_reset(&[hy2_login.as_str(), name])?;
+    }
+    Ok(notes)
+}
+
+// ---------- core state: enroll, sessions, idempotency ----------
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Role {
+    Viewer,
+    Operator,
+    Owner,
+}
+impl Role {
+    pub fn parse(s: &str) -> io::Result<Role> {
+        match s {
+            "viewer" => Ok(Role::Viewer),
+            "operator" => Ok(Role::Operator),
+            "owner" => Ok(Role::Owner),
+            _ => Err(invalid(format!("bad role {s}"))),
+        }
+    }
+    pub fn name(self) -> &'static str {
+        match self {
+            Role::Viewer => "viewer",
+            Role::Operator => "operator",
+            Role::Owner => "owner",
+        }
+    }
+    fn rank(self) -> u8 {
+        match self {
+            Role::Viewer => 0,
+            Role::Operator => 1,
+            Role::Owner => 2,
+        }
+    }
+}
+
+fn load_state(root: &Path) -> io::Result<Value> {
+    let path = root.join(STATE_REL);
+    match crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES) {
+        Ok(text) => {
+            let v: Value = serde_json::from_str(&text).map_err(|e| {
+                io::Error::new(io::ErrorKind::InvalidData, format!("aui state: {e}"))
+            })?;
+            if !v.is_object() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "aui state: not an object",
+                ));
+            }
+            Ok(v)
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            Ok(json!({"enroll": null, "sessions": [], "ops": []}))
+        }
+        Err(e) => Err(e),
+    }
+}
+
+fn save_state(root: &Path, state: &Value) -> io::Result<()> {
+    crate::safe_open::ensure_state_dir(root)?;
+    tx::atomic_write(
+        &root.join(STATE_REL),
+        serde_json::to_string(state).unwrap_or_default().as_bytes(),
+        0o600,
+    )
+}
+
+/// Append one audit record. Fail-closed: callers must not
+/// mutate when this errors. Never pass secrets in `detail`.
+pub fn audit(root: &Path, now: i64, actor: &str, op: &str, result: &str) -> io::Result<()> {
+    crate::safe_open::ensure_state_dir(root)?;
+    let line = json!({"ts": now, "actor": actor, "op": op, "result": result}).to_string();
+    let mut f = std::fs::OpenOptions::new()
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(root.join(AUDIT_REL))?;
+    f.write_all(line.as_bytes())?;
+    f.write_all(b"\n")?;
+    f.sync_all()
+}
+
+/// Create a one-time enroll token. Only its SHA-256 hash is
+/// stored; the token itself is returned once for the local
+/// terminal and never logged.
+pub fn create_enroll(root: &Path, role: Role, now: i64) -> io::Result<String> {
+    let _lock = tx::acquire_lock(root)?;
+    let token = random_hex(32)?;
+    let mut state = load_state(root)?;
+    state["enroll"] = json!({
+        "hash": tx::sha256_hex(token.as_bytes()),
+        "role": role.name(),
+        "expires": now + ENROLL_TTL,
+        "fails": 0,
+    });
+    save_state(root, &state)?;
+    audit(root, now, "local", "enroll.create", role.name())?;
+    Ok(token)
+}
+
+pub type ServiceRunner = Box<dyn FnMut(&[String], &mut Vec<String>) -> io::Result<()> + Send>;
+pub type NotesFn = Box<dyn FnMut(&mut Vec<String>) -> io::Result<()> + Send>;
+pub type RestartFn = Box<dyn FnMut(&str, &mut Vec<String>) -> io::Result<()> + Send>;
+
+pub struct Core {
+    pub root: PathBuf,
+    /// Pinned UI uid from SO_PEERCRED; None = any local peer
+    /// (tests / root CLI). Production sets the abox-ui uid.
+    pub allowed_uid: Option<u32>,
+    /// Runs service argv (live or recorded); injected by main
+    /// so the double live-gate semantics stay in one place.
+    pub service_runner: ServiceRunner,
+    /// Subscription refresh after user writes.
+    pub refresh: NotesFn,
+    /// Restart a changed core unit after user writes.
+    pub restart: RestartFn,
+}
+
+impl Core {
+    pub fn new(root: PathBuf) -> Core {
+        Core {
+            root,
+            allowed_uid: None,
+            service_runner: Box::new(|argv, notes| {
+                notes.push(format!("would run: {}", argv.join(" ")));
+                Ok(())
+            }),
+            refresh: Box::new(|notes| {
+                notes.push("subscription refresh: no runner wired".into());
+                Ok(())
+            }),
+            restart: Box::new(|unit, notes| {
+                notes.push(format!("would restart {unit}"));
+                Ok(())
+            }),
+        }
+    }
+
+    fn session_role(&self, state: &Value, session: &str, csrf: &str, now: i64) -> io::Result<Role> {
+        let hash = tx::sha256_hex(session.as_bytes());
+        let csrf_hash = tx::sha256_hex(csrf.as_bytes());
+        let sessions = state["sessions"].as_array().cloned().unwrap_or_default();
+        for s in &sessions {
+            if s.get("hash")
+                .and_then(|v| v.as_str())
+                .is_some_and(|h| ct_eq(h, &hash))
+            {
+                let created = s.get("created").and_then(|v| v.as_i64()).unwrap_or(0);
+                let last = s.get("last").and_then(|v| v.as_i64()).unwrap_or(0);
+                if now - created > SESSION_ABS || now - last > SESSION_IDLE {
+                    return Err(denied("session expired"));
+                }
+                if !s
+                    .get("csrf_hash")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|h| ct_eq(h, &csrf_hash))
+                {
+                    return Err(denied("bad csrf token"));
+                }
+                return Role::parse(s.get("role").and_then(|v| v.as_str()).unwrap_or(""));
+            }
+        }
+        Err(denied("unknown session"))
+    }
+
+    fn touch_session(&self, state: &mut Value, session: &str, now: i64) {
+        let hash = tx::sha256_hex(session.as_bytes());
+        if let Some(arr) = state["sessions"].as_array_mut() {
+            for s in arr.iter_mut() {
+                if s.get("hash").and_then(|v| v.as_str()) == Some(hash.as_str()) {
+                    s["last"] = json!(now);
+                }
+            }
+        }
+    }
+
+    /// Handle one typed RPC request. `peer_uid` comes from
+    /// SO_PEERCRED in the socket layer, never from the body:
+    /// a forged role/user field in args is rejected as an
+    /// unknown field, authorization is the session's role.
+    pub fn handle(&mut self, req: &Value, peer_uid: Option<u32>, now: i64) -> Value {
+        match self.handle_inner(req, peer_uid, now) {
+            Ok(v) => json!({"ok": true, "result": v}),
+            Err(e) => json!({"ok": false, "error": e.to_string()}),
+        }
+    }
+
+    fn handle_inner(&mut self, req: &Value, peer_uid: Option<u32>, now: i64) -> io::Result<Value> {
+        if let Some(want) = self.allowed_uid {
+            if peer_uid != Some(want) {
+                let _ = audit(&self.root, now, "peer", "rpc.peer", "denied uid");
+                return Err(denied("peer uid not allowed"));
+            }
+        }
+        let obj = req
+            .as_object()
+            .ok_or_else(|| invalid("request must be an object"))?;
+        for k in obj.keys() {
+            if !["v", "op", "session", "csrf", "args", "idem"].contains(&k.as_str()) {
+                return Err(invalid(format!("unknown field {k}")));
+            }
+        }
+        if obj.get("v").and_then(|v| v.as_i64()) != Some(1) {
+            return Err(invalid("unsupported rpc version"));
+        }
+        let op = obj
+            .get("op")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| invalid("op required"))?;
+        let args = obj.get("args").cloned().unwrap_or_else(|| json!({}));
+        if !args.is_object() {
+            return Err(invalid("args must be an object"));
+        }
+        if op == "auth.enroll" {
+            return self.op_enroll(&args, now);
+        }
+        let session = obj
+            .get("session")
+            .and_then(|v| v.as_str())
+            .ok_or_else(|| denied("session required"))?;
+        let csrf = obj.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
+        let mut state = load_state(&self.root)?;
+        let role = self.session_role(&state, session, csrf, now)?;
+        self.touch_session(&mut state, session, now);
+        let need = match op {
+            "status.read" | "users.list" | "certs.read" | "auth.logout" => Role::Viewer,
+            "user.add" | "user.disable" | "user.enable" | "user.set_limit" => Role::Operator,
+            "user.remove" | "service.action" => Role::Owner,
+            _ => return Err(invalid(format!("unknown op {op}"))),
+        };
+        if role.rank() < need.rank() {
+            let _ = audit(&self.root, now, role.name(), op, "denied role");
+            return Err(denied(format!("op {op} needs {}", need.name())));
+        }
+        let is_write = need.rank() > Role::Viewer.rank();
+        let idem = obj.get("idem").and_then(|v| v.as_str()).unwrap_or("");
+        if is_write {
+            if idem.is_empty() || idem.len() > 128 {
+                return Err(invalid("write op needs idempotency key"));
+            }
+            if let Some(prev) = state["ops"]
+                .as_array()
+                .and_then(|ops| {
+                    ops.iter()
+                        .find(|o| o.get("idem").and_then(|v| v.as_str()) == Some(idem))
+                })
+                .and_then(|o| o.get("result").cloned())
+            {
+                save_state(&self.root, &state)?;
+                return Ok(prev);
+            }
+            // Fail-closed audit before any mutation.
+            audit(&self.root, now, role.name(), op, "begin")?;
+        }
+        let result = self.dispatch(op, &args, session, &mut state, now);
+        match &result {
+            Ok(v) => {
+                if is_write {
+                    if let Some(ops) = state["ops"].as_array_mut() {
+                        ops.push(json!({"idem": idem, "op": op, "result": v}));
+                        while ops.len() > OPS_KEEP {
+                            ops.remove(0);
+                        }
+                    }
+                    audit(&self.root, now, role.name(), op, "ok")?;
+                }
+                save_state(&self.root, &state)?;
+            }
+            Err(e) => {
+                if is_write {
+                    let _ = audit(&self.root, now, role.name(), op, &format!("error: {e}"));
+                }
+                let _ = save_state(&self.root, &state);
+            }
+        }
+        result
+    }
+
+    fn op_enroll(&mut self, args: &Value, now: i64) -> io::Result<Value> {
+        check_args(args, &["token"])?;
+        let token = arg_str(args, "token")?;
+        let _lock = tx::acquire_lock(&self.root)?;
+        let mut state = load_state(&self.root)?;
+        let enroll = state["enroll"].clone();
+        if enroll.is_null() {
+            return Err(denied("no enroll token pending"));
+        }
+        let expires = enroll.get("expires").and_then(|v| v.as_i64()).unwrap_or(0);
+        let hash = enroll.get("hash").and_then(|v| v.as_str()).unwrap_or("");
+        let ok = now <= expires && ct_eq(hash, &tx::sha256_hex(token.as_bytes()));
+        if !ok {
+            let fails = enroll.get("fails").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+            if fails >= 5 || now > expires {
+                state["enroll"] = Value::Null;
+            } else {
+                state["enroll"]["fails"] = json!(fails);
+            }
+            save_state(&self.root, &state)?;
+            let _ = audit(&self.root, now, "peer", "auth.enroll", "denied");
+            return Err(denied("bad or expired enroll token"));
+        }
+        let role = Role::parse(
+            enroll
+                .get("role")
+                .and_then(|v| v.as_str())
+                .unwrap_or("owner"),
+        )?;
+        state["enroll"] = Value::Null;
+        let session = random_hex(32)?;
+        let csrf = random_hex(32)?;
+        let sessions = state["sessions"]
+            .as_array_mut()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "aui state sessions"))?;
+        sessions.retain(|s| {
+            let created = s.get("created").and_then(|v| v.as_i64()).unwrap_or(0);
+            now - created <= SESSION_ABS
+        });
+        while sessions.len() >= SESSION_MAX {
+            sessions.remove(0);
+        }
+        sessions.push(json!({
+            "hash": tx::sha256_hex(session.as_bytes()),
+            "csrf_hash": tx::sha256_hex(csrf.as_bytes()),
+            "role": role.name(),
+            "created": now,
+            "last": now,
+        }));
+        save_state(&self.root, &state)?;
+        audit(&self.root, now, role.name(), "auth.enroll", "ok")?;
+        Ok(json!({"session": session, "csrf": csrf, "role": role.name()}))
+    }
+
+    fn dispatch(
+        &mut self,
+        op: &str,
+        args: &Value,
+        session: &str,
+        state: &mut Value,
+        now: i64,
+    ) -> io::Result<Value> {
+        match op {
+            "auth.logout" => {
+                check_args(args, &[])?;
+                let hash = tx::sha256_hex(session.as_bytes());
+                if let Some(arr) = state["sessions"].as_array_mut() {
+                    arr.retain(|s| s.get("hash").and_then(|v| v.as_str()) != Some(hash.as_str()));
+                }
+                Ok(json!({"logged_out": true}))
+            }
+            "status.read" => {
+                check_args(args, &[])?;
+                let regs = users::list_registries(&self.root)?;
+                let user_count: usize = regs
+                    .iter()
+                    .map(|r| r["users"].as_array().map(|a| a.len()).unwrap_or(0))
+                    .sum();
+                Ok(json!({
+                    "registries": regs.len(),
+                    "users": user_count,
+                    "enforcement": "soft: quota/expiry apply within ~5 minutes via guard",
+                }))
+            }
+            "users.list" => {
+                check_args(args, &[])?;
+                let mut out = Vec::new();
+                for reg in users::list_registries(&self.root)? {
+                    for u in reg["users"].as_array().cloned().unwrap_or_default() {
+                        // Redacted: never secret/uuid/login.
+                        out.push(json!({
+                            "core": reg.get("core"),
+                            "tag": reg.get("tag"),
+                            "name": u.get("name"),
+                            "disabled": u.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false),
+                            "blocked": u.get("blocked").and_then(|v| v.as_str()).unwrap_or(""),
+                            "quota_gb": u.get("quota_gb"),
+                            "expire_at": u.get("expire_at"),
+                            "window": u.get("window"),
+                            "used_up": u.get("used_up"),
+                            "used_down": u.get("used_down"),
+                        }));
+                    }
+                }
+                Ok(json!({"users": out}))
+            }
+            "certs.read" => {
+                check_args(args, &[])?;
+                let mut out = Vec::new();
+                for rel in [
+                    "etc/ddr/cert.pem",
+                    "etc/hysteria/server.crt",
+                    "usr/local/etc/xray/cert.pem",
+                ] {
+                    if let Ok(bytes) = crate::safe_open::read_capped(
+                        self.root.join(rel),
+                        crate::safe_open::CAP_CONFIG_BYTES,
+                    ) {
+                        out.push(json!({
+                            "path": rel,
+                            "days_remaining": cert::cert_days_remaining(&bytes, now),
+                        }));
+                    }
+                }
+                Ok(json!({"certs": out}))
+            }
+            "user.add" | "user.remove" | "user.disable" | "user.enable" | "user.set_limit" => {
+                self.op_user_write(op, args)
+            }
+            "service.action" => {
+                check_args(args, &["core", "action"])?;
+                let core = arg_str(args, "core")?;
+                let action = arg_str(args, "action")?;
+                if !["start", "stop", "restart", "status"].contains(&action.as_str()) {
+                    return Err(invalid(format!("bad service action {action}")));
+                }
+                let unit = service::unit_name(&core)
+                    .ok_or_else(|| invalid(format!("unknown core {core}")))?;
+                let init = Init::detect(&self.root);
+                let mut notes = Vec::new();
+                for argv in service_argvs(init, &action, unit)? {
+                    (self.service_runner)(&argv, &mut notes)?;
+                }
+                Ok(json!({"unit": unit, "action": action, "notes": notes}))
+            }
+            _ => Err(invalid(format!("unknown op {op}"))),
+        }
+    }
+
+    fn op_user_write(&mut self, op: &str, args: &Value) -> io::Result<Value> {
+        let root = self.root.clone();
+        let _lock = tx::acquire_lock(&root)?;
+        let mut notes: Vec<String> = Vec::new();
+        match op {
+            "user.add" => {
+                check_args(args, &["core", "tag", "protocol", "name", "quota_gb"])?;
+                let (core, tag, protocol, name) = (
+                    arg_str(args, "core")?,
+                    arg_str(args, "tag")?,
+                    arg_str(args, "protocol")?,
+                    arg_str(args, "name")?,
+                );
+                let quota = args.get("quota_gb").and_then(|v| v.as_f64());
+                users::validate_sync_target(&root, &core, &tag)?;
+                users::add_user(&root, &core, &tag, &protocol, &name, None, quota)?;
+                if let Err(e) = users::sync_users(&root, &core, &tag) {
+                    let _ = users::remove_user(&root, &core, &tag, &name);
+                    return Err(e);
+                }
+                notes.push(format!("added {core}/{tag} {name}"));
+                let mut restart = |n: &mut Vec<String>| {
+                    let unit = service::unit_name(&core).unwrap_or("xray");
+                    (self.restart)(unit, n)
+                };
+                after_user_change(&core, &mut notes, &mut restart, &mut *self.refresh)?;
+            }
+            "user.remove" | "user.disable" | "user.enable" => {
+                check_args(args, &["core", "tag", "name"])?;
+                let (core, tag, name) = (
+                    arg_str(args, "core")?,
+                    arg_str(args, "tag")?,
+                    arg_str(args, "name")?,
+                );
+                let done = match op {
+                    "user.remove" => users::remove_user(&root, &core, &tag, &name)?,
+                    _ => users::set_user_disabled(&root, &core, &tag, &name, op == "user.disable")?,
+                };
+                if !done {
+                    return Err(io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("user {name} not found in {core}/{tag}"),
+                    ));
+                }
+                notes.push(format!("{op} {core}/{tag} {name}"));
+                let mut restart = |n: &mut Vec<String>| {
+                    let unit = service::unit_name(&core).unwrap_or("xray");
+                    (self.restart)(unit, n)
+                };
+                after_user_change(&core, &mut notes, &mut restart, &mut *self.refresh)?;
+            }
+            "user.set_limit" => {
+                check_args(args, &["core", "tag", "name", "kind", "value"])?;
+                let (core, tag, name, kind) = (
+                    arg_str(args, "core")?,
+                    arg_str(args, "tag")?,
+                    arg_str(args, "name")?,
+                    arg_str(args, "kind")?,
+                );
+                let change = match kind.as_str() {
+                    "quota" => LimitChange::Quota(
+                        args.get("value")
+                            .and_then(|v| v.as_f64())
+                            .ok_or_else(|| invalid("quota value must be a number"))?,
+                    ),
+                    "expire" => LimitChange::Expire(
+                        args.get("value")
+                            .and_then(|v| v.as_i64())
+                            .ok_or_else(|| invalid("expire value must be epoch seconds"))?,
+                    ),
+                    "window" => LimitChange::Window(arg_str(args, "value")?),
+                    "reset" => LimitChange::ResetUsage,
+                    _ => return Err(invalid(format!("bad limit kind {kind}"))),
+                };
+                let mut restart = |unit: &str, n: &mut Vec<String>| (self.restart)(unit, n);
+                let mut hy2_reset = |logins: &[&str]| {
+                    bootstrap_guard::hy2_traffic_reset_user(&root, logins).map(|_| ())
+                };
+                notes = set_user_limit(
+                    &root,
+                    &core,
+                    &tag,
+                    &name,
+                    &change,
+                    &mut restart,
+                    &mut hy2_reset,
+                )?;
+                (self.refresh)(&mut notes)?;
+            }
+            _ => return Err(invalid(format!("unknown op {op}"))),
+        }
+        Ok(json!({"notes": notes}))
+    }
+}
+
+fn check_args(args: &Value, allowed: &[&str]) -> io::Result<()> {
+    let obj = args
+        .as_object()
+        .ok_or_else(|| invalid("args must be an object"))?;
+    for k in obj.keys() {
+        if !allowed.contains(&k.as_str()) {
+            return Err(invalid(format!("unknown arg {k}")));
+        }
+    }
+    Ok(())
+}
+
+fn arg_str(args: &Value, key: &str) -> io::Result<String> {
+    let s = args
+        .get(key)
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| invalid(format!("arg {key} must be a string")))?;
+    if s.len() > 256 || s.contains(['\0', '\n', '\r']) {
+        return Err(invalid(format!("arg {key} too long or unsafe")));
+    }
+    Ok(s.to_string())
+}
+
+// ---------- Unix socket transport ----------
+
+fn peer_uid(stream: &UnixStream) -> Option<u32> {
+    use std::os::unix::io::AsRawFd;
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            &mut cred as *mut _ as *mut libc::c_void,
+            &mut len,
+        )
+    };
+    if rc == 0 {
+        Some(cred.uid)
+    } else {
+        None
+    }
+}
+
+fn handle_conn(mut stream: UnixStream, core: &std::sync::Mutex<Core>) {
+    let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(std::time::Duration::from_secs(5)));
+    let uid = peer_uid(&stream);
+    let mut hdr = [0u8; 4];
+    if stream.read_exact(&mut hdr).is_err() {
+        return;
+    }
+    let len = u32::from_be_bytes(hdr) as usize;
+    if len == 0 || len > MAX_FRAME {
+        let resp = json!({"ok": false, "error": "frame too large"}).to_string();
+        let _ = stream.write_all(&(resp.len() as u32).to_be_bytes());
+        let _ = stream.write_all(resp.as_bytes());
+        return;
+    }
+    let mut buf = vec![0u8; len];
+    if stream.read_exact(&mut buf).is_err() {
+        return;
+    }
+    let resp = match serde_json::from_slice::<Value>(&buf) {
+        Ok(req) => {
+            let now = bootstrap_guard::now_epoch();
+            let mut guard = core.lock().unwrap_or_else(|e| e.into_inner());
+            guard.handle(&req, uid, now).to_string()
+        }
+        Err(_) => json!({"ok": false, "error": "bad json"}).to_string(),
+    };
+    let _ = stream.write_all(&(resp.len() as u32).to_be_bytes());
+    let _ = stream.write_all(resp.as_bytes());
+}
+
+/// Serve the core RPC socket. Caller owns directory/socket
+/// permissions (0750 root:abox-ui, socket 0660) and the
+/// pinned allowed_uid. One request per connection.
+/// chgrp one path to `gid`, owner unchanged. The socket dir
+/// (0750) and socket (0660) must be group abox-ui or the
+/// unprivileged panel cannot even connect (P1 real-device
+/// defect: both were root:root).
+fn chgrp_path(path: &Path, gid: u32) -> io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "socket path has NUL"))?;
+    // SAFETY: c is a valid NUL-terminated path; uid -1 keeps owner.
+    if unsafe { libc::chown(c.as_ptr(), u32::MAX, gid) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+pub fn serve_socket(path: &Path, core: Core) -> io::Result<()> {
+    // Group the dir+socket to abox-ui when the account exists
+    // (production, after `ui install`); sandbox roots without
+    // the account keep the caller's group.
+    let gid = tx::service_account("abox-ui").map(|(_, gid)| gid);
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o750))?;
+        if let Some(gid) = gid {
+            chgrp_path(parent, gid)?;
+        }
+    }
+    let _ = std::fs::remove_file(path);
+    let listener = UnixListener::bind(path)?;
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o660))?;
+        if let Some(gid) = gid {
+            chgrp_path(path, gid)?;
+        }
+    }
+    let core = std::sync::Arc::new(std::sync::Mutex::new(core));
+    for conn in listener.incoming() {
+        match conn {
+            Ok(stream) => {
+                let core = core.clone();
+                std::thread::spawn(move || handle_conn(stream, &core));
+            }
+            Err(_) => std::thread::sleep(std::time::Duration::from_millis(50)),
+        }
+    }
+    Ok(())
+}
+
+// ---------- units: render / install / uninstall ----------
+
+pub fn systemd_core_unit(bin: &str) -> String {
+    format!(
+        "[Unit]\nDescription=A-UI core control plane\nAfter=network.target\n\n\
+         [Service]\nType=simple\nExecStart={bin} ui core\n\
+         Environment=ABOX_RS_ALLOW_PROD_APPLY=1\nUMask=0077\n\
+         ProtectHome=true\nPrivateTmp=true\nProtectKernelTunables=true\n\
+         ProtectKernelModules=true\nProtectControlGroups=true\n\
+         RuntimeDirectory=abox-ui\nRuntimeDirectoryMode=0750\n\
+         IPAddressDeny=any\nIPAddressAllow=localhost\n\
+         LimitNOFILE=4096\nRestart=on-failure\n\n\
+         [Install]\nWantedBy=multi-user.target\n"
+    )
+}
+
+pub fn systemd_ui_unit(bin: &str) -> String {
+    format!(
+        "[Unit]\nDescription=A-UI panel (unprivileged)\nAfter=a-ui-core.service\n\
+         Requires=a-ui-core.service\n\n\
+         [Service]\nType=simple\nUser=abox-ui\nGroup=abox-ui\n\
+         ExecStart={bin} ui serve\n\
+         Environment=ABOX_RS_ALLOW_PROD_APPLY=1\nUMask=0077\nNoNewPrivileges=true\n\
+         PrivateTmp=true\nProtectSystem=strict\nProtectHome=true\n\
+         PrivateDevices=true\nProtectKernelTunables=true\n\
+         ProtectKernelModules=true\nProtectKernelLogs=true\n\
+         ProtectControlGroups=true\nRestrictNamespaces=true\n\
+         RestrictRealtime=true\nLockPersonality=true\n\
+         MemoryDenyWriteExecute=true\nCapabilityBoundingSet=\n\
+         AmbientCapabilities=\nIPAddressDeny=any\nIPAddressAllow=localhost\n\
+         ReadWritePaths=/run/abox-ui\nLimitNOFILE=4096\nRestart=on-failure\n\n\
+         [Install]\nWantedBy=multi-user.target\n"
+    )
+}
+
+pub fn openrc_core_script(bin: &str) -> String {
+    format!(
+        "#!/sbin/openrc-run\n# A-UI core. OpenRC isolation is weaker than systemd: no\n\
+         # namespace/syscall filtering; boundary is file perms +\n\
+         # socket 0660 + core authorization. Not equal strength.\n\
+         name=\"a-ui-core\"\ncommand=\"{bin}\"\ncommand_args=\"ui core\"\n\
+         export ABOX_RS_ALLOW_PROD_APPLY=1\ncommand_background=true\npidfile=\"/run/a-ui-core.pid\"\numask=077\n"
+    )
+}
+
+pub fn openrc_ui_script(bin: &str) -> String {
+    format!(
+        "#!/sbin/openrc-run\n# A-UI panel (unprivileged abox-ui user). OpenRC isolation\n\
+         # is weaker than systemd; see a-ui-core note.\n\
+         name=\"a-ui\"\ncommand=\"{bin}\"\ncommand_args=\"ui serve\"\n\
+         export ABOX_RS_ALLOW_PROD_APPLY=1\ncommand_user=\"abox-ui:abox-ui\"\ncommand_background=true\n\
+         pidfile=\"/run/a-ui.pid\"\numask=077\ncapabilities=\"\"\n"
+    )
+}
+
+/// Files A-UI owns, per init family. Default: written but
+/// NOT enabled and nothing listens until the operator
+/// explicitly enables the units (P2 menu).
+pub fn install_files(root: &Path, init: Init, bin: &str) -> io::Result<Vec<String>> {
+    // Create/validate the abox-ui system identity first
+    // (production root only; sandbox roots are a no-op), or
+    // a-ui.service cannot start and the core peer check has
+    // no uid to pin (P1 real-device defect).
+    let (_gid, mut identity_notes) = service::ensure_ui_identity(root)?;
+    let files: Vec<(String, String, u32)> = match init {
+        Init::Systemd => vec![
+            (
+                "etc/systemd/system/a-ui-core.service".into(),
+                systemd_core_unit(bin),
+                0o644,
+            ),
+            (
+                "etc/systemd/system/a-ui.service".into(),
+                systemd_ui_unit(bin),
+                0o644,
+            ),
+        ],
+        Init::OpenRc => vec![
+            (
+                "etc/init.d/a-ui-core".into(),
+                openrc_core_script(bin),
+                0o755,
+            ),
+            ("etc/init.d/a-ui".into(), openrc_ui_script(bin), 0o755),
+        ],
+    };
+    let mut tx = tx::Tx::begin(root)?;
+    for (rel, text, mode) in &files {
+        if let Err(e) = tx.write(rel, text.as_bytes(), *mode) {
+            let _ = tx.rollback();
+            return Err(e);
+        }
+    }
+    tx.commit()?;
+    let logical: Vec<String> = files.iter().map(|(rel, _, _)| format!("/{rel}")).collect();
+    let refs: Vec<&str> = logical.iter().map(|s| s.as_str()).collect();
+    let mut notes = std::mem::take(&mut identity_notes);
+    notes.extend(crate::schema::record_specific_paths(root, "a-ui", &refs)?);
+    notes.push("A-UI units written, not enabled; nothing is listening".into());
+    if init == Init::OpenRc {
+        notes.push(
+            "OpenRC isolation is weaker than systemd (no namespace/syscall filtering)".into(),
+        );
+    }
+    Ok(notes)
+}
+
+/// Remove only A-UI's own unit files + panel state. Audit log
+/// is kept unless `drop_audit`; node configs untouched.
+pub fn uninstall_files(root: &Path, init: Init, drop_audit: bool) -> io::Result<Vec<String>> {
+    let _lock = tx::acquire_lock(root)?;
+    let rels: Vec<&str> = match init {
+        Init::Systemd => vec![
+            "etc/systemd/system/a-ui-core.service",
+            "etc/systemd/system/a-ui.service",
+        ],
+        Init::OpenRc => vec!["etc/init.d/a-ui-core", "etc/init.d/a-ui"],
+    };
+    let mut notes = Vec::new();
+    for rel in rels {
+        match std::fs::remove_file(root.join(rel)) {
+            Ok(()) => notes.push(format!("removed {rel}")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    match std::fs::remove_file(root.join(STATE_REL)) {
+        Ok(()) => notes.push(format!("removed {STATE_REL}")),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    if drop_audit {
+        match std::fs::remove_file(root.join(AUDIT_REL)) {
+            Ok(()) => notes.push(format!("removed {AUDIT_REL}")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    } else {
+        notes.push(format!("audit log kept at {AUDIT_REL}"));
+    }
+    crate::schema::forget_family(root, "a-ui")?;
+    Ok(notes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn fixture(tag: &str) -> PathBuf {
+        let r = std::env::temp_dir().join(format!(
+            "abox-aui-{tag}-{}-{}",
+            std::process::id(),
+            random_hex(4).unwrap()
+        ));
+        let _ = std::fs::remove_dir_all(&r);
+        std::fs::create_dir_all(r.join("etc/ddr/users.d")).unwrap();
+        std::fs::create_dir_all(r.join("usr/local/etc/xray")).unwrap();
+        std::fs::write(
+            r.join("usr/local/etc/xray/config.json"),
+            r#"{"inbounds":[{"tag":"vless-in","protocol":"vless","settings":{"clients":[]}}]}"#,
+        )
+        .unwrap();
+        let reg = json!({"core":"xray","tag":"vless-in","protocol":"vless","users":[
+            {"name":"alice","uuid":"11111111-1111-4111-8111-111111111111",
+             "email":"vless-in/alice","secret":"alicepw","quota_gb":1.0,
+             "blocked":"quota","used_up":2000000000i64,"used_down":0}
+        ]});
+        users::write_registry(&r, &reg).unwrap();
+        r
+    }
+
+    fn enroll(core: &mut Core, role: Role, now: i64) -> (String, String) {
+        let token = create_enroll(&core.root, role, now).unwrap();
+        let resp = core.handle(
+            &json!({"v":1,"op":"auth.enroll","args":{"token":token}}),
+            None,
+            now,
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        (
+            resp["result"]["session"].as_str().unwrap().to_string(),
+            resp["result"]["csrf"].as_str().unwrap().to_string(),
+        )
+    }
+
+    #[test]
+    fn enroll_once_session_revoke_and_audit_no_secret() {
+        let r = fixture("enroll");
+        let mut core = Core::new(r.clone());
+        let token = create_enroll(&r, Role::Owner, 1000).unwrap();
+        let req = json!({"v":1,"op":"auth.enroll","args":{"token":token}});
+        let resp = core.handle(&req, None, 1000);
+        assert_eq!(resp["ok"], true, "{resp}");
+        // Replay of the same one-time token fails.
+        let replay = core.handle(&req, None, 1000);
+        assert_eq!(replay["ok"], false, "{replay}");
+        let session = resp["result"]["session"].as_str().unwrap().to_string();
+        let csrf = resp["result"]["csrf"].as_str().unwrap().to_string();
+        let out = core.handle(
+            &json!({"v":1,"op":"auth.logout","session":session,"csrf":csrf,"args":{}}),
+            None,
+            1001,
+        );
+        assert_eq!(out["ok"], true, "{out}");
+        let after = core.handle(
+            &json!({"v":1,"op":"status.read","session":session,"csrf":csrf,"args":{}}),
+            None,
+            1002,
+        );
+        assert_eq!(after["ok"], false, "revoked session accepted: {after}");
+        let audit = std::fs::read_to_string(r.join(AUDIT_REL)).unwrap();
+        assert!(!audit.contains(&token), "token leaked into audit");
+        assert!(!audit.contains(&session), "session leaked into audit");
+        let state = std::fs::read_to_string(r.join(STATE_REL)).unwrap();
+        assert!(!state.contains(&token), "token stored in clear");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn forged_role_unknown_op_and_viewer_write_denied() {
+        let r = fixture("authz");
+        let mut core = Core::new(r.clone());
+        let (session, csrf) = enroll(&mut core, Role::Viewer, 1000);
+        // Forged role field is an unknown field, rejected.
+        let forged = core.handle(
+            &json!({"v":1,"op":"user.remove","session":session,"csrf":csrf,
+                    "role":"owner","idem":"k1",
+                    "args":{"core":"xray","tag":"vless-in","name":"alice"}}),
+            None,
+            1000,
+        );
+        assert_eq!(forged["ok"], false, "{forged}");
+        let unknown = core.handle(
+            &json!({"v":1,"op":"shell.exec","session":session,"csrf":csrf,"args":{}}),
+            None,
+            1000,
+        );
+        assert_eq!(unknown["ok"], false, "{unknown}");
+        let write = core.handle(
+            &json!({"v":1,"op":"user.disable","session":session,"csrf":csrf,"idem":"k2",
+                    "args":{"core":"xray","tag":"vless-in","name":"alice"}}),
+            None,
+            1000,
+        );
+        assert_eq!(write["ok"], false, "viewer write accepted: {write}");
+        let bad_csrf = core.handle(
+            &json!({"v":1,"op":"status.read","session":session,"csrf":"nope","args":{}}),
+            None,
+            1000,
+        );
+        assert_eq!(bad_csrf["ok"], false, "{bad_csrf}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn write_idempotent_and_limit_clears_quota_block() {
+        let r = fixture("idem");
+        let mut core = Core::new(r.clone());
+        let refreshes = std::sync::Arc::new(AtomicUsize::new(0));
+        let counter = refreshes.clone();
+        core.refresh = Box::new(move |_notes| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        });
+        let (session, csrf) = enroll(&mut core, Role::Operator, 1000);
+        let req = json!({"v":1,"op":"user.set_limit","session":session,"csrf":csrf,
+                         "idem":"op-1",
+                         "args":{"core":"xray","tag":"vless-in","name":"alice",
+                                 "kind":"quota","value":10.0}});
+        let first = core.handle(&req, None, 1000);
+        assert_eq!(first["ok"], true, "{first}");
+        let second = core.handle(&req, None, 1000);
+        assert_eq!(second["ok"], true, "{second}");
+        assert_eq!(
+            refreshes.load(Ordering::SeqCst),
+            1,
+            "idem replay re-executed"
+        );
+        let reg = users::load_registry(&r, "xray", "vless-in")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reg["users"][0]["quota_gb"], 10.0);
+        assert_eq!(reg["users"][0]["blocked"], "", "quota block not cleared");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn audit_failure_blocks_mutation() {
+        let r = fixture("auditfail");
+        let mut core = Core::new(r.clone());
+        let (session, csrf) = enroll(&mut core, Role::Operator, 1000);
+        // Audit path becomes a directory: append must fail and
+        // the write must not happen (fail-closed).
+        let _ = std::fs::remove_file(r.join(AUDIT_REL));
+        std::fs::create_dir_all(r.join(AUDIT_REL)).unwrap();
+        let resp = core.handle(
+            &json!({"v":1,"op":"user.disable","session":session,"csrf":csrf,"idem":"k9",
+                    "args":{"core":"xray","tag":"vless-in","name":"alice"}}),
+            None,
+            1000,
+        );
+        assert_eq!(resp["ok"], false, "{resp}");
+        let reg = users::load_registry(&r, "xray", "vless-in")
+            .unwrap()
+            .unwrap();
+        assert_ne!(reg["users"][0]["disabled"], true, "mutated without audit");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn set_limit_restart_failure_rolls_back() {
+        let r = fixture("rollback");
+        let _lock = tx::acquire_lock(&r).unwrap();
+        let mut restart =
+            |_unit: &str, _notes: &mut Vec<String>| Err(io::Error::other("restart boom"));
+        let mut hy2 = |_logins: &[&str]| Ok(());
+        let err = set_user_limit(
+            &r,
+            "xray",
+            "vless-in",
+            "alice",
+            &LimitChange::Quota(99.0),
+            &mut restart,
+            &mut hy2,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("rolled back"), "{err}");
+        let reg = users::load_registry(&r, "xray", "vless-in")
+            .unwrap()
+            .unwrap();
+        assert_eq!(reg["users"][0]["quota_gb"], 1.0, "registry not rolled back");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn concurrent_writes_serialize() {
+        let r = fixture("conc");
+        let mut core = Core::new(r.clone());
+        let (session, csrf) = enroll(&mut core, Role::Operator, 1000);
+        let core = std::sync::Arc::new(std::sync::Mutex::new(core));
+        let mut joins = Vec::new();
+        for i in 0..4 {
+            let core = core.clone();
+            let (session, csrf) = (session.clone(), csrf.clone());
+            joins.push(std::thread::spawn(move || {
+                let req = json!({"v":1,"op":"user.set_limit","session":session,"csrf":csrf,
+                                 "idem":format!("conc-{i}"),
+                                 "args":{"core":"xray","tag":"vless-in","name":"alice",
+                                         "kind":"quota","value":20.0 + i as f64}});
+                let mut guard = core.lock().unwrap();
+                guard.handle(&req, None, 1000)
+            }));
+        }
+        for j in joins {
+            let resp = j.join().unwrap();
+            assert_eq!(resp["ok"], true, "{resp}");
+        }
+        let reg = users::load_registry(&r, "xray", "vless-in")
+            .unwrap()
+            .unwrap();
+        let q = reg["users"][0]["quota_gb"].as_f64().unwrap();
+        assert!((20.0..24.0).contains(&q), "final quota {q}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn oversize_frame_and_peer_uid_rejected() {
+        let r = fixture("frame");
+        let mut core = Core::new(r.clone());
+        core.allowed_uid = Some(424242);
+        let denied = core.handle(
+            &json!({"v":1,"op":"status.read","session":"x","csrf":"y","args":{}}),
+            Some(1000),
+            1000,
+        );
+        assert_eq!(denied["ok"], false, "{denied}");
+        // Oversize frame over a real socket pair.
+        let (mut client, server) = UnixStream::pair().unwrap();
+        let core = std::sync::Arc::new(std::sync::Mutex::new(core));
+        let handle = std::thread::spawn(move || handle_conn(server, &core));
+        client
+            .write_all(&((MAX_FRAME as u32 + 1).to_be_bytes()))
+            .unwrap();
+        let mut hdr = [0u8; 4];
+        client.read_exact(&mut hdr).unwrap();
+        let len = u32::from_be_bytes(hdr) as usize;
+        let mut buf = vec![0u8; len];
+        client.read_exact(&mut buf).unwrap();
+        assert!(String::from_utf8_lossy(&buf).contains("too large"));
+        drop(client);
+        handle.join().unwrap();
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn install_uninstall_units_manifest_and_modes() {
+        let r = fixture("units");
+        std::fs::create_dir_all(r.join("etc/systemd/system")).unwrap();
+        let notes = install_files(&r, Init::Systemd, "/usr/local/bin/abox-rs").unwrap();
+        assert!(notes.iter().any(|n| n.contains("not enabled")), "{notes:?}");
+        let ui = std::fs::read_to_string(r.join("etc/systemd/system/a-ui.service")).unwrap();
+        assert!(ui.contains("User=abox-ui"));
+        // P1 real-device defect: units must carry the prod
+        // gate env or core exits 4 in a restart loop.
+        assert!(
+            ui.contains("Environment=ABOX_RS_ALLOW_PROD_APPLY=1"),
+            "{ui}"
+        );
+        let core_unit =
+            std::fs::read_to_string(r.join("etc/systemd/system/a-ui-core.service")).unwrap();
+        assert!(
+            core_unit.contains("Environment=ABOX_RS_ALLOW_PROD_APPLY=1"),
+            "{core_unit}"
+        );
+        assert!(openrc_core_script("/bin/x").contains("ABOX_RS_ALLOW_PROD_APPLY=1"));
+        assert!(openrc_ui_script("/bin/x").contains("ABOX_RS_ALLOW_PROD_APPLY=1"));
+        // Socket group helper: chgrp to our own gid works and
+        // is observable (production target is abox-ui's gid).
+        {
+            use std::os::unix::fs::MetadataExt;
+            let f = r.join("grp-probe");
+            std::fs::write(&f, b"x").unwrap();
+            let gid = std::fs::metadata(&f).unwrap().gid();
+            chgrp_path(&f, gid).unwrap();
+            assert_eq!(std::fs::metadata(&f).unwrap().gid(), gid);
+        }
+        assert!(ui.contains("NoNewPrivileges=true"));
+        assert!(ui.contains("IPAddressDeny=any"));
+        let (rows, _) = crate::schema::load_managed(&r).unwrap();
+        assert!(
+            rows.iter().any(|row| row.srv == "a-ui"),
+            "manifest missing a-ui"
+        );
+        // State/audit files are 0600 root-owned: the abox-ui
+        // uid cannot read them (mode assertion; tests may run
+        // as root where reads would succeed regardless).
+        create_enroll(&r, Role::Owner, 1000).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(r.join(STATE_REL))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let notes = uninstall_files(&r, Init::Systemd, false).unwrap();
+        assert!(!r.join("etc/systemd/system/a-ui.service").exists());
+        assert!(notes.iter().any(|n| n.contains("audit log kept")));
+        assert!(r.join(AUDIT_REL).exists());
+        let (rows, _) = crate::schema::load_managed(&r).unwrap();
+        assert!(!rows.iter().any(|row| row.srv == "a-ui"));
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn service_argvs_both_inits() {
+        assert_eq!(
+            service_argvs(Init::Systemd, "restart", "xray").unwrap()[1],
+            vec!["systemctl", "restart", "xray"]
+        );
+        assert_eq!(
+            service_argvs(Init::OpenRc, "stop", "xray").unwrap()[0],
+            vec!["rc-service", "xray", "stop"]
+        );
+        assert!(service_argvs(Init::Systemd, "exec", "xray").is_err());
+    }
+}

@@ -183,6 +183,7 @@ pub const SERVICE_USERS: &[&str] = &[
     "abox-hysteria",
     "abox-shadowsocks",
     "abox-argo",
+    "abox-ui",
 ];
 
 const NOLOGIN_SHELLS: &[&str] = &["/usr/sbin/nologin", "/sbin/nologin", "/bin/false"];
@@ -455,6 +456,16 @@ pub fn ensure_service_identity(
 /// instead of being silently used. Production root only.
 pub fn ensure_argo_identity(root: &Path) -> io::Result<(Option<u32>, Vec<String>)> {
     ensure_identity_for_user(root, "abox-argo")
+}
+
+/// A-UI panel identity. Same fail-closed rules; created by
+/// `ui install` so a-ui.service can start and the core socket
+/// peer check has a real uid to pin. Recorded in
+/// .created-service-users like the core identities, so the
+/// full uninstall removes it; `ui uninstall` alone keeps it
+/// (same convention as core service users on partial removal).
+pub fn ensure_ui_identity(root: &Path) -> io::Result<(Option<u32>, Vec<String>)> {
+    ensure_identity_for_user(root, "abox-ui")
 }
 
 fn ensure_identity_for_user(root: &Path, user: &str) -> io::Result<(Option<u32>, Vec<String>)> {

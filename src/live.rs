@@ -106,6 +106,7 @@ pub const ABOX_SERVICE_USERS: &[&str] = &[
     "abox-hysteria",
     "abox-shadowsocks",
     "abox-argo",
+    "abox-ui",
 ];
 
 /// H-05: a curl URL value (--url value / --url=value) may only

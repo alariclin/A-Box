@@ -107,6 +107,7 @@ pub const FAMILIES: &[&str] = &[
     "shadowsocks",
     "xray-latest",
     "cn-block",
+    "a-ui",
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -177,6 +178,9 @@ pub fn family_paths(srv: &str, init: Init) -> io::Result<Vec<&'static str>> {
         // Derived blacklist artifacts (abox-cn.json, ss-cn.acl, ...);
         // no unit of its own, so no init-family suffix below.
         "cn-block" => vec!["/etc/ddr/cn-block"],
+        // A-UI panel units only; state/audit under /etc/ddr are
+        // panel-owned files handled by aui::uninstall_files.
+        "a-ui" => vec![],
         other => return Err(invalid(format!("unknown family {other}"))),
     };
     match (srv, init) {
@@ -195,6 +199,11 @@ pub fn family_paths(srv: &str, init: Init) -> io::Result<Vec<&'static str>> {
             v.extend(["/etc/init.d/xray-latest", "/etc/conf.d/xray-latest"])
         }
         ("cn-block", _) => {}
+        ("a-ui", Init::Systemd) => v.extend([
+            "/etc/systemd/system/a-ui-core.service",
+            "/etc/systemd/system/a-ui.service",
+        ]),
+        ("a-ui", Init::OpenRc) => v.extend(["/etc/init.d/a-ui-core", "/etc/init.d/a-ui"]),
         _ => unreachable!(),
     }
     Ok(v)

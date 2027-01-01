@@ -176,7 +176,11 @@ jobs:
             # size is not a constraint, raise the gate).
             # Restored opt=s, measured 5,335,624 B local musl
             # (2026-12-28); gate 5,300,000 -> 5,600,000.
-            max_size: 5600000
+            # A-UI P1 (2027-01-01, user-approved): core control
+            # plane lands in the same binary; measured P0 shell
+            # increment +41,120 B with zero gate headroom, gate
+            # 5,600,000 -> 5,900,000, re-measured every phase.
+            max_size: 5900000
           - arch: aarch64
             target: aarch64-unknown-linux-musl
             # v211 opt=s: sweep fixes measured 4,407,128 B in CI

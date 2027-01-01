@@ -160,7 +160,8 @@ fn main() {
         let text = String::from_utf8_lossy(&data);
         let min: String = text
             .lines()
-            .map(|l| l.trim_start())
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
         fs::write(out_dir.join(format!("{name}.lz")), lzss(min.as_bytes()))

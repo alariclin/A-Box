@@ -713,11 +713,7 @@ impl Core {
                 {
                     return Err(invalid("user.remove needs confirm=true"));
                 }
-                let (core, tag, name) = (
-                    arg_str(args, "core")?,
-                    arg_str(args, "tag")?,
-                    arg_str(args, "name")?,
-                );
+                let (core, tag, name) = core_tag_name(args)?;
                 let done = match op {
                     "user.remove" => users::remove_user(&root, &core, &tag, &name)?,
                     _ => users::set_user_disabled(&root, &core, &tag, &name, op == "user.disable")?,
@@ -741,11 +737,7 @@ impl Core {
                 if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
                     return Err(invalid(format!("{op} needs confirm=true")));
                 }
-                let (core, tag, name) = (
-                    arg_str(args, "core")?,
-                    arg_str(args, "tag")?,
-                    arg_str(args, "name")?,
-                );
+                let (core, tag, name) = core_tag_name(args)?;
                 let mut reg = users::load_registry(&root, &core, &tag)?
                     .ok_or_else(|| invalid(format!("no registry {core}/{tag}")))?;
                 let snapshot = reg.clone();
@@ -819,11 +811,7 @@ impl Core {
             }
             "user.export" => {
                 check_args(args, &["core", "tag", "name", "sub_token"])?;
-                let (core, tag, name) = (
-                    arg_str(args, "core")?,
-                    arg_str(args, "tag")?,
-                    arg_str(args, "name")?,
-                );
+                let (core, tag, name) = core_tag_name(args)?;
                 let reg = users::load_registry(&root, &core, &tag)?
                     .ok_or_else(|| invalid(format!("no registry {core}/{tag}")))?;
                 let user = reg["users"]
@@ -858,7 +846,7 @@ impl Core {
                             "name": n.name, "kind": n.kind.label(),
                             "fidelity": if lossy.is_empty() { "Exact" } else { "Lossy" },
                             "omissions": lossy, "link": link,
-                            "qr_svg": qr_svg(&link),
+                            "qr": qr_rows(&link),
                         })),
                         Err(reason) => links.push(json!({
                             "name": n.name, "kind": n.kind.label(),
@@ -931,21 +919,26 @@ fn new_uuid() -> io::Result<String> {
     ))
 }
 
-/// QR as compact SVG (frontend shows it once next to the link).
-fn qr_svg(text: &str) -> String {
+/// QR module rows ("1"/"0" strings); frontend builds the SVG.
+fn qr_rows(text: &str) -> Vec<String> {
     let Ok(m) = ops::qr_encode(text) else {
-        return String::new();
+        return Vec::new();
     };
-    let mut d = String::new();
-    for y in 0..m.size {
-        for x in 0..m.size {
-            if m.get(x, y) {
-                d.push_str(&format!("M{} {}h1v1h-1z", x + 4, y + 4));
-            }
-        }
-    }
-    let s = m.size + 8;
-    format!("<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 {s} {s}'><rect width='{s}' height='{s}' fill='#fff'/><path d='{d}' fill='#000'/></svg>")
+    (0..m.size)
+        .map(|y| {
+            (0..m.size)
+                .map(|x| if m.get(x, y) { '1' } else { '0' })
+                .collect()
+        })
+        .collect()
+}
+
+fn core_tag_name(args: &Value) -> io::Result<(String, String, String)> {
+    Ok((
+        arg_str(args, "core")?,
+        arg_str(args, "tag")?,
+        arg_str(args, "name")?,
+    ))
 }
 
 fn check_args(args: &Value, allowed: &[&str]) -> io::Result<()> {

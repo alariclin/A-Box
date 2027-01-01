@@ -13051,7 +13051,17 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         if live_allowed(g) {
                             let root = g.root.clone();
                             core.refresh = Box::new(move |notes| {
-                                notes.extend(toolbox::rebuild_subscription(&root, "")?);
+                                // Panel semantics: mutation+restart
+                                // already applied; a stale-subscription
+                                // refresh failure is a loud warning
+                                // note, not a fake op failure (the
+                                // change is live either way).
+                                match toolbox::rebuild_subscription(&root, "") {
+                                    Ok(n) => notes.extend(n),
+                                    Err(e) => notes.push(format!(
+                                        "WARNING subscription refresh failed (links may be stale): {e}"
+                                    )),
+                                }
                                 Ok(())
                             });
                             let root = g.root.clone();

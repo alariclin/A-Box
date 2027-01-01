@@ -360,9 +360,13 @@ fn cookie_value(cookie: &Option<String>, name: &str) -> Option<String> {
 /// One typed RPC round-trip to the core. The UI never sees
 /// config files; session/CSRF/role checks happen in core.
 fn rpc(cfg: &WebConfig, req: Value) -> Result<Value, u16> {
+    rpc_timeout(cfg, req, 5)
+}
+
+fn rpc_timeout(cfg: &WebConfig, req: Value, secs: u64) -> Result<Value, u16> {
     let mut stream = UnixStream::connect(&cfg.socket_path).map_err(|_| 502u16)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(secs)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(secs)));
     let payload = req.to_string();
     stream
         .write_all(&(payload.len() as u32).to_be_bytes())
@@ -504,9 +508,10 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
             }
             let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
             let idem = body.get("idem").and_then(|v| v.as_str()).unwrap_or("");
-            match rpc(
+            match rpc_timeout(
                 cfg,
                 json!({"v":1,"op":op,"session":session,"csrf":csrf,"idem":idem,"args":args}),
+                30,
             ) {
                 Ok(v) if v["ok"] == true => Response::json(200, v["result"].clone()),
                 Ok(v) => {
@@ -547,7 +552,7 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
 }
 
 fn handle_conn(mut stream: TcpStream, cfg: &WebConfig) {
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(35)));
     let deadline = Instant::now() + cfg.total_deadline;
     match parse_request(&mut stream, cfg, deadline) {
         Ok(req) => {

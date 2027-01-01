@@ -77,7 +77,8 @@ fn toolbox_body_zh_exact() {
 12.  修改节点 SNI                           16.  指定 IP 连接（只让名单 IP 连）
 
 17.  自定义快捷键                           18.  SSH 只用密钥登录（关密码）
-19.  屏蔽大陆域名与 IP                       0.  返回主菜单
+19.  屏蔽大陆域名与 IP                      20.  A-UI 网页管理面板（只读）
+ 0.  返回主菜单
 ";
     assert_eq!(body, expected);
 }
@@ -120,13 +121,14 @@ fn labels_and_groups_six_langs() {
     assert_eq!(menu::main_rows()[0], vec![1, 6]);
     assert_eq!(menu::main_rows()[10], vec![0]);
     assert_eq!(menu::toolbox_rows()[0], vec![1, 5]);
-    assert_eq!(menu::toolbox_rows()[9], vec![19, 0]);
-    assert_eq!(menu::toolbox_prompt("zh"), "请选择 [0-19]：");
+    assert_eq!(menu::toolbox_rows()[9], vec![19, 20]);
+    assert_eq!(menu::toolbox_rows()[10], vec![0]);
+    assert_eq!(menu::toolbox_prompt("zh"), "请选择 [0-20]：");
     assert_eq!(
         menu::toolbox_prompt("fa"),
-        "انتخاب \u{2067}[۰ تا ۱۹]\u{2069}: "
+        "انتخاب \u{2067}[۰ تا ۲۰]\u{2069}: "
     );
-    assert_eq!(menu::toolbox_prompt("ru"), "Выберите [0–19]: ");
+    assert_eq!(menu::toolbox_prompt("ru"), "Выберите [0–20]: ");
 }
 
 #[test]

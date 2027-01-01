@@ -78,11 +78,13 @@ fn toolbox_numbering_matches_bash() {
             "shortcut",
             "ssh-key-only",
             "cn-block",
+            "a-ui",
             "back",
         ]
     );
-    // Anchors unchanged: 16/17/18/19/0, symmetric rows.
-    assert_eq!(menu::toolbox_rows()[9], vec![19, 0]);
+    // Anchors unchanged: 16/17/18/19, 20 A-UI pairs with 19, 0 alone.
+    assert_eq!(menu::toolbox_rows()[9], vec![19, 20]);
+    assert_eq!(menu::toolbox_rows()[10], vec![0]);
     assert_eq!(menu::main_rows()[0], vec![1, 6]);
     assert_eq!(
         menu::find(menu::TOOLBOX_ITEMS, 13).unwrap().label,
@@ -120,9 +122,11 @@ fn toolbox_numbering_matches_bash() {
     assert!(zh.contains("13.  配置备份 / 恢复"), "{zh}");
     assert!(
         zh.lines()
-            .last()
-            .unwrap()
-            .contains("19.  屏蔽大陆域名与 IP"),
+            .any(|l| l.contains("19.  屏蔽大陆域名与 IP") && l.contains("20.  A-UI")),
+        "{zh}"
+    );
+    assert!(
+        zh.lines().last().unwrap().contains("0.  返回主菜单"),
         "{zh}"
     );
 }

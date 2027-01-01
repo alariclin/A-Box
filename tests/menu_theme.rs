@@ -116,15 +116,16 @@ fn plain_render_byte_identical_and_colored_strips_to_it() {
                 plain
             );
             // Colored layout is the plain layout plus escapes only:
-            // same padding, 17|18 one row, 19|0 last row.
+            // same padding, 17|18 and 19|20 rows, 0 alone last (toolbox).
             let colored = menu::render_two_column_themed(items, lang, Theme::colored());
             assert_eq!(strip_ansi(&colored), plain, "lang={lang}");
             let rows: Vec<&str> = plain.lines().collect();
             assert!(rows.iter().any(|r| r.contains("17.") && r.contains("18.")));
             let last = rows.last().unwrap();
-            if items.len() == 20 {
-                // Toolbox: 19|0 share the last row.
-                assert!(last.contains("19.") && last.contains("0."), "{last}");
+            if items.len() == 21 && rows.iter().any(|r| r.contains("20.")) {
+                // Toolbox: 19|20 share a row, 0 alone last.
+                assert!(rows.iter().any(|r| r.contains("19.") && r.contains("20.")));
+                assert!(last.starts_with("0."), "{last}");
             } else {
                 // Main menu: 21 items, 0 = exit alone on the last row.
                 assert!(last.starts_with("0."), "{last}");
@@ -187,6 +188,6 @@ fn piped_menu_is_plain_with_banner_and_old_text() {
             "{out}"
         );
         assert!(out.contains("请输入选项编号："), "{out}");
-        assert!(out.contains("请选择 [0-19]："), "{out}");
+        assert!(out.contains("请选择 [0-20]："), "{out}");
     }
 }

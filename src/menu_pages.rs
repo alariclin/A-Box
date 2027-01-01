@@ -1206,6 +1206,61 @@ pub fn ssh() -> Page {
     )
 }
 
+/// Toolbox 20 A-UI panel page. Labels are six-language tables
+/// (main.rs carries no hardcoded zh literals by policy).
+pub fn a_ui(status: Text) -> Page {
+    Page::new(
+        same("A-UI"),
+        vec![
+            (
+                1,
+                table([
+                    "启用 A-UI 面板（仅本机 127.0.0.1:18080）",
+                    "啟用 A-UI 面板（僅本機 127.0.0.1:18080）",
+                    "Enable A-UI panel (loopback 127.0.0.1:18080)",
+                    "A-UI パネルを有効化（127.0.0.1:18080）",
+                    "Включить панель A-UI (127.0.0.1:18080)",
+                    "فعال‌سازی پنل A-UI (127.0.0.1:18080)",
+                ]),
+            ),
+            (
+                2,
+                table([
+                    "停用 A-UI 面板",
+                    "停用 A-UI 面板",
+                    "Disable A-UI panel",
+                    "A-UI パネルを無効化",
+                    "Отключить панель A-UI",
+                    "غیرفعال‌سازی پنل A-UI",
+                ]),
+            ),
+            (
+                3,
+                table([
+                    "生成一次性登录令牌（enroll，10 分钟）",
+                    "產生一次性登入令牌（enroll，10 分鐘）",
+                    "Generate one-time login token (enroll, 10 min)",
+                    "ワンタイムログイントークン生成（enroll、10分）",
+                    "Создать одноразовый токен входа (enroll, 10 мин)",
+                    "ساخت توکن ورود یک‌بارمصرف (enroll، ۱۰ دقیقه)",
+                ]),
+            ),
+            (
+                4,
+                table([
+                    "查看 A-UI 状态",
+                    "查看 A-UI 狀態",
+                    "A-UI status",
+                    "A-UI の状態",
+                    "Статус A-UI",
+                    "وضعیت A-UI",
+                ]),
+            ),
+        ],
+    )
+    .notes(vec![status])
+}
+
 /// Toolbox 19 cn_block_menu (15-fusion.sh): title carries the
 /// user-fixed subtitle, description is the fixed explain text.
 pub fn cn_block(lang: &str, status: Text) -> Page {

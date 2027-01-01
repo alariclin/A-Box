@@ -161,17 +161,18 @@ fn menu_layout_numeric_symmetric_19_0_last() {
     // Main: 1..=20 then 0 last, all numeric, unique.
     let main_ns: Vec<u32> = menu::MAIN_ITEMS.iter().map(|i| i.n).collect();
     assert_eq!(main_ns, (1..=20).chain([0]).collect::<Vec<_>>());
-    // Toolbox: 1..=19 then 0, 10 symmetric rows of 2.
+    // Toolbox: 1..=20 then 0, 10 symmetric rows of 2 + 0 alone.
     let tb_ns: Vec<u32> = menu::TOOLBOX_ITEMS.iter().map(|i| i.n).collect();
-    assert_eq!(tb_ns, (1..=19).chain([0]).collect::<Vec<_>>());
+    assert_eq!(tb_ns, (1..=20).chain([0]).collect::<Vec<_>>());
     let rows = menu::toolbox_rows();
-    assert_eq!(rows.len(), 10);
+    assert_eq!(rows.len(), 11);
     assert!(
-        rows.iter().all(|r| r.len() == 2),
+        rows[..10].iter().all(|r| r.len() == 2),
         "left/right equal: {rows:?}"
     );
     assert_eq!(rows[8], vec![17, 18], "17/18 follow 16");
-    assert_eq!(rows[9], vec![19, 0], "19/0 last row symmetric");
+    assert_eq!(rows[9], vec![19, 20], "19/20 symmetric");
+    assert_eq!(rows[10], vec![0], "0 alone last");
     assert_eq!(
         menu::find(menu::TOOLBOX_ITEMS, 19).unwrap().action,
         "cn-block"
@@ -190,9 +191,14 @@ fn menu_layout_numeric_symmetric_19_0_last() {
     );
     let rendered = menu::render_toolbox_body("en", menu::Theme::plain());
     let last = rendered.lines().last().unwrap();
-    assert!(last.contains("19.  Block mainland"), "{last}");
     assert!(last.trim_end().ends_with("0.  Back"), "{last}");
-    // Semantic rows: (1,5) first, (17,18) and (19,0) last.
+    assert!(
+        rendered
+            .lines()
+            .any(|l| l.contains("19.  Block mainland") && l.contains("20.  A-UI")),
+        "{rendered}"
+    );
+    // Semantic rows: (1,5) first, (17,18)/(19,20), 0 alone last.
     assert!(
         rendered.contains(" 1.  A-Check IP reputation check"),
         "{rendered}"
@@ -208,7 +214,7 @@ fn menu_layout_numeric_symmetric_19_0_last() {
         menu::parse_choice(menu::TOOLBOX_ITEMS, "0").unwrap().action,
         "back"
     );
-    for bad in ["P", "E", "T", "N", "", "-1", "20", "1x", "  "] {
+    for bad in ["P", "E", "T", "N", "", "-1", "21", "1x", "  "] {
         assert!(
             menu::parse_choice(menu::TOOLBOX_ITEMS, bad).is_none(),
             "{bad:?}"
@@ -257,8 +263,9 @@ fn menu_cli_toolbox_submenu_dispatch() {
     let (ok, out) = cli(&r, &["menu", "--json"]);
     assert!(ok, "{out}");
     let v: serde_json::Value = serde_json::from_str(out.trim()).unwrap();
-    assert_eq!(v["toolbox_rows"][9], json!([19, 0]));
-    assert_eq!(v["toolbox_items"].as_array().unwrap().len(), 20);
+    assert_eq!(v["toolbox_rows"][9], json!([19, 20]));
+    assert_eq!(v["toolbox_rows"][10], json!([0]));
+    assert_eq!(v["toolbox_items"].as_array().unwrap().len(), 21);
     assert_eq!(v["items"].as_array().unwrap().len(), 21);
     // EOF exits 0 (no hang).
     let (ok, _) = cli_stdin(&r, &["menu"], "");

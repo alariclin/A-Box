@@ -7117,6 +7117,61 @@ struct SniRadarOpts {
     quiet: bool,
 }
 
+/// Work-stealing parallel map for the SNI radar stages:
+/// `concurrency` workers pull the next item index from a shared
+/// atomic counter, so a slow probe never holds up a whole
+/// fixed-size batch the way the old chunks() barrier did (the
+/// batch waited for its slowest member before any worker could
+/// start the next batch). Results land in per-index slots and
+/// are returned in the original item order regardless of
+/// completion order, so downstream sorting/TSV bytes are
+/// identical to the sequential/chunked runs. A panicking item
+/// leaves its slot `None` (the old stage-1 join().unwrap_or
+/// (None) skip semantics) instead of aborting the whole run;
+/// `progress(done)` fires once per finished item with a
+/// 1-based completion count.
+fn sni_work_steal_map<T, R, F, P>(
+    items: &[T],
+    concurrency: usize,
+    progress: P,
+    f: F,
+) -> Vec<Option<R>>
+where
+    T: Sync,
+    R: Send,
+    F: Fn(&T) -> R + Sync,
+    P: Fn(usize) + Sync,
+{
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let workers = concurrency.max(1).min(items.len());
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let slots: Vec<std::sync::Mutex<Option<R>>> =
+        items.iter().map(|_| std::sync::Mutex::new(None)).collect();
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| loop {
+                let i = next.fetch_add(1, Ordering::Relaxed);
+                if i >= items.len() {
+                    break;
+                }
+                let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(&items[i])));
+                if let Ok(r) = r {
+                    *slots[i].lock().unwrap_or_else(|e| e.into_inner()) = Some(r);
+                }
+                progress(done.fetch_add(1, Ordering::Relaxed) + 1);
+            });
+        }
+    });
+    slots
+        .into_iter()
+        .map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner()))
+        .collect()
+}
+
 /// Built-in SNI radar (Bash `run_builtin_sni_radar`): stage 1
 /// curl-probes the candidate library concurrently (pinned,
 /// all-public-screened), stage 2 openssl-verifies the fastest
@@ -7175,70 +7230,81 @@ fn sni_radar(root: &std::path::Path, opts: &SniRadarOpts) -> std::io::Result<Vec
             opts.concurrency, opts.timeout_s, opts.verify_limit, opts.topn
         );
     }
-    // Stage 1: batched concurrency, Bash wait-per-batch shape.
+    // Stage 1: work-stealing concurrency (was Bash's
+    // wait-per-batch chunks() barrier: one slow candidate
+    // idled every other worker until its batch finished).
     struct Stage1 {
         domain: String,
         ip: std::net::IpAddr,
         metrics: probe::SniMetrics,
         raw_score: i64,
     }
-    let mut stage1: Vec<Stage1> = Vec::new();
-    let mut processed = 0usize;
-    for chunk in candidates.chunks(opts.concurrency.max(1)) {
-        let results: Vec<Option<Stage1>> = std::thread::scope(|scope| {
-            let handles: Vec<_> = chunk
-                .iter()
-                .map(|domain| {
-                    scope.spawn(move || {
-                        let (ip, metrics) = probe::sni_stage1_probe(
-                            domain,
-                            opts.timeout_s,
-                            tls13_flag,
-                            http2_flag,
-                            None,
-                            &|ip| health::valid_public_ip(&ip.to_string()),
-                        )?;
-                        let penalty = health::sni_probe_penalty(
-                            domain,
-                            &metrics.http_version,
-                            metrics.http_code,
-                        );
-                        let raw_score = health::sni_raw_score(
-                            metrics.app_s,
-                            metrics.start_s,
-                            metrics.total_s,
-                            penalty,
-                        )?;
-                        Some(Stage1 {
-                            domain: domain.clone(),
-                            ip,
-                            metrics,
-                            raw_score,
-                        })
-                    })
+    let valid = std::sync::atomic::AtomicUsize::new(0);
+    let last_printed = std::sync::Mutex::new(0usize);
+    let stage1_slots = sni_work_steal_map(
+        &candidates,
+        opts.concurrency,
+        |done| {
+            // Same cadence as the old per-batch line (every
+            // `concurrency` completions, plus the final one);
+            // the mutex + monotonic guard keep racing workers
+            // from printing a regressing count.
+            if opts.quiet || (done != total && done % opts.concurrency.max(1) != 0) {
+                return;
+            }
+            let mut last = last_printed.lock().unwrap_or_else(|e| e.into_inner());
+            if done > *last {
+                *last = done;
+                eprintln!(
+                    "\r[*] Stage 1 progress: {done}/{total} tested | valid={}",
+                    valid.load(std::sync::atomic::Ordering::Relaxed)
+                );
+            }
+        },
+        |domain| {
+            let probed = (|| {
+                let (ip, metrics) = probe::sni_stage1_probe(
+                    domain,
+                    opts.timeout_s,
+                    tls13_flag,
+                    http2_flag,
+                    None,
+                    &|ip| health::valid_public_ip(&ip.to_string()),
+                )?;
+                let penalty =
+                    health::sni_probe_penalty(domain, &metrics.http_version, metrics.http_code);
+                let raw_score = health::sni_raw_score(
+                    metrics.app_s,
+                    metrics.start_s,
+                    metrics.total_s,
+                    penalty,
+                )?;
+                Some(Stage1 {
+                    domain: domain.clone(),
+                    ip,
+                    metrics,
+                    raw_score,
                 })
-                .collect();
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or(None))
-                .collect()
-        });
-        processed += chunk.len();
-        stage1.extend(results.into_iter().flatten());
-        if !opts.quiet {
-            eprintln!(
-                "\r[*] Stage 1 progress: {processed}/{total} tested | valid={}",
-                stage1.len()
-            );
-        }
-    }
+            })();
+            if probed.is_some() {
+                valid.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+            probed
+        },
+    );
+    // Slots are in candidate order; flatten keeps exactly the
+    // old chunked collection order (sort below is total, so
+    // ranking was already order-insensitive, but keep it).
+    let mut stage1: Vec<Stage1> = stage1_slots.into_iter().flatten().flatten().collect();
     if stage1.is_empty() {
         return Err(werr(format!(
             "sni-run {profile}: no valid HTTPS/TLS results from {total} candidates (check DNS, routing, firewall, curl/OpenSSL)"
         )));
     }
     stage1.sort_by(|a, b| a.raw_score.cmp(&b.raw_score).then(a.domain.cmp(&b.domain)));
-    // Stage 2: openssl + ASN, sequential like Bash.
+    // Stage 2: openssl checks run in parallel below; the ASN
+    // lookups stay sequential (per-run cache + 429
+    // short-circuit semantics are order-dependent).
     let mut cache = std::collections::HashMap::new();
     let mut rate_limited = false;
     let (vps_asn, vps_country) = if opts.no_asn {
@@ -7264,12 +7330,35 @@ fn sni_radar(root: &std::path::Path, opts: &SniRadarOpts) -> std::io::Result<Vec
         country: String,
         org: String,
     }
-    let mut rows: Vec<Row> = Vec::new();
-    for (i, s1) in stage1.into_iter().take(opts.verify_limit).enumerate() {
-        if !opts.quiet && (i == 0 || (i + 1) % 20 == 0) {
-            eprintln!("\r[*] Stage 2 progress: {}/{}", i + 1, opts.verify_limit);
-        }
-        let check = probe::sni_openssl_check(&s1.domain, s1.ip, opts.timeout_s);
+    // verify_limit truncation first (unchanged), then the
+    // openssl checks fan out over the same work-stealing pool
+    // at opts.concurrency; results come back in verify order.
+    // A panicking check degrades to the failed triple (never a
+    // fabricated pass) instead of aborting the whole radar.
+    let verify: Vec<Stage1> = stage1.into_iter().take(opts.verify_limit).collect();
+    let last_printed2 = std::sync::Mutex::new(0usize);
+    let checks: Vec<probe::SniStage2> = sni_work_steal_map(
+        &verify,
+        opts.concurrency,
+        |done| {
+            if opts.quiet || (done != 1 && done % 20 != 0) {
+                return;
+            }
+            let mut last = last_printed2.lock().unwrap_or_else(|e| e.into_inner());
+            if done > *last {
+                *last = done;
+                eprintln!("\r[*] Stage 2 progress: {done}/{}", opts.verify_limit);
+            }
+        },
+        |s1| probe::sni_openssl_check(&s1.domain, s1.ip, opts.timeout_s),
+    )
+    .into_iter()
+    .map(|c| c.unwrap_or_else(probe::SniStage2::failed))
+    .collect();
+    let mut rows: Vec<Row> = Vec::with_capacity(verify.len());
+    for (s1, check) in verify.into_iter().zip(checks) {
+        // ASN lookup sequential in verify order: cache hits and
+        // the 429 rate_limited latch see exactly the old order.
         let (asn, country, org) = if opts.no_asn {
             (
                 "unknown".to_string(),
@@ -14359,20 +14448,55 @@ fn restart_deployed_services(
         return Ok(());
     }
     let mut exec = make_executor(g);
-    let run = |exec: &mut dyn apply::Executor,
-               action: &str,
-               unit: Option<&str>|
-     -> std::io::Result<apply::live::SvcReport> {
+    // Same action spellings for both inits; apply::live::openrc
+    // maps enable->rc-update add, is-active->rc-service status.
+    let mut run = |action: &str, unit: Option<&str>| -> std::io::Result<apply::live::SvcReport> {
         match init {
-            schema::Init::Systemd => apply::live::systemctl(&g.root, exec, action, unit),
+            schema::Init::Systemd => apply::live::systemctl(&g.root, &mut *exec, action, unit),
             schema::Init::OpenRc => {
-                apply::live::openrc(&g.root, exec, action, unit.unwrap_or_default())
+                apply::live::openrc(&g.root, &mut *exec, action, unit.unwrap_or_default())
             }
         }
     };
+    restart_cores_phased(
+        cores,
+        init == schema::Init::Systemd,
+        notes,
+        &mut run,
+        std::thread::sleep,
+    )
+}
+
+/// Phased live execution of the restart: daemon-reload once
+/// (systemd), then ALL cores enable, ALL cores restart, ONE
+/// shared 2s soak, then ALL cores is-active. The old per-core
+/// loop paid the 2s startup-death soak once per core (N cores
+/// = 2N seconds of pure sleep); every core still gets at
+/// least the full 2s between its own restart and its verdict
+/// (earlier cores get more, since later restarts happen
+/// inside their window), so the verdict semantics are
+/// unchanged. Failure attribution and error wording are
+/// byte-identical to the per-core loop; only the interleaving
+/// changed: an enable failure now stops before ANY core is
+/// restarted, and an is-active failure is reported after all
+/// cores were restarted. `restart_plan` (and thus the offline
+/// skipped note) deliberately keeps the old per-core listing.
+/// Split out with injected run/soak so tests can pin the
+/// phase order and the single soak without a live init.
+fn restart_cores_phased<F, S>(
+    cores: &[&str],
+    daemon_reload: bool,
+    notes: &mut Vec<String>,
+    run: &mut F,
+    soak: S,
+) -> std::io::Result<()>
+where
+    F: FnMut(&str, Option<&str>) -> std::io::Result<apply::live::SvcReport>,
+    S: FnOnce(std::time::Duration),
+{
     let committed = "deploy configs committed but service restart failed";
-    if init == schema::Init::Systemd {
-        match run(&mut *exec, "daemon-reload", None) {
+    if daemon_reload {
+        match run("daemon-reload", None) {
             Ok(rep) if matches!(rep.outcome, apply::live::SvcOutcome::Skipped(_)) => {
                 return Err(std::io::Error::other(format!(
                     "{committed}: daemon-reload skipped: {:?}",
@@ -14388,9 +14512,9 @@ fn restart_deployed_services(
             }
         }
     }
-    for c in cores {
-        for action in ["enable", "restart"] {
-            match run(&mut *exec, action, Some(c)) {
+    for action in ["enable", "restart"] {
+        for c in cores {
+            match run(action, Some(c)) {
                 Ok(rep) if matches!(rep.outcome, apply::live::SvcOutcome::Skipped(_)) => {
                     return Err(std::io::Error::other(format!(
                         "{committed}: {c} {action} skipped: {:?}",
@@ -14406,10 +14530,15 @@ fn restart_deployed_services(
                 }
             }
         }
+    }
+    if !cores.is_empty() {
         // Bash sleeps 2s before the is-active verdict so a core
-        // that dies on startup is not read as up.
-        std::thread::sleep(std::time::Duration::from_secs(2));
-        match run(&mut *exec, "is-active", Some(c)) {
+        // that dies on startup is not read as up; one shared
+        // soak after the last restart covers every core.
+        soak(std::time::Duration::from_secs(2));
+    }
+    for c in cores {
+        match run("is-active", Some(c)) {
             Ok(rep) => {
                 if matches!(rep.outcome, apply::live::SvcOutcome::Skipped(_)) {
                     return Err(std::io::Error::other(format!(
@@ -20382,6 +20511,331 @@ mod restart_plan_tests {
                 "rc-service xray restart",
                 "rc-service xray status",
             ]
+        );
+        // NOTE: restart_plan text (offline skipped note) keeps
+        // this per-core listing by design; live execution is
+        // phased instead -- pinned by the tests below.
+    }
+
+    type Events = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+    fn svc_report(
+        action: &str,
+        unit: Option<&str>,
+        outcome: apply::live::SvcOutcome,
+    ) -> apply::live::SvcReport {
+        apply::live::SvcReport {
+            unit: unit.unwrap_or_default().to_string(),
+            action: action.to_string(),
+            outcome,
+        }
+    }
+
+    /// Fake run/soak recording every step; `fail` maps
+    /// "action unit" to the outcome/error to inject there.
+    fn phased_run(
+        cores: &[&str],
+        daemon_reload: bool,
+        fail: Option<(&str, Result<apply::live::SvcOutcome, String>)>,
+    ) -> (std::io::Result<()>, Vec<String>, Vec<String>) {
+        let events: Events = Default::default();
+        let ev = events.clone();
+        let mut run = move |action: &str, unit: Option<&str>| {
+            let key = format!("{action} {}", unit.unwrap_or("-"));
+            ev.borrow_mut().push(key.clone());
+            if let Some((at, injected)) = &fail {
+                if key == *at {
+                    return match injected {
+                        Ok(outcome) => Ok(svc_report(action, unit, outcome.clone())),
+                        Err(msg) => Err(std::io::Error::other(msg.clone())),
+                    };
+                }
+            }
+            let outcome = if action == "is-active" {
+                apply::live::SvcOutcome::Active(true)
+            } else {
+                apply::live::SvcOutcome::Done
+            };
+            Ok(svc_report(action, unit, outcome))
+        };
+        let ev = events.clone();
+        let soak = move |d: std::time::Duration| {
+            ev.borrow_mut().push(format!("soak {}s", d.as_secs()));
+        };
+        let mut notes = Vec::new();
+        let result = restart_cores_phased(cores, daemon_reload, &mut notes, &mut run, soak);
+        let events = events.borrow().clone();
+        (result, events, notes)
+    }
+
+    #[test]
+    fn restart_phased_order_single_shared_soak() {
+        // systemd: daemon-reload, ALL enable, ALL restart, ONE
+        // 2s soak, ALL is-active (was per-core enable/restart/
+        // sleep2/is-active = 2 sleeps for 2 cores).
+        let (result, events, notes) = phased_run(&["xray", "hysteria"], true, None);
+        result.unwrap();
+        assert_eq!(
+            events,
+            vec![
+                "daemon-reload -",
+                "enable xray",
+                "enable hysteria",
+                "restart xray",
+                "restart hysteria",
+                "soak 2s",
+                "is-active xray",
+                "is-active hysteria",
+            ]
+        );
+        assert_eq!(
+            notes,
+            vec![
+                "live: daemon-reload=Done",
+                "live: xray:enable=Done",
+                "live: hysteria:enable=Done",
+                "live: xray:restart=Done",
+                "live: hysteria:restart=Done",
+                "live: xray:is-active=Active(true)",
+                "live: hysteria:is-active=Active(true)",
+            ]
+        );
+        // OpenRC: same phases, no daemon-reload (enable/is-active
+        // spellings map to rc-update add / rc-service status in
+        // apply::live::openrc).
+        let (result, events, _) = phased_run(&["xray", "hysteria"], false, None);
+        result.unwrap();
+        assert_eq!(
+            events,
+            vec![
+                "enable xray",
+                "enable hysteria",
+                "restart xray",
+                "restart hysteria",
+                "soak 2s",
+                "is-active xray",
+                "is-active hysteria",
+            ]
+        );
+        // No cores: daemon-reload still runs, no soak, no verdicts
+        // (old loop also never slept for an empty core list).
+        let (result, events, _) = phased_run(&[], true, None);
+        result.unwrap();
+        assert_eq!(events, vec!["daemon-reload -"]);
+    }
+
+    #[test]
+    fn restart_phased_failure_attribution_unchanged() {
+        // Restart failure: same wording, stops before soak and
+        // verdicts; the other core was already restarted.
+        let (result, events, _) = phased_run(
+            &["xray", "hysteria"],
+            true,
+            Some(("restart hysteria", Err("boom".to_string()))),
+        );
+        let e = result.unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "deploy configs committed but service restart failed: hysteria restart: boom"
+        );
+        assert_eq!(events.last().map(String::as_str), Some("restart hysteria"));
+        assert!(!events.iter().any(|e| e.starts_with("soak")));
+
+        // Enable failure now stops before ANY restart (phased
+        // semantics), wording unchanged.
+        let (result, events, _) = phased_run(
+            &["xray", "hysteria"],
+            false,
+            Some((
+                "enable hysteria",
+                Ok(apply::live::SvcOutcome::Skipped("unit missing".into())),
+            )),
+        );
+        let e = result.unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "deploy configs committed but service restart failed: hysteria enable skipped: Skipped(\"unit missing\")"
+        );
+        assert!(!events.iter().any(|e| e.starts_with("restart")));
+
+        // is-active verdict failure: reported after ALL cores
+        // restarted + the shared soak; later verdicts not run.
+        let (result, events, _) = phased_run(
+            &["xray", "hysteria"],
+            false,
+            Some(("is-active xray", Ok(apply::live::SvcOutcome::Active(false)))),
+        );
+        let e = result.unwrap_err();
+        assert_eq!(
+            e.to_string(),
+            "deploy configs committed but service restart failed: xray not active after restart"
+        );
+        assert!(events.iter().any(|e| e == "restart hysteria"));
+        assert_eq!(events.iter().filter(|e| e.starts_with("soak")).count(), 1);
+        assert_eq!(events.last().map(String::as_str), Some("is-active xray"));
+    }
+}
+
+#[cfg(test)]
+mod sni_parallel_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn work_steal_results_in_original_order() {
+        // Later items finish first; slots must still come back
+        // in item order (rows/TSV determinism), progress fires
+        // once per item ending at the total.
+        let items: Vec<usize> = (0..16).collect();
+        let progress: std::sync::Mutex<Vec<usize>> = Default::default();
+        let out = sni_work_steal_map(
+            &items,
+            8,
+            |done| progress.lock().unwrap().push(done),
+            |i| {
+                std::thread::sleep(std::time::Duration::from_millis((16 - i) as u64 * 2));
+                i * 10
+            },
+        );
+        let out: Vec<usize> = out.into_iter().map(|o| o.unwrap()).collect();
+        assert_eq!(out, (0..16).map(|i| i * 10).collect::<Vec<_>>());
+        let mut seen = progress.into_inner().unwrap();
+        seen.sort_unstable();
+        assert_eq!(seen, (1..=16).collect::<Vec<_>>());
+        // Empty input: no workers, no progress.
+        let out: Vec<Option<usize>> = sni_work_steal_map(&[], 8, |_| panic!("progress"), |i| *i);
+        assert!(out.is_empty());
+    }
+
+    #[test]
+    fn work_steal_respects_concurrency_cap_and_panic_slot() {
+        let in_flight = AtomicUsize::new(0);
+        let max_seen = AtomicUsize::new(0);
+        let items: Vec<usize> = (0..12).collect();
+        let out = sni_work_steal_map(
+            &items,
+            4,
+            |_| {},
+            |i| {
+                let now = in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+                max_seen.fetch_max(now, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(30));
+                in_flight.fetch_sub(1, Ordering::Relaxed);
+                *i
+            },
+        );
+        assert!(out.iter().all(|o| o.is_some()));
+        let max_seen = max_seen.load(Ordering::Relaxed);
+        assert!(max_seen <= 4, "cap exceeded: {max_seen}");
+        assert!(max_seen >= 2, "never actually parallel: {max_seen}");
+        // concurrency 0 clamps to 1 worker (old chunks(max(1))).
+        let in_flight = AtomicUsize::new(0);
+        let max_seen = AtomicUsize::new(0);
+        sni_work_steal_map(
+            &items[..4],
+            0,
+            |_| {},
+            |i| {
+                let now = in_flight.fetch_add(1, Ordering::Relaxed) + 1;
+                max_seen.fetch_max(now, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+                in_flight.fetch_sub(1, Ordering::Relaxed);
+                *i
+            },
+        );
+        assert_eq!(max_seen.load(Ordering::Relaxed), 1);
+        // A panicking item leaves only its own slot None (old
+        // stage-1 join().unwrap_or(None) skip), others survive.
+        let out = sni_work_steal_map(
+            &items[..6],
+            3,
+            |_| {},
+            |i| {
+                assert_ne!(*i, 2, "injected panic");
+                *i
+            },
+        );
+        assert_eq!(out, vec![Some(0), Some(1), None, Some(3), Some(4), Some(5)]);
+    }
+
+    #[test]
+    fn parallel_stage2_and_shared_soak_timing() {
+        // Fake openssl check: 16 items x 40ms. Serial (old
+        // stage 2) vs work-stealing at concurrency 8 (new).
+        let items: Vec<usize> = (0..16).collect();
+        let fake_check = |_: &usize| std::thread::sleep(std::time::Duration::from_millis(40));
+        let t = std::time::Instant::now();
+        for i in &items {
+            fake_check(i);
+        }
+        let serial = t.elapsed();
+        let t = std::time::Instant::now();
+        sni_work_steal_map(&items, 8, |_| {}, fake_check);
+        let parallel = t.elapsed();
+        eprintln!(
+            "BENCH stage2 fake openssl 16x40ms: serial={serial:?} parallel(conc=8)={parallel:?}"
+        );
+        assert!(
+            parallel < serial / 2,
+            "parallel {parallel:?} not < half of serial {serial:?}"
+        );
+
+        // Work-stealing vs old chunks() barrier, uneven items:
+        // one 200ms straggler + 15x25ms, concurrency 4. Chunked
+        // pays straggler batch + 3 more batches; stealing lets
+        // the other workers drain the queue during the straggler.
+        let durations: Vec<u64> = std::iter::once(200).chain([25; 15]).collect();
+        let t = std::time::Instant::now();
+        for chunk in durations.chunks(4) {
+            std::thread::scope(|scope| {
+                for d in chunk {
+                    scope.spawn(move || std::thread::sleep(std::time::Duration::from_millis(*d)));
+                }
+            });
+        }
+        let chunked = t.elapsed();
+        let t = std::time::Instant::now();
+        sni_work_steal_map(
+            &durations,
+            4,
+            |_| {},
+            |d| std::thread::sleep(std::time::Duration::from_millis(*d)),
+        );
+        let stolen = t.elapsed();
+        eprintln!(
+            "BENCH stage1 uneven 1x200ms+15x25ms conc=4: chunked={chunked:?} steal={stolen:?}"
+        );
+
+        // Shared soak: 3 cores, soak scaled 2s -> 100ms. Old
+        // per-core loop slept 3x; phased helper calls soak once
+        // (exact 2s value pinned in restart_phased_order test).
+        let t = std::time::Instant::now();
+        for _ in 0..3 {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        let old_soak = t.elapsed();
+        let mut notes = Vec::new();
+        let mut run = |action: &str, unit: Option<&str>| {
+            Ok(apply::live::SvcReport {
+                unit: unit.unwrap_or_default().to_string(),
+                action: action.to_string(),
+                outcome: if action == "is-active" {
+                    apply::live::SvcOutcome::Active(true)
+                } else {
+                    apply::live::SvcOutcome::Done
+                },
+            })
+        };
+        let t = std::time::Instant::now();
+        restart_cores_phased(&["a", "b", "c"], false, &mut notes, &mut run, |d| {
+            std::thread::sleep(d / 20)
+        })
+        .unwrap();
+        let new_soak = t.elapsed();
+        eprintln!("BENCH restart soak 3 cores (2s scaled to 100ms): per-core={old_soak:?} shared={new_soak:?}");
+        assert!(
+            new_soak < old_soak / 2,
+            "shared soak {new_soak:?} vs {old_soak:?}"
         );
     }
 }

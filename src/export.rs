@@ -274,6 +274,12 @@ impl IfEmpty for String {
 // ------------------------------------------------------------ collect
 
 struct Ctx {
+    // Per-collect invariants: one inbound's Reality public key and
+    // one certificate's facts do not change between its users.
+    // Computing them per node was O(users) X25519 scalar
+    // multiplications and certificate reads for one answer.
+    pubkey_memo: std::cell::RefCell<std::collections::HashMap<String, String>>,
+    cert_memo: std::cell::RefCell<std::collections::HashMap<String, (String, String, bool)>>,
     root: PathBuf,
     server: String,
     env: crate::envfile::EnvFile,
@@ -294,6 +300,25 @@ impl Ctx {
         list.iter()
             .find(|ib| ib.get("tag").and_then(|v| v.as_str()) == Some(tag))
             .cloned()
+    }
+    fn pubkey(&self, core_name: &str, tag: &str, ib: &Value) -> String {
+        let key = format!("{core_name}/{tag}");
+        if let Some(v) = self.pubkey_memo.borrow().get(&key) {
+            return v.clone();
+        }
+        let v = reality_pubkey(ib, &self.secrets);
+        self.pubkey_memo.borrow_mut().insert(key, v.clone());
+        v
+    }
+    fn cert(&self, rel: &str) -> (String, String, bool) {
+        if let Some(v) = self.cert_memo.borrow().get(rel) {
+            return v.clone();
+        }
+        let v = cert_facts(&self.root, rel);
+        self.cert_memo
+            .borrow_mut()
+            .insert(rel.to_string(), v.clone());
+        v
     }
     fn env_port(&self, key: &str, default: u16) -> u16 {
         self.env
@@ -358,7 +383,7 @@ fn build_node(
     n.short_id = s(ibv.pointer("/streamSettings/realitySettings/shortIds/0"))
         .if_empty_then(|| s(ibv.pointer("/tls/reality/short_id/0")))
         .if_empty_then(|| ctx.secrets.reality_short_id.clone());
-    n.public_key = reality_pubkey(&ibv, &ctx.secrets);
+    n.public_key = ctx.pubkey(core_name, tag, &ibv);
     n.flow = "xtls-rprx-vision".into();
     n.network = if network.is_empty() {
         "tcp".into()
@@ -506,7 +531,7 @@ fn build_node(
         let cert_rel = s(ibv.pointer("/tls/certificate_path"))
             .trim_start_matches('/')
             .to_string();
-        let (fp, pem, ed) = cert_facts(&ctx.root, &cert_rel);
+        let (fp, pem, ed) = ctx.cert(&cert_rel);
         n.fingerprint = fp;
         n.cert_pem = pem;
         n.cert_ed25519 = ed;
@@ -584,7 +609,7 @@ fn build_node(
                 domain
             };
             n.insecure = true;
-            let (fp, pem, ed) = cert_facts(&ctx.root, core::HY2_CERT_REL);
+            let (fp, pem, ed) = ctx.cert(core::HY2_CERT_REL);
             n.fingerprint = fp;
             n.cert_pem = pem;
             n.cert_ed25519 = ed;
@@ -721,6 +746,8 @@ pub fn collect(root: &Path, server: &str) -> io::Result<Collected> {
     let scfg = read_config(root, "etc/sing-box/config.json")?;
     let hy2_yaml = read_opt(root, "etc/hysteria/config.yaml")?.unwrap_or_default();
     let ctx = Ctx {
+        pubkey_memo: Default::default(),
+        cert_memo: Default::default(),
         root: root.to_path_buf(),
         server,
         hop_ports: crate::ops::hy2_hop_ports(env.get("HY2_CLASH_PORTS"), &hy2_yaml)

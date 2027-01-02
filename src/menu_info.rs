@@ -1079,51 +1079,76 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     let env = crate::envfile::parse_env(&read_state(root, "etc/ddr/.env"));
 
     // --- status matrix ---
-    // Probe parallelization: one batched systemctl call for all
-    // units, and the independent host probes (ss, fail2ban,
-    // docker x2, firewall) run concurrently -- redraw wall time
-    // is the slowest probe, not the sum. Each probe keeps its
-    // own 2s timeout and failure semantics; results are
-    // assigned in the original order.
-    let svc = services_running(
-        root,
-        &[
-            "xray",
-            "sing-box",
-            "hysteria",
-            "shadowsocks",
-            "argo",
-            "argo-vmess",
-            "argo-vless",
-            "abox-wallos-cftunnel",
-        ],
-    );
-    let (listen, fail2ban_run, wallos_docker, docker_run, fw_cell) = std::thread::scope(|scope| {
-        let listen = scope.spawn(|| listening(root));
-        let fail2ban = scope
-            .spawn(|| prod && in_path("fail2ban-client") && cmd_ok("fail2ban-client", &["ping"]));
-        let wallos = scope.spawn(|| {
-            // (container exists, container running)
-            if prod && in_path("docker") && cmd_ok("docker", &["container", "inspect", "wallos"]) {
-                (
-                    true,
-                    cmd_out("docker", &["inspect", "-f", "{{.State.Running}}", "wallos"]).trim()
-                        == "true",
-                )
-            } else {
-                (false, false)
-            }
+    // Probe parallelization: every independent probe runs in one
+    // scope -- the batched systemctl call, ss, fail2ban, the two
+    // Wallos inspects, docker info, firewall, plus the system
+    // and network sections (they depend only on root/lang/env;
+    // network's sole spawn is `ip -6`, system's first call
+    // probes virt/df). Redraw wall time is the slowest probe,
+    // not the sum. Each probe keeps its own 2s timeout and
+    // failure semantics; results are assigned in the original
+    // order, system/network fields merged at their original
+    // call points below.
+    let svc_names = [
+        "xray",
+        "sing-box",
+        "hysteria",
+        "shadowsocks",
+        "argo",
+        "argo-vmess",
+        "argo-vless",
+        "abox-wallos-cftunnel",
+    ];
+    let docker_gate = prod && in_path("docker");
+    let (svc, listen, fail2ban_run, wallos_docker, docker_run, fw_cell, system, network) =
+        std::thread::scope(|scope| {
+            let svc = scope.spawn(|| services_running(root, &svc_names));
+            let listen = scope.spawn(|| listening(root));
+            let fail2ban = scope.spawn(|| {
+                prod && in_path("fail2ban-client") && cmd_ok("fail2ban-client", &["ping"])
+            });
+            // Wallos (exists, running): the two inspects run
+            // concurrently and combine as before -- running is
+            // gated on exists. Not merged into one inspect: a
+            // single `inspect -f {{.State.Running}}` failure
+            // cannot distinguish "no container" from "exists
+            // proven, running probe failed", which the two-step
+            // form reads as (true, false) -> Stop; the merged
+            // form would read (false, false) and could flip the
+            // cell to Off when no .abox-state is present.
+            let wallos_exists = scope.spawn(move || {
+                docker_gate && cmd_ok("docker", &["container", "inspect", "wallos"])
+            });
+            let wallos_running = scope.spawn(move || {
+                docker_gate
+                    && cmd_out("docker", &["inspect", "-f", "{{.State.Running}}", "wallos"]).trim()
+                        == "true"
+            });
+            let docker = scope.spawn(move || docker_gate && cmd_ok("docker", &["info"]));
+            let fw = scope.spawn(|| firewall_cell(root, prod));
+            let system = scope.spawn(|| {
+                let mut p = PanelData::default();
+                collect_system(&mut p);
+                p
+            });
+            let network = scope.spawn(|| {
+                let mut p = PanelData::default();
+                collect_network(root, lang, &env, &mut p);
+                p
+            });
+            let wallos_exists = wallos_exists.join().unwrap_or(false);
+            let wallos_running = wallos_running.join().unwrap_or(false);
+            (
+                svc.join().unwrap_or_else(|_| vec![false; svc_names.len()]),
+                listen.join().unwrap_or_default(),
+                fail2ban.join().unwrap_or(false),
+                (wallos_exists, wallos_exists && wallos_running),
+                docker.join().unwrap_or(false),
+                fw.join().unwrap_or(Off),
+                system.join().unwrap_or_default(),
+                network.join().unwrap_or_default(),
+            )
         });
-        let docker = scope.spawn(|| prod && in_path("docker") && cmd_ok("docker", &["info"]));
-        let fw = scope.spawn(|| firewall_cell(root, prod));
-        (
-            listen.join().unwrap_or_default(),
-            fail2ban.join().unwrap_or(false),
-            wallos.join().unwrap_or((false, false)),
-            docker.join().unwrap_or(false),
-            fw.join().unwrap_or(Off),
-        )
-    });
     let (xst, xrun) = core_cell_running(
         root,
         "usr/local/bin/xray",
@@ -1313,8 +1338,26 @@ pub fn collect(root: &Path, lang: &str) -> PanelData {
     };
     d.cells[15] = fw_cell;
 
-    collect_system(&mut d);
-    collect_network(root, lang, &env, &mut d);
+    // System/network ran in the probe scope above on scratch
+    // PanelData; merge exactly the fields each section sets, at
+    // the original call points (d's fields are still default
+    // here), so the rendered bytes are unchanged.
+    d.os = system.os;
+    d.kernel = system.kernel;
+    d.virt = system.virt;
+    d.up_days = system.up_days;
+    d.cpu_model = system.cpu_model;
+    d.cpu_n = system.cpu_n;
+    d.mem_used = system.mem_used;
+    d.mem_tot = system.mem_tot;
+    d.disk = system.disk;
+    d.disk_kind = system.disk_kind;
+    d.ipv4 = network.ipv4;
+    d.geo = network.geo;
+    d.ipv6 = network.ipv6;
+    d.dns4 = network.dns4;
+    d.dns6 = network.dns6;
+    d.dns_mode = network.dns_mode;
     // M17: standalone shadowsocks is a node too.
     let (_, ssrun) = core_cell_running(
         root,

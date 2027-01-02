@@ -374,10 +374,38 @@ fn geo_mirror_pair(
     }
     let tag = field("upstream_tag").unwrap_or("unknown").to_string();
     let geosite = dl(exec, "geosite.dat", 67_108_864)?;
-    if tx::sha256_hex(&geosite) != want_geosite {
-        return Err("geo-mirror geosite.dat sha256 mismatch vs signed SHA256SUMS".into());
+    // Overlap the geosite hash with the geoip download: the
+    // software SHA-256 costs ~300ms on the current geosite.dat
+    // (~43MB/s measured), pure serial wall time between the two
+    // transfers. The Executor is &mut (not Sync) and curl
+    // --parallel is refused by the argv whitelist, so the
+    // downloads themselves stay serial single-URL calls; only
+    // the CPU leg moves to a scoped thread. Failure priority is
+    // unchanged: geosite mismatch is reported before any geoip
+    // download error, exactly as the serial order did. The one
+    // visible difference is that geoip is now attempted even
+    // when geosite mismatches -- stage-only bytes, deleted with
+    // the stage dir, never installed (install still requires
+    // both hashes to match the signed sums).
+    let (geosite_hash, geoip_res) = std::thread::scope(|scope| {
+        let hash = scope.spawn(|| tx::sha256_hex(&geosite));
+        let geoip_res = dl(exec, "geoip.dat", 67_108_864);
+        (hash.join(), geoip_res)
+    });
+    match geosite_hash {
+        Ok(got) if got == want_geosite => {}
+        Ok(_) => {
+            return Err("geo-mirror geosite.dat sha256 mismatch vs signed SHA256SUMS".into());
+        }
+        Err(_) => {
+            return Err(
+                "geo-mirror geosite.dat sha256 verification failed (hash thread panicked); \
+                 refusing mirror"
+                    .into(),
+            );
+        }
     }
-    let geoip = dl(exec, "geoip.dat", 67_108_864)?;
+    let geoip = geoip_res?;
     if tx::sha256_hex(&geoip) != want_geoip {
         return Err("geo-mirror geoip.dat sha256 mismatch vs signed SHA256SUMS".into());
     }
@@ -389,27 +417,57 @@ fn geo_mirror_pair(
 /// Same-origin integrity only -- catches truncation/corruption/
 /// wrong-file, NOT upstream compromise; callers must say so.
 fn geo_upstream_pair(exec: &mut dyn Executor, stage: &Path) -> io::Result<(Vec<u8>, Vec<u8>)> {
-    let mut downloaded = Vec::new();
-    for (name, url) in [("geosite.dat", GEOSITE_URL), ("geoip.dat", GEOIP_URL)] {
+    let dl_dat = |exec: &mut dyn Executor, name: &str, url: &str| -> io::Result<Vec<u8>> {
         let dest = stage.join(format!("upstream-{name}"));
         curl_download(exec, url, &dest, 120, 67_108_864)?;
-        let bytes = crate::safe_open::read_capped(&dest, crate::safe_open::CAP_LARGE_BYTES)?;
+        crate::safe_open::read_capped(&dest, crate::safe_open::CAP_LARGE_BYTES)
+    };
+    let dl_want = |exec: &mut dyn Executor, name: &str, url: &str| -> io::Result<String> {
         let sum_dest = stage.join(format!("{name}.sha256sum"));
         curl_download(exec, &format!("{url}.sha256sum"), &sum_dest, 60, 4096)?;
         let sum_body = crate::safe_open::read_capped_string(&sum_dest, 4096)?;
-        let want = parse_sha256sum(&sum_body, name)?;
-        let got = tx::sha256_hex(&bytes);
-        if got != want {
+        parse_sha256sum(&sum_body, name)
+    };
+    let mismatch = |name: &str, got: &str, want: &str| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "geo {name} sha256 mismatch (got {got}, upstream .sha256sum {want}); refusing install, retry next tick"
+            ),
+        )
+    };
+    let geosite = dl_dat(exec, "geosite.dat", GEOSITE_URL)?;
+    let want_geosite = dl_want(exec, "geosite.dat", GEOSITE_URL)?;
+    // Same hash/download overlap as the mirror leg: geosite
+    // hashing (~300ms software SHA-256) runs on a scoped thread
+    // while geoip downloads on this one. Error priority is the
+    // serial order's: geosite mismatch first, then the geoip
+    // download error, then geoip's sum/mismatch. Geoip is
+    // attempted even on geosite mismatch; its bytes are
+    // stage-only and never installed unless both verify.
+    let (geosite_hash, geoip_res) = std::thread::scope(|scope| {
+        let hash = scope.spawn(|| tx::sha256_hex(&geosite));
+        let geoip_res = dl_dat(exec, "geoip.dat", GEOIP_URL);
+        (hash.join(), geoip_res)
+    });
+    match geosite_hash {
+        Ok(got) if got == want_geosite => {}
+        Ok(got) => return Err(mismatch("geosite.dat", &got, &want_geosite)),
+        Err(_) => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!(
-                    "geo {name} sha256 mismatch (got {got}, upstream .sha256sum {want}); refusing install, retry next tick"
-                ),
+                "geo geosite.dat sha256 verification failed (hash thread panicked); \
+                 refusing install, retry next tick",
             ));
         }
-        downloaded.push(bytes);
     }
-    Ok((downloaded.remove(0), downloaded.remove(0)))
+    let geoip = geoip_res?;
+    let want_geoip = dl_want(exec, "geoip.dat", GEOIP_URL)?;
+    let got_geoip = tx::sha256_hex(&geoip);
+    if got_geoip != want_geoip {
+        return Err(mismatch("geoip.dat", &got_geoip, &want_geoip));
+    }
+    Ok((geosite, geoip))
 }
 
 /// Download via executor curl (argv, https proto pinned). Caller
@@ -3763,5 +3821,150 @@ mod sweep_v210_b_toolbox {
         } else {
             assert!(r.is_ok(), "{r:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod geo_hash_overlap_tests {
+    use super::*;
+    use std::collections::HashMap;
+
+    /// Serves `files` by URL basename into the curl -o target;
+    /// fails URLs containing a `fail` substring. Single-URL argv
+    /// only, like the production calls under test.
+    struct FakeDl {
+        files: HashMap<String, Vec<u8>>,
+        fail: Vec<String>,
+        log: Vec<String>,
+    }
+    impl Executor for FakeDl {
+        fn log(&self) -> Vec<String> {
+            self.log.clone()
+        }
+        fn run_stdin(&mut self, argv: &[&str], _stdin: &[u8]) -> io::Result<String> {
+            self.log.push(argv.join(" "));
+            let url = argv.last().copied().unwrap_or("");
+            if self.fail.iter().any(|f| url.contains(f.as_str())) {
+                return Err(io::Error::other(format!("fake download failed: {url}")));
+            }
+            let base = url.rsplit('/').next().unwrap_or("");
+            let dest = argv
+                .windows(2)
+                .find(|w| w[0] == "-o")
+                .map(|w| w[1].to_string())
+                .ok_or_else(|| io::Error::other("no -o"))?;
+            let bytes = self
+                .files
+                .get(base)
+                .ok_or_else(|| io::Error::other(format!("fake 404 {url}")))?;
+            fs::write(&dest, bytes)?;
+            Ok(String::new())
+        }
+    }
+
+    fn stage(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("abox-geo-overlap-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn upstream_geosite_mismatch_outranks_geoip_download_failure() {
+        // Geosite bytes do not match their .sha256sum AND the
+        // geoip download fails: the serial order reported the
+        // geosite mismatch (geoip was never attempted); the
+        // overlapped order attempts geoip but must still report
+        // the mismatch first.
+        let mut files = HashMap::new();
+        files.insert("geosite.dat".into(), b"site".to_vec());
+        files.insert(
+            "geosite.dat.sha256sum".into(),
+            format!("{}  geosite.dat\n", tx::sha256_hex(b"other")).into_bytes(),
+        );
+        let stage = stage("upstream-priority");
+        let mut exec = FakeDl {
+            files,
+            fail: vec!["geoip.dat".into()],
+            log: vec![],
+        };
+        let err = geo_upstream_pair(&mut exec, &stage).unwrap_err();
+        assert!(
+            err.to_string().contains("geosite.dat sha256 mismatch"),
+            "{err}"
+        );
+        assert!(
+            exec.log.iter().any(|l| l.contains("geoip.dat")),
+            "geoip download must overlap the geosite hash: {:?}",
+            exec.log
+        );
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn upstream_pair_ok() {
+        let mut files = HashMap::new();
+        files.insert("geosite.dat".into(), b"site".to_vec());
+        files.insert("geoip.dat".into(), b"ip".to_vec());
+        files.insert(
+            "geosite.dat.sha256sum".into(),
+            format!("{}  geosite.dat\n", tx::sha256_hex(b"site")).into_bytes(),
+        );
+        files.insert(
+            "geoip.dat.sha256sum".into(),
+            format!("{}  geoip.dat\n", tx::sha256_hex(b"ip")).into_bytes(),
+        );
+        let stage = stage("upstream-ok");
+        let mut exec = FakeDl {
+            files,
+            fail: vec![],
+            log: vec![],
+        };
+        let (site, ip) = geo_upstream_pair(&mut exec, &stage).unwrap();
+        assert_eq!(site, b"site");
+        assert_eq!(ip, b"ip");
+        let _ = fs::remove_dir_all(&stage);
+    }
+
+    #[test]
+    fn mirror_geosite_mismatch_outranks_geoip_download_failure() {
+        let seed = [7u8; 32];
+        let manifest = "upstream_repo=Loyalsoldier/v2ray-rules-dat\n\
+                        upstream_tag=202612152204\n\
+                        retrieved_at_utc=2026-12-16T00:33:08Z\n";
+        // Signed sums pin a geosite hash the served bytes do not
+        // match; geoip download also fails. Mismatch must win.
+        let sums = format!(
+            "{}  geoip.dat\n{}  geosite.dat\n{}  geo-manifest.txt\n",
+            tx::sha256_hex(b"ip"),
+            tx::sha256_hex(b"other"),
+            tx::sha256_hex(manifest.as_bytes())
+        );
+        let sig = ed25519::base64_encode(&ed25519::sign(&seed, sums.as_bytes()));
+        let mut files = HashMap::new();
+        files.insert("SHA256SUMS".into(), sums.into_bytes());
+        files.insert("SHA256SUMS.sig".into(), sig.into_bytes());
+        files.insert("geo-manifest.txt".into(), manifest.as_bytes().to_vec());
+        files.insert("geosite.dat".into(), b"site".to_vec());
+        let key = format!(
+            "test-geo:{}",
+            ed25519::base64_encode(&ed25519::public_key(&seed))
+        );
+        let now = geo_manifest_epoch("2026-12-16T01:33:08Z").unwrap();
+        let stage = stage("mirror-priority");
+        let mut exec = FakeDl {
+            files,
+            fail: vec!["geoip.dat".into()],
+            log: vec![],
+        };
+        let err = geo_mirror_pair(&mut exec, &stage, &[&key], now).unwrap_err();
+        assert!(err.contains("geosite.dat sha256 mismatch"), "{err}");
+        assert!(
+            exec.log.iter().any(|l| l.contains("geoip.dat")),
+            "geoip download must overlap the geosite hash: {:?}",
+            exec.log
+        );
+        let _ = fs::remove_dir_all(&stage);
     }
 }

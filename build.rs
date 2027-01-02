@@ -181,6 +181,10 @@ fn main() {
                 (": ", ":"),
                 (", ", ","),
                 ("> <", "><"),
+                (";}", "}"),
+                (" :", ":"),
+                ("( ", "("),
+                (" )", ")"),
             ] {
                 min = min.replace(from, to);
             }
@@ -191,62 +195,73 @@ fn main() {
 }
 
 /// LZSS: flag byte per 8 items (1=literal), match = 12-bit
-/// offset + 4-bit (len-3), window 4096. Greedy encoder.
+/// offset + 4-bit (len-3), window 4096. Optimal-parse DP
+/// encoder (build-time only; decoder aui_web::inflate).
 fn lzss(data: &[u8]) -> Vec<u8> {
+    use std::collections::HashMap;
+    let n = data.len();
+    let mut index: HashMap<[u8; 3], Vec<usize>> = HashMap::new();
+    let mut matches: Vec<Vec<(usize, usize)>> = vec![Vec::new(); n];
+    for i in 0..n {
+        if i + 3 <= n {
+            let key = [data[i], data[i + 1], data[i + 2]];
+            if let Some(cands) = index.get(&key) {
+                let mut best: HashMap<usize, usize> = HashMap::new();
+                for &j in cands.iter().rev().take(48) {
+                    if i - j > 4096 {
+                        continue;
+                    }
+                    let mut len = 0;
+                    while len < 18 && i + len < n && data[j + len % (i - j)] == data[i + len] {
+                        len += 1;
+                    }
+                    if len >= 3 {
+                        best.entry(len).or_insert(i - j);
+                    }
+                }
+                matches[i] = best.into_iter().collect();
+            }
+            index.entry(key).or_default().push(i);
+        }
+    }
+    let mut cost = vec![usize::MAX / 2; n + 1];
+    cost[n] = 0;
+    let mut choice = vec![(1usize, 0usize); n];
+    for i in (0..n).rev() {
+        let mut c = 9 + cost[i + 1];
+        let mut ch = (1usize, 0usize);
+        for &(len, off) in &matches[i] {
+            for ll in 3..=len {
+                let cc = 17 + cost[i + ll];
+                if cc < c {
+                    c = cc;
+                    ch = (ll, off);
+                }
+            }
+        }
+        cost[i] = c;
+        choice[i] = ch;
+    }
     let mut out = Vec::new();
     let mut i = 0;
-    while i < data.len() {
+    while i < n {
         let flag_pos = out.len();
         out.push(0);
         let mut flag = 0u8;
         for bit in 0..8 {
-            if i >= data.len() {
+            if i >= n {
                 break;
             }
-            let (mut best_len, mut best_off) = (0usize, 0usize);
-            let start = i.saturating_sub(4096);
-            for j in start..i {
-                let mut len = 0;
-                while len < 18 && i + len < data.len() && data[j + len % (i - j)] == data[i + len] {
-                    len += 1;
-                }
-                if len > best_len {
-                    best_len = len;
-                    best_off = i - j;
-                    if len >= 18 {
-                        break;
-                    }
-                }
-            }
-            // Lazy: a longer match starting one byte later wins.
-            if (3..18).contains(&best_len) && i + 1 < data.len() {
-                let start = (i + 1).saturating_sub(4096);
-                let mut next_len = 0usize;
-                for j in start..=i {
-                    let mut len = 0;
-                    while len < 18
-                        && i + 1 + len < data.len()
-                        && data[j + len % (i + 1 - j)] == data[i + 1 + len]
-                    {
-                        len += 1;
-                    }
-                    if len > next_len {
-                        next_len = len;
-                    }
-                }
-                if next_len > best_len + 1 {
-                    best_len = 0;
-                }
-            }
-            if best_len >= 3 {
-                let off = best_off - 1;
-                out.push((off >> 4) as u8);
-                out.push((((off & 0xf) << 4) | (best_len - 3)) as u8);
-                i += best_len;
-            } else {
+            let (len, off) = choice[i];
+            if off == 0 {
                 flag |= 1 << bit;
                 out.push(data[i]);
                 i += 1;
+            } else {
+                let o = off - 1;
+                out.push((o >> 4) as u8);
+                out.push((((o & 0xf) << 4) | (len - 3)) as u8);
+                i += len;
             }
         }
         out[flag_pos] = flag;

@@ -717,9 +717,9 @@ impl Core {
             // Static JSON: json! expansion here cost kilobytes.
             serde_json::from_str(match core {
                 // [traffic,quota,online,kick,ip,hwid,source]
-                "xray" => r#"["observed","enforced-soft","observed","unsupported","observed","unsupported","xray stats+IPs"]"#,
-                "hy2" => r#"["observed","enforced-soft","observed","enforced","observed","unsupported","hy2 /traffic+/online"]"#,
-                _ => r#"["unsupported","unsupported","unsupported","unsupported","unsupported","unsupported","no per-user API"]"#,
+                "xray" => r#"["observed","enforced-soft","observed","unsupported","observed","unsupported"]"#,
+                "hy2" => r#"["observed","enforced-soft","observed","enforced","observed","unsupported"]"#,
+                _ => r#"["unsupported","unsupported","unsupported","unsupported","unsupported","unsupported"]"#,
             })
             .unwrap_or_default()
         };
@@ -765,8 +765,6 @@ impl Core {
         }
         Ok(json!({
             "users": out,
-            "refresh_secs": 300,
-            "enforcement": "soft ~5min",
             "source_notes": source_notes,
         }))
     }
@@ -1801,7 +1799,6 @@ mod tests {
         assert_eq!(by("hy2")["capability"][1], "enforced-soft");
         assert_eq!(by("xray")["capability"][3], "unsupported");
         assert_eq!(by("hy2")["online"], Value::Null);
-        assert_eq!(resp["result"]["refresh_secs"], 300);
         let (os, oc) = enroll(&mut core, Role::Operator, now);
         let kick = json!({"core":"hy2","tag":"hy2-in","name":"bob","confirm":true});
         assert_eq!(

@@ -77,7 +77,7 @@ fn toolbox_body_zh_exact() {
 12.  修改节点 SNI                           16.  指定 IP 连接（只让名单 IP 连）
 
 17.  自定义快捷键                           18.  SSH 只用密钥登录（关密码）
-19.  屏蔽大陆域名与 IP                      20.  A-UI 网页管理面板（只读）
+19.  屏蔽大陆域名与 IP                      20.  A-UI 网页管理面板
  0.  返回主菜单
 ";
     assert_eq!(body, expected);

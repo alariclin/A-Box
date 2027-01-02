@@ -13003,7 +13003,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                 };
                 match sub {
                     "status" => Ok(vec![
-                        "A-UI read-only panel on 127.0.0.1:18080 when enabled".into(),
+                        "A-UI panel on 127.0.0.1:18080 when enabled".into(),
                         format!(
                             "units installed: {}",
                             g.root
@@ -13042,6 +13042,67 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // closed; `ui install` creates it.
                         if g.root == std::path::Path::new("/") && core.allowed_uid.is_none() {
                             return Err(werr("abox-ui service user missing; run ui install first"));
+                        }
+                        // P3: panel writes must take effect. Wire
+                        // real restart/refresh/service runners
+                        // under the same dual live gate as the
+                        // CLI (unit passes --live + env); without
+                        // it they stay would-run records.
+                        if live_allowed(g) {
+                            let root = g.root.clone();
+                            core.refresh = Box::new(move |notes| {
+                                // Panel semantics: mutation+restart
+                                // already applied; a stale-subscription
+                                // refresh failure is a loud warning
+                                // note, not a fake op failure (the
+                                // change is live either way).
+                                match toolbox::rebuild_subscription(&root, "") {
+                                    Ok(n) => notes.extend(n),
+                                    Err(e) => notes.push(format!(
+                                        "WARNING subscription refresh failed (links may be stale): {e}"
+                                    )),
+                                }
+                                Ok(())
+                            });
+                            let root = g.root.clone();
+                            // Throttle restarts per unit: rapid
+                            // panel writes must not trip systemd
+                            // start-limit and kill the live core.
+                            let last_restart: std::sync::Mutex<Option<std::time::Instant>> =
+                                std::sync::Mutex::new(None);
+                            core.restart = Box::new(move |unit, notes| {
+                                {
+                                    let mut last = last_restart.lock().unwrap();
+                                    if let Some(t) = *last {
+                                        let wait = std::time::Duration::from_secs(6)
+                                            .saturating_sub(t.elapsed());
+                                        if !wait.is_zero() {
+                                            std::thread::sleep(wait);
+                                        }
+                                    }
+                                    *last = Some(std::time::Instant::now());
+                                }
+                                let mut exec = apply::RealExecutor::with_timeout(
+                                    std::time::Duration::from_secs(240),
+                                );
+                                wsvc_live(
+                                    true,
+                                    &mut exec,
+                                    schema::Init::detect(&root),
+                                    "restart",
+                                    unit,
+                                    notes,
+                                )
+                            });
+                            core.service_runner = Box::new(|argv, notes| {
+                                let mut exec = apply::RealExecutor::with_timeout(
+                                    std::time::Duration::from_secs(240),
+                                );
+                                let refs: Vec<&str> = argv.iter().map(|a| a.as_str()).collect();
+                                apply::Executor::run(&mut exec, &refs)?;
+                                notes.push(format!("ran: {}", argv.join(" ")));
+                                Ok(())
+                            });
                         }
                         let sock = g.root.join("run/abox-ui/core.sock");
                         aui::serve_socket(&sock, core)?;

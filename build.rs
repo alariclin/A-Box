@@ -145,4 +145,90 @@ fn main() {
     }
     println!("cargo:rustc-env=ABOX_BUILD={build}");
     println!("cargo:rustc-env=ABOX_BUILD_EPOCH={epoch}");
+
+    // A-UI frontend assets: LZSS-compressed at build time so the
+    // embedded panel text costs ~40% of its plain size in the
+    // binary (aarch64 size gate). Sources stay plain/editable in
+    // src/aui_assets/; decoder is aui_web::inflate.
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+    for name in ["index.html", "app.css", "app.js"] {
+        let src = manifest_dir.join("src/aui_assets").join(name);
+        println!("cargo:rerun-if-changed={}", src.display());
+        let data = fs::read(&src).unwrap_or_else(|e| fail(format!("read {name}: {e}")));
+        // Strip per-line indentation (outside any string literal
+        // in these assets) before compressing.
+        let text = String::from_utf8_lossy(&data);
+        let min: String = text
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n");
+        fs::write(out_dir.join(format!("{name}.lz")), lzss(min.as_bytes()))
+            .unwrap_or_else(|e| fail(format!("write {name}.lz: {e}")));
+    }
+}
+
+/// LZSS: flag byte per 8 items (1=literal), match = 12-bit
+/// offset + 4-bit (len-3), window 4096. Greedy encoder.
+fn lzss(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let flag_pos = out.len();
+        out.push(0);
+        let mut flag = 0u8;
+        for bit in 0..8 {
+            if i >= data.len() {
+                break;
+            }
+            let (mut best_len, mut best_off) = (0usize, 0usize);
+            let start = i.saturating_sub(4096);
+            for j in start..i {
+                let mut len = 0;
+                while len < 18 && i + len < data.len() && data[j + len % (i - j)] == data[i + len] {
+                    len += 1;
+                }
+                if len > best_len {
+                    best_len = len;
+                    best_off = i - j;
+                    if len >= 18 {
+                        break;
+                    }
+                }
+            }
+            // Lazy: a longer match starting one byte later wins.
+            if (3..18).contains(&best_len) && i + 1 < data.len() {
+                let start = (i + 1).saturating_sub(4096);
+                let mut next_len = 0usize;
+                for j in start..=i {
+                    let mut len = 0;
+                    while len < 18
+                        && i + 1 + len < data.len()
+                        && data[j + len % (i + 1 - j)] == data[i + 1 + len]
+                    {
+                        len += 1;
+                    }
+                    if len > next_len {
+                        next_len = len;
+                    }
+                }
+                if next_len > best_len + 1 {
+                    best_len = 0;
+                }
+            }
+            if best_len >= 3 {
+                let off = best_off - 1;
+                out.push((off >> 4) as u8);
+                out.push((((off & 0xf) << 4) | (best_len - 3)) as u8);
+                i += best_len;
+            } else {
+                flag |= 1 << bit;
+                out.push(data[i]);
+                i += 1;
+            }
+        }
+        out[flag_pos] = flag;
+    }
+    out
 }

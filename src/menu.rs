@@ -704,12 +704,12 @@ pub const TOOLBOX_ITEMS: &[MenuItem] = &[
         20,
         "a-ui",
         [
-            "A-UI 网页管理面板（只读）",
-            "A-UI 網頁管理面板（唯讀）",
-            "A-UI web panel (read-only)",
-            "A-UI Webパネル（読み取り専用）",
-            "Веб-панель A-UI (только чтение)",
-            "پنل وب A-UI (فقط خواندنی)",
+            "A-UI 网页管理面板",
+            "A-UI 網頁管理面板",
+            "A-UI web panel",
+            "A-UI Webパネル",
+            "Веб-панель A-UI",
+            "پنل وب A-UI",
         ],
     ),
     item(

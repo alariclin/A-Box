@@ -360,9 +360,13 @@ fn cookie_value(cookie: &Option<String>, name: &str) -> Option<String> {
 /// One typed RPC round-trip to the core. The UI never sees
 /// config files; session/CSRF/role checks happen in core.
 fn rpc(cfg: &WebConfig, req: Value) -> Result<Value, u16> {
+    rpc_timeout(cfg, req, 5)
+}
+
+fn rpc_timeout(cfg: &WebConfig, req: Value, secs: u64) -> Result<Value, u16> {
     let mut stream = UnixStream::connect(&cfg.socket_path).map_err(|_| 502u16)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(secs)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(secs)));
     let payload = req.to_string();
     stream
         .write_all(&(payload.len() as u32).to_be_bytes())
@@ -421,19 +425,19 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
         ("GET" | "HEAD", "/") => Response {
             status: 200,
             content_type: "text/html; charset=utf-8",
-            body: INDEX_HTML.as_bytes().to_vec(),
+            body: asset("index.html"),
             extra_headers: Vec::new(),
         },
         ("GET" | "HEAD", "/app.css") => Response {
             status: 200,
             content_type: "text/css; charset=utf-8",
-            body: APP_CSS.as_bytes().to_vec(),
+            body: asset("app.css"),
             extra_headers: Vec::new(),
         },
         ("GET" | "HEAD", "/app.js") => Response {
             status: 200,
             content_type: "text/javascript; charset=utf-8",
-            body: APP_JS.as_bytes().to_vec(),
+            body: asset("app.js"),
             extra_headers: Vec::new(),
         },
         ("GET", "/api/status") => rpc_read(cfg, req, "status.read"),
@@ -473,6 +477,55 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
                 Err(status) => Response::err(status, "core unavailable"),
             }
         }
+
+        ("POST", "/api/op") => {
+            if let Err(status) = check_post_guard(req) {
+                return Response::err(status, "origin or content-type rejected");
+            }
+            let (Some(session), Some(csrf)) = (
+                cookie_value(&req.cookie, "a-ui-session"),
+                req.csrf_header.clone().filter(|s| !s.is_empty()),
+            ) else {
+                return Response::err(401, "login required");
+            };
+            let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
+                return Response::err(400, "bad json");
+            };
+            let op = body.get("op").and_then(|v| v.as_str()).unwrap_or("");
+            // Web layer whitelist; core re-checks role/CSRF/idem.
+            if !matches!(
+                op,
+                "user.add"
+                    | "user.remove"
+                    | "user.disable"
+                    | "user.enable"
+                    | "user.set_limit"
+                    | "user.reset_credential"
+                    | "user.sub_token"
+                    | "user.export"
+            ) {
+                return Response::err(400, "op not allowed");
+            }
+            let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
+            let idem = body.get("idem").and_then(|v| v.as_str()).unwrap_or("");
+            match rpc_timeout(
+                cfg,
+                json!({"v":1,"op":op,"session":session,"csrf":csrf,"idem":idem,"args":args}),
+                30,
+            ) {
+                Ok(v) if v["ok"] == true => Response::json(200, v["result"].clone()),
+                Ok(v) => {
+                    let e = v["error"].as_str().unwrap_or("core error").to_string();
+                    let status = if e.contains("needs") || e.contains("session") {
+                        403
+                    } else {
+                        400
+                    };
+                    Response::err(status, &e)
+                }
+                Err(status) => Response::err(status, "core unavailable"),
+            }
+        }
         ("POST", "/api/logout") => {
             if let Err(status) = check_post_guard(req) {
                 return Response::err(status, "origin or content-type rejected");
@@ -499,7 +552,7 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
 }
 
 fn handle_conn(mut stream: TcpStream, cfg: &WebConfig) {
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(35)));
     let deadline = Instant::now() + cfg.total_deadline;
     match parse_request(&mut stream, cfg, deadline) {
         Ok(req) => {
@@ -517,186 +570,52 @@ fn handle_conn(mut stream: TcpStream, cfg: &WebConfig) {
 }
 
 // ---------- embedded frontend (E pure white/grey) ----------
+// Assets live plain in src/aui_assets/, LZSS-compressed by
+// build.rs (aarch64 size gate); inflate is the mirror decoder.
 
-const INDEX_HTML: &str = r##"<!DOCTYPE html>
-<html lang="zh">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>A-UI</title>
-<link rel="stylesheet" href="/app.css">
-</head>
-<body>
-<header>
-<h1>A-UI</h1>
-<div class="bar">
-<select id="lang" aria-label="language">
-<option value="zh">中文</option>
-<option value="zh-tw">繁體中文</option>
-<option value="en">English</option>
-<option value="ja">日本語</option>
-<option value="ru">Русский</option>
-<option value="fa">فارسی</option>
-</select>
-<button id="logout" hidden></button>
-</div>
-</header>
-<main>
-<section id="login" hidden>
-<h2 id="login-title"></h2>
-<p id="login-note" class="muted"></p>
-<input id="token" type="password" autocomplete="off">
-<button id="login-btn"></button>
-<p id="login-err" class="bad"></p>
-</section>
-<div id="panel" hidden>
-<section><h2 id="h-overview"></h2><div id="overview"></div>
-<p id="soft-note" class="muted"></p></section>
-<section><h2 id="h-users"></h2><div id="users" class="scroll"></div></section>
-<section><h2 id="h-certs"></h2><div id="certs"></div></section>
-<section><h2 id="h-cap"></h2><div id="cap"></div></section>
-</div>
-</main>
-<script src="/app.js"></script>
-</body>
-</html>
-"##;
+fn inflate(data: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < data.len() {
+        let flag = data[i];
+        i += 1;
+        for bit in 0..8 {
+            if i >= data.len() {
+                break;
+            }
+            if flag & (1 << bit) != 0 {
+                out.push(data[i]);
+                i += 1;
+            } else {
+                if i + 1 >= data.len() {
+                    return out;
+                }
+                let off = (((data[i] as usize) << 4) | ((data[i + 1] as usize) >> 4)) + 1;
+                let len = ((data[i + 1] & 0xf) as usize) + 3;
+                i += 2;
+                let start = out.len().saturating_sub(off);
+                for k in 0..len {
+                    let b = out[start + k % off];
+                    out.push(b);
+                }
+            }
+        }
+    }
+    out
+}
 
-const APP_CSS: &str = r##"*{box-sizing:border-box}
-body{margin:0;font-family:system-ui,-apple-system,"Segoe UI",sans-serif;
-background:#fff;color:#1a1a1a;font-size:16px;line-height:1.55}
-header{text-align:center;padding:20px 16px 8px;border-bottom:1px solid #e5e5e5}
-h1{margin:0;font-size:28px;letter-spacing:.04em}
-h2{font-size:19px;text-align:center;margin:0 0 12px}
-.bar{display:flex;gap:8px;justify-content:center;margin-top:10px}
-main{max-width:880px;margin:0 auto;padding:16px}
-section{border:1px solid #e5e5e5;border-radius:10px;padding:16px;margin:0 0 16px;background:#fff}
-.muted{color:#666;font-size:14px}
-.bad{color:#c0392b}
-.warn{color:#9a6b00}
-.info{color:#1d5fa8}
-table{border-collapse:collapse;width:100%;font-size:15px}
-th,td{border-bottom:1px solid #eee;padding:7px 8px;text-align:left;white-space:nowrap}
-.scroll{overflow-x:auto}
-input{width:100%;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:8px;margin:8px 0}
-button,select{padding:8px 16px;font-size:15px;border:1px solid #ccc;border-radius:8px;background:#f7f7f7;cursor:pointer}
-.tag{display:inline-block;padding:1px 9px;border-radius:99px;font-size:13px;border:1px solid #ddd}
-.tag.red{color:#c0392b;border-color:#e6b0aa}
-.tag.yellow{color:#9a6b00;border-color:#e8d28a}
-.tag.blue{color:#1d5fa8;border-color:#a9c8e8}
-.kv{display:flex;gap:24px;justify-content:center;flex-wrap:wrap}
-.kv b{font-size:24px;display:block;text-align:center}
-.kv span{color:#666;font-size:14px}
-@media(max-width:480px){main{padding:10px}section{padding:12px}body{font-size:15px}th,td{padding:6px 5px;font-size:13.5px}}
-"##;
+fn asset(name: &str) -> Vec<u8> {
+    inflate(match name {
+        "index.html" => include_bytes!(concat!(env!("OUT_DIR"), "/index.html.lz")),
+        "app.css" => include_bytes!(concat!(env!("OUT_DIR"), "/app.css.lz")),
+        _ => include_bytes!(concat!(env!("OUT_DIR"), "/app.js.lz")),
+    })
+}
 
-const APP_JS: &str = r##""use strict";
-const T = {
-"zh":{login:"登录",note:"在本机终端生成一次性 enroll 令牌后粘贴到这里。令牌 10 分钟有效、只能用一次。",token:"enroll 令牌",go:"进入面板",bad:"令牌无效或已过期",overview:"状态总览",users:"用户",certs:"证书",cap:"能力说明",regs:"注册表",ucount:"用户数",soft:"配额与到期为软强制：超限或到期后约 5 分钟内由守卫封禁，不是立即断开。",name:"用户",core:"核心/标签",quota:"配额 GB",used:"已用 GB",expire:"到期",state:"状态",on:"正常",disabled:"已停用",blocked:"已封禁",never:"不限",path:"证书",days:"剩余天数",unknown:"未知",logout:"退出",enf:"已强制",obs:"仅观测",uns:"不支持",capAuth:"登录与会话（enroll 令牌、角色、审计）",capQuota:"配额 / 到期封禁（约 5 分钟生效）",capTraffic:"流量统计",capIp:"IP 数量限制 / HWID 绑定"},
-"zh-tw":{login:"登入",note:"在本機終端產生一次性 enroll 令牌後貼到這裡。令牌 10 分鐘有效、只能用一次。",token:"enroll 令牌",go:"進入面板",bad:"令牌無效或已過期",overview:"狀態總覽",users:"用戶",certs:"憑證",cap:"能力說明",regs:"註冊表",ucount:"用戶數",soft:"配額與到期為軟強制：超限或到期後約 5 分鐘內由守衛封禁，不是立即斷開。",name:"用戶",core:"核心/標籤",quota:"配額 GB",used:"已用 GB",expire:"到期",state:"狀態",on:"正常",disabled:"已停用",blocked:"已封禁",never:"不限",path:"憑證",days:"剩餘天數",unknown:"未知",logout:"退出",enf:"已強制",obs:"僅觀測",uns:"不支援",capAuth:"登入與會話（enroll 令牌、角色、審計）",capQuota:"配額 / 到期封禁（約 5 分鐘生效）",capTraffic:"流量統計",capIp:"IP 數量限制 / HWID 綁定"},
-"en":{login:"Sign in",note:"Generate a one-time enroll token in the local terminal and paste it here. Valid 10 minutes, single use.",token:"enroll token",go:"Open panel",bad:"Invalid or expired token",overview:"Overview",users:"Users",certs:"Certificates",cap:"Capabilities",regs:"Registries",ucount:"Users",soft:"Quota and expiry are soft enforcement: the guard blocks within about 5 minutes after the limit, not an instant disconnect.",name:"User",core:"Core / tag",quota:"Quota GB",used:"Used GB",expire:"Expires",state:"State",on:"Active",disabled:"Disabled",blocked:"Blocked",never:"Unlimited",path:"Certificate",days:"Days left",unknown:"Unknown",logout:"Sign out",enf:"Enforced",obs:"Observed only",uns:"Unsupported",capAuth:"Login & sessions (enroll token, roles, audit)",capQuota:"Quota / expiry blocking (~5 min)",capTraffic:"Traffic statistics",capIp:"IP-count limit / HWID binding"},
-"ja":{login:"ログイン",note:"ローカル端末でワンタイム enroll トークンを生成し、ここに貼り付けてください。10分間・1回のみ有効。",token:"enroll トークン",go:"パネルを開く",bad:"トークンが無効または期限切れ",overview:"概要",users:"ユーザー",certs:"証明書",cap:"機能の説明",regs:"レジストリ",ucount:"ユーザー数",soft:"クォータと期限はソフト強制です：超過・期限後約5分以内にガードが遮断します。即時切断ではありません。",name:"ユーザー",core:"コア/タグ",quota:"クォータ GB",used:"使用 GB",expire:"期限",state:"状態",on:"有効",disabled:"無効化",blocked:"遮断中",never:"無制限",path:"証明書",days:"残り日数",unknown:"不明",logout:"ログアウト",enf:"強制",obs:"観測のみ",uns:"未対応",capAuth:"ログインとセッション（enroll、ロール、監査）",capQuota:"クォータ/期限の遮断（約5分）",capTraffic:"トラフィック統計",capIp:"IP数制限 / HWID バインド"},
-"ru":{login:"Вход",note:"Создайте одноразовый enroll-токен в локальном терминале и вставьте сюда. Действует 10 минут, один раз.",token:"enroll-токен",go:"Открыть панель",bad:"Недействительный или просроченный токен",overview:"Обзор",users:"Пользователи",certs:"Сертификаты",cap:"Возможности",regs:"Реестры",ucount:"Пользователи",soft:"Квота и срок — мягкое принуждение: страж блокирует в течение ~5 минут после превышения, не мгновенное отключение.",name:"Пользователь",core:"Ядро / тег",quota:"Квота ГБ",used:"Использовано ГБ",expire:"Истекает",state:"Состояние",on:"Активен",disabled:"Отключён",blocked:"Заблокирован",never:"Безлимит",path:"Сертификат",days:"Осталось дней",unknown:"Неизвестно",logout:"Выйти",enf:"Принудительно",obs:"Только наблюдение",uns:"Не поддерживается",capAuth:"Вход и сессии (enroll, роли, аудит)",capQuota:"Блокировка по квоте/сроку (~5 мин)",capTraffic:"Статистика трафика",capIp:"Лимит IP / привязка HWID"},
-"fa":{login:"ورود",note:"در ترمینال محلی یک توکن enroll یک‌بارمصرف بسازید و اینجا بچسبانید. ۱۰ دقیقه معتبر و فقط یک بار.",token:"توکن enroll",go:"باز کردن پنل",bad:"توکن نامعتبر یا منقضی",overview:"نمای کلی",users:"کاربران",certs:"گواهی‌ها",cap:"قابلیت‌ها",regs:"رجیستری‌ها",ucount:"کاربران",soft:"سهمیه و انقضا اجرای نرم است: نگهبان حدود ۵ دقیقه پس از عبور مسدود می‌کند، قطع فوری نیست.",name:"کاربر",core:"هسته/برچسب",quota:"سهمیه GB",used:"مصرف GB",expire:"انقضا",state:"وضعیت",on:"فعال",disabled:"غیرفعال",blocked:"مسدود",never:"نامحدود",path:"گواهی",days:"روز باقی‌مانده",unknown:"نامشخص",logout:"خروج",enf:"اجباری",obs:"فقط مشاهده",uns:"پشتیبانی نمی‌شود",capAuth:"ورود و نشست (enroll، نقش‌ها، ممیزی)",capQuota:"مسدودسازی سهمیه/انقضا (~۵ دقیقه)",capTraffic:"آمار ترافیک",capIp:"محدودیت IP / اتصال HWID"}
-};
-let lang = new URLSearchParams(location.search).get("lang") || "zh";
-if (!T[lang]) lang = "zh";
-const $ = id => document.getElementById(id);
-function t(k){ return T[lang][k] || T.zh[k] || k; }
-function el(tag, text, cls){ const e=document.createElement(tag); if(text!=null)e.textContent=text; if(cls)e.className=cls; return e; }
-function csrf(){ const m=document.cookie.match(/(?:^|; )a-ui-csrf=([^;]*)/); return m?m[1]:""; }
-async function api(path, opts){
-  opts = opts || {}; opts.headers = Object.assign({"X-AUI-CSRF": csrf()}, opts.headers||{});
-  const r = await fetch(path, opts);
-  if (!r.ok) throw new Error(String(r.status));
-  return r.json();
+#[cfg(test)]
+fn app_js() -> String {
+    String::from_utf8_lossy(&asset("app.js")).into_owned()
 }
-function applyText(){
-  document.documentElement.lang = lang;
-  $("lang").value = lang;
-  $("login-title").textContent = t("login");
-  $("login-note").textContent = t("note");
-  $("token").placeholder = t("token");
-  $("login-btn").textContent = t("go");
-  $("h-overview").textContent = t("overview");
-  $("h-users").textContent = t("users");
-  $("h-certs").textContent = t("certs");
-  $("h-cap").textContent = t("cap");
-  $("soft-note").textContent = t("soft");
-  $("logout").textContent = t("logout");
-}
-function table(head, rows){
-  const tb = el("table"); const tr = el("tr");
-  head.forEach(h => tr.appendChild(el("th", h)));
-  tb.appendChild(tr);
-  rows.forEach(r => { const row = el("tr");
-    r.forEach(c => { const td = el("td");
-      if (c && c.tag) { const s = el("span", c.text, "tag " + c.cls); td.appendChild(s); }
-      else td.textContent = c == null ? "" : String(c);
-      row.appendChild(td); });
-    tb.appendChild(row); });
-  return tb;
-}
-async function load(){
-  let status;
-  try { status = await api("/api/status"); }
-  catch(e){ $("login").hidden = false; $("panel").hidden = true; $("logout").hidden = true; return; }
-  $("login").hidden = true; $("panel").hidden = false; $("logout").hidden = false;
-  const ov = $("overview"); ov.textContent = "";
-  const kv = el("div", null, "kv");
-  [[status.registries, t("regs")],[status.users, t("ucount")]].forEach(pair => {
-    const d = el("div"); d.appendChild(el("b", String(pair[0])));
-    d.appendChild(el("span", pair[1])); kv.appendChild(d);
-  });
-  ov.appendChild(kv);
-  const users = (await api("/api/users")).users || [];
-  const urows = users.map(u => {
-    const used = ((u.used_up||0) + (u.used_down||0)) / 1073741824;
-    const state = u.blocked ? {tag:1,text:t("blocked")+" ("+u.blocked+")",cls:"red"}
-      : u.disabled ? {tag:1,text:t("disabled"),cls:"yellow"}
-      : {tag:1,text:t("on"),cls:"blue"};
-    return [u.name, (u.core||"") + " / " + (u.tag||""),
-      u.quota_gb ? String(u.quota_gb) : t("never"), used.toFixed(2),
-      u.expire_at ? new Date(u.expire_at*1000).toLocaleDateString() : t("never"), state];
-  });
-  const u = $("users"); u.textContent = "";
-  u.appendChild(table([t("name"),t("core"),t("quota"),t("used"),t("expire"),t("state")], urows));
-  const certs = (await api("/api/certs")).certs || [];
-  const crows = certs.map(c => [c.path,
-    c.days_remaining == null ? t("unknown")
-      : {tag:1, text:String(c.days_remaining),
-         cls: c.days_remaining < 7 ? "red" : c.days_remaining < 30 ? "yellow" : "blue"}]);
-  const c = $("certs"); c.textContent = "";
-  c.appendChild(table([t("path"), t("days")], crows));
-  const cap = $("cap"); cap.textContent = "";
-  cap.appendChild(table(["", ""], [
-    [t("capAuth"), {tag:1,text:t("enf"),cls:"blue"}],
-    [t("capQuota"), {tag:1,text:t("obs"),cls:"yellow"}],
-    [t("capTraffic"), {tag:1,text:t("obs"),cls:"yellow"}],
-    [t("capIp"), {tag:1,text:t("uns"),cls:"red"}]
-  ]));
-}
-$("login-btn").addEventListener("click", async () => {
-  $("login-err").textContent = "";
-  try {
-    await api("/api/login", {method:"POST",
-      headers:{"Content-Type":"application/json"},
-      body: JSON.stringify({token: $("token").value.trim()})});
-    $("token").value = "";
-    load();
-  } catch(e){ $("login-err").textContent = t("bad"); }
-});
-$("logout").addEventListener("click", async () => {
-  try { await api("/api/logout", {method:"POST",
-    headers:{"Content-Type":"application/json"}, body:"{}"}); } catch(e){}
-  load();
-});
-$("lang").addEventListener("change", () => {
-  lang = $("lang").value; applyText(); load();
-});
-applyText();
-load();
-"##;
 
 #[cfg(test)]
 mod tests {
@@ -816,8 +735,8 @@ mod tests {
         // XSS: registry valid_name rejects markup names, and
         // the frontend only assigns data via textContent.
         assert!(!resp.contains("\"secret\""), "secret leaked: {resp}");
-        assert!(APP_JS.contains("textContent"));
-        assert!(!APP_JS.contains("innerHTML"), "innerHTML in frontend");
+        assert!(app_js().contains("textContent"));
+        assert!(!app_js().contains("innerHTML"), "innerHTML in frontend");
         // Missing CSRF header: 401.
         let resp = raw(
             port,
@@ -933,5 +852,55 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3), "slow conn held");
         assert!(resp.contains("400"), "{resp}");
         let _ = Path::new(&root);
+    }
+
+    #[test]
+    fn p3_write_route_guards() {
+        let (_root, port, token) = fixture();
+        let (session, csrf) = login(port, &token);
+        let body = json!({"op":"user.disable","idem":"w1",
+            "args":{"core":"xray","tag":"vless-in","name":"alice"}})
+        .to_string();
+        // Viewer session: core role gate -> 403.
+        let resp = raw(
+            port,
+            format!(
+                "POST /api/op HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+                 Cookie: a-ui-session={session}\r\nX-AUI-CSRF: {csrf}\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("403"), "{resp}");
+        // Missing CSRF header -> 401 before core.
+        let resp = raw(
+            port,
+            format!(
+                "POST /api/op HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+                 Cookie: a-ui-session={session}\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("401"), "{resp}");
+        // Non-whitelisted op -> 400.
+        let body2 = json!({"op":"service.action","idem":"w2","args":{}}).to_string();
+        let resp = raw(
+            port,
+            format!(
+                "POST /api/op HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+                 Cookie: a-ui-session={session}\r\nX-AUI-CSRF: {csrf}\r\n\
+                 Content-Length: {}\r\n\r\n{body2}",
+                body2.len()
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("400"), "{resp}");
+        assert!(!app_js().contains("innerHTML"));
     }
 }

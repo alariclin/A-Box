@@ -579,6 +579,12 @@ pub fn rebuild_subscription(root: &Path, server: &str) -> io::Result<Vec<String>
         spec.acme_provider.clear();
         spec.acme_token.clear();
     }
+    // Existing state may carry HY2_ACME_TYPE=http with no domain
+    // (self-signed hy2): rebuild must not fail every user write;
+    // treat as self-signed, deploy-time validation stays strict.
+    if spec.hy2_domain.is_empty() {
+        spec.acme_type.clear();
+    }
     let secrets = core::load_secrets(root);
     core::subscription_links(&spec, &secrets)?;
     // B-C22: validate registries before cert side effect.
@@ -3495,6 +3501,21 @@ mod ds110_tests {
             fs::read(r.join("usr/local/share/xray/geoip.dat")).unwrap(),
             ip_a
         );
+        let _ = fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn rebuild_stale_acme_http_without_domain_is_self_signed() {
+        // S1 real state: HY2_ACME_TYPE=http, HY2_DOMAIN empty.
+        // Rebuild (panel/CLI user-write refresh) must not fail.
+        let r = root("acme-stale");
+        write(
+            &r,
+            "etc/ddr/.env",
+            b"CORE='xray'\nMODE='SS'\nSS_PORT='8443'\nSS_PASS='AAAAAAAAAAAAAAAAAAAAAA=='\nHY2_ACME_TYPE='http'\nHY2_DOMAIN=''\nUUID='11111111-2222-4333-8444-555555555555'\n",
+        );
+        let notes = rebuild_subscription(&r, "203.0.113.7").unwrap();
+        assert!(!notes.is_empty());
         let _ = fs::remove_dir_all(&r);
     }
 

@@ -230,6 +230,10 @@ fn parse_request(
     if lower.contains("%2f")
         || lower.contains("%5c")
         || lower.contains("%00")
+        // Double-encoded traversal (%252f etc.) never legit here.
+        || ["%252f", "%255c", "%2500", "%252e"]
+            .iter()
+            .any(|p| lower.contains(p))
         || path.split('/').any(|seg| seg == ".." || seg == ".")
         || path.chars().any(|c| (c as u32) < 0x20 || c == '\u{7f}')
     {
@@ -286,6 +290,10 @@ fn parse_request(
                 content_length = Some(value.parse::<usize>().map_err(|_| 400u16)?);
             }
             "transfer-encoding" | "upgrade" | "te" => return Err(400),
+            // No proxy in front of loopback panel: forwarded
+            // headers are spoofing attempts, reject outright.
+            "forwarded" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"
+            | "x-real-ip" => return Err(400),
             _ => {}
         }
     }
@@ -333,6 +341,7 @@ fn parse_request(
 fn host_allowed(host: &str, port: u16) -> bool {
     let h = host.to_ascii_lowercase();
     h == format!("127.0.0.1:{port}")
+        || h == format!("[::1]:{port}")
         || h == format!("localhost:{port}")
         || (port == 80 && (h == "127.0.0.1" || h == "localhost"))
 }
@@ -443,6 +452,7 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
         ("GET", "/api/status") => rpc_read(cfg, req, "status.read"),
         ("GET", "/api/users") => rpc_read(cfg, req, "users.list"),
         ("GET", "/api/certs") => rpc_read(cfg, req, "certs.read"),
+        ("GET", "/api/stats") => rpc_read(cfg, req, "stats.read"),
         ("POST", "/api/login") => {
             if let Err(status) = check_post_guard(req) {
                 return Response::err(status, "origin or content-type rejected");
@@ -503,6 +513,7 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
                     | "user.reset_credential"
                     | "user.sub_token"
                     | "user.export"
+                    | "user.kick"
             ) {
                 return Response::err(400, "op not allowed");
             }
@@ -569,7 +580,7 @@ fn handle_conn(mut stream: TcpStream, cfg: &WebConfig) {
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
-// ---------- embedded frontend (E pure white/grey) ----------
+// ---------- embedded frontend (P4 blue-black, 3x-ui layout) ----------
 // Assets live plain in src/aui_assets/, LZSS-compressed by
 // build.rs (aarch64 size gate); inflate is the mirror decoder.
 
@@ -774,6 +785,11 @@ mod tests {
             // Duplicate Host.
             (format!("GET / HTTP/1.1\r\n{host}\r\n{host}\r\n\r\n").into_bytes(), "400"),
             // Bad method.
+            (format!("GET /%252e%252e%252fetc HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(), "400"),
+            (format!("GET / HTTP/1.1\r\n{host}\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n").into_bytes(), "400"),
+            (format!("GET / HTTP/1.1\r\n{host}\r\nForwarded: for=1.2.3.4\r\n\r\n").into_bytes(), "400"),
+            (b"GET / HTTP/1.1\r\nHost: [::1]:9\r\n\r\n".to_vec(), "403"),
+            (b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n".to_vec(), "403"),
             (format!("DELETE / HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(), "405"),
             // Oversize body.
             (format!("POST /api/login HTTP/1.1\r\n{host}\r\nContent-Length: 70000\r\n\r\n").into_bytes(), "413"),

@@ -4498,6 +4498,10 @@ pub fn hy2_stats_secret(root: &Path) -> io::Result<String> {
 }
 
 /// One stats snapshot {user:{rx,tx}} -> {user:(up,down)}.
+/// Direction probed on Hy2 (P4, 2027-01-02): tx = client
+/// upload (client->server), rx = client download. The pre-P4
+/// mapping was reversed; persisted cumulative entries without
+/// a `dir` marker are swapped once by the fold (see below).
 /// Fixture file (ABOX_HY2_STATS_FIXTURE equivalent) wins; live
 /// curl carries the secret in --config stdin, never argv.
 pub fn hy2_stats_snapshot(
@@ -4559,7 +4563,7 @@ pub fn hy2_stats_snapshot(
                 }),
             }
         };
-        out.insert(user.clone(), (counter("rx")?, counter("tx")?));
+        out.insert(user.clone(), (counter("tx")?, counter("rx")?));
     }
     Ok(out)
 }
@@ -4629,8 +4633,14 @@ pub fn hy2_cumulative_fold(
         for (user, entry) in obj {
             let month = entry.get("month").and_then(|v| v.as_str()).unwrap_or("");
             let g = |k: &str| entry.get(k).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+            // P4 direction fix: pre-P4 entries stored up/down
+            // swapped (rx as up). No `dir` marker = legacy:
+            // report swapped back; total (quota) is unchanged.
+            let legacy = entry.get("dir").and_then(|v| v.as_str()) != Some("tx-up");
             let v = if !month.is_empty() && month != period {
                 (0, 0)
+            } else if legacy {
+                (g("down"), g("up"))
             } else {
                 (g("up"), g("down"))
             };
@@ -4645,8 +4655,17 @@ pub fn hy2_cumulative_fold(
         let prev = state.get(user).cloned().unwrap_or_else(|| json!({}));
         let g = |k: &str| prev.get(k).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
         let month = prev.get("month").and_then(|v| v.as_str()).unwrap_or("");
-        let (mut up, mut down) = (g("up"), g("down"));
-        let (last_up, last_down) = (g("last_up"), g("last_down"));
+        let legacy = prev.get("dir").and_then(|v| v.as_str()) != Some("tx-up");
+        let (mut up, mut down) = if legacy {
+            (g("down"), g("up"))
+        } else {
+            (g("up"), g("down"))
+        };
+        let (last_up, last_down) = if legacy {
+            (g("last_down"), g("last_up"))
+        } else {
+            (g("last_up"), g("last_down"))
+        };
         let seen = prev.get("last_up").is_some();
         if !month.is_empty() && month != period {
             up = 0;
@@ -4669,7 +4688,7 @@ pub fn hy2_cumulative_fold(
         state[user] = json!({
             "up": up, "down": down,
             "last_up": raw_up, "last_down": raw_down,
-            "month": period,
+            "month": period, "dir": "tx-up",
         });
         out.insert(user.clone(), (up, down));
     }
@@ -4729,8 +4748,9 @@ pub fn hy2_traffic_reset_user(root: &Path, keys: &[&str]) -> io::Result<bool> {
     Ok(cleared)
 }
 
-/// hy2_quota_reconcile: read-only usage lines + 80/100% deduped
-/// warnings. Never blocks or kicks.
+/// hy2_quota_reconcile: usage lines + 80/100% deduped warnings.
+/// Blocking itself is the user guard's job (P4: cumulative is
+/// folded into guard quota evaluation; this stays warn-only).
 pub fn hy2_quota_reconcile(
     root: &Path,
     exec: &mut dyn Executor,
@@ -4769,21 +4789,22 @@ pub fn hy2_quota_reconcile(
         Ok(snapshot) => hy2_cumulative_fold(root, &snapshot, &period)?,
         Err(e) if !live && fixture.is_none() => {
             // Menu/offline view: persisted cumulative only.
-            offline_note = Some(format!(
-                "hy2 stats offline ({e}); showing persisted cumulative"
-            ));
+            offline_note = Some(format!("hy2 stats offline ({e})"));
             // Corrupt persisted state fails visible here too
             // (N-52), never displayed as 0 usage.
             let state: Value = read_hy2_traffic_state(&opt_dir(root).join("hy2-traffic.json"))?;
             let mut map = BTreeMap::new();
             if let Some(obj) = state.as_object() {
                 for (user, c) in obj {
+                    let g = |k: &str| c.get(k).and_then(|v| v.as_i64()).unwrap_or(0).max(0);
+                    let legacy = c.get("dir").and_then(|v| v.as_str()) != Some("tx-up");
                     map.insert(
                         user.clone(),
-                        (
-                            c.get("up").and_then(|v| v.as_i64()).unwrap_or(0).max(0),
-                            c.get("down").and_then(|v| v.as_i64()).unwrap_or(0).max(0),
-                        ),
+                        if legacy {
+                            (g("down"), g("up"))
+                        } else {
+                            (g("up"), g("down"))
+                        },
                     );
                 }
             }
@@ -4822,6 +4843,162 @@ pub fn hy2_quota_reconcile(
         }
     }
     Ok(notes)
+}
+
+// ---------- P4 online / kick (Hy2 + Xray, probed 2027-01-02) ----------
+
+fn hy2_api(
+    root: &Path,
+    exec: &mut dyn Executor,
+    path: &str,
+    body: Option<&str>,
+) -> io::Result<String> {
+    let secret = hy2_stats_secret(root)?;
+    let mut cfg = format!(
+        "url = \"http://127.0.0.1:{HY2_STATS_PORT}{path}\"\nheader = \"Authorization: {secret}\"\n"
+    );
+    if let Some(b) = body {
+        // Body rides the --config stdin too: login names never
+        // enter argv. JSON-escaped via serde for the config line.
+        cfg.push_str(&format!(
+            "request = \"POST\"\nheader = \"Content-Type: application/json\"\ndata = {}\n",
+            serde_json::to_string(b).unwrap_or_default()
+        ));
+    }
+    exec.run_stdin(
+        &[
+            "curl",
+            "-fsS",
+            "--max-time",
+            "5",
+            "--max-filesize",
+            "1048576",
+            "--config",
+            "-",
+        ],
+        cfg.as_bytes(),
+    )
+}
+
+/// Parse Hy2 `GET /online`: {"login": instance_count}. Count is
+/// connection instances, not streams; disappearance lags ~30s
+/// (probed). Non-object / bad counts fail closed.
+pub fn parse_hy2_online(text: &str) -> io::Result<BTreeMap<String, i64>> {
+    let v: Value =
+        serde_json::from_str(text).map_err(|e| invalid_data(format!("hy2 online: {e}")))?;
+    let obj = v
+        .as_object()
+        .ok_or_else(|| invalid_data("hy2 online not an object"))?;
+    let mut out = BTreeMap::new();
+    for (user, n) in obj {
+        let n = n
+            .as_i64()
+            .filter(|n| *n >= 0)
+            .ok_or_else(|| invalid_data(format!("hy2 online {user} invalid")))?;
+        out.insert(user.clone(), n);
+    }
+    Ok(out)
+}
+
+pub fn hy2_online_snapshot(
+    root: &Path,
+    exec: &mut dyn Executor,
+) -> io::Result<BTreeMap<String, i64>> {
+    parse_hy2_online(&hy2_api(root, exec, "/online", None)?)
+}
+
+/// Kick ONE Hy2 login. Caller MUST have just verified the user
+/// is online: kicking an offline login poisons it (probed:
+/// irreversible until core restart) and a kick only drops one
+/// connection after a delay, so this is an accelerator on top
+/// of blocked+sync+restart, never the enforcement itself.
+pub fn hy2_kick(root: &Path, exec: &mut dyn Executor, login: &str) -> io::Result<String> {
+    let body = json!([login]).to_string();
+    hy2_api(root, exec, "/kick", Some(&body))
+}
+
+/// Parse `xray api statsonlineiplist -all` output into
+/// email -> distinct source IPs (loopback excluded: probed
+/// invisible anyway, excluded defensively). Tolerant shapes:
+/// {"users":[{"email":..,"ips":[..]}]}, {"email":[ips]},
+/// stat-array names user>>>email>>>online, and NotFound /
+/// empty meaning nobody online (zero counts are omitted).
+pub fn parse_xray_online(text: &str) -> BTreeMap<String, Vec<String>> {
+    let mut out: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let Ok(v) = serde_json::from_str::<Value>(text.trim()) else {
+        return out; // NotFound / plain text: nobody reported
+    };
+    if let Some(users) = v.get("users").and_then(|u| u.as_array()) {
+        for u in users {
+            let email = u.get("email").and_then(|e| e.as_str()).unwrap_or("");
+            if email.is_empty() {
+                continue;
+            }
+            let entry = out.entry(email.to_string()).or_default();
+            for key in ["ips", "ip_list", "iplist"] {
+                if let Some(ips) = u.get(key).and_then(|i| i.as_array()) {
+                    // Real shape (probed): [{"ip":..,"lastSeen":..}]
+                    for ip in ips
+                        .iter()
+                        .filter_map(|i| i.as_str().or_else(|| i.get("ip").and_then(|v| v.as_str())))
+                    {
+                        if !matches!(ip, "127.0.0.1" | "::1") && !entry.iter().any(|x| x == ip) {
+                            entry.push(ip.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    } else if let Some(arr) = v.get("stat").and_then(|s| s.as_array()) {
+        for item in arr {
+            let name = item.get("name").and_then(|n| n.as_str()).unwrap_or("");
+            let parts: Vec<&str> = name.split(">>>").collect();
+            if parts.len() == 3
+                && parts[0] == "user"
+                && parts[2].starts_with("online")
+                && item.get("value").and_then(stats_counter).unwrap_or(0) > 0
+            {
+                out.entry(parts[1].to_string()).or_default();
+            }
+        }
+    }
+    out
+}
+
+pub fn xray_online_snapshot(
+    root: &Path,
+    exec: &mut dyn Executor,
+) -> io::Result<BTreeMap<String, Vec<String>>> {
+    let api_server = format!("127.0.0.1:{}", crate::core::xray_api_port(root));
+    // rc is unreliable here (NotFound shapes); a spawn failure
+    // still surfaces, an API-level refusal parses as empty and
+    // the caller labels the source accordingly.
+    let out = exec.run_stdin(
+        &[
+            "xray",
+            "api",
+            "statsonlineiplist",
+            "--server",
+            &api_server,
+            "-all",
+        ],
+        b"",
+    )?;
+    Ok(parse_xray_online(&out))
+}
+
+/// `xray api rmu` exits 0 even when nothing was removed
+/// (probed); the truth is the Removed/Added counts in stdout.
+pub fn parse_rmu_counts(text: &str) -> (Option<i64>, Option<i64>) {
+    let grab = |label: &str| -> Option<i64> {
+        let at = text.find(label)? + label.len();
+        text[at..]
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .split(|c: char| !c.is_ascii_digit())
+            .next()
+            .and_then(|n| n.parse().ok())
+    };
+    (grab("Removed"), grab("Added"))
 }
 
 // ---------- user guard (quota / window / expiry enforcement) ----------
@@ -5013,17 +5190,25 @@ pub fn hot_remove_user(
     }
     if live {
         let api_server = format!("127.0.0.1:{}", crate::core::xray_api_port(root));
-        match exec.run(&[
-            "xray",
-            "api",
-            "rmu",
-            "--server",
-            &api_server,
-            "-tag",
-            tag,
-            email,
-        ]) {
-            Ok(()) => notes.push(format!("user guard: api rmu {email} ok")),
+        match exec.run_stdin(
+            &[
+                "xray",
+                "api",
+                "rmu",
+                "--server",
+                &api_server,
+                "-tag",
+                tag,
+                email,
+            ],
+            b"",
+        ) {
+            // rc is always 0 (probed); Removed count is truth.
+            Ok(out) => notes.push(format!(
+                "user guard: api rmu {email} removed={:?} added={:?}",
+                parse_rmu_counts(&out).0,
+                parse_rmu_counts(&out).1
+            )),
             Err(e) => notes.push(format!(
                 "user guard: api rmu {email} failed ({e}); sync restart is backstop"
             )),
@@ -5071,6 +5256,7 @@ fn stats_counter(v: &Value) -> Option<i64> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn user_guard_eval(
     root: &Path,
     exec: &mut dyn Executor,
@@ -5079,6 +5265,7 @@ fn user_guard_eval(
     period_override: Option<&str>,
     hhmm_override: Option<&str>,
     stats_fixture: Option<&Path>,
+    hy2_fixture: Option<&Path>,
 ) -> io::Result<UserGuardEval> {
     let dir = root.join("etc/ddr/users.d");
     let mut notes = Vec::new();
@@ -5211,6 +5398,25 @@ fn user_guard_eval(
         (Some(p), Some(h)) => (p.to_string(), h.to_string()),
         _ => local_period_hhmm(exec, live, now),
     };
+    // P4: Hy2 cumulative joins quota evaluation (was warn-only).
+    // Only when a hy2 registry exists; a stats failure keeps
+    // persisted used_* and expiry/window enforcement, noted.
+    let mut hy2_cum: Option<BTreeMap<String, (i64, i64)>> = None;
+    if fs::read_dir(&dir)
+        .map(|rd| {
+            rd.flatten()
+                .any(|e| e.file_name().to_string_lossy().starts_with("hy2__"))
+        })
+        .unwrap_or(false)
+        && (live || hy2_fixture.is_some())
+    {
+        match hy2_stats_snapshot(root, exec, live, hy2_fixture)
+            .and_then(|snap| hy2_cumulative_fold(root, &snap, &period))
+        {
+            Ok(cum) => hy2_cum = Some(cum),
+            Err(e) => notes.push(format!("hy2 stats unavailable ({e}); persisted usage used")),
+        }
+    }
     let mut names: Vec<String> = fs::read_dir(&dir)?
         .filter_map(|e| e.ok())
         .map(|e| e.file_name().to_string_lossy().into_owned())
@@ -5371,6 +5577,24 @@ fn user_guard_eval(
                 new_last = (raw_up, raw_down);
                 baseline_stale = false;
             }
+            if core == "hy2" {
+                if let Some(cum) = &hy2_cum {
+                    let login = u
+                        .get("login")
+                        .and_then(|v| v.as_str())
+                        .filter(|l| !l.is_empty())
+                        .unwrap_or_else(|| u.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+                        .to_string();
+                    if let Some((up, down)) = cum.get(&login) {
+                        // Cumulative is already period-scoped and
+                        // direction-corrected; it replaces the
+                        // delta fold for hy2 rows outright.
+                        used_up = *up;
+                        used_down = *down;
+                        baseline_stale = false;
+                    }
+                }
+            }
             let disabled = u.get("disabled").and_then(|v| v.as_bool()).unwrap_or(false);
             let old_blocked = u
                 .get("blocked")
@@ -5422,7 +5646,16 @@ fn user_guard_eval(
                     "user guard: {email} blocked {old_blocked:?} -> {new_blocked:?}"
                 ));
                 if old_blocked.is_empty() && !new_blocked.is_empty() && !disabled {
-                    reg_newly.push((core.clone(), tag.clone(), email.clone()));
+                    let who = if core == "hy2" {
+                        u.get("login")
+                            .and_then(|v| v.as_str())
+                            .filter(|l| !l.is_empty())
+                            .unwrap_or_else(|| u.get("name").and_then(|v| v.as_str()).unwrap_or(""))
+                            .to_string()
+                    } else {
+                        email.clone()
+                    };
+                    reg_newly.push((core.clone(), tag.clone(), who));
                 }
             }
         }
@@ -5706,6 +5939,7 @@ pub fn guard_tick(
         period_override,
         hhmm_override,
         stats_fixture,
+        hy2_fixture,
     );
     let mut notes = Vec::new();
     let mut eval_err: Option<io::Error> = None;
@@ -5765,6 +5999,39 @@ pub fn guard_tick(
                 // established connections survived with no retry).
                 let mut restart_failed_units: Vec<&str> = Vec::new();
                 if live {
+                    // P4: kick newly blocked Hy2 users only if
+                    // online right now, immediately before the
+                    // restart that makes the block stick. An
+                    // offline kick poisons the login (probed),
+                    // so unknown/offline = never kick.
+                    let kicks: Vec<&str> = newly_blocked
+                        .iter()
+                        .filter(|(c, _, _)| c == "hy2")
+                        .map(|(_, _, login)| login.as_str())
+                        .collect();
+                    if !kicks.is_empty() && synced.iter().any(|(c, _)| c == "hy2") {
+                        match hy2_online_snapshot(root, exec) {
+                            Ok(online) => {
+                                for login in kicks {
+                                    if online.get(login).copied().unwrap_or(0) > 0 {
+                                        match hy2_kick(root, exec, login) {
+                                            Ok(_) => {
+                                                notes.push(format!("user guard: hy2 kick {login}"))
+                                            }
+                                            Err(e) => notes.push(format!(
+                                                "user guard: hy2 kick {login} failed ({e})"
+                                            )),
+                                        }
+                                    } else {
+                                        notes.push(format!(
+                                            "user guard: hy2 kick {login} skipped (offline)"
+                                        ));
+                                    }
+                                }
+                            }
+                            Err(e) => notes.push(format!("user guard: hy2 kick skipped ({e})")),
+                        }
+                    }
                     let mut units: Vec<&str> = Vec::new();
                     for (core, _tag) in &synced {
                         let Some(unit) = crate::service::unit_name(core) else {
@@ -7391,6 +7658,7 @@ mod leg_g_tests {
             Some("2026-12"),
             Some("1200"),
             None,
+            None,
         )
         .unwrap();
         assert!(
@@ -7976,7 +8244,7 @@ mod leg_g_tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("hy2-traffic.json"),
-            r#"{"alice":{"up":1000,"down":1000,"last_up":500,"last_down":500,"month":"2026-12"}}"#,
+            r#"{"alice":{"up":1000,"down":1000,"last_up":500,"last_down":500,"month":"2026-12","dir":"tx-up"}}"#,
         )
         .unwrap();
         let snap: BTreeMap<String, (i64, i64)> =
@@ -7991,7 +8259,7 @@ mod leg_g_tests {
         fs::write(
             dir.join("hy2-traffic.json"),
             format!(
-                r#"{{"alice":{{"up":{},"down":0,"last_up":0,"last_down":0,"month":"2026-12"}}}}"#,
+                r#"{{"alice":{{"up":{},"down":0,"last_up":0,"last_down":0,"month":"2026-12","dir":"tx-up"}}}}"#,
                 i64::MAX - 7
             ),
         )
@@ -8666,6 +8934,7 @@ mod ds23_tests {
                 Some("2026-12"),
                 Some("12:00"),
                 None,
+                None,
             )
             .unwrap();
             let reg: Value =
@@ -8711,6 +8980,7 @@ mod ds23_tests {
                 Some("2026-12"),
                 Some("12:00"),
                 None,
+                None,
             )
             .unwrap();
             assert!(
@@ -8746,6 +9016,7 @@ mod ds23_tests {
             Some("2026-12"),
             Some("12:00"),
             Some(&fixture),
+            None,
         )
         .unwrap();
         assert!(
@@ -8769,7 +9040,7 @@ mod ds23_tests {
         fs::create_dir_all(&dir).unwrap();
         fs::write(
             dir.join("hy2-traffic.json"),
-            r#"{"alice":{"up":900,"down":100,"last_up":900,"last_down":100,"month":"2026-12"}}"#,
+            r#"{"alice":{"up":900,"down":100,"last_up":900,"last_down":100,"month":"2026-12","dir":"tx-up"}}"#,
         )
         .unwrap();
         let snap: BTreeMap<String, (i64, i64)> =
@@ -8805,7 +9076,7 @@ mod ds23_tests {
         let fixture = root.join("stats.json");
         fs::write(&fixture, r#"{"alice":{"rx":7}}"#).unwrap();
         let out = hy2_stats_snapshot(&root, &mut exec, false, Some(&fixture)).unwrap();
-        assert_eq!(out.get("alice"), Some(&(7, 0)));
+        assert_eq!(out.get("alice"), Some(&(0, 7)), "rx is down (P4)");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -9583,6 +9854,7 @@ mod round3_guard {
             Some("2026-12"),
             Some("12:00"),
             None,
+            None,
         )
         .unwrap()
     }
@@ -9676,6 +9948,7 @@ mod round4_guard {
             Some("2026-12"),
             Some("12:00"),
             None,
+            None,
         )
         .unwrap();
         assert!(failure.is_some(), "expected named failure");
@@ -9719,5 +9992,111 @@ mod round4_guard {
                 .as_deref(),
             Some("old.example")
         );
+    }
+}
+
+#[cfg(test)]
+mod p4_tests {
+    use super::*;
+    fn tempdir(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!(
+            "abox-p4-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("etc/ddr/users.d")).unwrap();
+        d
+    }
+
+    #[test]
+    fn p4_hy2_direction_tx_is_up_rx_is_down() {
+        let root = tempdir("dir");
+        let fixture = root.join("hy2.json");
+        fs::write(&fixture, r#"{"alice":{"tx":300,"rx":700}}"#).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let snap = hy2_stats_snapshot(&root, &mut exec, false, Some(&fixture)).unwrap();
+        assert_eq!(snap["alice"], (300, 700), "tx=up rx=down");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p4_hy2_legacy_cumulative_swapped_once() {
+        let root = tempdir("legacy");
+        let dir = ensure_opt_dir(&root).unwrap();
+        // Pre-P4 entry: up holds rx total, down holds tx total.
+        fs::write(
+            dir.join("hy2-traffic.json"),
+            r#"{"alice":{"up":700,"down":300,"last_up":700,"last_down":300,"month":"2027-01"}}"#,
+        )
+        .unwrap();
+        let mut snap = BTreeMap::new();
+        snap.insert("alice".to_string(), (350, 750)); // (tx, rx) now
+        let out = hy2_cumulative_fold(&root, &snap, "2027-01").unwrap();
+        assert_eq!(out["alice"], (350, 750));
+        // Second fold must not swap again.
+        let out = hy2_cumulative_fold(&root, &snap, "2027-01").unwrap();
+        assert_eq!(out["alice"], (350, 750));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p4_hy2_quota_blocks_via_guard() {
+        let root = tempdir("block");
+        fs::create_dir_all(root.join("etc/hysteria")).unwrap();
+        fs::write(
+            root.join("etc/hysteria/config.yaml"),
+            "listen: :443\nauth:\n  type: userpass\n  userpass:\n    alice: pw\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("etc/ddr/users.d/hy2__hy2-in.json"),
+            r#"{"core":"hy2","tag":"hy2-in","protocol":"hysteria2","users":[{"name":"alice","login":"alice","secret":"pw","uuid":"11111111-1111-4111-8111-111111111111","email":"hy2-in/alice","quota_gb":0.000000001,"blocked":"","disabled":false,"period":"2027-01","used_up":0,"used_down":0}]}"#,
+        )
+        .unwrap();
+        let fixture = root.join("hy2.json");
+        fs::write(&fixture, r#"{"alice":{"tx":2000,"rx":3000}}"#).unwrap();
+        let mut exec = crate::apply::RecordExecutor::new();
+        let notes = guard_tick(
+            &root,
+            &mut exec,
+            false,
+            1_800_000_000,
+            true,
+            Some("2027-01"),
+            Some("12:00"),
+            None,
+            Some(&fixture),
+        )
+        .unwrap();
+        let reg = fs::read_to_string(root.join("etc/ddr/users.d/hy2__hy2-in.json")).unwrap();
+        assert!(reg.contains(r#""blocked": "quota""#), "{reg} {notes:?}");
+        assert!(reg.contains(r#""used_up": 2000"#), "{reg}");
+        assert!(reg.contains(r#""used_down": 3000"#), "{reg}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn p4_online_parsers_and_rmu_counts() {
+        assert_eq!(parse_hy2_online(r#"{"alice":2}"#).unwrap()["alice"], 2);
+        assert!(parse_hy2_online(r#"{"alice":-1}"#).is_err());
+        let m = parse_xray_online(
+            r#"{"users":[{"email":"vless-in/a","ips":[{"ip":"1.2.3.4","lastSeen":1},{"ip":"1.2.3.4"},{"ip":"127.0.0.1"},{"ip":"::1"},{"ip":"5.6.7.8"}]}]}"#,
+        );
+        assert_eq!(m["vless-in/a"], vec!["1.2.3.4", "5.6.7.8"]);
+        assert!(parse_xray_online("rpc error: NotFound").is_empty());
+        assert!(parse_xray_online("{}").is_empty());
+        let m = parse_xray_online(
+            r#"{"stat":[{"name":"user>>>vless-in/a>>>online","value":"2"},{"name":"user>>>vless-in/b>>>online","value":"0"}]}"#,
+        );
+        assert!(m.contains_key("vless-in/a") && !m.contains_key("vless-in/b"));
+        assert_eq!(
+            parse_rmu_counts("Removed 1 user(s) from inbound\nAdded 0"),
+            (Some(1), Some(0))
+        );
+        assert_eq!(parse_rmu_counts(""), (None, None));
     }
 }

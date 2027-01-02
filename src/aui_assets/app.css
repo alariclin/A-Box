@@ -13,7 +13,7 @@ nav{display:flex;flex-direction:column;gap:4px}
 nav button{text-align:left;background:none;border:0;color:var(--mu);padding:10px 12px;
 border-radius:12px;font-size:15px;cursor:pointer}
 nav button.on{background:var(--s2);color:var(--tx);box-shadow:inset 2px 0 0 var(--ac)}
-.side-foot{margin-top:auto;display:flex;flex-direction:column;gap:8px}
+.sf2{margin-top:auto;display:flex;flex-direction:column;gap:8px}
 .wrap{flex:1;min-width:0}
 .top{display:flex;align-items:center;gap:14px;padding:20px 28px 6px}
 h1{margin:0;font-size:30px;font-weight:700;}
@@ -22,7 +22,7 @@ main{padding:14px 28px 32px;max-width:1180px}
 .card{background:var(--sf);border:1px solid var(--bd);border-radius:18px;
 padding:20px 22px;margin:0 0 18px}
 .login{max-width:440px}
-.muted{color:var(--mu);font-size:14px}
+.mu2{color:var(--mu);font-size:14px}
 .bad{color:var(--rd)}
 table{border-collapse:collapse;width:100%;font-size:14.5px}
 th{color:var(--mu);font-weight:600;text-align:left}
@@ -39,7 +39,7 @@ border:1px solid var(--bd);border-radius:12px;margin:8px 0}
 input:focus,button:focus-visible,select:focus-visible{outline:2px solid var(--ac);outline-offset:1px}
 button,select{padding:9px 16px;font-size:15px;border:1px solid var(--bd);border-radius:12px;
 background:var(--s2);color:var(--tx);cursor:pointer;font-family:inherit}
-button.primary{background:var(--a2);border-color:var(--a2);color:#fff;font-weight:600}
+button.pr2{background:var(--a2);border-color:var(--a2);color:#fff;font-weight:600}
 .tag{display:inline-block;padding:2px 10px;border-radius:99px;font-size:13px;
 border:1px solid var(--bd);color:var(--mu)}
 .tag.red{color:var(--rd);border-color:#5a2b33}
@@ -67,7 +67,7 @@ nav{flex-direction:row;overflow-x:auto;background:var(--bg);border:1px solid var
 border-radius:99px;padding:3px}
 nav button{white-space:nowrap;padding:7px 13px;border-radius:99px}
 nav button.on{box-shadow:none;background:var(--s2)}
-.side-foot{flex-direction:row;margin:0}
+.sf2{flex-direction:row;margin:0}
 .top{padding:16px 16px 2px}h1{font-size:25px}
 main{padding:12px 12px 26px}.card{padding:16px;border-radius:16px}
 body{font-size:15px}th,td{padding:7px 6px;font-size:13.5px}
@@ -81,13 +81,13 @@ textarea,#token,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 body.rail .side{width:64px;flex-basis:64px;padding:22px 10px}
 body.rail nav button,body.rail .logo{font-size:0;text-align:center}
 body.rail nav button::before{content:attr(data-i);font-size:18px}
-body.rail .side-foot select{display:none}
-body.compact th,body.compact td{padding:4px 8px}
-body.compact .card{padding:12px 16px;margin-bottom:10px}
-body.compact button,body.compact select{min-height:36px}
+body.rail .sf2 select{display:none}
+body.cp2 th,body.cp2 td{padding:4px 8px}
+body.cp2 .card{padding:12px 16px;margin-bottom:10px}
+body.cp2 button,body.cp2 select{min-height:36px}
 #cmd{position:fixed;inset:12vh 0 auto;margin:auto;width:min(520px,92vw);z-index:9;
 background:var(--s2);border:1px solid var(--bd);border-radius:16px;padding:12px;
-box-shadow:0 18px 50px rgba(0,0,0,.55)}
+box-shadow:0 12px 32px rgba(0,0,0,.5)}
 #cmd-list{display:flex;flex-direction:column;gap:4px}
 #cmd-list button{text-align:left}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}

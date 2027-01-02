@@ -1,13 +1,13 @@
 "use strict";
 const K=["login","note","token","go","bad","overview","users","certs","cap","regs","ucount","soft","name","core","quota","used","expire","state","on","disabled","blocked","never","path","days","unknown","logout","enf","obs","uns","capAuth","capQuota","capTraffic","capIp","add","actions","dis","en","del","reset","exp","limit","conf","cancel","preview","subr","subv","close","done","nameph","tagph","quotaph","stats","up","down","period","online","kick","kickwarn","statnote","capNote"];
-const T={"zh":["登录","粘贴 enroll 令牌（10 分钟）。","enroll 令牌","进入面板","令牌无效或已过期","状态总览","用户","证书","能力说明","注册表","用户数","软强制：约 5 分钟内封禁。","用户","核心/标签","配额 GB","已用 GB","到期","状态","正常","已停用","已封禁","不限","证书","剩余天数","未知","退出","已强制","仅观测","不支持","登录与会话","配额/到期封禁 ~5min","流量统计","IP / HWID","新增用户","操作","停用","启用","删除","重置凭据","导出链接","改配额","确认执行","取消","变更预览（旧 → 新）","轮换订阅令牌","撤销订阅令牌","关闭并清除","完成","新用户名","标签 tag","配额 GB（0=不限）","统计与在线","上行 GB","下行 GB","周期","在线","踢下线","警告：kick 只断一条、可重连；封禁靠停用+重启。离线不 kick。","5 分钟刷新。IP 仅观测（>3 高亮）；HWID/sing-box 统计不支持。","逐协议能力"],
-"zh-tw":["登入","貼上 enroll 令牌（10 分鐘）。","enroll 令牌","進入面板","令牌無效或已過期","狀態總覽","用戶","憑證","能力說明","註冊表","用戶數","軟強制：約 5 分鐘內封禁。","用戶","核心/標籤","配額 GB","已用 GB","到期","狀態","正常","已停用","已封禁","不限","憑證","剩餘天數","未知","退出","已強制","僅觀測","不支援","登入與會話","配額/到期封禁 ~5min","流量統計","IP / HWID","新增用戶","操作","停用","啟用","刪除","重置憑據","匯出連結","改配額","確認執行","取消","變更預覽（舊 → 新）","輪換訂閱令牌","撤銷訂閱令牌","關閉並清除","完成","新用戶名","標籤 tag","配額 GB（0=不限）","統計與在線","上行 GB","下行 GB","週期","在線","踢下線","警告：kick 只斷一條、可重連；封禁靠停用+重啟。","5 分鐘刷新。IP 僅觀測（>3 高亮）；HWID/sing-box 統計不支援。","逐協議能力"],
-"en":["Sign in","Paste enroll token (10 min).","enroll token","Open panel","Invalid or expired token","Overview","Users","Certificates","Capabilities","Registries","Users","Soft: blocked within ~5 min.","User","Core / tag","Quota GB","Used GB","Expires","State","Active","Disabled","Blocked","Unlimited","Certificate","Days left","Unknown","Sign out","Enforced","Observed only","Unsupported","Login & sessions","Quota/expiry block ~5min","Traffic statistics","IP / HWID","Add user","Actions","Disable","Enable","Delete","Reset credential","Export links","Set quota","Confirm","Cancel","Preview (old → new)","Rotate sub token","Revoke sub token","Close & clear","Done","new user name","tag","quota GB (0=unlimited)","Stats & online","Up GB","Down GB","Period","Online","Kick","Warning: kick drops one connection, may reconnect; blocking is disable+restart.","5-min refresh. IPs observed (>3 highlighted); HWID/sing-box stats unsupported.","Per-protocol capability"],
-"ja":["ログイン","enroll トークンを貼り付け（10分）。","enroll トークン","パネルを開く","トークンが無効または期限切れ","概要","ユーザー","証明書","機能の説明","レジストリ","ユーザー数","ソフト強制：約5分で遮断。","ユーザー","コア/タグ","クォータ GB","使用 GB","期限","状態","有効","無効化","遮断中","無制限","証明書","残り日数","不明","ログアウト","強制","観測のみ","未対応","ログインとセッション","クォータ/期限遮断 ~5分","トラフィック統計","IP / HWID","ユーザー追加","操作","無効化","有効化","削除","資格リセット","リンク出力","クォータ変更","実行確認","取消","変更プレビュー（旧→新）","購読トークン更新","購読トークン失効","閉じて消去","完了","新しいユーザー名","タグ","クォータ GB（0=無制限）","統計とオンライン","上り GB","下り GB","期間","オンライン","キック","警告：kick は1接続のみ・再接続可。遮断は無効化+再起動。","5分更新。IP 観測のみ（3超強調）；HWID/sing-box 統計未対応。","プロトコル別能力"],
+const T={"zh":["登录","粘贴 enroll 令牌（10 分钟）。","enroll 令牌","进入面板","令牌无效或已过期","状态总览","用户","证书","能力说明","注册表","用户数","软强制：约 5 分钟内封禁。","用户","核心/标签","配额 GB","已用 GB","到期","状态","正常","已停用","已封禁","不限","证书","剩余天数","未知","退出","已强制","仅观测","不支持","登录与会话","配额/到期封禁 ~5min","流量统计","IP / HWID","新增用户","操作","停用","启用","删除","重置凭据","导出链接","改配额","确认执行","取消","变更预览（旧 → 新）","轮换订阅令牌","撤销订阅令牌","关闭并清除","完成","新用户名","标签 tag","配额 GB（0=不限）","统计与在线","上行 GB","下行 GB","周期","在线","踢下线","警告：kick 只断一条、可重连。","5 分钟刷新。IP 仅观测；HWID 不支持。","逐协议能力"],
+"zh-tw":["登入","貼上 enroll 令牌（10 分鐘）。","enroll 令牌","進入面板","令牌無效或已過期","狀態總覽","用戶","憑證","能力說明","註冊表","用戶數","軟強制：約 5 分鐘內封禁。","用戶","核心/標籤","配額 GB","已用 GB","到期","狀態","正常","已停用","已封禁","不限","憑證","剩餘天數","未知","退出","已強制","僅觀測","不支援","登入與會話","配額/到期封禁 ~5min","流量統計","IP / HWID","新增用戶","操作","停用","啟用","刪除","重置憑據","匯出連結","改配額","確認執行","取消","變更預覽（舊 → 新）","輪換訂閱令牌","撤銷訂閱令牌","關閉並清除","完成","新用戶名","標籤 tag","配額 GB（0=不限）","統計與在線","上行 GB","下行 GB","週期","在線","踢下線","警告：kick 只斷一條、可重連。","5 分鐘刷新。IP 僅觀測；HWID 不支援。","逐協議能力"],
+"en":["Sign in","Paste enroll token (10 min).","enroll token","Open panel","Invalid or expired token","Overview","Users","Certificates","Capabilities","Registries","Users","Soft: blocked within ~5 min.","User","Core / tag","Quota GB","Used GB","Expires","State","Active","Disabled","Blocked","Unlimited","Certificate","Days left","Unknown","Sign out","Enforced","Observed only","Unsupported","Login & sessions","Quota/expiry block ~5min","Traffic statistics","IP / HWID","Add user","Actions","Disable","Enable","Delete","Reset credential","Export links","Set quota","Confirm","Cancel","Preview (old → new)","Rotate sub token","Revoke sub token","Close & clear","Done","new user name","tag","quota GB (0=unlimited)","Stats & online","Up GB","Down GB","Period","Online","Kick","Warning: kick drops one connection, may reconnect.","5-min refresh. IPs observed; HWID unsupported.","Per-protocol capability"],
+"ja":["ログイン","enroll トークンを貼り付け（10分）。","enroll トークン","パネルを開く","トークンが無効または期限切れ","概要","ユーザー","証明書","機能の説明","レジストリ","ユーザー数","ソフト強制：約5分で遮断。","ユーザー","コア/タグ","クォータ GB","使用 GB","期限","状態","有効","無効化","遮断中","無制限","証明書","残り日数","不明","ログアウト","強制","観測のみ","未対応","ログインとセッション","クォータ/期限遮断 ~5分","トラフィック統計","IP / HWID","ユーザー追加","操作","無効化","有効化","削除","資格リセット","リンク出力","クォータ変更","実行確認","取消","変更プレビュー（旧→新）","購読トークン更新","購読トークン失効","閉じて消去","完了","新しいユーザー名","タグ","クォータ GB（0=無制限）","統計とオンライン","上り GB","下り GB","期間","オンライン","キック","警告：kick は1接続のみ・再接続可。","5分更新。IP 観測のみ；HWID 未対応。","プロトコル別能力"],
 "ru":["Вход","Вставьте enroll-токен (10 мин).","enroll-токен","Открыть панель","Недействительный или просроченный токен","Обзор","Пользователи","Сертификаты","Возможности","Реестры","Пользователи","Мягко: блок в течение ~5 мин.","Пользователь","Ядро / тег","Квота ГБ","Использовано ГБ","Истекает","Состояние","Активен","Отключён","Заблокирован","Безлимит","Сертификат","Осталось дней","Неизвестно","Выйти","Принудительно","Только наблюдение","Не поддерживается","Вход и сессии","Блок по квоте/сроку ~5 мин","Статистика трафика","IP / HWID","Добавить","Действия","Отключить","Включить","Удалить","Сброс пароля","Экспорт ссылок","Квота","Подтвердить","Отмена","Предпросмотр (было → станет)","Обновить sub-токен","Отозвать sub-токен","Закрыть и очистить","Готово","имя пользователя","тег","квота ГБ (0=безлимит)","Статистика и онлайн","Вверх ГБ","Вниз ГБ","Период","Онлайн","Кик","Внимание: kick — одно соединение, переподключение возможно; блок — отключение+перезапуск.","Обновление 5 мин. IP только наблюдение (>3 подсветка); HWID нет; sing-box статистика по пользователям нет.","Возможности по протоколам"],
 "fa":["ورود","توکن enroll را بچسبانید (۱۰ دقیقه).","توکن enroll","باز کردن پنل","توکن نامعتبر یا منقضی","نمای کلی","کاربران","گواهی‌ها","قابلیت‌ها","رجیستری‌ها","کاربران","اجرای نرم: مسدودی حدود ۵ دقیقه.","کاربر","هسته/برچسب","سهمیه GB","مصرف GB","انقضا","وضعیت","فعال","غیرفعال","مسدود","نامحدود","گواهی","روز باقی‌مانده","نامشخص","خروج","اجباری","فقط مشاهده","پشتیبانی نمی‌شود","ورود و نشست","مسدودی سهمیه/انقضا ~۵ دقیقه","آمار ترافیک","IP / HWID","افزودن کاربر","عملیات","غیرفعال","فعال","حذف","بازنشانی اعتبار","خروجی پیوند","سهمیه","تأیید اجرا","لغو","پیش‌نمایش (قدیم ← جدید)","چرخش توکن اشتراک","لغو توکن اشتراک","بستن و پاک‌کردن","انجام شد","نام کاربر جدید","برچسب","سهمیه GB (۰=نامحدود)","آمار و آنلاین","آپلود GB","دانلود GB","دوره","آنلاین","قطع اتصال","هشدار: kick یک اتصال، قابل اتصال مجدد؛ مسدودی با غیرفعال+راه‌اندازی.","تازه‌سازی ۵ دقیقه. IP فقط مشاهده (>۳ برجسته)؛ HWID نه؛ آمار sing-box نه.","قابلیت هر پروتکل"]};
 let role = "viewer";
-let pending = null;
+let pd = null;
 let lang = new URLSearchParams(location.search).get("lang") || "zh";
 if (!T[lang]) lang = "zh";
 const $ = id => document.getElementById(id);
@@ -20,7 +20,7 @@ async function api(path, opts){
   if (!r.ok) throw new Error(String(r.status));
   return r.json();
 }
-function applyText(){
+function at(){
   document.documentElement.lang = lang;
   $("lang").value = lang;
   $("login-title").textContent = t("login");
@@ -50,7 +50,7 @@ function table(head, rows){
   const tb = el("table"); const tr = el("tr");
   head.forEach(h => tr.appendChild(el("th", h)));
   tb.appendChild(tr);
-  if (!rows.length){ const row=el("tr"); const td=el("td","—","muted"); td.colSpan=head.length; row.appendChild(td); tb.appendChild(row); }
+  if (!rows.length){ const row=el("tr"); const td=el("td","—","mu2"); td.colSpan=head.length; row.appendChild(td); tb.appendChild(row); }
   rows.forEach(r => { const row = el("tr");
     if (r.alert) row.className = "alert";
     r.forEach(c => { const td = el("td");
@@ -91,7 +91,7 @@ async function load(){
     const row = [u.name, (u.core||"") + " / " + (u.tag||""),
       u.quota_gb ? String(u.quota_gb) : t("never"), used.toFixed(2),
       u.expire_at ? new Date(u.expire_at*1000).toLocaleDateString() : t("never"), state];
-    if (role !== "viewer") row.push({btns: userBtns(u)});
+    if (role !== "viewer") row.push({btns: ub(u)});
     return row;
   });
   const u = $("users"); u.textContent = "";
@@ -158,13 +158,13 @@ $("logout").addEventListener("click", async () => {
   load();
 });
 $("lang").addEventListener("change", () => {
-  lang = $("lang").value; applyText(); load();
+  lang = $("lang").value; at(); load();
 });
 
 function idem(){ return (crypto.randomUUID ? crypto.randomUUID()
   : Date.now() + "-" + Math.random().toString(16).slice(2)); }
 function preview(op, args, lines){
-  pending = {op: op, args: args, idem: idem()};
+  pd = {op: op, args: args, idem: idem()};
   const d = $("diff"); d.textContent = "";
   lines.forEach(l => d.appendChild(el("p", l)));
   $("confirmbox").hidden = false;
@@ -203,7 +203,7 @@ function showExport(v){
   $("exportbox").hidden = false;
   $("exportbox").scrollIntoView();
 }
-function userBtns(u){
+function ub(u){
   const base = {core:u.core, tag:u.tag, name:u.name};
   const btns = [
     [t("limit"), () => {
@@ -251,11 +251,11 @@ $("add-btn").addEventListener("click", () => {
     t("quota") + " → " + (args.quota_gb || t("never")), t("soft")]);
 });
 $("cancel-btn").addEventListener("click", () => {
-  pending = null; $("confirmbox").hidden = true;
+  pd = null; $("confirmbox").hidden = true;
 });
 $("confirm-btn").addEventListener("click", async () => {
-  if (!pending) return;
-  const job = pending; pending = null; $("confirmbox").hidden = true;
+  if (!pd) return;
+  const job = pd; pd = null; $("confirmbox").hidden = true;
   try {
     const v = await writeOp(job.op, job.args, job.idem);
     $("msg").textContent = t("done") + ": " + ((v.notes || []).join("; "));
@@ -273,23 +273,23 @@ document.querySelectorAll("#nav button").forEach(b =>
     const sec = $(b.dataset.sec);
     if (sec) sec.scrollIntoView({behavior:"smooth"});
   }));
-applyText();
+at();
 load();
 setInterval(() => { if (!$("panel").hidden) load(); }, 300000);
 
 $("rail").addEventListener("click", () => document.body.classList.toggle("rail"));
-$("dens").addEventListener("click", () => document.body.classList.toggle("compact"));
-const cmdActs = () => {
+$("dens").addEventListener("click", () => document.body.classList.toggle("cp2"));
+const ca = () => {
   const a = [...document.querySelectorAll("#nav button")].map(b =>
     [b.textContent, () => b.click()]);
   a.push(["☰", () => $("rail").click()], ["⇕", () => $("dens").click()],
     [t("logout"), () => $("logout").click()]);
   return a;
 };
-function cmdShow(){
+function cs(){
   const box = $("cmd"), list = $("cmd-list"), q = $("cmd-q");
   box.hidden = false; q.value = ""; list.textContent = "";
-  cmdActs().forEach(x => { const b = el("button", x[0]);
+  ca().forEach(x => { const b = el("button", x[0]);
     b.addEventListener("click", () => { box.hidden = true; x[1](); });
     list.appendChild(b); });
   q.focus();
@@ -307,6 +307,6 @@ $("cmd-q").addEventListener("keydown", e => {
 });
 document.addEventListener("keydown", e => {
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k"){
-    e.preventDefault(); $("cmd").hidden ? cmdShow() : $("cmd").hidden = true; }
+    e.preventDefault(); $("cmd").hidden ? cs() : $("cmd").hidden = true; }
   if (e.key === "Escape") $("cmd").hidden = true;
 });

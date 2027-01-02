@@ -2,11 +2,11 @@
 :root{--bg:#07090d;--sf:#0e1116;--s2:#151a21;--bd:#262e3a;
 --tx:#f2f5f9;--mu:#aeb9c6;--dim:#8b97a7;--ac:#38bdf8;--a2:#2f7bff;
 --rd:#ff8585;--ye:#ffd166;--gr:#3ddc97}
-body{margin:0;background:var(--bg);color:var(--tx);font-size:16px;line-height:1.55;
+body{margin:0;background:var(--bg);color:var(--tx);font-size:16px;line-height:1.5;
 font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif}
 .shell{display:flex;min-height:100vh}
 .side{width:216px;flex:0 0 216px;background:var(--sf);border-right:1px solid var(--bd);
-padding:20px 12px;display:flex;flex-direction:column;gap:18px;position:sticky;top:0;height:100vh}
+padding:20px 12px;display:flex;flex-direction:column;gap:16px;position:sticky;top:0;height:100vh}
 .logo{font-size:24px;font-weight:700;padding:2px 10px;
 border-left:3px solid var(--ac)}
 nav{display:flex;flex-direction:column;gap:4px}

@@ -789,7 +789,7 @@ mod tests {
             (format!("GET / HTTP/1.1\r\n{host}\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n").into_bytes(), "400"),
             (format!("GET / HTTP/1.1\r\n{host}\r\nForwarded: for=1.2.3.4\r\n\r\n").into_bytes(), "400"),
             (b"GET / HTTP/1.1\r\nHost: [::1]:9\r\n\r\n".to_vec(), "403"),
-            (format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n").into_bytes(), "403"),
+            (b"GET / HTTP/1.1\r\nHost: 127.0.0.1:9\r\n\r\n".to_vec(), "403"),
             (format!("DELETE / HTTP/1.1\r\n{host}\r\n\r\n").into_bytes(), "405"),
             // Oversize body.
             (format!("POST /api/login HTTP/1.1\r\n{host}\r\nContent-Length: 70000\r\n\r\n").into_bytes(), "413"),

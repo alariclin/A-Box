@@ -16,6 +16,8 @@
 <button data-i="▦" data-sec="sec-stats"></button>
 <button data-i="▣" data-sec="sec-certs"></button>
 <button data-i="★" data-sec="sec-cap"></button>
+<button data-i="⚿" data-sec="sec-tokens"></button>
+<button data-i="♪" data-sec="sec-alerts"></button>
 </nav>
 <div class="sf2">
 <select id="lang">
@@ -58,6 +60,15 @@
 <p id="stats-note" class="mu2"></p></section>
 <section id="sec-certs" class="card"><h2 id="h-certs"></h2><div id="certs" class="scroll"></div></section>
 <section id="sec-cap" class="card"><h2 id="h-cap"></h2><div id="cap" class="scroll"></div></section>
+<section id="sec-tokens" class="card"><h2 id="h-tokens"></h2><div id="tokens" class="scroll"></div>
+<div><input id="tk-name" autocomplete="off">
+<select id="tk-scope"><option>viewer</option><option>operator</option><option>owner</option></select>
+<input id="tk-days" type="number" value="90" min="1"><button id="token-add" class="pr2"></button></div></section>
+<section id="sec-alerts" class="card"><h2 id="h-alerts"></h2><p id="alert-state"></p>
+<div><input id="al-token" type="password" autocomplete="off" placeholder="Telegram bot token">
+<input id="al-chat" autocomplete="off" placeholder="chat_id">
+<button id="alert-save" class="pr2"></button>
+<button id="alert-test"></button><button id="alert-check"></button></div></section>
 </div>
 </main>
 </div>

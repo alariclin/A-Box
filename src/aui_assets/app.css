@@ -1,7 +1,7 @@
 *{box-sizing:border-box}
-:root{--bg:#050a14;--sf:#0a1424;--s2:#0e1b31;--bd:#1c2f4a;
---tx:#e8eef7;--mu:#9fb3c8;--ac:#38bdf8;--a2:#2f7bff;
---rd:#ff7a7a;--ye:#ffd166;--gr:#3ddc97}
+:root{--bg:#07090d;--sf:#0e1116;--s2:#151a21;--bd:#262e3a;
+--tx:#f2f5f9;--mu:#aeb9c6;--dim:#8b97a7;--ac:#38bdf8;--a2:#2f7bff;
+--rd:#ff8585;--ye:#ffd166;--gr:#3ddc97}
 body{margin:0;background:var(--bg);color:var(--tx);font-size:16px;line-height:1.55;
 font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif}
 .shell{display:flex;min-height:100vh}
@@ -72,3 +72,22 @@ nav button.on{box-shadow:none;background:var(--s2)}
 main{padding:12px 12px 26px}.card{padding:16px;border-radius:16px}
 body{font-size:15px}th,td{padding:7px 6px;font-size:13.5px}
 #addbox{grid-template-columns:1fr}.act{min-width:160px}}
+
+table,.kv b,.tag{font-variant-numeric:tabular-nums}
+button,select,input{min-height:44px}
+.act button{min-height:44px}
+.sw{min-height:27px}
+textarea,#token,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
+body.rail .side{width:64px;flex-basis:64px;padding:22px 10px}
+body.rail nav button,body.rail .logo{font-size:0;text-align:center}
+body.rail nav button::before{content:attr(data-i);font-size:18px}
+body.rail .side-foot select{display:none}
+body.compact th,body.compact td{padding:4px 8px}
+body.compact .card{padding:12px 16px;margin-bottom:10px}
+body.compact button,body.compact select{min-height:36px}
+#cmd{position:fixed;inset:12vh 0 auto;margin:auto;width:min(520px,92vw);z-index:9;
+background:var(--s2);border:1px solid var(--bd);border-radius:16px;padding:12px;
+box-shadow:0 18px 50px rgba(0,0,0,.55)}
+#cmd-list{display:flex;flex-direction:column;gap:4px}
+#cmd-list button{text-align:left}
+@media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}

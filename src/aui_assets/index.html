@@ -11,13 +11,14 @@
 <aside class="side">
 <div class="logo">A-UI</div>
 <nav id="nav">
-<button data-sec="sec-overview" class="on"></button>
-<button data-sec="sec-users"></button>
-<button data-sec="sec-stats"></button>
-<button data-sec="sec-certs"></button>
-<button data-sec="sec-cap"></button>
+<button data-i="◆" data-sec="sec-overview" class="on"></button>
+<button data-i="●" data-sec="sec-users"></button>
+<button data-i="▦" data-sec="sec-stats"></button>
+<button data-i="▣" data-sec="sec-certs"></button>
+<button data-i="★" data-sec="sec-cap"></button>
 </nav>
 <div class="side-foot">
+<button id="rail" title="Collapse">☰</button><button id="dens" title="Density">⇕</button>
 <select id="lang" aria-label="language">
 <option value="zh">中文</option>
 <option value="zh-tw">繁體中文</option>
@@ -61,6 +62,7 @@
 </main>
 </div>
 </div>
+<div id="cmd" hidden><input id="cmd-q" placeholder="Ctrl/⌘ K"><div id="cmd-list"></div></div>
 <script src="/app.js"></script>
 </body>
 </html>

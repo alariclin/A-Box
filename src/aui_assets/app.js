@@ -50,6 +50,7 @@ function table(head, rows){
   const tb = el("table"); const tr = el("tr");
   head.forEach(h => tr.appendChild(el("th", h)));
   tb.appendChild(tr);
+  if (!rows.length){ const row=el("tr"); const td=el("td","—","muted"); td.colSpan=head.length; row.appendChild(td); tb.appendChild(row); }
   rows.forEach(r => { const row = el("tr");
     if (r.alert) row.className = "alert";
     r.forEach(c => { const td = el("td");
@@ -67,10 +68,11 @@ function table(head, rows){
   return tb;
 }
 async function load(){
+  document.body.setAttribute("aria-busy","true");
   let status;
   try { status = await api("/api/status"); }
-  catch(e){ $("login").hidden = false; $("panel").hidden = true; $("logout").hidden = true; return; }
-  $("login").hidden = true; $("panel").hidden = false; $("logout").hidden = false;
+  catch(e){ document.body.removeAttribute("aria-busy"); $("login").hidden = false; $("panel").hidden = true; $("logout").hidden = true; return; }
+  document.body.removeAttribute("aria-busy"); $("login").hidden = true; $("panel").hidden = false; $("logout").hidden = false;
   role = status.role || "viewer";
   $("role").textContent = role;
   $("addbox").hidden = role === "viewer";
@@ -276,3 +278,39 @@ document.querySelectorAll("#nav button").forEach(b =>
 applyText();
 load();
 setInterval(() => { if (!$("panel").hidden) load(); }, 300000);
+
+$("rail").addEventListener("click", () => document.body.classList.toggle("rail"));
+$("dens").addEventListener("click", () => document.body.classList.toggle("compact"));
+const cmdActs = () => {
+  const a = [...document.querySelectorAll("#nav button")].map(b =>
+    [b.textContent, () => b.click()]);
+  a.push(["☰", () => $("rail").click()], ["⇕", () => $("dens").click()],
+    [t("logout"), () => $("logout").click()]);
+  return a;
+};
+function cmdShow(){
+  const box = $("cmd"), list = $("cmd-list"), q = $("cmd-q");
+  box.hidden = false; q.value = ""; list.textContent = "";
+  cmdActs().forEach(x => { const b = el("button", x[0]);
+    b.addEventListener("click", () => { box.hidden = true; x[1](); });
+    list.appendChild(b); });
+  q.focus();
+}
+$("cmd-q").addEventListener("input", e => {
+  const v = e.target.value.toLowerCase();
+  [...$("cmd-list").children].forEach(b =>
+    b.hidden = !b.textContent.toLowerCase().includes(v));
+});
+$("cmd-q").addEventListener("keydown", e => {
+  if (e.key === "Enter"){ const b = [...$("cmd-list").children].find(x => !x.hidden);
+    if (b) b.click(); }
+  if (e.key === "ArrowDown"){ const b = [...$("cmd-list").children].find(x => !x.hidden);
+    if (b) b.focus(); }
+});
+document.addEventListener("keydown", e => {
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k"){
+    e.preventDefault(); $("cmd").hidden ? cmdShow() : $("cmd").hidden = true; }
+  if (e.key === "Escape") $("cmd").hidden = true;
+});
+addEventListener("unhandledrejection", () => { const m = $("msg");
+  if (m){ m.textContent = t("bad"); m.className = "bad"; } });

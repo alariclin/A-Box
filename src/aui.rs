@@ -489,11 +489,17 @@ impl Core {
             if idem.is_empty() || idem.len() > 128 {
                 return Err(invalid("write op needs idempotency key"));
             }
+            // Scope: same key + same op + within 24h TTL.
+            // Core is Mutex-serialized, so concurrent same-key
+            // requests execute exactly once, then replay.
             if let Some(prev) = state["ops"]
                 .as_array()
                 .and_then(|ops| {
-                    ops.iter()
-                        .find(|o| o.get("idem").and_then(|v| v.as_str()) == Some(idem))
+                    ops.iter().find(|o| {
+                        o.get("idem").and_then(|v| v.as_str()) == Some(idem)
+                            && o.get("op").and_then(|v| v.as_str()) == Some(op)
+                            && now - o.get("ts").and_then(|v| v.as_i64()).unwrap_or(0) < 86400
+                    })
                 })
                 .and_then(|o| o.get("result").cloned())
             {
@@ -508,7 +514,10 @@ impl Core {
             Ok(v) => {
                 if is_write {
                     if let Some(ops) = state["ops"].as_array_mut() {
-                        ops.push(json!({"idem": idem, "op": op, "result": v}));
+                        ops.retain(|o| {
+                            now - o.get("ts").and_then(|v| v.as_i64()).unwrap_or(0) < 86400
+                        });
+                        ops.push(json!({"idem": idem, "op": op, "ts": now, "result": v}));
                         while ops.len() > OPS_KEEP {
                             ops.remove(0);
                         }
@@ -687,6 +696,16 @@ impl Core {
         }
     }
 
+    /// Metering: used_up = client upload, used_down = client
+    /// download, as counted by the core (protocol overhead
+    /// included, not wire bytes); counters fold across core
+    /// restarts via last_* / cumulative epoch handling, quota
+    /// compares up+down. Online: Xray = distinct source IPs
+    /// with a live connection (loopback excluded), Hy2 =
+    /// connection instances (disappear lag ~30s). Overage
+    /// budget: up to one guard period (~5 min) of traffic
+    /// past quota before block; disconnect: Xray rmu instant,
+    /// Hy2 kick one connection delayed, sing-box none.
     /// P4 stats/online (read-only). Labels are per-core truth
     /// from the 2027-01-02 probes: sing-box per-user traffic/
     /// quota/online unsupported (no with_v2ray_api in official

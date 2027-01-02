@@ -1848,8 +1848,30 @@ fn varint_value(payload: &[u8]) -> u64 {
     read_varint(payload, &mut pos).unwrap_or(0)
 }
 
+/// Entry code (field 1) as raw bytes, last one wins (protobuf
+/// semantics, same as the old allocating parse). Scanning field
+/// headers only: no allocation, so non-target categories in a
+/// 200k-entry dat cost a byte scan, not 200k String allocations.
+fn entry_code(entry: &[u8]) -> io::Result<&[u8]> {
+    let mut code: &[u8] = b"";
+    for item in fields(entry) {
+        let (fno, fwire, payload) = item?;
+        if fno == 1 && fwire == 2 {
+            code = payload;
+        }
+    }
+    Ok(code)
+}
+
+fn code_matches(entry_code: &[u8], code: &str) -> bool {
+    entry_code.eq_ignore_ascii_case(code.as_bytes())
+}
+
 /// Parse geosite.dat (GeoSiteList) for `code` (e.g. "CN").
 /// Domain types: 0 keyword, 1 regex, 2 suffix(domain), 3 full.
+/// Single pass: the entry code is found by header scan first, so
+/// non-target categories are structure-validated without decoding
+/// a single domain string.
 pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
     let mut sets = GeoSets::default();
     for item in fields(data) {
@@ -1857,88 +1879,75 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
         if no != 1 || wire != 2 {
             continue;
         }
-        let mut entry_code = String::new();
-        let mut domains: Vec<(u64, String)> = Vec::new();
+        if !code_matches(entry_code(entry)?, code) {
+            // Preserve fail-closed: malformed nested fields in a
+            // non-target category still error, just without allocs.
+            for item in fields(entry) {
+                let (fno, fwire, payload) = item?;
+                if fno == 2 && fwire == 2 {
+                    for inner in fields(payload) {
+                        inner?;
+                    }
+                }
+            }
+            continue;
+        }
         for item in fields(entry) {
             let (fno, fwire, payload) = item?;
-            match (fno, fwire) {
-                (1, 2) => entry_code = String::from_utf8_lossy(payload).into_owned(),
-                (2, 2) => {
-                    let (mut ty, mut val, mut has_attr) = (0u64, String::new(), false);
-                    for item in fields(payload) {
-                        let (dno, dwire, dp) = item?;
-                        match (dno, dwire) {
-                            (1, 0) => ty = varint_value(dp),
-                            (2, 2) => val = String::from_utf8_lossy(dp).into_owned(),
-                            // Domain attribute (@cn etc.) is an
-                            // optional filter tag: bare geosite:<cat>
-                            // matches ALL entries incl. attributed
-                            // ones (Xray/Hy2 semantics, v229 B2).
-                            // Dropping them emptied geosite-tiktok.
-                            (3, 2) => has_attr = true,
-                            _ => {}
-                        }
-                    }
-                    if !val.is_empty() {
-                        // Regex values are case-sensitive programs:
-                        // lowercasing turned \D into \d (and \S/\W
-                        // likewise), silently inverting the block
-                        // rule. Domain-shaped and keyword values are
-                        // matched against lowercased hostnames.
-                        let val = if ty == 1 {
-                            val
-                        } else {
-                            val.to_ascii_lowercase()
-                        };
-                        let _ = has_attr;
-                        domains.push((ty, val));
-                    }
-                }
-                _ => {}
+            if fno != 2 || fwire != 2 {
+                continue;
             }
-        }
-        if entry_code.eq_ignore_ascii_case(code) {
-            for (ty, val) in domains {
-                // audit19 D5: values land line-wise in the SS ACL
-                // / full.txt; an unvalidated newline injected
-                // arbitrary ACL lines. Suffix/full must be domain
-                // shaped (single label allowed: hk/tw/mo),
-                // keyword/regex must at least be control-free.
-                // Dropped entries are counted, never silent.
-                if ty == u64::MAX {
+            let (mut ty, mut val) = (0u64, String::new());
+            for item in fields(payload) {
+                let (dno, dwire, dp) = item?;
+                match (dno, dwire) {
+                    (1, 0) => ty = varint_value(dp),
+                    (2, 2) => val = String::from_utf8_lossy(dp).into_owned(),
+                    // Domain attribute (@cn etc.) is an optional
+                    // filter tag: bare geosite:<cat> matches ALL
+                    // entries incl. attributed ones (Xray/Hy2
+                    // semantics, v229 B2).
+                    _ => {}
+                }
+            }
+            if val.is_empty() {
+                continue;
+            }
+            // Regex values are case-sensitive programs: lowercasing
+            // turned \D into \d, silently inverting the rule.
+            if ty != 1 {
+                val.make_ascii_lowercase();
+            }
+            // Values land line-wise in the SS ACL / full.txt; an
+            // unvalidated newline injected arbitrary ACL lines.
+            if ty == u64::MAX {
+                sets.dropped += 1;
+                continue;
+            }
+            let ok = match ty {
+                1 => {
+                    let t = val.trim();
+                    !val.chars().any(|c| c.is_control())
+                        && !t.starts_with('#')
+                        && !(t.len() >= 2 && t.starts_with('[') && t.ends_with(']'))
+                }
+                0 => !val.chars().any(|c| c.is_control()),
+                2 | 3 => crate::domain::valid_domain(&val, crate::domain::STATE_SHAPE),
+                _ => false,
+            };
+            if !ok {
+                if ty <= 3 {
                     sets.dropped += 1;
-                    continue;
                 }
-                let ok = match ty {
-                    // Shard-29 #8: a regex that is exactly an ACL
-                    // section header ([bypass_list]) or a comment
-                    // line would re-section / swallow the SS ACL
-                    // lines after it. Legit regexes (^[a-z]+...)
-                    // are unaffected.
-                    1 => {
-                        let t = val.trim();
-                        !val.chars().any(|c| c.is_control())
-                            && !t.starts_with('#')
-                            && !(t.len() >= 2 && t.starts_with('[') && t.ends_with(']'))
-                    }
-                    0 => !val.chars().any(|c| c.is_control()),
-                    2 | 3 => crate::domain::valid_domain(&val, crate::domain::STATE_SHAPE),
-                    _ => false,
-                };
-                if !ok {
-                    if ty <= 3 {
-                        sets.dropped += 1;
-                    }
-                    continue;
-                }
-                match ty {
-                    0 => sets.keyword.insert(val),
-                    1 => sets.regex.insert(val),
-                    2 => sets.suffix.insert(val),
-                    3 => sets.full.insert(val),
-                    _ => false,
-                };
+                continue;
             }
+            match ty {
+                0 => sets.keyword.insert(val),
+                1 => sets.regex.insert(val),
+                2 => sets.suffix.insert(val),
+                3 => sets.full.insert(val),
+                _ => false,
+            };
         }
     }
     Ok(sets)
@@ -1946,67 +1955,83 @@ pub fn parse_geosite(data: &[u8], code: &str) -> io::Result<GeoSets> {
 
 /// Parse geoip.dat (GeoIPList) for `code`: CIDR strings.
 pub fn parse_geoip(data: &[u8], code: &str) -> io::Result<BTreeSet<String>> {
-    let mut out = BTreeSet::new();
+    Ok(parse_geoip_multi(data, &[code])?
+        .into_iter()
+        .next()
+        .unwrap())
+}
+
+/// Single-pass multi-code geoip parse: one scan of the dat fills
+/// every requested code's set (derived_files needs CN/HK/TW/MO;
+/// the old code scanned and allocated the whole file 4 times).
+pub fn parse_geoip_multi(data: &[u8], codes: &[&str]) -> io::Result<Vec<BTreeSet<String>>> {
+    let mut outs: Vec<BTreeSet<String>> = codes.iter().map(|_| BTreeSet::new()).collect();
     for item in fields(data) {
         let (no, wire, entry) = item?;
         if no != 1 || wire != 2 {
             continue;
         }
-        let mut entry_code = String::new();
-        let mut cidrs: Vec<(Vec<u8>, u64)> = Vec::new();
+        let ec = entry_code(entry)?;
+        let targets: Vec<usize> = codes
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| code_matches(ec, c))
+            .map(|(i, _)| i)
+            .collect();
+        if targets.is_empty() {
+            for item in fields(entry) {
+                let (fno, fwire, payload) = item?;
+                if fno == 2 && fwire == 2 {
+                    for inner in fields(payload) {
+                        inner?;
+                    }
+                }
+            }
+            continue;
+        }
         for item in fields(entry) {
             let (fno, fwire, payload) = item?;
-            match (fno, fwire) {
-                (1, 2) => entry_code = String::from_utf8_lossy(payload).into_owned(),
-                (2, 2) => {
-                    let (mut ip, mut prefix) = (Vec::new(), 0u64);
-                    for item in fields(payload) {
-                        let (cno, cwire, cp) = item?;
-                        match (cno, cwire) {
-                            (1, 2) => ip = cp.to_vec(),
-                            (2, 0) => prefix = varint_value(cp),
-                            _ => {}
-                        }
-                    }
-                    if !ip.is_empty() {
-                        cidrs.push((ip, prefix));
-                    }
-                }
-                _ => {}
+            if fno != 2 || fwire != 2 {
+                continue;
             }
-        }
-        if entry_code.eq_ignore_ascii_case(code) {
-            for (ip, prefix) in cidrs {
-                // Prefix must fit the address family; a wrapped or
-                // hostile prefix is not a CIDR.
-                if prefix > (ip.len() as u64) * 8 {
-                    continue;
+            let (mut ip, mut prefix) = (&[][..], 0u64);
+            for item in fields(payload) {
+                let (cno, cwire, cp) = item?;
+                match (cno, cwire) {
+                    (1, 2) => ip = cp,
+                    (2, 0) => prefix = varint_value(cp),
+                    _ => {}
                 }
-                // Mask host bits: 1.2.3.4/24 is 1.2.3.0/24
-                // (APNIC path already masks; B-C27).
-                let mut masked = ip.clone();
-                for (i, byte) in masked.iter_mut().enumerate() {
-                    let bit = (i as u64) * 8;
-                    if prefix <= bit {
-                        *byte = 0;
-                    } else if prefix < bit + 8 {
-                        *byte &= 0xffu8 << (bit + 8 - prefix);
-                    }
+            }
+            if ip.is_empty() || prefix > (ip.len() as u64) * 8 {
+                continue;
+            }
+            // Mask host bits: 1.2.3.4/24 is 1.2.3.0/24.
+            let mut masked = [0u8; 16];
+            if ip.len() != 4 && ip.len() != 16 {
+                continue;
+            }
+            masked[..ip.len()].copy_from_slice(ip);
+            for (i, byte) in masked[..ip.len()].iter_mut().enumerate() {
+                let bit = (i as u64) * 8;
+                if prefix <= bit {
+                    *byte = 0;
+                } else if prefix < bit + 8 {
+                    *byte &= 0xffu8 << (bit + 8 - prefix);
                 }
-                let addr = if masked.len() == 4 {
-                    std::net::IpAddr::from([masked[0], masked[1], masked[2], masked[3]]).to_string()
-                } else if masked.len() == 16 {
-                    let mut b = [0u8; 16];
-                    b.copy_from_slice(&masked);
-                    std::net::IpAddr::from(b).to_string()
-                } else {
-                    continue;
-                };
-                out.insert(format!("{addr}/{prefix}"));
+            }
+            let addr = if ip.len() == 4 {
+                std::net::IpAddr::from([masked[0], masked[1], masked[2], masked[3]]).to_string()
+            } else {
+                std::net::IpAddr::from(masked).to_string()
+            };
+            let cidr = format!("{addr}/{prefix}");
+            for &t in &targets {
+                outs[t].insert(cidr.clone());
             }
         }
     }
-    Ok(out)
+    Ok(outs)
 }
 
 fn regex_escape(s: &str) -> String {
@@ -2398,7 +2423,8 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
     )
     .map_err(|e| io::Error::new(e.kind(), format!("geoip.dat unreadable: {e}")))?;
     let mut cn = parse_geosite(&geosite, "CN")?;
-    cn.cidrs = parse_geoip(&geoip, "CN")?;
+    let mut geoip_sets = parse_geoip_multi(&geoip, &["CN", "HK", "TW", "MO"])?.into_iter();
+    cn.cidrs = geoip_sets.next().unwrap();
     // Shard-29 #2: the N-29 empty-set gate must judge the .dat
     // pair itself, before the APNIC union below can mask an
     // empty/corrupt geoip CN set with delegated-stats CIDRs.
@@ -2446,8 +2472,8 @@ pub fn derived_files(root: &Path, geo_dir_rel: &str) -> io::Result<(DerivedFiles
     }
     // N-29 empty-set gate ran above, before the APNIC merge.
     let mut hktwmo_cidrs = BTreeSet::new();
-    for code in ["HK", "TW", "MO"] {
-        hktwmo_cidrs.extend(parse_geoip(&geoip, code)?);
+    for set in geoip_sets {
+        hktwmo_cidrs.extend(set);
     }
     if schema::policy_bool(&policy, "block_hktwmo", false) && hktwmo_cidrs.is_empty() {
         return Err(io::Error::new(
@@ -5952,5 +5978,125 @@ mod v230_tests {
             "segment stripped under recovered-on policy: {text}"
         );
         let _ = fs::remove_dir_all(&r);
+    }
+}
+
+#[cfg(test)]
+mod perf_bench_geo {
+    use super::*;
+    fn varint(mut n: u64, out: &mut Vec<u8>) {
+        loop {
+            let b = (n & 0x7f) as u8;
+            n >>= 7;
+            if n == 0 {
+                out.push(b);
+                break;
+            }
+            out.push(b | 0x80);
+        }
+    }
+    fn fld(no: u64, payload: &[u8]) -> Vec<u8> {
+        let mut v = Vec::new();
+        varint((no << 3) | 2, &mut v);
+        varint(payload.len() as u64, &mut v);
+        v.extend_from_slice(payload);
+        v
+    }
+    // Loyalsoldier-shaped: many categories, CN is one of them.
+    fn geosite_dat(cats: usize, per: usize) -> Vec<u8> {
+        let mut data = Vec::new();
+        for c in 0..cats {
+            let code = if c == 0 {
+                "CN".to_string()
+            } else {
+                format!("CAT{c}")
+            };
+            let mut entry = fld(1, code.as_bytes());
+            for i in 0..per {
+                let mut dom = vec![0x08, 2u8];
+                dom.extend(fld(2, format!("d{i}.example{c}.com").as_bytes()));
+                entry.extend(fld(2, &dom));
+            }
+            data.extend(fld(1, &entry));
+        }
+        data
+    }
+    fn geoip_dat(codes: &[&str], per: usize) -> Vec<u8> {
+        let mut data = Vec::new();
+        for (ci, code) in codes.iter().enumerate() {
+            let mut entry = fld(1, code.as_bytes());
+            for i in 0..per {
+                let ip = [10 + ci as u8, (i >> 8) as u8, i as u8, 0];
+                let mut cidr = fld(1, &ip);
+                cidr.extend([0x10, 24]);
+                entry.extend(fld(2, &cidr));
+            }
+            data.extend(fld(1, &entry));
+        }
+        data
+    }
+    #[test]
+    #[ignore = "perf bench: cargo test --release perf_bench_geo -- --ignored --nocapture"]
+    fn perf_bench_geo_parse() {
+        let site = geosite_dat(200, 1000); // 200k domains, CN=1k
+        let ip = geoip_dat(
+            &["CN", "HK", "TW", "MO", "US", "JP", "DE", "FR", "GB", "KR"],
+            5000,
+        );
+        println!("geosite {} bytes, geoip {} bytes", site.len(), ip.len());
+        for (name, f) in [
+            (
+                "parse_geosite CN",
+                Box::new(|| parse_geosite(&site, "CN").unwrap().suffix.len())
+                    as Box<dyn Fn() -> usize>,
+            ),
+            (
+                "parse_geoip_multi 4 codes",
+                Box::new(|| {
+                    parse_geoip_multi(&ip, &["CN", "HK", "TW", "MO"])
+                        .unwrap()
+                        .iter()
+                        .map(|s| s.len())
+                        .sum()
+                }),
+            ),
+        ] {
+            let mut best = f64::MAX;
+            let mut n = 0;
+            for _ in 0..20 {
+                let t = std::time::Instant::now();
+                n = f();
+                best = best.min(t.elapsed().as_secs_f64() * 1e3);
+            }
+            println!("{name}: best {best:.2}ms (n={n})");
+        }
+    }
+    #[test]
+    fn geo_single_pass_equivalence() {
+        let site = geosite_dat(20, 100);
+        let sets = parse_geosite(&site, "CN").unwrap();
+        assert_eq!(sets.suffix.len(), 100);
+        assert!(sets.suffix.contains("d0.example0.com"));
+        assert_eq!(parse_geosite(&site, "cat3").unwrap().suffix.len(), 100);
+        let ip = geoip_dat(&["CN", "HK", "TW", "MO", "US"], 50);
+        let multi = parse_geoip_multi(&ip, &["CN", "HK", "TW", "MO"]).unwrap();
+        for (i, code) in ["CN", "HK", "TW", "MO"].iter().enumerate() {
+            assert_eq!(multi[i], parse_geoip(&ip, code).unwrap());
+            assert_eq!(multi[i].len(), 50);
+        }
+        // Malformed nested field in a NON-target category must
+        // still fail closed (structure validation kept).
+        let mut entry = fld(1, b"US");
+        entry.extend(fld(2, &[0x12, 0xff, 0xff, 0xff]));
+        let data = fld(1, &entry);
+        assert!(parse_geosite(&data, "CN").is_err());
+        assert!(parse_geoip(&data, "CN").is_err());
+        // Code field after domains (protobuf order not guaranteed).
+        let mut dom = vec![0x08, 2u8];
+        dom.extend(fld(2, b"Late.Example.COM"));
+        let mut entry = fld(2, &dom);
+        entry.extend(fld(1, b"cn"));
+        let sets = parse_geosite(&fld(1, &entry), "CN").unwrap();
+        assert!(sets.suffix.contains("late.example.com"));
     }
 }

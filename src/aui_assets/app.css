@@ -78,13 +78,6 @@ button,select,input{min-height:44px}
 .act button{min-height:44px}
 .sw{min-height:27px}
 textarea,#token,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
-body.rail .side{width:64px;flex-basis:64px;padding:22px 10px}
-body.rail nav button,body.rail .logo{font-size:0;text-align:center}
-body.rail nav button::before{content:attr(data-i);font-size:18px}
-body.rail .sf2 select{display:none}
-body.cp2 th,body.cp2 td{padding:4px 8px}
-body.cp2 .card{padding:12px 16px;margin-bottom:10px}
-body.cp2 button,body.cp2 select{min-height:36px}
 #cmd{position:fixed;inset:12vh 0 auto;margin:auto;width:min(520px,92vw);z-index:9;
 background:var(--s2);border:1px solid var(--bd);border-radius:16px;padding:12px;
 box-shadow:0 12px 32px rgba(0,0,0,.5)}

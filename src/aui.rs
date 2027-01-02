@@ -38,6 +38,19 @@ pub fn random_hex(bytes: usize) -> io::Result<String> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// P6a: single token-hash entry point. Enroll, remote
+/// credential, session, CSRF and sub_token all store only
+/// this hash; P6b API tokens reuse it unchanged.
+pub fn hash_token(token: &str) -> String {
+    tx::sha256_hex(token.as_bytes())
+}
+
+/// Constant-time check of a presented token against a
+/// stored hash. Empty stored hash never matches.
+pub fn verify_token_hash(stored: &str, presented: &str) -> bool {
+    !stored.is_empty() && ct_eq(stored, &hash_token(presented))
+}
+
 pub fn ct_eq(a: &str, b: &str) -> bool {
     let (a, b) = (a.as_bytes(), b.as_bytes());
     a.len() == b.len() && a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
@@ -275,6 +288,32 @@ impl Role {
     }
 }
 
+/// P6a: typed-op registry. One row per RPC op with the
+/// minimum role; P6b adds api_token/subscription/alert ops
+/// here instead of growing match arms in handle_inner.
+/// Write = rank above Viewer (idempotency + audit required).
+const OPS: &[(&str, Role)] = &[
+    ("status.read", Role::Viewer),
+    ("users.list", Role::Viewer),
+    ("certs.read", Role::Viewer),
+    ("stats.read", Role::Viewer),
+    ("auth.logout", Role::Viewer),
+    ("user.add", Role::Operator),
+    ("user.disable", Role::Operator),
+    ("user.enable", Role::Operator),
+    ("user.set_limit", Role::Operator),
+    ("user.export", Role::Operator),
+    ("user.kick", Role::Operator),
+    ("user.remove", Role::Owner),
+    ("user.reset_credential", Role::Owner),
+    ("user.sub_token", Role::Owner),
+    ("service.action", Role::Owner),
+];
+
+fn op_role(op: &str) -> Option<Role> {
+    OPS.iter().find(|(n, _)| *n == op).map(|(_, r)| *r)
+}
+
 fn load_state(root: &Path) -> io::Result<Value> {
     let path = root.join(STATE_REL);
     match crate::safe_open::read_capped_string(&path, crate::safe_open::CAP_CONFIG_BYTES) {
@@ -330,7 +369,7 @@ pub fn create_enroll(root: &Path, role: Role, now: i64) -> io::Result<String> {
     let token = random_hex(32)?;
     let mut state = load_state(root)?;
     state["enroll"] = json!({
-        "hash": tx::sha256_hex(token.as_bytes()),
+        "hash": hash_token(&token),
         "role": role.name(),
         "expires": now + ENROLL_TTL,
         "fails": 0,
@@ -349,7 +388,7 @@ pub fn create_remote(root: &Path, now: i64) -> io::Result<(String, String)> {
     let cred = random_hex(16)?;
     let mut state = load_state(root)?;
     state["remote"] = json!({"path": path,
-        "hash": tx::sha256_hex(cred.as_bytes()), "fails": 0, "locked": 0});
+        "hash": hash_token(&cred), "fails": 0, "locked": 0});
     state["sessions"] = json!([]);
     save_state(root, &state)?;
     audit(root, now, "local", "remote.create", "ok")?;
@@ -376,8 +415,8 @@ fn make_session(state: &mut Value, role: Role, now: i64) -> io::Result<(String, 
     while sessions.len() >= SESSION_MAX {
         sessions.remove(0);
     }
-    sessions.push(json!({"hash": tx::sha256_hex(session.as_bytes()),
-        "csrf_hash": tx::sha256_hex(csrf.as_bytes()),
+    sessions.push(json!({"hash": hash_token(&session),
+        "csrf_hash": hash_token(&csrf),
         "role": role.name(), "created": now, "last": now}));
     Ok((session, csrf))
 }
@@ -425,8 +464,8 @@ impl Core {
     }
 
     fn session_role(&self, state: &Value, session: &str, csrf: &str, now: i64) -> io::Result<Role> {
-        let hash = tx::sha256_hex(session.as_bytes());
-        let csrf_hash = tx::sha256_hex(csrf.as_bytes());
+        let hash = hash_token(session);
+        let csrf_hash = hash_token(csrf);
         let sessions = state["sessions"].as_array().cloned().unwrap_or_default();
         for s in &sessions {
             if s.get("hash")
@@ -452,7 +491,7 @@ impl Core {
     }
 
     fn touch_session(&self, state: &mut Value, session: &str, now: i64) {
-        let hash = tx::sha256_hex(session.as_bytes());
+        let hash = hash_token(session);
         if let Some(arr) = state["sessions"].as_array_mut() {
             for s in arr.iter_mut() {
                 if s.get("hash").and_then(|v| v.as_str()) == Some(hash.as_str()) {
@@ -513,17 +552,7 @@ impl Core {
         let mut state = load_state(&self.root)?;
         let role = self.session_role(&state, session, csrf, now)?;
         self.touch_session(&mut state, session, now);
-        let need = match op {
-            "status.read" | "users.list" | "certs.read" | "stats.read" | "auth.logout" => {
-                Role::Viewer
-            }
-            "user.add" | "user.disable" | "user.enable" | "user.set_limit" | "user.export"
-            | "user.kick" => Role::Operator,
-            "user.remove" | "user.reset_credential" | "user.sub_token" | "service.action" => {
-                Role::Owner
-            }
-            _ => return Err(invalid(format!("unknown op {op}"))),
-        };
+        let need = op_role(op).ok_or_else(|| invalid(format!("unknown op {op}")))?;
         if role.rank() < need.rank() {
             let _ = audit(&self.root, now, role.name(), op, "denied role");
             return Err(denied(format!("op {op} needs {}", need.name())));
@@ -592,7 +621,7 @@ impl Core {
         }
         let expires = enroll.get("expires").and_then(|v| v.as_i64()).unwrap_or(0);
         let hash = enroll.get("hash").and_then(|v| v.as_str()).unwrap_or("");
-        let ok = now <= expires && ct_eq(hash, &tx::sha256_hex(token.as_bytes()));
+        let ok = now <= expires && verify_token_hash(hash, &token);
         if !ok {
             let fails = enroll.get("fails").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
             if fails >= 5 || now > expires {
@@ -640,9 +669,9 @@ impl Core {
         let locked = remote.get("locked").and_then(|v| v.as_i64()).unwrap_or(0);
         let ok = path_ok
             && now >= locked
-            && ct_eq(
+            && verify_token_hash(
                 remote.get("hash").and_then(|v| v.as_str()).unwrap_or(""),
-                &tx::sha256_hex(token.as_bytes()),
+                &token,
             );
         if !ok {
             if path_ok && now >= locked {
@@ -677,7 +706,7 @@ impl Core {
         match op {
             "auth.logout" => {
                 check_args(args, &[])?;
-                let hash = tx::sha256_hex(session.as_bytes());
+                let hash = hash_token(session);
                 if let Some(arr) = state["sessions"].as_array_mut() {
                     arr.retain(|s| s.get("hash").and_then(|v| v.as_str()) != Some(hash.as_str()));
                 }
@@ -1006,7 +1035,7 @@ impl Core {
                             let token = random_hex(24)?;
                             // Optional field, hash only; old records
                             // without it stay untouched until rotated.
-                            user["sub_token_hash"] = json!(tx::sha256_hex(token.as_bytes()));
+                            user["sub_token_hash"] = json!(hash_token(&token));
                             extra = json!({"sub_token": token});
                             notes.push(format!("sub_token rotated {core}/{tag} {name}"));
                         }
@@ -1054,7 +1083,7 @@ impl Core {
                         .get("sub_token_hash")
                         .and_then(|v| v.as_str())
                         .unwrap_or("");
-                    if hash.is_empty() || !ct_eq(hash, &tx::sha256_hex(tok.as_bytes())) {
+                    if !verify_token_hash(hash, tok) {
                         return Err(denied("sub_token invalid or revoked"));
                     }
                 }
@@ -2106,5 +2135,26 @@ mod tests {
         let state = std::fs::read_to_string(r.join(STATE_REL)).unwrap();
         assert!(!state.contains(&cred2));
         let _ = std::fs::remove_dir_all(&r);
+    }
+    #[test]
+    fn p6a_ops_registry_and_token_hash() {
+        // Every dispatchable op has exactly one registry row.
+        assert_eq!(OPS.len(), 15);
+        for (i, (name, _)) in OPS.iter().enumerate() {
+            assert!(OPS[..i].iter().all(|(n, _)| n != name), "dup {name}");
+            assert_eq!(op_role(name), Some(OPS[i].1));
+        }
+        assert_eq!(op_role("user.add"), Some(Role::Operator));
+        assert_eq!(op_role("user.remove"), Some(Role::Owner));
+        assert_eq!(op_role("status.read"), Some(Role::Viewer));
+        assert_eq!(op_role("nope"), None);
+        // Token hash: deterministic, verify accepts only exact,
+        // empty stored hash never matches (fail closed).
+        let h = hash_token("secret-token");
+        assert_eq!(h.len(), 64);
+        assert!(verify_token_hash(&h, "secret-token"));
+        assert!(!verify_token_hash(&h, "secret-tokeN"));
+        assert!(!verify_token_hash("", ""));
+        assert!(!verify_token_hash("", "secret-token"));
     }
 }

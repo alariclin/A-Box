@@ -2640,8 +2640,10 @@ mod tests {
         assert_eq!(mode, 0o600);
         let resp = call(&mut core, "alert.read", "", json!({}));
         assert_eq!(resp["result"]["telegram_configured"], true, "{resp}");
+        core.executor = Some(Box::new(crate::apply::RecordExecutor::new()));
         let resp = call(&mut core, "alert.test", "a2", json!({}));
         assert_eq!(resp["ok"], true, "{resp}");
+        assert!(resp.to_string().contains("sent"), "alert not sent: {resp}");
         let audit = std::fs::read_to_string(r.join(AUDIT_REL)).unwrap();
         assert!(
             !audit.contains(&sub) && !audit.contains(&token2),

@@ -190,7 +190,10 @@ jobs:
             # v231 opt=s restored (see x86_64 note), measured
             # 4,577,200 B local musl (2026-12-28); gate
             # 4,600,000 -> 4,900,000.
-            max_size: 4900000
+            # A-UI P6b (2027-01-02, user-approved): API token +
+            # subscription server + alerts measured 4,912,096 B
+            # in CI; gate 4,900,000 -> 4,950,000.
+            max_size: 4950000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:

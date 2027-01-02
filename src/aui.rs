@@ -318,6 +318,11 @@ const OPS: &[(&str, Role)] = &[
     ("alert.test", Role::Owner),
     ("alert.check", Role::Operator),
     ("selfcheck.run", Role::Operator),
+    ("inbound.list", Role::Viewer),
+    ("inbound.preview", Role::Owner),
+    ("inbound.create", Role::Owner),
+    ("inbound.update", Role::Owner),
+    ("inbound.delete", Role::Owner),
 ];
 
 fn op_role(op: &str) -> Option<Role> {
@@ -586,8 +591,8 @@ impl Core {
             let _ = audit(&self.root, now, role.name(), op, "denied role");
             return Err(denied(format!("op {op} needs {}", need.name())));
         }
-        let is_write =
-            need.rank() > Role::Viewer.rank() && !matches!(op, "api_token.list" | "alert.read");
+        let is_write = need.rank() > Role::Viewer.rank()
+            && !matches!(op, "api_token.list" | "alert.read" | "inbound.preview");
         let idem = obj.get("idem").and_then(|v| v.as_str()).unwrap_or("");
         if is_write {
             if idem.is_empty() || idem.len() > 128 {
@@ -815,6 +820,10 @@ impl Core {
             }
             "stats.read" => self.op_stats(),
             "selfcheck.run" => self.op_selfcheck(now),
+            "inbound.list" => self.op_inbound_list(),
+            "inbound.preview" | "inbound.create" | "inbound.update" | "inbound.delete" => {
+                self.op_inbound(op, args)
+            }
             "api_token.list" => {
                 check_args(args, &[])?;
                 let toks = state["api_tokens"].as_array().cloned().unwrap_or_default();
@@ -1132,7 +1141,136 @@ impl Core {
     /// from the 2027-01-02 probes: sing-box per-user traffic/
     /// quota/online unsupported (no with_v2ray_api in official
     /// build, clash_api has no user field; not enabled), IP
-    /// observed-only, HWID unsupported everywhere.
+    // ---- Inbound management (typed, whitelist only) ----
+    fn inbound_cfg(&self, core: &str) -> io::Result<(String, Value, Option<String>)> {
+        let rel = match core {
+            "xray" => "usr/local/etc/xray/config.json",
+            "sing-box" => "etc/sing-box/config.json",
+            _ => return Err(invalid(format!("unknown core {core}"))),
+        };
+        match crate::safe_open::read_capped_string(
+            self.root.join(rel),
+            crate::safe_open::CAP_CONFIG_BYTES,
+        ) {
+            Ok(t) if !t.trim().is_empty() => {
+                let v =
+                    crate::jsonc::parse_jsonc(&t).map_err(|e| invalid(format!("{rel}: {e}")))?;
+                Ok((rel.into(), v, Some(t)))
+            }
+            Ok(_) => Ok((rel.into(), json!({"inbounds": []}), None)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                Ok((rel.into(), json!({"inbounds": []}), None))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    fn op_inbound_list(&self) -> io::Result<Value> {
+        let mut out = Vec::new();
+        for core in ["xray", "sing-box"] {
+            let (_, cfg, _) = self.inbound_cfg(core)?;
+            for ib in cfg["inbounds"].as_array().cloned().unwrap_or_default() {
+                out.push(inbound_summary(core, &ib));
+            }
+        }
+        Ok(json!({"inbounds": out}))
+    }
+
+    fn op_inbound(&mut self, op: &str, args: &Value) -> io::Result<Value> {
+        check_args(
+            args,
+            &[
+                "core",
+                "tag",
+                "protocol",
+                "port",
+                "transport",
+                "security",
+                "confirm",
+                "dry_run",
+            ],
+        )?;
+        let core = arg_str(args, "core")?;
+        let tag = arg_str(args, "tag")?;
+        validate_tag(&tag)?;
+        let (rel, mut cfg, orig) = self.inbound_cfg(&core)?;
+        let arr = cfg["inbounds"].as_array().cloned().unwrap_or_default();
+        let existing = arr
+            .iter()
+            .find(|i| i["tag"].as_str() == Some(tag.as_str()))
+            .cloned();
+        if op == "inbound.create" && existing.is_some() {
+            return Err(invalid(format!("inbound {tag} exists")));
+        }
+        if matches!(op, "inbound.update" | "inbound.delete") && existing.is_none() {
+            return Err(invalid(format!("inbound {tag} not found")));
+        }
+        let new_ib = if op == "inbound.delete" {
+            None
+        } else {
+            Some(build_inbound(&core, &tag, args, existing.as_ref())?)
+        };
+        // Port collision vs other tags in same config.
+        if let Some(nb) = &new_ib {
+            let port = inbound_port(&core, nb);
+            for ib in &arr {
+                if ib["tag"].as_str() != Some(tag.as_str())
+                    && inbound_port(&core, ib) == port
+                    && port > 0
+                {
+                    return Err(invalid(format!("port {port} collides")));
+                }
+            }
+        }
+        let diff = json!({
+            "core": core, "tag": tag,
+            "old": existing.as_ref().map(|i| inbound_summary(&core, i)),
+            "new": new_ib.as_ref().map(|i| inbound_summary(&core, i)),
+        });
+        if op == "inbound.preview" || args["dry_run"].as_bool() == Some(true) {
+            return Ok(json!({"dry_run": true, "diff": diff}));
+        }
+        if args["confirm"].as_bool() != Some(true) {
+            return Err(invalid(format!("{op} needs confirm=true")));
+        }
+        let _lock = tx::acquire_lock(&self.root)?;
+        // Apply + tx write; restart failure rolls file back.
+        {
+            let inbounds = cfg
+                .as_object_mut()
+                .ok_or_else(|| invalid("config not object"))?
+                .entry("inbounds")
+                .or_insert_with(|| json!([]))
+                .as_array_mut()
+                .ok_or_else(|| invalid("inbounds not array"))?;
+            inbounds.retain(|i| i["tag"].as_str() != Some(tag.as_str()));
+            if let Some(nb) = new_ib {
+                inbounds.push(nb);
+            }
+        }
+        let text = serde_json::to_string_pretty(&cfg).map_err(|e| invalid(e.to_string()))?;
+        let mut t = tx::Tx::begin(&self.root)?;
+        if let Err(e) = t.write(&rel, text.as_bytes(), 0o600) {
+            let _ = t.rollback();
+            return Err(e);
+        }
+        t.commit()?;
+        let unit = service::unit_name(&core).unwrap_or("xray");
+        let mut notes = Vec::new();
+        if let Err(e) = (self.restart)(unit, &mut notes) {
+            // Roll back to original bytes (or remove created file
+            // content by restoring empty inbounds skeleton).
+            let back = orig.unwrap_or_else(|| "{\"inbounds\":[]}".into());
+            let _ = tx::atomic_write(&self.root.join(&rel), back.as_bytes(), 0o600);
+            let _ = (self.restart)(unit, &mut notes);
+            return Err(invalid(format!("restart failed, rolled back: {e}")));
+        }
+        Ok(json!({"diff": diff, "notes": notes}))
+    }
+
+    /// P4 stats/online labels (see git history): sing-box
+    /// traffic/quota/online unsupported, IP observed-only,
+    /// HWID unsupported everywhere.
     fn op_selfcheck(&mut self, now: i64) -> io::Result<Value> {
         use std::net::{TcpStream, ToSocketAddrs};
         use std::time::{Duration, Instant};
@@ -1979,6 +2117,148 @@ pub fn uninstall_files(root: &Path, init: Init, drop_audit: bool) -> io::Result<
     Ok(notes)
 }
 
+fn validate_tag(tag: &str) -> io::Result<()> {
+    if tag.is_empty()
+        || tag.len() > 64
+        || !tag
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "-_".contains(c))
+    {
+        return Err(invalid("bad inbound tag"));
+    }
+    Ok(())
+}
+fn inbound_port(core: &str, ib: &Value) -> u64 {
+    if core == "sing-box" {
+        ib["listen_port"].as_u64().unwrap_or(0)
+    } else {
+        ib["port"].as_u64().unwrap_or(0)
+    }
+}
+fn inbound_summary(core: &str, ib: &Value) -> Value {
+    let (proto, transport, security) = if core == "sing-box" {
+        (
+            ib["type"].as_str().unwrap_or(""),
+            ib["transport"]["type"].as_str().unwrap_or("tcp"),
+            if ib["tls"]["reality"]["enabled"].as_bool() == Some(true) {
+                "reality"
+            } else if ib["tls"]["enabled"].as_bool() == Some(true) {
+                "tls"
+            } else {
+                "none"
+            },
+        )
+    } else {
+        (
+            ib["protocol"].as_str().unwrap_or(""),
+            ib["streamSettings"]["network"].as_str().unwrap_or("tcp"),
+            ib["streamSettings"]["security"].as_str().unwrap_or("none"),
+        )
+    };
+    json!({"core": core, "tag": ib["tag"], "protocol": proto,
+           "port": inbound_port(core, ib), "transport": transport, "security": security})
+}
+fn build_inbound(core: &str, tag: &str, args: &Value, old: Option<&Value>) -> io::Result<Value> {
+    let cur = old.map(|i| inbound_summary(core, i));
+    let pick = |k: &str| -> String {
+        args[k]
+            .as_str()
+            .map(str::to_string)
+            .or_else(|| cur.as_ref().and_then(|c| c[k].as_str()).map(str::to_string))
+            .unwrap_or_default()
+    };
+    let protocol = pick("protocol");
+    let transport = {
+        let t = pick("transport");
+        if t.is_empty() {
+            "tcp".into()
+        } else {
+            t
+        }
+    };
+    let security = {
+        let t = pick("security");
+        if t.is_empty() {
+            "none".into()
+        } else {
+            t
+        }
+    };
+    let port = args["port"]
+        .as_u64()
+        .or_else(|| cur.as_ref().and_then(|c| c["port"].as_u64()))
+        .unwrap_or(0);
+    let protos: &[&str] = if core == "sing-box" {
+        &[
+            "vless",
+            "vmess",
+            "trojan",
+            "shadowsocks",
+            "hysteria2",
+            "tuic",
+        ]
+    } else {
+        &["vless", "vmess", "trojan", "shadowsocks"]
+    };
+    if !protos.contains(&protocol.as_str()) {
+        return Err(invalid(format!("bad protocol {protocol}")));
+    }
+    if !["tcp", "ws", "grpc", "xhttp", "httpupgrade"].contains(&transport.as_str()) {
+        return Err(invalid(format!("bad transport {transport}")));
+    }
+    if !["none", "tls", "reality"].contains(&security.as_str()) {
+        return Err(invalid(format!("bad security {security}")));
+    }
+    if !(1024..=65535).contains(&port) || port == 18080 {
+        return Err(invalid(format!("bad/reserved port {port}")));
+    }
+    let mut ib = old.cloned().unwrap_or_else(|| json!({}));
+    let o = ib
+        .as_object_mut()
+        .ok_or_else(|| invalid("inbound not object"))?;
+    o.insert("tag".into(), json!(tag));
+    if core == "sing-box" {
+        o.insert("type".into(), json!(protocol));
+        o.insert("listen_port".into(), json!(port));
+        o.entry("listen").or_insert_with(|| json!("::"));
+        o.entry("users").or_insert_with(|| json!([]));
+        if transport != "tcp" {
+            o.insert("transport".into(), json!({"type": transport}));
+        } else {
+            o.remove("transport");
+        }
+        let mut tls = o.get("tls").cloned().unwrap_or_else(|| json!({}));
+        if let Some(t) = tls.as_object_mut() {
+            t.insert("enabled".into(), json!(security != "none"));
+            if security == "reality" {
+                let mut r = t.get("reality").cloned().unwrap_or_else(|| json!({}));
+                if let Some(ro) = r.as_object_mut() {
+                    ro.insert("enabled".into(), json!(true));
+                }
+                t.insert("reality".into(), r);
+            }
+        }
+        o.insert("tls".into(), tls);
+    } else {
+        o.insert("protocol".into(), json!(protocol));
+        o.insert("port".into(), json!(port));
+        o.entry("listen").or_insert_with(|| json!("0.0.0.0"));
+        let settings = o.entry("settings").or_insert_with(|| json!({}));
+        if let Some(so) = settings.as_object_mut() {
+            so.entry("clients").or_insert_with(|| json!([]));
+            if protocol == "vless" {
+                so.entry("decryption").or_insert_with(|| json!("none"));
+            }
+        }
+        let stream = o.entry("streamSettings").or_insert_with(|| json!({}));
+        if let Some(st) = stream.as_object_mut() {
+            st.insert("network".into(), json!(transport));
+            st.insert("security".into(), json!(security));
+        }
+    }
+    Ok(ib)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2695,7 +2975,7 @@ mod tests {
     #[test]
     fn p6a_ops_registry_and_token_hash() {
         // Every dispatchable op has exactly one registry row.
-        assert_eq!(OPS.len(), 24);
+        assert_eq!(OPS.len(), 29);
         for (i, (name, _)) in OPS.iter().enumerate() {
             assert!(OPS[..i].iter().all(|(n, _)| n != name), "dup {name}");
             assert_eq!(op_role(name), Some(OPS[i].1));
@@ -2712,5 +2992,38 @@ mod tests {
         assert!(!verify_token_hash(&h, "secret-tokeN"));
         assert!(!verify_token_hash("", ""));
         assert!(!verify_token_hash("", "secret-token"));
+    }
+
+    #[test]
+    fn inbound_whitelist_and_preserve() {
+        let a = json!({"protocol":"vless","port":8443,"transport":"ws","security":"tls"});
+        let ib = build_inbound("xray", "in1", &a, None).unwrap();
+        assert_eq!(inbound_summary("xray", &ib)["port"], 8443);
+        // update preserves clients
+        let mut old = ib.clone();
+        old["settings"]["clients"] = json!([{"id":"u1"}]);
+        let b = json!({"port":9443});
+        let ib2 = build_inbound("xray", "in1", &b, Some(&old)).unwrap();
+        assert_eq!(ib2["settings"]["clients"][0]["id"], "u1");
+        assert_eq!(ib2["port"], 9443);
+        // bad fields rejected
+        for bad in [
+            json!({"protocol":"socks","port":8443}),
+            json!({"protocol":"vless","port":443}),
+            json!({"protocol":"vless","port":18080}),
+            json!({"protocol":"vless","port":8443,"transport":"raw-json"}),
+            json!({"protocol":"vless","port":8443,"security":"bogus"}),
+        ] {
+            assert!(build_inbound("xray", "in1", &bad, None).is_err());
+        }
+        assert!(validate_tag("../x").is_err());
+        let sb = build_inbound(
+            "sing-box",
+            "s1",
+            &json!({"protocol":"hysteria2","port":8444,"security":"tls"}),
+            None,
+        )
+        .unwrap();
+        assert_eq!(sb["listen_port"], 8444);
     }
 }

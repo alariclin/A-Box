@@ -7,7 +7,7 @@ font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,
 .shell{display:flex;min-height:100vh}
 .side{width:216px;flex:0 0 216px;background:var(--sf);border-right:1px solid var(--bd);
 padding:20px 12px;display:flex;flex-direction:column;gap:18px;position:sticky;top:0;height:100vh}
-.logo{font-size:26px;font-weight:700;padding:2px 10px;
+.logo{font-size:24px;font-weight:700;padding:2px 10px;
 border-left:3px solid var(--ac)}
 nav{display:flex;flex-direction:column;gap:4px}
 nav button{text-align:left;background:none;border:0;color:var(--mu);padding:10px 12px;
@@ -16,10 +16,10 @@ nav button.on{background:var(--s2);color:var(--tx);box-shadow:inset 2px 0 0 var(
 .sf2{margin-top:auto;display:flex;flex-direction:column;gap:8px}
 .wrap{flex:1;min-width:0}
 .top{display:flex;align-items:center;gap:14px;padding:20px 28px 6px}
-h1{margin:0;font-size:30px;font-weight:700;}
+h1{margin:0;font-size:28px;font-weight:700;}
 h2{font-size:20px;font-weight:650;margin:0 0 14px}
 main{padding:14px 28px 32px;max-width:1160px}
-.card{background:var(--sf);border:1px solid var(--bd);border-radius:18px;
+.card{background:var(--sf);border:1px solid var(--bd);border-radius:16px;
 padding:20px 22px;margin:0 0 18px}
 .login{max-width:440px}
 .mu2{color:var(--mu);font-size:14px}

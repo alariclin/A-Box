@@ -80,7 +80,7 @@ button,select,input{min-height:44px}
 textarea,#token,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 #cmd{position:fixed;inset:12vh 0 auto;margin:auto;width:min(520px,92vw);z-index:9;
 background:var(--s2);border:1px solid var(--bd);border-radius:16px;padding:12px;
-box-shadow:0 12px 32px rgba(0,0,0,.5)}
+box-shadow:0 8px 24px #0008}
 #cmd-list{display:flex;flex-direction:column;gap:4px}
 #cmd-list button{text-align:left}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}

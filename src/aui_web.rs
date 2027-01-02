@@ -625,6 +625,12 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
             body: asset("app.js"),
             extra_headers: Vec::new(),
         },
+        ("GET" | "HEAD", "/icon.webp" | "/favicon.ico") => Response {
+            status: 200,
+            content_type: "image/webp",
+            body: include_bytes!(concat!(env!("OUT_DIR"), "/icon.webp")).to_vec(),
+            extra_headers: Vec::new(),
+        },
         ("GET", "/api/status") => rpc_read(cfg, req, "status.read"),
         ("GET", "/api/users") => rpc_read(cfg, req, "users.list"),
         ("GET", "/api/certs") => rpc_read(cfg, req, "certs.read"),
@@ -946,6 +952,16 @@ mod tests {
             "{resp}"
         );
         assert!(resp.contains("A-UI"));
+        assert!(resp.contains("icon.webp"), "icon link: {resp}");
+        let resp = raw(
+            port,
+            format!("HEAD /icon.webp HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        );
+        assert!(
+            resp.contains("200") && resp.contains("image/webp"),
+            "icon route: {}",
+            &resp[..resp.len().min(200)]
+        );
         let (session, csrf) = login(port, &token);
         let resp = raw(
             port,

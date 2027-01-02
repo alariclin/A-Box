@@ -4789,9 +4789,7 @@ pub fn hy2_quota_reconcile(
         Ok(snapshot) => hy2_cumulative_fold(root, &snapshot, &period)?,
         Err(e) if !live && fixture.is_none() => {
             // Menu/offline view: persisted cumulative only.
-            offline_note = Some(format!(
-                "hy2 stats offline ({e}); showing persisted cumulative"
-            ));
+            offline_note = Some(format!("hy2 stats offline ({e})"));
             // Corrupt persisted state fails visible here too
             // (N-52), never displayed as 0 usage.
             let state: Value = read_hy2_traffic_state(&opt_dir(root).join("hy2-traffic.json"))?;
@@ -6031,9 +6029,7 @@ pub fn guard_tick(
                                     }
                                 }
                             }
-                            Err(e) => notes.push(format!(
-                                "user guard: hy2 online unknown ({e}); kick skipped"
-                            )),
+                            Err(e) => notes.push(format!("user guard: hy2 kick skipped ({e})")),
                         }
                     }
                     let mut units: Vec<&str> = Vec::new();

@@ -711,14 +711,15 @@ impl Core {
                 }
             }
         } else {
-            source_notes.push("online unknown: core offline".into());
+            source_notes.push("online unknown (offline)".into());
         }
         let cap = |core: &str| -> Value {
             // Static JSON: json! expansion here cost kilobytes.
             serde_json::from_str(match core {
-                "xray" => r#"{"traffic":"observed","quota":"enforced-soft","online":"observed","kick":"unsupported","ip":"observed","hwid":"unsupported","source":"xray statsquery+online IPs"}"#,
-                "hy2" => r#"{"traffic":"observed","quota":"enforced-soft","online":"observed","kick":"enforced","ip":"observed","hwid":"unsupported","source":"hy2 /traffic+/online"}"#,
-                _ => r#"{"traffic":"unsupported","quota":"unsupported","online":"unsupported","kick":"unsupported","ip":"unsupported","hwid":"unsupported","source":"sing-box: no per-user API"}"#,
+                // [traffic,quota,online,kick,ip,hwid,source]
+                "xray" => r#"["observed","enforced-soft","observed","unsupported","observed","unsupported","xray stats+IPs"]"#,
+                "hy2" => r#"["observed","enforced-soft","observed","enforced","observed","unsupported","hy2 /traffic+/online"]"#,
+                _ => r#"["unsupported","unsupported","unsupported","unsupported","unsupported","unsupported","no per-user API"]"#,
             })
             .unwrap_or_default()
         };
@@ -765,7 +766,7 @@ impl Core {
         Ok(json!({
             "users": out,
             "refresh_secs": 300,
-            "enforcement": "soft: blocked within ~5 min via guard (blocked+sync+restart), not instant",
+            "enforcement": "soft ~5min",
             "source_notes": source_notes,
         }))
     }
@@ -801,16 +802,14 @@ impl Core {
             .unwrap_or(&name)
             .to_string();
         let Some(exec) = self.executor.as_deref_mut() else {
-            return Err(denied("kick refused: offline, online unknown"));
+            return Err(denied("kick refused: offline"));
         };
         let online = bootstrap_guard::hy2_online_snapshot(&root, exec)?;
         if online.get(&login).copied().unwrap_or(0) <= 0 {
             return Err(denied(format!("kick refused: {login} offline")));
         }
         bootstrap_guard::hy2_kick(&root, exec, &login)?;
-        Ok(
-            json!({"notes": [format!("hy2 kick {login} sent (one connection, delayed; may reconnect)")]}),
-        )
+        Ok(json!({"notes": [format!("hy2 kick {login} sent (may reconnect)")]}))
     }
 
     fn op_user_write(&mut self, op: &str, args: &Value) -> io::Result<Value> {
@@ -1797,10 +1796,10 @@ mod tests {
         assert!(!resp.to_string().contains("bobpw"), "secret leaked: {resp}");
         let us = resp["result"]["users"].as_array().unwrap();
         let by = |core: &str| us.iter().find(|u| u["core"] == core).unwrap().clone();
-        assert_eq!(by("sing-box")["capability"]["traffic"], "unsupported");
-        assert_eq!(by("sing-box")["capability"]["quota"], "unsupported");
-        assert_eq!(by("hy2")["capability"]["quota"], "enforced-soft");
-        assert_eq!(by("xray")["capability"]["kick"], "unsupported");
+        assert_eq!(by("sing-box")["capability"][0], "unsupported");
+        assert_eq!(by("sing-box")["capability"][1], "unsupported");
+        assert_eq!(by("hy2")["capability"][1], "enforced-soft");
+        assert_eq!(by("xray")["capability"][3], "unsupported");
         assert_eq!(by("hy2")["online"], Value::Null);
         assert_eq!(resp["result"]["refresh_secs"], 300);
         let (os, oc) = enroll(&mut core, Role::Operator, now);

@@ -375,7 +375,7 @@ fn stop_service(
 ) {
     // A-UI owns two units (panel + core); stop both.
     let units: Vec<&str> = if srv == "a-ui" {
-        vec!["a-ui", "a-ui-core"]
+        vec!["a-ui-tunnel", "a-ui", "a-ui-core"]
     } else {
         vec![srv]
     };

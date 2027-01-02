@@ -340,6 +340,48 @@ pub fn create_enroll(root: &Path, role: Role, now: i64) -> io::Result<String> {
     Ok(token)
 }
 
+/// P5 remote access: long-lived owner credential + random
+/// path, both shown once at enable/reset. Only the credential
+/// hash is stored; reset replaces both, old ones die at once.
+pub fn create_remote(root: &Path, now: i64) -> io::Result<(String, String)> {
+    let _lock = tx::acquire_lock(root)?;
+    let path = random_hex(8)?;
+    let cred = random_hex(16)?;
+    let mut state = load_state(root)?;
+    state["remote"] = json!({"path": path,
+        "hash": tx::sha256_hex(cred.as_bytes()), "fails": 0, "locked": 0});
+    state["sessions"] = json!([]);
+    save_state(root, &state)?;
+    audit(root, now, "local", "remote.create", "ok")?;
+    Ok((path, cred))
+}
+
+pub fn revoke_remote(root: &Path, now: i64) -> io::Result<()> {
+    let _lock = tx::acquire_lock(root)?;
+    let mut state = load_state(root)?;
+    state["remote"] = Value::Null;
+    state["sessions"] = json!([]);
+    save_state(root, &state)?;
+    audit(root, now, "local", "remote.revoke", "ok")
+}
+
+fn make_session(state: &mut Value, role: Role, now: i64) -> io::Result<(String, String)> {
+    let session = random_hex(32)?;
+    let csrf = random_hex(32)?;
+    let sessions = state["sessions"]
+        .as_array_mut()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "aui state sessions"))?;
+    sessions
+        .retain(|s| now - s.get("created").and_then(|v| v.as_i64()).unwrap_or(0) <= SESSION_ABS);
+    while sessions.len() >= SESSION_MAX {
+        sessions.remove(0);
+    }
+    sessions.push(json!({"hash": tx::sha256_hex(session.as_bytes()),
+        "csrf_hash": tx::sha256_hex(csrf.as_bytes()),
+        "role": role.name(), "created": now, "last": now}));
+    Ok((session, csrf))
+}
+
 pub type ServiceRunner = Box<dyn FnMut(&[String], &mut Vec<String>) -> io::Result<()> + Send>;
 pub type NotesFn = Box<dyn FnMut(&mut Vec<String>) -> io::Result<()> + Send>;
 pub type RestartFn = Box<dyn FnMut(&str, &mut Vec<String>) -> io::Result<()> + Send>;
@@ -460,6 +502,9 @@ impl Core {
         if op == "auth.enroll" {
             return self.op_enroll(&args, now);
         }
+        if op == "auth.login" || op == "remote.check" {
+            return self.op_remote(op, &args, now);
+        }
         let session = obj
             .get("session")
             .and_then(|v| v.as_str())
@@ -566,28 +611,58 @@ impl Core {
                 .unwrap_or("owner"),
         )?;
         state["enroll"] = Value::Null;
-        let session = random_hex(32)?;
-        let csrf = random_hex(32)?;
-        let sessions = state["sessions"]
-            .as_array_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "aui state sessions"))?;
-        sessions.retain(|s| {
-            let created = s.get("created").and_then(|v| v.as_i64()).unwrap_or(0);
-            now - created <= SESSION_ABS
-        });
-        while sessions.len() >= SESSION_MAX {
-            sessions.remove(0);
-        }
-        sessions.push(json!({
-            "hash": tx::sha256_hex(session.as_bytes()),
-            "csrf_hash": tx::sha256_hex(csrf.as_bytes()),
-            "role": role.name(),
-            "created": now,
-            "last": now,
-        }));
+        let (session, csrf) = make_session(&mut state, role, now)?;
         save_state(&self.root, &state)?;
         audit(&self.root, now, role.name(), "auth.enroll", "ok")?;
         Ok(json!({"session": session, "csrf": csrf, "role": role.name()}))
+    }
+
+    /// P5 remote gate. remote.check only answers whether the
+    /// random path matches (web layer 404s everything else,
+    /// no panel fingerprint). auth.login additionally checks
+    /// the long-lived credential: 5 fails lock login 15 min,
+    /// every outcome audited, errors stay generic.
+    fn op_remote(&mut self, op: &str, args: &Value, now: i64) -> io::Result<Value> {
+        check_args(args, &["path", "token"])?;
+        let path = arg_str(args, "path")?;
+        let _lock = tx::acquire_lock(&self.root)?;
+        let mut state = load_state(&self.root)?;
+        let remote = state["remote"].clone();
+        let path_ok = !remote.is_null()
+            && ct_eq(
+                remote.get("path").and_then(|v| v.as_str()).unwrap_or(""),
+                &path,
+            );
+        if op == "remote.check" {
+            return Ok(json!({"ok": path_ok}));
+        }
+        let token = arg_str(args, "token")?;
+        let locked = remote.get("locked").and_then(|v| v.as_i64()).unwrap_or(0);
+        let ok = path_ok
+            && now >= locked
+            && ct_eq(
+                remote.get("hash").and_then(|v| v.as_str()).unwrap_or(""),
+                &tx::sha256_hex(token.as_bytes()),
+            );
+        if !ok {
+            if path_ok && now >= locked {
+                let fails = remote.get("fails").and_then(|v| v.as_i64()).unwrap_or(0) + 1;
+                if fails >= 5 {
+                    state["remote"]["fails"] = json!(0);
+                    state["remote"]["locked"] = json!(now + 900);
+                } else {
+                    state["remote"]["fails"] = json!(fails);
+                }
+                save_state(&self.root, &state)?;
+            }
+            let _ = audit(&self.root, now, "peer", "auth.login", "denied");
+            return Err(denied("bad credential"));
+        }
+        state["remote"]["fails"] = json!(0);
+        let (session, csrf) = make_session(&mut state, Role::Owner, now)?;
+        save_state(&self.root, &state)?;
+        audit(&self.root, now, "owner", "auth.login", "ok")?;
+        Ok(json!({"session": session, "csrf": csrf, "role": "owner"}))
     }
 
     fn dispatch(
@@ -1082,6 +1157,34 @@ fn qr_rows(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Terminal QR (half-block pairs) for the remote URL printout.
+pub fn qr_terminal(text: &str) -> Vec<String> {
+    let Ok(m) = ops::qr_encode(text) else {
+        return Vec::new();
+    };
+    let get = |x: i32, y: i32| {
+        x >= 0
+            && y >= 0
+            && (x as usize) < m.size
+            && (y as usize) < m.size
+            && m.get(x as usize, y as usize)
+    };
+    let n = m.size as i32;
+    (-2..n + 2)
+        .step_by(2)
+        .map(|y| {
+            (-2..n + 2)
+                .map(|x| match (get(x, y), get(x, y + 1)) {
+                    (true, true) => '█',
+                    (true, false) => '▀',
+                    (false, true) => '▄',
+                    _ => ' ',
+                })
+                .collect()
+        })
+        .collect()
+}
+
 fn core_tag_name(args: &Value) -> io::Result<(String, String, String)> {
     Ok((
         arg_str(args, "core")?,
@@ -1235,6 +1338,35 @@ pub fn systemd_core_unit(bin: &str) -> String {
     )
 }
 
+/// P5 remote tunnel: cloudflared quick tunnel (existing
+/// A-Box component, HTTPS terminated by Cloudflare, no TLS
+/// code here) to the loopback panel. Random trycloudflare
+/// host + random path + credential gate the panel.
+pub fn systemd_tunnel_unit() -> String {
+    "# Managed by A-Box\n[Unit]\nDescription=A-UI remote tunnel\nAfter=network-online.target a-ui.service\n\
+     Wants=network-online.target\nRequires=a-ui.service\n\n\
+     [Service]\nType=simple\nUser=abox-argo\nGroup=abox-argo\nUMask=0077\n\
+     NoNewPrivileges=true\nPrivateTmp=true\n\
+     ExecStart=/usr/local/bin/cloudflared tunnel --no-autoupdate \
+     --edge-ip-version auto --protocol http2 --url http://127.0.0.1:18080\n\
+     Restart=on-failure\nRestartSec=5\n\
+     StandardOutput=append:/etc/ddr/a-ui-tunnel.log\n\
+     StandardError=append:/etc/ddr/a-ui-tunnel.log\n\n\
+     [Install]\nWantedBy=multi-user.target\n"
+        .into()
+}
+
+pub fn openrc_tunnel_script() -> String {
+    "#!/sbin/openrc-run\n# Managed by A-Box\n# A-UI remote tunnel (cloudflared quick tunnel).\n\
+     name=\"a-ui-tunnel\"\ncommand=\"/usr/local/bin/cloudflared\"\n\
+     command_args=\"tunnel --no-autoupdate --edge-ip-version auto \
+     --protocol http2 --url http://127.0.0.1:18080\"\n\
+     command_user=\"abox-argo:abox-argo\"\numask=077\ncommand_background=true\n\
+     pidfile=\"/run/a-ui-tunnel.pid\"\noutput_log=\"/etc/ddr/a-ui-tunnel.log\"\n\
+     error_log=\"/etc/ddr/a-ui-tunnel.log\"\ndepend() { need net; }\n"
+        .into()
+}
+
 pub fn systemd_ui_unit(bin: &str) -> String {
     format!(
         "[Unit]\nDescription=A-UI panel (unprivileged)\nAfter=a-ui-core.service\n\
@@ -1272,6 +1404,71 @@ pub fn openrc_ui_script(bin: &str) -> String {
          export ABOX_RS_ALLOW_PROD_APPLY=1\ncommand_user=\"abox-ui:abox-ui\"\ncommand_background=true\n\
          pidfile=\"/run/a-ui.pid\"\numask=077\ncapabilities=\"\"\n"
     )
+}
+
+/// Write/remove the remote tunnel unit and switch the panel
+/// unit's AUI_REMOTE_HOST env (trycloudflare suffix). Local
+/// loopback entry stays available either way.
+pub fn remote_files(root: &Path, init: Init, bin: &str, on: bool) -> io::Result<Vec<String>> {
+    let (ui_rel, ui_text, tun_rel, tun_text, mode) = match init {
+        Init::Systemd => (
+            "etc/systemd/system/a-ui.service",
+            if on {
+                systemd_ui_unit(bin).replace(
+                    "Environment=ABOX_RS_ALLOW_PROD_APPLY=1\n",
+                    "Environment=ABOX_RS_ALLOW_PROD_APPLY=1 AUI_REMOTE_HOST=.trycloudflare.com\n",
+                )
+            } else {
+                systemd_ui_unit(bin)
+            },
+            "etc/systemd/system/a-ui-tunnel.service",
+            systemd_tunnel_unit(),
+            0o644,
+        ),
+        Init::OpenRc => (
+            "etc/init.d/a-ui",
+            if on {
+                openrc_ui_script(bin).replace(
+                    "export ABOX_RS_ALLOW_PROD_APPLY=1\n",
+                    "export ABOX_RS_ALLOW_PROD_APPLY=1\nexport AUI_REMOTE_HOST=.trycloudflare.com\n",
+                )
+            } else {
+                openrc_ui_script(bin)
+            },
+            "etc/init.d/a-ui-tunnel",
+            openrc_tunnel_script(),
+            0o755,
+        ),
+    };
+    let mut tx = tx::Tx::begin(root)?;
+    let mut notes = Vec::new();
+    if let Err(e) = tx.write(ui_rel, ui_text.as_bytes(), mode) {
+        let _ = tx.rollback();
+        return Err(e);
+    }
+    if on {
+        if let Err(e) = tx.write(tun_rel, tun_text.as_bytes(), mode) {
+            let _ = tx.rollback();
+            return Err(e);
+        }
+    }
+    tx.commit()?;
+    if !on {
+        let _ = std::fs::remove_file(
+            root.join("etc/systemd/system/multi-user.target.wants/a-ui-tunnel.service"),
+        );
+        match std::fs::remove_file(root.join(tun_rel)) {
+            Ok(()) => notes.push(format!("removed {tun_rel}")),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+    }
+    notes.extend(crate::schema::record_specific_paths(
+        root,
+        "a-ui",
+        &[&format!("/{ui_rel}"), &format!("/{tun_rel}")],
+    )?);
+    Ok(notes)
 }
 
 /// Files A-UI owns, per init family. Default: written but
@@ -1334,8 +1531,13 @@ pub fn uninstall_files(root: &Path, init: Init, drop_audit: bool) -> io::Result<
         Init::Systemd => vec![
             "etc/systemd/system/a-ui-core.service",
             "etc/systemd/system/a-ui.service",
+            "etc/systemd/system/a-ui-tunnel.service",
         ],
-        Init::OpenRc => vec!["etc/init.d/a-ui-core", "etc/init.d/a-ui"],
+        Init::OpenRc => vec![
+            "etc/init.d/a-ui-core",
+            "etc/init.d/a-ui",
+            "etc/init.d/a-ui-tunnel",
+        ],
     };
     let mut notes = Vec::new();
     for rel in rels {
@@ -1850,6 +2052,59 @@ mod tests {
             json!({"core":"xray","tag":"vless-in","name":"alice","confirm":true}),
         );
         assert_eq!(resp["ok"], false, "{resp}");
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn remote_credential_login_lockout_and_reset() {
+        let r = fixture("remote");
+        let (path, cred) = create_remote(&r, 1000).unwrap();
+        assert_eq!(path.len(), 16);
+        let mut core = Core::new(r.clone());
+        let login = |core: &mut Core, p: &str, t: &str, now: i64| {
+            core.handle(
+                &json!({"v":1,"op":"auth.login","args":{"path":p,"token":t}}),
+                None,
+                now,
+            )
+        };
+        let chk = core.handle(
+            &json!({"v":1,"op":"remote.check","args":{"path":path}}),
+            None,
+            1000,
+        );
+        assert_eq!(chk["result"]["ok"], true, "{chk}");
+        let chk = core.handle(
+            &json!({"v":1,"op":"remote.check","args":{"path":"0000000000000000"}}),
+            None,
+            1000,
+        );
+        assert_eq!(chk["result"]["ok"], false, "{chk}");
+        // Wrong path never counts toward lockout.
+        for _ in 0..6 {
+            assert_eq!(
+                login(&mut core, "0000000000000000", &cred, 1000)["ok"],
+                false
+            );
+        }
+        // 5 wrong credentials lock even the right one out.
+        for _ in 0..5 {
+            assert_eq!(login(&mut core, &path, "wrong", 1000)["ok"], false);
+        }
+        assert_eq!(login(&mut core, &path, &cred, 1000)["ok"], false);
+        let ok = login(&mut core, &path, &cred, 1000 + 901);
+        assert_eq!(ok["ok"], true, "{ok}");
+        assert_eq!(ok["result"]["role"], "owner");
+        // Reset kills old path+credential at once.
+        let (path2, cred2) = create_remote(&r, 2000).unwrap();
+        assert_ne!(path, path2);
+        assert_eq!(login(&mut core, &path, &cred, 2000)["ok"], false);
+        assert_eq!(login(&mut core, &path2, &cred2, 2000)["ok"], true);
+        revoke_remote(&r, 3000).unwrap();
+        assert_eq!(login(&mut core, &path2, &cred2, 3000)["ok"], false);
+        // Credential never stored in plaintext.
+        let state = std::fs::read_to_string(r.join(STATE_REL)).unwrap();
+        assert!(!state.contains(&cred2));
         let _ = std::fs::remove_dir_all(&r);
     }
 }

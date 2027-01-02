@@ -483,7 +483,13 @@ pub const CF_BIN_REL: &str = "usr/local/bin/cloudflared";
 pub const CF_VERSION_REL: &str = "etc/ddr/.abox-cloudflared-version";
 pub const CF_OWNED_REL: &str = "etc/ddr/.abox-cloudflared-owned";
 pub const CF_PENDING_REL: &str = "etc/ddr/.abox-cloudflared-restart-pending";
-pub const CF_UNITS: [&str; 4] = ["argo-vmess", "argo-vless", "argo", "abox-wallos-cftunnel"];
+pub const CF_UNITS: [&str; 5] = [
+    "argo-vmess",
+    "argo-vless",
+    "argo",
+    "abox-wallos-cftunnel",
+    "a-ui-tunnel",
+];
 
 /// Vetted digests (Bash _cf_trusted_sha256). Keep in sync with the
 /// Bash table; unknown versions must pass the release-metadata

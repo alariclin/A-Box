@@ -32,6 +32,12 @@ pub struct WebConfig {
     pub port: u16,
     pub read_timeout: Duration,
     pub total_deadline: Duration,
+    /// P5 remote mode: allowed public host suffix (e.g.
+    /// ".trycloudflare.com") or exact domain, set only when
+    /// the cloudflared tunnel unit is enabled. The listener
+    /// itself stays loopback; cloudflared is the only way in
+    /// and terminates HTTPS. None = local-only panel.
+    pub remote_host: Option<String>,
 }
 
 impl WebConfig {
@@ -41,6 +47,9 @@ impl WebConfig {
             port,
             read_timeout: Duration::from_secs(5),
             total_deadline: Duration::from_secs(10),
+            remote_host: std::env::var("AUI_REMOTE_HOST")
+                .ok()
+                .filter(|s| !s.is_empty()),
         }
     }
 }
@@ -290,15 +299,21 @@ fn parse_request(
                 content_length = Some(value.parse::<usize>().map_err(|_| 400u16)?);
             }
             "transfer-encoding" | "upgrade" | "te" => return Err(400),
-            // No proxy in front of loopback panel: forwarded
-            // headers are spoofing attempts, reject outright.
+            // Forwarded headers: spoofing attempts locally;
+            // in remote mode the only peer is cloudflared on
+            // loopback, which sets them itself. Values are
+            // never trusted for auth either way.
             "forwarded" | "x-forwarded-for" | "x-forwarded-host" | "x-forwarded-proto"
-            | "x-real-ip" => return Err(400),
+            | "x-real-ip"
+                if cfg.remote_host.is_none() =>
+            {
+                return Err(400)
+            }
             _ => {}
         }
     }
     let host = host.ok_or(400u16)?;
-    if !host_allowed(&host, cfg.port) {
+    if !host_allowed(&host, cfg) {
         return Err(403); // DNS rebinding guard
     }
     let want = content_length.unwrap_or(0);
@@ -338,12 +353,36 @@ fn parse_request(
     })
 }
 
-fn host_allowed(host: &str, port: u16) -> bool {
+fn host_allowed(host: &str, cfg: &WebConfig) -> bool {
     let h = host.to_ascii_lowercase();
-    h == format!("127.0.0.1:{port}")
+    let port = cfg.port;
+    if h == format!("127.0.0.1:{port}")
         || h == format!("[::1]:{port}")
         || h == format!("localhost:{port}")
         || (port == 80 && (h == "127.0.0.1" || h == "localhost"))
+    {
+        return true;
+    }
+    // Remote: exact configured domain or *.suffix, port 443
+    // or none (cloudflared presents the public host).
+    if let Some(want) = &cfg.remote_host {
+        let bare = h.strip_suffix(":443").unwrap_or(&h);
+        let want = want.to_ascii_lowercase();
+        if want.starts_with('.') {
+            return bare.ends_with(&want)
+                && bare.len() > want.len()
+                && !bare[..bare.len() - want.len()].contains('.');
+        }
+        return bare == want;
+    }
+    false
+}
+
+fn is_remote(cfg: &WebConfig, req: &Request) -> bool {
+    cfg.remote_host.is_some()
+        && !req.host.starts_with("127.0.0.1")
+        && !req.host.starts_with("[::1]")
+        && !req.host.to_ascii_lowercase().starts_with("localhost")
 }
 
 fn cookie_value(cookie: &Option<String>, name: &str) -> Option<String> {
@@ -416,9 +455,10 @@ fn rpc_read(cfg: &WebConfig, req: &Request, op: &str) -> Response {
     }
 }
 
-fn check_post_guard(req: &Request) -> Result<(), u16> {
+fn check_post_guard(cfg: &WebConfig, req: &Request) -> Result<(), u16> {
     // CSRF: exact Origin + JSON content type on every POST.
-    let want_origin = format!("http://{}", req.host.to_ascii_lowercase());
+    let scheme = if is_remote(cfg, req) { "https" } else { "http" };
+    let want_origin = format!("{scheme}://{}", req.host.to_ascii_lowercase());
     match &req.origin {
         Some(o) if o.to_ascii_lowercase() == want_origin => {}
         _ => return Err(403),
@@ -430,7 +470,37 @@ fn check_post_guard(req: &Request) -> Result<(), u16> {
 }
 
 fn route(cfg: &WebConfig, req: &Request) -> Response {
-    match (req.method.as_str(), req.path.as_str()) {
+    // Remote requests must carry the random path prefix;
+    // anything else gets a bare 404 with no panel fingerprint
+    // (empty body, no assets, no login page to scan).
+    let (path, prefix) = if is_remote(cfg, req) {
+        let seg = req
+            .path
+            .trim_start_matches('/')
+            .split('/')
+            .next()
+            .unwrap_or("");
+        let ok = seg.len() == 16
+            && seg.bytes().all(|b| b.is_ascii_hexdigit())
+            && matches!(rpc(cfg, json!({"v":1,"op":"remote.check","args":{"path":seg}})),
+                Ok(v) if v["result"]["ok"] == true);
+        if !ok {
+            return Response {
+                status: 404,
+                content_type: "text/plain",
+                body: Vec::new(),
+                extra_headers: Vec::new(),
+            };
+        }
+        let rest = req.path[seg.len() + 1..].to_string();
+        (
+            if rest.is_empty() { "/".into() } else { rest },
+            format!("/{seg}"),
+        )
+    } else {
+        (req.path.clone(), String::new())
+    };
+    match (req.method.as_str(), path.as_str()) {
         ("GET" | "HEAD", "/") => Response {
             status: 200,
             content_type: "text/html; charset=utf-8",
@@ -454,7 +524,7 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
         ("GET", "/api/certs") => rpc_read(cfg, req, "certs.read"),
         ("GET", "/api/stats") => rpc_read(cfg, req, "stats.read"),
         ("POST", "/api/login") => {
-            if let Err(status) = check_post_guard(req) {
+            if let Err(status) = check_post_guard(cfg, req) {
                 return Response::err(status, "origin or content-type rejected");
             }
             let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
@@ -466,30 +536,34 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
             if token.len() > 256 {
                 return Response::err(400, "token too long");
             }
-            match rpc(
-                cfg,
-                json!({"v":1,"op":"auth.enroll","args":{"token":token}}),
-            ) {
+            let remote = is_remote(cfg, req);
+            let req_rpc = if remote {
+                json!({"v":1,"op":"auth.login",
+                    "args":{"path":prefix.trim_start_matches('/'),"token":token}})
+            } else {
+                json!({"v":1,"op":"auth.enroll","args":{"token":token}})
+            };
+            match rpc(cfg, req_rpc) {
                 Ok(v) if v["ok"] == true => {
                     let session = v["result"]["session"].as_str().unwrap_or("");
                     let csrf = v["result"]["csrf"].as_str().unwrap_or("");
+                    let secure = if remote { "; Secure" } else { "" };
+                    let cpath = if prefix.is_empty() { "/" } else { &prefix };
                     let mut resp =
                         Response::json(200, json!({"ok": true, "role": v["result"]["role"]}));
                     resp.extra_headers = vec![
-                        format!(
-                            "Set-Cookie: a-ui-session={session}; HttpOnly; SameSite=Strict; Path=/"
-                        ),
-                        format!("Set-Cookie: a-ui-csrf={csrf}; SameSite=Strict; Path=/"),
+                        format!("Set-Cookie: a-ui-session={session}; HttpOnly; SameSite=Strict; Path={cpath}{secure}"),
+                        format!("Set-Cookie: a-ui-csrf={csrf}; SameSite=Strict; Path={cpath}{secure}"),
                     ];
                     resp
                 }
-                Ok(_) => Response::err(401, "bad or expired enroll token"),
+                Ok(_) => Response::err(401, "bad credential"),
                 Err(status) => Response::err(status, "core unavailable"),
             }
         }
 
         ("POST", "/api/op") => {
-            if let Err(status) = check_post_guard(req) {
+            if let Err(status) = check_post_guard(cfg, req) {
                 return Response::err(status, "origin or content-type rejected");
             }
             let (Some(session), Some(csrf)) = (
@@ -538,7 +612,7 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
             }
         }
         ("POST", "/api/logout") => {
-            if let Err(status) = check_post_guard(req) {
+            if let Err(status) = check_post_guard(cfg, req) {
                 return Response::err(status, "origin or content-type rejected");
             }
             let (Some(session), Some(csrf)) = (
@@ -552,9 +626,12 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
                 json!({"v":1,"op":"auth.logout","session":session,"csrf":csrf,"args":{}}),
             );
             let mut resp = Response::json(200, json!({"ok": true}));
+            let cpath = if prefix.is_empty() { "/" } else { &prefix };
             resp.extra_headers = vec![
-                "Set-Cookie: a-ui-session=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0".into(),
-                "Set-Cookie: a-ui-csrf=; SameSite=Strict; Path=/; Max-Age=0".into(),
+                format!(
+                    "Set-Cookie: a-ui-session=; HttpOnly; SameSite=Strict; Path={cpath}; Max-Age=0"
+                ),
+                format!("Set-Cookie: a-ui-csrf=; SameSite=Strict; Path={cpath}; Max-Age=0"),
             ];
             resp
         }
@@ -918,5 +995,61 @@ mod tests {
         );
         assert!(resp.contains("400"), "{resp}");
         assert!(!app_js().contains("innerHTML"));
+    }
+
+    #[test]
+    fn remote_path_gate_and_login() {
+        let (root, _port, _token) = fixture();
+        let (path, cred) = aui::create_remote(&root, crate::bootstrap_guard::now_epoch()).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let mut cfg = WebConfig::new(root.join("run/abox-ui/core.sock"), port);
+        cfg.remote_host = Some(".trycloudflare.com".into());
+        std::thread::spawn(move || {
+            let _ = serve_on(listener, cfg);
+        });
+        let host = "Host: abc-def.trycloudflare.com";
+        // Scanner paths: bare 404, no panel fingerprint.
+        for p in ["/", "/admin", "/0000000000000000/", "/api/status"] {
+            let resp = raw(
+                port,
+                format!("GET {p} HTTP/1.1\r\n{host}\r\n\r\n").as_bytes(),
+            );
+            assert!(resp.contains("404"), "{p}: {resp}");
+            assert!(!resp.contains("A-UI"), "{p} leaked panel: {resp}");
+        }
+        // Wrong host suffix rejected.
+        let resp = raw(
+            port,
+            format!("GET /{path}/ HTTP/1.1\r\nHost: evil.example\r\n\r\n").as_bytes(),
+        );
+        assert!(resp.contains("403"), "{resp}");
+        // Real path serves the panel; forwarded headers from
+        // cloudflared are tolerated in remote mode.
+        let resp = raw(
+            port,
+            format!("GET /{path}/ HTTP/1.1\r\n{host}\r\nX-Forwarded-For: 1.2.3.4\r\n\r\n")
+                .as_bytes(),
+        );
+        assert!(resp.contains("200") && resp.contains("A-UI"), "{resp}");
+        // Login with credential: Secure cookie scoped to path.
+        let body = json!({"token": cred}).to_string();
+        let resp = raw(
+            port,
+            format!(
+                "POST /{path}/api/login HTTP/1.1\r\n{host}\r\n\
+                 Origin: https://abc-def.trycloudflare.com\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("200"), "{resp}");
+        assert!(resp.contains("Secure"), "{resp}");
+        assert!(resp.contains(&format!("Path=/{path}")), "{resp}");
+        // Dual theme assets present.
+        assert!(app_js().contains("aui-theme"));
+        let css = String::from_utf8_lossy(&asset("app.css")).into_owned();
+        assert!(css.contains("data-theme=light"), "light theme missing");
     }
 }

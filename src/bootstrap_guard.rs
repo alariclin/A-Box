@@ -4939,7 +4939,11 @@ pub fn parse_xray_online(text: &str) -> BTreeMap<String, Vec<String>> {
             let entry = out.entry(email.to_string()).or_default();
             for key in ["ips", "ip_list", "iplist"] {
                 if let Some(ips) = u.get(key).and_then(|i| i.as_array()) {
-                    for ip in ips.iter().filter_map(|i| i.as_str()) {
+                    // Real shape (probed): [{"ip":..,"lastSeen":..}]
+                    for ip in ips
+                        .iter()
+                        .filter_map(|i| i.as_str().or_else(|| i.get("ip").and_then(|v| v.as_str())))
+                    {
                         if !matches!(ip, "127.0.0.1" | "::1") && !entry.iter().any(|x| x == ip) {
                             entry.push(ip.to_string());
                         }
@@ -5412,9 +5416,7 @@ fn user_guard_eval(
             .and_then(|snap| hy2_cumulative_fold(root, &snap, &period))
         {
             Ok(cum) => hy2_cum = Some(cum),
-            Err(e) => notes.push(format!(
-                "hy2 stats unavailable ({e}); persisted usage used"
-            )),
+            Err(e) => notes.push(format!("hy2 stats unavailable ({e}); persisted usage used")),
         }
     }
     let mut names: Vec<String> = fs::read_dir(&dir)?
@@ -10086,7 +10088,7 @@ mod p4_tests {
         assert_eq!(parse_hy2_online(r#"{"alice":2}"#).unwrap()["alice"], 2);
         assert!(parse_hy2_online(r#"{"alice":-1}"#).is_err());
         let m = parse_xray_online(
-            r#"{"users":[{"email":"vless-in/a","ips":["1.2.3.4","1.2.3.4","127.0.0.1","::1","5.6.7.8"]}]}"#,
+            r#"{"users":[{"email":"vless-in/a","ips":[{"ip":"1.2.3.4","lastSeen":1},{"ip":"1.2.3.4"},{"ip":"127.0.0.1"},{"ip":"::1"},{"ip":"5.6.7.8"}]}]}"#,
         );
         assert_eq!(m["vless-in/a"], vec!["1.2.3.4", "5.6.7.8"]);
         assert!(parse_xray_online("rpc error: NotFound").is_empty());

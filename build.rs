@@ -158,6 +158,12 @@ fn main() {
         // Strip per-line indentation (outside any string literal
         // in these assets) before compressing.
         let text = String::from_utf8_lossy(&data);
+        if name == "app.js" {
+            let min = minify_js(&text);
+            fs::write(out_dir.join(format!("{name}.lz")), lzss(min.as_bytes()))
+                .unwrap_or_else(|e| fail(format!("write {name}.lz: {e}")));
+            continue;
+        }
         let mut min: String = text
             .lines()
             .map(|l| l.trim())
@@ -246,4 +252,95 @@ fn lzss(data: &[u8]) -> Vec<u8> {
         out[flag_pos] = flag;
     }
     out
+}
+
+/// Conservative JS whitespace minifier (build-time only):
+/// string/regex/comment aware, keeps a space only where token
+/// merging could occur. Panel JS is checked with node --check
+/// and real-render screenshots before release.
+fn minify_js(s: &str) -> String {
+    let b: Vec<char> = s.chars().collect();
+    let mut out: Vec<char> = Vec::new();
+    let mut i = 0;
+    let last_sig = |out: &[char]| out.iter().rev().find(|c| !c.is_whitespace()).copied();
+    while i < b.len() {
+        let c = b[i];
+        if c == '"' || c == '\'' || c == '`' {
+            let start = i;
+            i += 1;
+            while i < b.len() {
+                if b[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                i += 1;
+                if b[i - 1] == c {
+                    break;
+                }
+            }
+            out.extend_from_slice(&b[start..i.min(b.len())]);
+            continue;
+        }
+        if c == '/' && i + 1 < b.len() && b[i + 1] == '/' {
+            while i < b.len() && b[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if c == '/' && i + 1 < b.len() && b[i + 1] == '*' {
+            i += 2;
+            while i + 1 < b.len() && !(b[i] == '*' && b[i + 1] == '/') {
+                i += 1;
+            }
+            i = (i + 2).min(b.len());
+            continue;
+        }
+        if c == '/'
+            && last_sig(&out)
+                .map(|p| "(,=:[!&|?{};+-*%<>^~".contains(p))
+                .unwrap_or(false)
+        {
+            let start = i;
+            i += 1;
+            let mut in_class = false;
+            while i < b.len() {
+                match b[i] {
+                    '\\' => i += 1,
+                    '[' => in_class = true,
+                    ']' => in_class = false,
+                    '/' if !in_class => {
+                        i += 1;
+                        break;
+                    }
+                    '\n' => break,
+                    _ => {}
+                }
+                i += 1;
+            }
+            while i < b.len() && b[i].is_alphabetic() {
+                i += 1;
+            }
+            out.extend_from_slice(&b[start..i]);
+            continue;
+        }
+        if c.is_whitespace() {
+            while i < b.len() && b[i].is_whitespace() {
+                i += 1;
+            }
+            let nxt = b.get(i).copied();
+            if let (Some(prv), Some(nxt)) = (last_sig(&out), nxt) {
+                let keep = ((prv.is_alphanumeric() || prv == '_' || prv == '$')
+                    && (nxt.is_alphanumeric() || "_$\"'".contains(nxt)))
+                    || ((prv == '+' || prv == '-') && nxt == prv)
+                    || (prv == '/' && nxt == '/');
+                if keep {
+                    out.push(' ');
+                }
+            }
+            continue;
+        }
+        out.push(c);
+        i += 1;
+    }
+    out.into_iter().collect()
 }

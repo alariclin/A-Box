@@ -202,8 +202,13 @@ pub fn family_paths(srv: &str, init: Init) -> io::Result<Vec<&'static str>> {
         ("a-ui", Init::Systemd) => v.extend([
             "/etc/systemd/system/a-ui-core.service",
             "/etc/systemd/system/a-ui.service",
+            "/etc/systemd/system/a-ui-tunnel.service",
         ]),
-        ("a-ui", Init::OpenRc) => v.extend(["/etc/init.d/a-ui-core", "/etc/init.d/a-ui"]),
+        ("a-ui", Init::OpenRc) => v.extend([
+            "/etc/init.d/a-ui-core",
+            "/etc/init.d/a-ui",
+            "/etc/init.d/a-ui-tunnel",
+        ]),
         _ => unreachable!(),
     }
     Ok(v)

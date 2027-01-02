@@ -13126,6 +13126,91 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         aui_web::serve(aui_web::WebConfig::new(sock, port))?;
                         Ok(vec!["a-ui panel stopped".into()])
                     }
+                    "remote-enable" | "remote-disable" => {
+                        // P5 one-click remote panel: cloudflared
+                        // quick tunnel (HTTPS at Cloudflare) ->
+                        // loopback panel, random path + long-lived
+                        // credential shown once. Local entry stays.
+                        gate(g)?;
+                        let on = sub == "remote-enable";
+                        let bin = arg("--bin").unwrap_or_else(|| "/usr/local/bin/abox-rs".into());
+                        let mut notes = Vec::new();
+                        if on {
+                            notes.extend(aui::install_files(&g.root, init, &bin)?);
+                            if !g.root.join("usr/local/bin/cloudflared").is_file() {
+                                notes.extend(bootstrap_guard::install_cloudflared(
+                                    &g.root,
+                                    &mut *exec,
+                                    &bootstrap_opts(args, g),
+                                    false,
+                                    init == schema::Init::Systemd,
+                                )?);
+                            }
+                            notes.extend(argo_prepare(&g.root, init, &["a-ui-tunnel"])?);
+                        }
+                        if !on {
+                            // Stop first (unit file still
+                            // present), best-effort: already
+                            // stopped/unloaded is the goal state.
+                            let _ = match init {
+                                schema::Init::Systemd => apply::live::systemctl(&g.root, &mut *exec, "stop", Some("a-ui-tunnel")),
+                                schema::Init::OpenRc => apply::live::openrc(&g.root, &mut *exec, "stop", "a-ui-tunnel"),
+                            };
+                        }
+                        notes.extend(aui::remote_files(&g.root, init, &bin, on)?);
+                        let (units, actions): (Vec<&str>, Vec<&str>) = if on {
+                            (vec!["a-ui-core", "a-ui", "a-ui-tunnel"], vec!["enable", "restart"])
+                        } else {
+                            (vec![], vec![])
+                        };
+                        if init == schema::Init::Systemd {
+                            let rep = apply::live::systemctl(&g.root, &mut *exec, "daemon-reload", None)?;
+                            notes.push(format!("daemon-reload={:?}", rep.outcome));
+                        }
+                        for unit in &units {
+                            for action in &actions {
+                                let rep = match init {
+                                    schema::Init::Systemd => apply::live::systemctl(&g.root, &mut *exec, action, Some(unit))?,
+                                    schema::Init::OpenRc => apply::live::openrc(&g.root, &mut *exec, action, unit)?,
+                                };
+                                notes.push(format!("{unit}:{action}={:?}", rep.outcome));
+                            }
+                        }
+                        if on {
+                            let (path, cred) = aui::create_remote(&g.root, now_epoch())?;
+                            let log = g.root.join("etc/ddr/a-ui-tunnel.log");
+                            let domain = argo_cdn::poll_capture_trycloudflare_domain_from_log_file(
+                                &log,
+                                argo_cdn::argo_capture_fresh_since(now_epoch()),
+                                argo_cdn::ARGO_CAPTURE_TRIES,
+                                argo_cdn::ARGO_CAPTURE_INTERVAL,
+                            )?;
+                            match domain {
+                                Some(d) => {
+                                    let url = format!("https://{d}/{path}");
+                                    notes.push(format!("A-UI remote URL (shown once, bookmark it): {url}"));
+                                    notes.extend(aui::qr_terminal(&url));
+                                }
+                                None => notes.push(format!(
+                                    "WARNING tunnel domain not captured yet; check etc/ddr/a-ui-tunnel.log, path=/{path}"
+                                )),
+                            }
+                            notes.push(format!(
+                                "A-UI login credential (shown once, save it; reset in menu if lost): {cred}"
+                            ));
+                        } else {
+                            aui::revoke_remote(&g.root, now_epoch())?;
+                            // Panel unit lost the remote env:
+                            // restart so it drops the public host.
+                            let rep = match init {
+                                schema::Init::Systemd => apply::live::systemctl(&g.root, &mut *exec, "restart", Some("a-ui"))?,
+                                schema::Init::OpenRc => apply::live::openrc(&g.root, &mut *exec, "restart", "a-ui")?,
+                            };
+                            notes.push(format!("a-ui:restart={:?}", rep.outcome));
+                            notes.push("A-UI remote disabled; credential revoked, local panel unchanged".into());
+                        }
+                        Ok(notes)
+                    }
                     "enable" | "disable" => {
                         gate(g)?;
                         let mut notes = Vec::new();
@@ -13176,7 +13261,7 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         Ok(notes)
                     }
                     _ => Err(werr(
-                        "ui status|install|uninstall|enroll|core|serve|enable|disable",
+                        "ui status|install|uninstall|enroll|core|serve|enable|disable|remote-enable|remote-disable",
                     )),
                 }
             }
@@ -19130,9 +19215,12 @@ impl MenuCtx<'_> {
             match self.choose(&menu_pages::a_ui(status)) {
                 Flow::Eof => return true,
                 Flow::Back => return false,
-                Flow::Choice(1) => self.run_phase("ui", &["enable"], true),
-                Flow::Choice(2) => self.run_phase("ui", &["disable"], true),
-                Flow::Choice(3) => self.run_phase("ui", &["enroll"], true),
+                Flow::Choice(1) => self.run_phase("ui", &["remote-enable"], true),
+                Flow::Choice(2) => self.run_phase("ui", &["remote-disable"], true),
+                Flow::Choice(3) => self.run_phase("ui", &["remote-enable"], true),
+                Flow::Choice(4) => self.run_phase("ui", &["enable"], true),
+                Flow::Choice(5) => self.run_phase("ui", &["disable"], true),
+                Flow::Choice(6) => self.run_phase("ui", &["enroll"], true),
                 Flow::Choice(_) => self.run_phase("ui", &["status"], false),
             }
         }

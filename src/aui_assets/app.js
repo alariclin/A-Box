@@ -1,11 +1,12 @@
 "use strict";
-const K=["login","note","token","go","bad","overview","users","certs","cap","regs","ucount","soft","name","core","quota","used","expire","state","on","disabled","blocked","never","path","days","unknown","logout","enf","obs","uns","capAuth","capQuota","capTraffic","capIp","add","actions","dis","en","del","reset","exp","limit","conf","cancel","preview","subr","subv","close","done","nameph","tagph","quotaph","stats","up","down","period","online","kick","kickwarn","statnote","capNote"];
-const T={"zh":["登录","粘贴 enroll 令牌（10 分钟）。","enroll 令牌","进入","令牌无效","总览","用户","证书","能力","注册","用户","软强制：约 5 分钟内封禁。","用户","核心","配额","已用","到期","状态","正常","已停用","已封禁","不限","证书","天数","未知","退出","已强制","仅观测","不支持","登录","封禁 ~5min","流量","IP / HWID","新增","操作","停用","启用","删除","重置","导出","改配额","确认","取消","变更预览","轮换令牌","撤销令牌","关闭","完成","用户名","标签 tag","配额（0=不限）","统计","上行","下行","周期","在线","踢下线","警告：kick 只断一条、可重连。","5 分钟刷新。IP 仅观测；HWID 不支持。","能力"],
-"zh-tw":["登入","貼上 enroll 令牌（10 分鐘）。","enroll 令牌","進入","令牌無效","總覽","用戶","憑證","能力","註冊","用戶","軟強制：約 5 分鐘內封禁。","用戶","核心","配額","已用","到期","狀態","正常","已停用","已封禁","不限","憑證","天數","未知","退出","已強制","僅觀測","不支援","登入","封禁 ~5min","流量","IP / HWID","新增","操作","停用","啟用","刪除","重置","匯出","改配額","確認","取消","變更預覽","輪換令牌","撤銷令牌","關閉","完成","用戶名","標籤 tag","配額（0=不限）","統計","上行","下行","週期","在線","踢下線","警告：kick 只斷一條、可重連。","5 分鐘刷新。IP 僅觀測；HWID 不支援。","能力"],
-"en":["Sign in","Paste enroll token (10 min).","enroll token","Open","Invalid token","Home","Users","Certs","Capability","Regs","Users","Soft: blocked within ~5 min.","User","Core","Quota","Used","Expires","State","Active","Disabled","Blocked","Unlimited","Certificate","Days","Unknown","Sign out","Enforced","Observed only","Unsupported","Login","Block ~5min","Traffic","IP / HWID","Add","Actions","Disable","Enable","Delete","Reset","Export","Set quota","OK","Cancel","Preview","Rotate token","Revoke token","Close","Done","user name","tag","quota (0=∞)","Stats","Up","Down","Period","Online","Kick","Warning: kick drops one connection, may reconnect.","5-min refresh. IPs observed; HWID unsupported.","Capability"],
-"ja":["ログイン","enroll トークンを貼り付け（10分）。","enroll トークン","開く","トークン無効","概要","ユーザー","証明書","機能","登録","ユーザー","ソフト強制：約5分で遮断。","ユーザー","コア","クォータ","使用","期限","状態","有効","無効化","遮断中","無制限","証明書","日数","不明","ログアウト","強制","観測のみ","未対応","ログイン","遮断 ~5分","トラフィック","IP / HWID","追加","操作","無効化","有効化","削除","リセット","出力","クォータ変更","確認","取消","変更プレビュー","トークン更新","トークン失効","閉じる","完了","ユーザー名","タグ","クォータ（0=∞）","統計","上り","下り","期間","オンライン","キック","警告：kick は1接続のみ・再接続可。","5分更新。IP 観測のみ；HWID 未対応。","能力"],
-"ru":["Вход","Вставьте enroll-токен (10 мин).","enroll-токен","Открыть","Недействительный токен","Обзор","Пользователи","Сертификаты","Возможности","Реестры","Пользователи","Мягко: блок в течение ~5 мин.","Пользователь","Ядро","Квота","Использовано","Истекает","Состояние","Активен","Отключён","Заблокирован","Безлимит","Сертификат","Дней","Неизвестно","Выйти","Принудительно","Только наблюдение","Не поддерживается","Вход","Блок ~5 мин","Трафик","IP / HWID","Добавить","Действия","Отключить","Включить","Удалить","Сброс","Экспорт","Квота","OK","Отмена","Предпросмотр","Обновить токен","Отозвать токен","Закрыть","Готово","имя","тег","квота (0=∞)","Статистика","Вверх","Вниз","Период","Онлайн","Кик","Внимание: kick — одно соединение.","Обновление 5 мин. IP наблюдение; HWID нет.","Возможности"],
-"fa":["ورود","توکن enroll را بچسبانید (۱۰ دقیقه).","توکن enroll","باز کردن","توکن نامعتبر","نمای کلی","کاربران","گواهی","قابلیت","رجیستری","کاربران","اجرای نرم: مسدودی حدود ۵ دقیقه.","کاربر","هسته","سهمیه","مصرف","انقضا","وضعیت","فعال","غیرفعال","مسدود","نامحدود","گواهی","روز","نامشخص","خروج","اجباری","فقط مشاهده","پشتیبانی نمی‌شود","ورود","مسدودی ~۵ دقیقه","ترافیک","IP / HWID","افزودن","عملیات","غیرفعال","فعال","حذف","بازنشانی","خروجی","سهمیه","تأیید","لغو","پیش‌نمایش","چرخش توکن","لغو توکن","بستن","انجام شد","نام کاربر","برچسب","سهمیه (۰=∞)","آمار","آپلود","دانلود","دوره","آنلاین","قطع اتصال","هشدار: kick یک اتصال.","تازه‌سازی ۵ دقیقه. IP مشاهده؛ HWID نه.","قابلیت"]};
+const K=["login","note","token","go","bad","overview","users","certs","cap","regs","ucount","soft","name","core","quota","used","expire","state","on","disabled","blocked","never","path","days","unknown","logout","enf","obs","uns","capAuth","capQuota","capTraffic","capIp","add","actions","dis","en","del","reset","exp","limit","conf","cancel","preview","subr","subv","close","done","nameph","tagph","quotaph","stats","up","down","period","online","kick","kickwarn","statnote","capNote","theme","auto","dark","light"];
+const T={"zh":["登录","输入登录凭证。","登录凭证","进入","令牌无效","总览","用户","证书","能力","注册","用户","软强制：约 5 分钟内封禁。","用户","核心","配额","已用","到期","状态","正常","已停用","已封禁","不限","证书","天数","未知","退出","已强制","仅观测","不支持","登录","封禁 ~5min","流量","IP / HWID","新增","操作","停用","启用","删除","重置","导出","改配额","确认","取消","变更预览","轮换令牌","撤销令牌","关闭","完成","用户名","标签 tag","配额（0=不限）","统计","上行","下行","周期","在线","踢下线","警告：kick 只断一条、可重连。","5 分钟刷新。IP 仅观测；HWID 不支持。","能力","主题","跟随系统","深色","浅色"],
+"zh-tw":["登入","輸入登入憑證。","登录凭证","進入","令牌無效","總覽","用戶","憑證","能力","註冊","用戶","軟強制：約 5 分鐘內封禁。","用戶","核心","配額","已用","到期","狀態","正常","已停用","已封禁","不限","憑證","天數","未知","退出","已強制","僅觀測","不支援","登入","封禁 ~5min","流量","IP / HWID","新增","操作","停用","啟用","刪除","重置","匯出","改配額","確認","取消","變更預覽","輪換令牌","撤銷令牌","關閉","完成","用戶名","標籤 tag","配額（0=不限）","統計","上行","下行","週期","在線","踢下線","警告：kick 只斷一條、可重連。","5 分鐘刷新。IP 僅觀測；HWID 不支援。","能力","主题","跟随系统","深色","浅色"],
+"en":["Sign in","Enter your login credential.","credential","Open","Invalid token","Home","Users","Certs","Capability","Regs","Users","Soft: blocked within ~5 min.","User","Core","Quota","Used","Expires","State","Active","Disabled","Blocked","Unlimited","Certificate","Days","Unknown","Sign out","Enforced","Observed only","Unsupported","Login","Block ~5min","Traffic","IP / HWID","Add","Actions","Disable","Enable","Delete","Reset","Export","Set quota","OK","Cancel","Preview","Rotate token","Revoke token","Close","Done","user name","tag","quota (0=∞)","Stats","Up","Down","Period","Online","Kick","Warning: kick drops one connection, may reconnect.","5-min refresh. IPs observed; HWID unsupported.","Capability","主題","跟隨系統","深色","淺色"],
+"ja":["ログイン","ログイン認証情報を入力。","認証情報","開く","トークン無効","概要","ユーザー","証明書","機能","登録","ユーザー","ソフト強制：約5分で遮断。","ユーザー","コア","クォータ","使用","期限","状態","有効","無効化","遮断中","無制限","証明書","日数","不明","ログアウト","強制","観測のみ","未対応","ログイン","遮断 ~5分","トラフィック","IP / HWID","追加","操作","無効化","有効化","削除","リセット","出力","クォータ変更","確認","取消","変更プレビュー","トークン更新","トークン失効","閉じる","完了","ユーザー名","タグ","クォータ（0=∞）","統計","上り","下り","期間","オンライン","キック","警告：kick は1接続のみ・再接続可。","5分更新。IP 観測のみ；HWID 未対応。","能力","Theme","Auto","Dark","Light"],
+"ru":["Вход","Введите учётные данные.","данные","Открыть","Недействительный токен","Обзор","Пользователи","Сертификаты","Возможности","Реестры","Пользователи","Мягко: блок в течение ~5 мин.","Пользователь","Ядро","Квота","Использовано","Истекает","Состояние","Активен","Отключён","Заблокирован","Безлимит","Сертификат","Дней","Неизвестно","Выйти","Принудительно","Только наблюдение","Не поддерживается","Вход","Блок ~5 мин","Трафик","IP / HWID","Добавить","Действия","Отключить","Включить","Удалить","Сброс","Экспорт","Квота","OK","Отмена","Предпросмотр","Обновить токен","Отозвать токен","Закрыть","Готово","имя","тег","квота (0=∞)","Статистика","Вверх","Вниз","Период","Онлайн","Кик","Внимание: kick — одно соединение.","Обновление 5 мин. IP наблюдение; HWID нет.","Возможности","テーマ","自動","ダーク","ライト"],
+"fa":["ورود","اطلاعات ورود را وارد کنید.","اطلاعات ورود","باز کردن","توکن نامعتبر","نمای کلی","کاربران","گواهی","قابلیت","رجیستری","کاربران","اجرای نرم: مسدودی حدود ۵ دقیقه.","کاربر","هسته","سهمیه","مصرف","انقضا","وضعیت","فعال","غیرفعال","مسدود","نامحدود","گواهی","روز","نامشخص","خروج","اجباری","فقط مشاهده","پشتیبانی نمی‌شود","ورود","مسدودی ~۵ دقیقه","ترافیک","IP / HWID","افزودن","عملیات","غیرفعال","فعال","حذف","بازنشانی","خروجی","سهمیه","تأیید","لغو","پیش‌نمایش","چرخش توکن","لغو توکن","بستن","انجام شد","نام کاربر","برچسب","سهمیه (۰=∞)","آمار","آپلود","دانلود","دوره","آنلاین","قطع اتصال","هشدار: kick یک اتصال.","تازه‌سازی ۵ دقیقه. IP مشاهده؛ HWID نه.","قابلیت","تم","خودکار","تیره","روشن"]};
+const B = location.pathname.replace(/\/$/, "");
 let role = "viewer";
 let pd = null;
 let lang = new URLSearchParams(location.search).get("lang") || "zh";
@@ -36,6 +37,9 @@ function at(){
   $("h-cap").textContent = t("cap");
   $("soft-note").textContent = t("soft");
   $("logout").textContent = t("logout");
+  const th = $("theme");
+  th.options[0].textContent = t("auto"); th.options[1].textContent = t("dark");
+  th.options[2].textContent = t("light"); th.title = t("theme");
   $("add-btn").textContent = t("add");
   $("a-name").placeholder = t("nameph");
   $("a-tag").placeholder = t("tagph");
@@ -69,7 +73,7 @@ function table(head, rows){
 }
 async function load(){
   let status;
-  try { status = await api("/api/status"); }
+  try { status = await api(B + "/api/status"); }
   catch(e){ $("login").hidden = false; $("panel").hidden = true; $("logout").hidden = true; return; }
   $("login").hidden = true; $("panel").hidden = false; $("logout").hidden = false;
   role = status.role || "viewer";
@@ -82,7 +86,7 @@ async function load(){
     d.appendChild(el("span", pair[1])); kv.appendChild(d);
   });
   ov.appendChild(kv);
-  const users = (await api("/api/users")).users || [];
+  const users = (await api(B + "/api/users")).users || [];
   const urows = users.map(u => {
     const used = ((u.used_up||0) + (u.used_down||0)) / 1073741824;
     const state = u.blocked ? {tag:1,text:t("blocked")+" ("+u.blocked+")",cls:"red"}
@@ -98,14 +102,14 @@ async function load(){
   const head = [t("name"),t("core"),t("quota"),t("used"),t("expire"),t("state")];
   if (role !== "viewer") head.push(t("actions"));
   u.appendChild(table(head, urows));
-  const certs = (await api("/api/certs")).certs || [];
+  const certs = (await api(B + "/api/certs")).certs || [];
   const crows = certs.map(c => [c.path,
     c.days_remaining == null ? t("unknown")
       : {tag:1, text:String(c.days_remaining),
          cls: c.days_remaining < 7 ? "red" : c.days_remaining < 30 ? "yellow" : "blue"}]);
   const c = $("certs"); c.textContent = "";
   c.appendChild(table([t("path"), t("days")], crows));
-  const stats = await api("/api/stats").catch(() => ({users:[]}));
+  const stats = await api(B + "/api/stats").catch(() => ({users:[]}));
   const gb = n => ((n||0)/1073741824).toFixed(2);
   const lab = v => v === "e" ? {tag:1,text:t("enf"),cls:"green"}
     : v === "o" ? {tag:1,text:t("obs"),cls:"yellow"}
@@ -145,7 +149,7 @@ async function load(){
 $("login-btn").addEventListener("click", async () => {
   $("login-err").textContent = "";
   try {
-    await api("/api/login", {method:"POST",
+    await api(B + "/api/login", {method:"POST",
       headers:{"Content-Type":"application/json"},
       body: JSON.stringify({token: $("token").value.trim()})});
     $("token").value = "";
@@ -153,7 +157,7 @@ $("login-btn").addEventListener("click", async () => {
   } catch(e){ $("login-err").textContent = t("bad"); }
 });
 $("logout").addEventListener("click", async () => {
-  try { await api("/api/logout", {method:"POST",
+  try { await api(B + "/api/logout", {method:"POST",
     headers:{"Content-Type":"application/json"}, body:"{}"}); } catch(e){}
   load();
 });
@@ -171,7 +175,7 @@ function preview(op, args, lines){
   $("confirmbox").scrollIntoView();
 }
 async function writeOp(op, args, key){
-  const r = await fetch("/api/op", {method:"POST",
+  const r = await fetch(B + "/api/op", {method:"POST",
     headers:{"Content-Type":"application/json","X-AUI-CSRF":csrf()},
     body: JSON.stringify({op:op, args:args, idem:key || idem()})});
   const v = await r.json().catch(() => ({}));
@@ -305,3 +309,15 @@ document.addEventListener("keydown", e => {
     e.preventDefault(); $("cmd").hidden ? cs() : $("cmd").hidden = true; }
   if (e.key === "Escape") $("cmd").hidden = true;
 });
+
+function theme(v){
+  localStorage.setItem("aui-theme", v);
+  const dark = v === "dark" || (v === "auto" &&
+    matchMedia("(prefers-color-scheme: dark)").matches);
+  document.documentElement.dataset.theme = dark ? "dark" : "light";
+}
+$("theme").value = new URLSearchParams(location.search).get("theme") || localStorage.getItem("aui-theme") || "auto";
+theme($("theme").value);
+$("theme").addEventListener("change", () => theme($("theme").value));
+matchMedia("(prefers-color-scheme: dark)").addEventListener("change",
+  () => theme($("theme").value));

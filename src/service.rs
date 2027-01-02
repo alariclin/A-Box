@@ -710,7 +710,7 @@ pub fn ensure_service_log(root: &Path, svc: &CoreService, gid: Option<u32>) -> i
 /// legacy root-owned 0600 log in place (contents kept).
 /// Symlink / non-regular / hard-linked logs are refused.
 pub fn ensure_argo_log(root: &Path, unit: &str, gid: Option<u32>) -> io::Result<String> {
-    if !matches!(unit, "argo" | "argo-vmess" | "argo-vless") {
+    if !matches!(unit, "argo" | "argo-vmess" | "argo-vless" | "a-ui-tunnel") {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("unknown argo unit {unit}"),

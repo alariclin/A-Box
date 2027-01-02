@@ -2,6 +2,9 @@
 :root{--bg:#07090d;--sf:#0e1116;--s2:#151a21;--bd:#262e3a;
 --tx:#f2f5f9;--mu:#aeb9c6;--dim:#8b97a7;--ac:#38bdf8;--a2:#2f7bff;
 --rd:#ff8585;--ye:#ffd166;--gr:#3ddc97}
+:root[data-theme=light]{--bg:#f4f6f9;--sf:#ffffff;--s2:#e9eef5;--bd:#c9d4e2;
+--tx:#10161f;--mu:#3d4a5c;--dim:#54657a;--ac:#0369a1;--a2:#1d6fe0;
+--rd:#b42318;--ye:#8a5a00;--gr:#067647}
 body{margin:0;background:var(--bg);color:var(--tx);font-size:16px;line-height:1.5;
 font-family:-apple-system,BlinkMacSystemFont,"SF Pro Text","Segoe UI",system-ui,sans-serif}
 .shell{display:flex;min-height:100vh}
@@ -42,17 +45,17 @@ background:var(--s2);color:var(--tx);cursor:pointer;font-family:inherit}
 button.pr2{background:var(--a2);border-color:var(--a2);color:#fff;font-weight:600}
 .tag{display:inline-block;padding:2px 10px;border-radius:99px;font-size:13px;
 border:1px solid var(--bd);color:var(--mu)}
-.tag.red{color:var(--rd);border-color:#5a2b33}
-.tag.yellow{color:var(--ye);border-color:#5a4a22}
-.tag.blue{color:var(--ac);border-color:#1e4a63}
-.tag.green{color:var(--gr);border-color:#1e4d3a}
+.tag.red{color:var(--rd)}
+.tag.yellow{color:var(--ye)}
+.tag.blue{color:var(--ac)}
+.tag.green{color:var(--gr)}
 .kv{display:flex;gap:14px;flex-wrap:wrap}
 .kv div{background:var(--s2);border:1px solid var(--bd);border-radius:16px;
 padding:14px 22px;min-width:130px}
 .kv b{font-size:28px;display:block}
 .kv span{color:var(--mu);font-size:13px}
 .sw{width:46px;height:27px;border-radius:99px;padding:0;position:relative;vertical-align:middle;
-background:#33475f;border-color:#33475f}
+background:var(--dim);border-color:var(--dim)}
 .sw::after{content:"";position:absolute;top:2px;left:2px;width:21px;height:21px;border-radius:50%;
 background:#fff;transition:left .15s}
 .sw[aria-checked="true"]{background:var(--gr);border-color:var(--gr)}
@@ -80,7 +83,7 @@ button,select,input{min-height:44px}
 textarea,#token,.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace}
 #cmd{position:fixed;inset:12vh 0 auto;margin:auto;width:min(520px,92vw);z-index:9;
 background:var(--s2);border:1px solid var(--bd);border-radius:16px;padding:12px;
-box-shadow:0 8px 24px #0008}
+box-shadow:0 8px 24px rgba(0,0,0,.35)}
 #cmd-list{display:flex;flex-direction:column;gap:4px}
 #cmd-list button{text-align:left}
 @media(prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}

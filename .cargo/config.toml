@@ -13,8 +13,16 @@
 # the binary stays static-PIE so ASLR keeps working.
 [target.x86_64-unknown-linux-musl]
 linker = "rust-lld"
-rustflags = ["-C", "link-arg=--icf=all", "-C", "passes=mergefunc"]
+rustflags = ["-C", "link-arg=--icf=all", "-C", "passes=mergefunc", "-C", "force-unwind-tables=no"]
 
 [target.aarch64-unknown-linux-musl]
 linker = "rust-lld"
-rustflags = ["-C", "link-arg=--icf=all", "-C", "passes=mergefunc"]
+rustflags = ["-C", "link-arg=--icf=all", "-C", "passes=mergefunc", "-C", "force-unwind-tables=no"]
+
+# -C force-unwind-tables=no (added 2027-01-02, A-UI P5):
+# measured -43,424 B aarch64 musl local. Cleanup landing pads
+# stay: Drop (tx rollback) still runs during panic unwind and
+# catch_unwind still catches (fixture-verified); only the
+# async unwind tables (.eh_frame) for frames that need no
+# cleanup are dropped. Backtraces through such frames may
+# truncate -- acceptable, no production backtrace consumer.

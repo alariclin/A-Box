@@ -193,7 +193,9 @@ jobs:
             # A-UI P6b (2027-01-02, user-approved): API token +
             # subscription server + alerts measured 4,912,096 B
             # in CI; gate 4,900,000 -> 4,950,000.
-            max_size: 4950000
+            # A-UI inbound management (2027-01-02, user-approved
+            # raise): gate 4,950,000 -> 5,000,000.
+            max_size: 5000000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1, pinned Node 24 runtime
         with:

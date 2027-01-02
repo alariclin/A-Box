@@ -64,6 +64,14 @@
 <div><input id="tk-name" autocomplete="off">
 <select id="tk-scope"><option>viewer</option><option>operator</option><option>owner</option></select>
 <input id="tk-days" type="number" value="90" min="1"><button id="token-add" class="pr2"></button></div></section>
+<section id="sec-inbounds" class="card"><h2 id="h-inbounds"></h2><div id="inbounds" class="scroll"></div>
+<div><select id="ib-core"><option>xray</option><option>sing-box</option></select>
+<input id="ib-tag" autocomplete="off" placeholder="tag">
+<select id="ib-proto"><option>vless</option><option>vmess</option><option>trojan</option><option>shadowsocks</option><option>hysteria2</option><option>tuic</option></select>
+<input id="ib-port" type="number" min="1024" max="65535" placeholder="port">
+<select id="ib-trans"><option>tcp</option><option>ws</option><option>grpc</option><option>xhttp</option><option>httpupgrade</option></select>
+<select id="ib-sec"><option>none</option><option>tls</option><option>reality</option></select>
+<button id="ib-add" class="pr2"></button></div></section>
 <section id="sec-selfcheck" class="card"><h2 id="h-selfcheck"></h2><div id="selfcheck"></div><button id="selfcheck-run" class="pr2"></button></section>
 <section id="sec-alerts" class="card"><h2 id="h-alerts"></h2><p id="alert-state"></p>
 <div><input id="al-token" type="password" autocomplete="off" placeholder="Telegram bot token">

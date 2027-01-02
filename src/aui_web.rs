@@ -631,6 +631,7 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
         ("GET", "/api/stats") => rpc_read(cfg, req, "stats.read"),
         ("GET", "/api/tokens") => rpc_read(cfg, req, "api_token.list"),
         ("GET", "/api/alert") => rpc_read(cfg, req, "alert.read"),
+        ("GET", "/api/inbounds") => rpc_read(cfg, req, "inbound.list"),
         ("POST", "/api/login") => {
             if let Err(status) = check_post_guard(cfg, req) {
                 return Response::err(status, "origin or content-type rejected");
@@ -717,6 +718,11 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
                     | "alert.set"
                     | "alert.test"
                     | "alert.check"
+                    | "selfcheck.run"
+                    | "inbound.preview"
+                    | "inbound.create"
+                    | "inbound.update"
+                    | "inbound.delete"
             ) {
                 return Response::err(400, "op not allowed");
             }

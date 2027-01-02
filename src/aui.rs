@@ -317,6 +317,7 @@ const OPS: &[(&str, Role)] = &[
     ("alert.set", Role::Owner),
     ("alert.test", Role::Owner),
     ("alert.check", Role::Operator),
+    ("selfcheck.run", Role::Operator),
 ];
 
 fn op_role(op: &str) -> Option<Role> {
@@ -813,6 +814,7 @@ impl Core {
                 Ok(json!({"certs": out}))
             }
             "stats.read" => self.op_stats(),
+            "selfcheck.run" => self.op_selfcheck(now),
             "api_token.list" => {
                 check_args(args, &[])?;
                 let toks = state["api_tokens"].as_array().cloned().unwrap_or_default();
@@ -1131,6 +1133,44 @@ impl Core {
     /// quota/online unsupported (no with_v2ray_api in official
     /// build, clash_api has no user field; not enabled), IP
     /// observed-only, HWID unsupported everywhere.
+    fn op_selfcheck(&mut self, now: i64) -> io::Result<Value> {
+        use std::net::{TcpStream, ToSocketAddrs};
+        use std::time::{Duration, Instant};
+        let mut stages = Vec::new();
+        let t0 = Instant::now();
+        let dns = "localhost:18080"
+            .to_socket_addrs()
+            .map(|mut a| a.next().is_some())
+            .unwrap_or(false);
+        stages.push(json!({"stage":"dns","ok":dns,"ms":t0.elapsed().as_millis() as u64}));
+        let t0 = Instant::now();
+        let tcp = "127.0.0.1:18080"
+            .parse()
+            .ok()
+            .and_then(|a| TcpStream::connect_timeout(&a, Duration::from_secs(2)).ok())
+            .is_some();
+        stages.push(json!({"stage":"tcp","ok":tcp,"ms":t0.elapsed().as_millis() as u64}));
+        // TLS stage: certificate validity (no handshake, no secret)
+        let mut tls_ok = false;
+        let mut min_days: Option<i64> = None;
+        for rel in ["etc/hysteria/server.crt", "usr/local/etc/xray/cert.pem"] {
+            if let Ok(bytes) = crate::safe_open::read_capped(
+                self.root.join(rel),
+                crate::safe_open::CAP_CONFIG_BYTES,
+            ) {
+                if let Some(d) = cert::cert_days_remaining(&bytes, now) {
+                    min_days = Some(min_days.map_or(d, |m: i64| m.min(d)));
+                    tls_ok = d > 0;
+                }
+            }
+        }
+        stages.push(json!({"stage":"tls","ok":tls_ok,"cert_days":min_days}));
+        // Proxy stage: stats availability proves data-plane API reachable
+        let proxy = self.op_stats().is_ok();
+        stages.push(json!({"stage":"proxy","ok":proxy}));
+        Ok(json!({"stages": stages}))
+    }
+
     fn op_stats(&mut self) -> io::Result<Value> {
         let root = self.root.clone();
         let regs = users::list_registries(&root)?;
@@ -2655,7 +2695,7 @@ mod tests {
     #[test]
     fn p6a_ops_registry_and_token_hash() {
         // Every dispatchable op has exactly one registry row.
-        assert_eq!(OPS.len(), 23);
+        assert_eq!(OPS.len(), 24);
         for (i, (name, _)) in OPS.iter().enumerate() {
             assert!(OPS[..i].iter().all(|(n, _)| n != name), "dup {name}");
             assert_eq!(op_role(name), Some(OPS[i].1));

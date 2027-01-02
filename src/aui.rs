@@ -308,6 +308,15 @@ const OPS: &[(&str, Role)] = &[
     ("user.reset_credential", Role::Owner),
     ("user.sub_token", Role::Owner),
     ("service.action", Role::Owner),
+    // P6b: API tokens, subscription fetch, alerts.
+    ("api_token.list", Role::Owner),
+    ("api_token.create", Role::Owner),
+    ("api_token.rotate", Role::Owner),
+    ("api_token.revoke", Role::Owner),
+    ("alert.read", Role::Owner),
+    ("alert.set", Role::Owner),
+    ("alert.test", Role::Owner),
+    ("alert.check", Role::Operator),
 ];
 
 fn op_role(op: &str) -> Option<Role> {
@@ -523,7 +532,7 @@ impl Core {
             .as_object()
             .ok_or_else(|| invalid("request must be an object"))?;
         for k in obj.keys() {
-            if !["v", "op", "session", "csrf", "args", "idem"].contains(&k.as_str()) {
+            if !["v", "op", "session", "csrf", "args", "idem", "bearer"].contains(&k.as_str()) {
                 return Err(invalid(format!("unknown field {k}")));
             }
         }
@@ -544,20 +553,40 @@ impl Core {
         if op == "auth.login" || op == "remote.check" {
             return self.op_remote(op, &args, now);
         }
-        let session = obj
-            .get("session")
-            .and_then(|v| v.as_str())
-            .ok_or_else(|| denied("session required"))?;
-        let csrf = obj.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
+        if op == "sub.fetch" {
+            // Public subscription: the sub_token itself is the
+            // credential (hash-checked in op_sub_fetch).
+            return self.op_sub_fetch(&args, now);
+        }
         let mut state = load_state(&self.root)?;
-        let role = self.session_role(&state, session, csrf, now)?;
-        self.touch_session(&mut state, session, now);
+        // Bearer API token (P6b): not ambient, so no CSRF;
+        // role = token scope; expiry/revoke enforced here.
+        let (session, role) = if let Some(bearer) = obj
+            .get("bearer")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+        {
+            let role = self.bearer_role(&mut state, bearer, now)?;
+            (String::new(), role)
+        } else {
+            let session = obj
+                .get("session")
+                .and_then(|v| v.as_str())
+                .ok_or_else(|| denied("session required"))?
+                .to_string();
+            let csrf = obj.get("csrf").and_then(|v| v.as_str()).unwrap_or("");
+            let role = self.session_role(&state, &session, csrf, now)?;
+            self.touch_session(&mut state, &session, now);
+            (session, role)
+        };
+        let session = session.as_str();
         let need = op_role(op).ok_or_else(|| invalid(format!("unknown op {op}")))?;
         if role.rank() < need.rank() {
             let _ = audit(&self.root, now, role.name(), op, "denied role");
             return Err(denied(format!("op {op} needs {}", need.name())));
         }
-        let is_write = need.rank() > Role::Viewer.rank();
+        let is_write =
+            need.rank() > Role::Viewer.rank() && !matches!(op, "api_token.list" | "alert.read");
         let idem = obj.get("idem").and_then(|v| v.as_str()).unwrap_or("");
         if is_write {
             if idem.is_empty() || idem.len() > 128 {
@@ -591,7 +620,17 @@ impl Core {
                         ops.retain(|o| {
                             now - o.get("ts").and_then(|v| v.as_i64()).unwrap_or(0) < 86400
                         });
-                        ops.push(json!({"idem": idem, "op": op, "ts": now, "result": v}));
+                        // Never persist one-time secrets (api/sub
+                        // tokens, export links) in the idem cache.
+                        let mut cached = v.clone();
+                        if let Some(o) = cached.as_object_mut() {
+                            o.remove("token");
+                            o.remove("links");
+                            if let Some(e) = o.get_mut("extra").and_then(|e| e.as_object_mut()) {
+                                e.remove("sub_token");
+                            }
+                        }
+                        ops.push(json!({"idem": idem, "op": op, "ts": now, "result": cached}));
                         while ops.len() > OPS_KEEP {
                             ops.remove(0);
                         }
@@ -679,6 +718,9 @@ impl Core {
                 if fails >= 5 {
                     state["remote"]["fails"] = json!(0);
                     state["remote"]["locked"] = json!(now + 900);
+                    // P6b alert event: login lock (deduped daily).
+                    let _ =
+                        self.alert_send("aui-login-lock", "A-UI alert", "login locked 15 min", now);
                 } else {
                     state["remote"]["fails"] = json!(fails);
                 }
@@ -771,6 +813,24 @@ impl Core {
                 Ok(json!({"certs": out}))
             }
             "stats.read" => self.op_stats(),
+            "api_token.list" => {
+                check_args(args, &[])?;
+                let toks = state["api_tokens"].as_array().cloned().unwrap_or_default();
+                Ok(json!({"tokens": toks.iter().map(|t| json!({
+                    "id": t["id"], "name": t["name"], "scope": t["scope"],
+                    "created": t["created"], "expires": t["expires"],
+                    "last_used": t["last_used"],
+                    "revoked": t["revoked"].as_bool().unwrap_or(false),
+                })).collect::<Vec<_>>()}))
+            }
+            "api_token.create" | "api_token.rotate" | "api_token.revoke" => {
+                self.op_api_token(op, args, state, now)
+            }
+            "alert.read" => {
+                check_args(args, &[])?;
+                Ok(alert_status(&self.root))
+            }
+            "alert.set" | "alert.test" | "alert.check" => self.op_alert(op, args, now),
             "user.kick" => self.op_kick(args),
             "user.add"
             | "user.remove"
@@ -797,6 +857,262 @@ impl Core {
                 Ok(json!({"unit": unit, "action": action, "notes": notes}))
             }
             _ => Err(invalid(format!("unknown op {op}"))),
+        }
+    }
+
+    /// P6b Bearer API token: >=128-bit random, hash only,
+    /// scope caps role, expiry + revoke enforced, last-used
+    /// stamped and audited. Wrong/expired/revoked all denied
+    /// with the same generic error.
+    fn bearer_role(&self, state: &mut Value, bearer: &str, now: i64) -> io::Result<Role> {
+        if bearer.len() > 256 {
+            return Err(denied("bad api token"));
+        }
+        let hash = hash_token(bearer);
+        let toks = state["api_tokens"]
+            .as_array_mut()
+            .ok_or_else(|| denied("bad api token"))?;
+        for t in toks.iter_mut() {
+            if t["hash"].as_str().is_some_and(|h| ct_eq(h, &hash)) {
+                let expires = t["expires"].as_i64().unwrap_or(0);
+                if t["revoked"].as_bool().unwrap_or(false) || (expires > 0 && now > expires) {
+                    let _ = audit(&self.root, now, "api", "api_token.use", "denied");
+                    return Err(denied("bad api token"));
+                }
+                t["last_used"] = json!(now);
+                let role = Role::parse(t["scope"].as_str().unwrap_or("viewer"))?;
+                let name = t["name"].as_str().unwrap_or("").to_string();
+                audit(
+                    &self.root,
+                    now,
+                    &format!("api:{name}"),
+                    "api_token.use",
+                    "ok",
+                )?;
+                return Ok(role);
+            }
+        }
+        let _ = audit(&self.root, now, "api", "api_token.use", "denied");
+        Err(denied("bad api token"))
+    }
+
+    fn op_api_token(
+        &mut self,
+        op: &str,
+        args: &Value,
+        state: &mut Value,
+        now: i64,
+    ) -> io::Result<Value> {
+        check_args(args, &["id", "name", "scope", "days", "confirm"])?;
+        if state["api_tokens"].as_array().is_none() {
+            state["api_tokens"] = json!([]);
+        }
+        let toks = state["api_tokens"].as_array_mut().unwrap();
+        match op {
+            "api_token.create" => {
+                let name = arg_str(args, "name")?;
+                if name.is_empty() || toks.iter().any(|t| t["name"] == name.as_str()) {
+                    return Err(invalid("token name empty or duplicate"));
+                }
+                if toks.len() >= 32 {
+                    return Err(invalid("too many api tokens"));
+                }
+                let scope = Role::parse(&arg_str(args, "scope")?)?;
+                let days = args["days"].as_i64().unwrap_or(90).clamp(1, 3650);
+                let token = random_hex(32)?; // 256-bit, shown once
+                let id = random_hex(6)?;
+                toks.push(json!({"id": id, "name": name, "hash": hash_token(&token),
+                    "scope": scope.name(), "created": now,
+                    "expires": now + days * 86400, "last_used": 0, "revoked": false}));
+                Ok(json!({"id": id, "token": token,
+                    "notes": ["shown once"]}))
+            }
+            "api_token.rotate" | "api_token.revoke" => {
+                if args["confirm"].as_bool() != Some(true) {
+                    return Err(invalid(format!("{op} needs confirm=true")));
+                }
+                let id = arg_str(args, "id")?;
+                let t = toks
+                    .iter_mut()
+                    .find(|t| t["id"].as_str() == Some(id.as_str()))
+                    .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "token id"))?;
+                if op == "api_token.revoke" {
+                    t["revoked"] = json!(true);
+                    t["hash"] = json!("");
+                    Ok(json!({"notes": ["revoked"]}))
+                } else {
+                    let token = random_hex(32)?;
+                    t["hash"] = json!(hash_token(&token));
+                    t["revoked"] = json!(false);
+                    t["last_used"] = json!(0);
+                    Ok(json!({"id": id, "token": token,
+                        "notes": ["rotated; shown once"]}))
+                }
+            }
+            _ => Err(invalid(format!("unknown op {op}"))),
+        }
+    }
+
+    /// P6b public subscription fetch. Token hash-matched
+    /// against every registry user; disabled/blocked/expired
+    /// users get nothing. Format: raw (base64 links), clash
+    /// (mihomo YAML), json (sing-box). No token in audit/log.
+    fn op_sub_fetch(&mut self, args: &Value, now: i64) -> io::Result<Value> {
+        check_args(args, &["token", "format"])?;
+        let token = arg_str(args, "token")?;
+        let format = args["format"].as_str().unwrap_or("raw").to_string();
+        if token.len() < 32 || token.len() > 256 {
+            return Err(denied("bad subscription token"));
+        }
+        let hash = hash_token(&token);
+        let mut owner: Option<(String, String, String)> = None;
+        for reg in users::list_registries(&self.root)? {
+            for u in reg["users"].as_array().cloned().unwrap_or_default() {
+                let stored = u["sub_token_hash"].as_str().unwrap_or("");
+                if !stored.is_empty() && ct_eq(stored, &hash) {
+                    let expired = u["expire_at"].as_i64().is_some_and(|e| e > 0 && now > e);
+                    if u["disabled"].as_bool().unwrap_or(false)
+                        || !u["blocked"].as_str().unwrap_or("").is_empty()
+                        || expired
+                    {
+                        return Err(denied("subscription unavailable"));
+                    }
+                    owner = Some((
+                        reg["core"].as_str().unwrap_or("").into(),
+                        reg["tag"].as_str().unwrap_or("").into(),
+                        u["name"].as_str().unwrap_or("").into(),
+                    ));
+                }
+            }
+        }
+        let Some((core, tag, name)) = owner else {
+            let _ = audit(&self.root, now, "sub", "sub.fetch", "denied");
+            return Err(denied("bad subscription token"));
+        };
+        let collected = export::collect(&self.root, "")?;
+        let nodes: Vec<_> = collected
+            .nodes
+            .into_iter()
+            .filter(|n| n.owner == name && n.core == core && n.tag == tag)
+            .collect();
+        if nodes.is_empty() {
+            return Err(invalid("no exportable nodes"));
+        }
+        let (body, ctype) = match format.as_str() {
+            "clash" => (
+                export::render_mihomo_full(&nodes).0,
+                "text/yaml; charset=utf-8",
+            ),
+            "json" | "sing-box" => (
+                export::render_singbox_full(&nodes).0.to_string(),
+                "application/json",
+            ),
+            _ => {
+                let links: Vec<String> = nodes
+                    .iter()
+                    .filter_map(|n| export::render_uri(n).ok().map(|(l, _)| l))
+                    .collect();
+                if links.is_empty() {
+                    return Err(invalid("no exportable links"));
+                }
+                (
+                    crate::core::base64_encode(links.join("\n").as_bytes()),
+                    "text/plain; charset=utf-8",
+                )
+            }
+        };
+        audit(&self.root, now, "sub", "sub.fetch", &format)?;
+        Ok(json!({"body": body, "content_type": ctype, "format": format}))
+    }
+
+    /// P6b alerts: reuse the Telegram notify precedent
+    /// (etc/ddr/.notify.json, curl --config stdin, dedupe).
+    /// Bot token written 0600, never echoed back.
+    fn op_alert(&mut self, op: &str, args: &Value, now: i64) -> io::Result<Value> {
+        match op {
+            "alert.set" => {
+                check_args(args, &["telegram_token", "chat_id", "confirm"])?;
+                if args["confirm"].as_bool() != Some(true) {
+                    return Err(invalid("alert.set needs confirm=true"));
+                }
+                let token = arg_str(args, "telegram_token")?;
+                let chat = arg_str(args, "chat_id")?;
+                if !token.is_empty() && !ops::valid_telegram_token(&token) {
+                    return Err(invalid("bad telegram bot token shape"));
+                }
+                if !chat.is_empty() && !ops::valid_telegram_chat_id(&chat) {
+                    return Err(invalid("bad telegram chat_id"));
+                }
+                crate::safe_open::ensure_state_dir(&self.root)?;
+                let v = json!({"telegram": {"bot_token": token, "chat_id": chat}});
+                tx::atomic_write(
+                    &self.root.join("etc/ddr/.notify.json"),
+                    v.to_string().as_bytes(),
+                    0o600,
+                )?;
+                Ok(json!({"notes": ["saved"],
+                    "status": alert_status(&self.root)}))
+            }
+            "alert.test" | "alert.check" => {
+                check_args(args, &[])?;
+                let mut events: Vec<(String, String)> = Vec::new();
+                if op == "alert.test" {
+                    events.push(("aui-test".into(), "A-UI alert test".into()));
+                } else {
+                    // Cert expiry <14d, blocked users.
+                    for rel in [
+                        "etc/ddr/cert.pem",
+                        "etc/hysteria/server.crt",
+                        "usr/local/etc/xray/cert.pem",
+                    ] {
+                        if let Ok(bytes) = crate::safe_open::read_capped(
+                            self.root.join(rel),
+                            crate::safe_open::CAP_CONFIG_BYTES,
+                        ) {
+                            if let Some(days) = cert::cert_days_remaining(&bytes, now) {
+                                if days < 14 {
+                                    events.push((
+                                        format!("cert-{rel}"),
+                                        format!("certificate {rel} expires in {days} days"),
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    for reg in users::list_registries(&self.root)? {
+                        for u in reg["users"].as_array().cloned().unwrap_or_default() {
+                            let blocked = u["blocked"].as_str().unwrap_or("");
+                            if !blocked.is_empty() {
+                                events.push((
+                                    format!("blocked-{}-{}", reg["core"], u["name"]),
+                                    format!(
+                                        "user {} ({}) blocked: {blocked}",
+                                        u["name"], reg["core"]
+                                    ),
+                                ));
+                            }
+                        }
+                    }
+                }
+                let mut notes = Vec::new();
+                if events.is_empty() {
+                    notes.push("no alert events".into());
+                }
+                for (key, body) in events {
+                    notes.extend(self.alert_send(&key, "A-UI alert", &body, now));
+                }
+                Ok(json!({"notes": notes}))
+            }
+            _ => Err(invalid(format!("unknown op {op}"))),
+        }
+    }
+
+    fn alert_send(&mut self, key: &str, title: &str, body: &str, now: i64) -> Vec<String> {
+        match self.executor.as_deref_mut() {
+            Some(exec) => {
+                bootstrap_guard::notify_once(&self.root, exec, true, now, key, 86400, title, body)
+            }
+            None => vec![format!("alert {key} offline")],
         }
     }
 
@@ -1212,6 +1528,35 @@ pub fn qr_terminal(text: &str) -> Vec<String> {
                 .collect()
         })
         .collect()
+}
+
+/// Alert config status without ever echoing the bot token.
+fn alert_status(root: &Path) -> Value {
+    let mut configured = false;
+    let mut chat = String::new();
+    for rel in ["etc/ddr/.notify.json", "etc/ddr/notify.json"] {
+        if let Ok(text) =
+            crate::safe_open::read_capped_string(root.join(rel), crate::safe_open::CAP_CONFIG_BYTES)
+        {
+            if let Ok(v) = serde_json::from_str::<Value>(&text) {
+                let tg = v.get("telegram").cloned().unwrap_or_else(|| json!({}));
+                let tok = tg["bot_token"]
+                    .as_str()
+                    .or_else(|| v["telegram_token"].as_str())
+                    .unwrap_or("");
+                chat = tg["chat_id"]
+                    .as_str()
+                    .or_else(|| v["telegram_chat_id"].as_str())
+                    .unwrap_or("")
+                    .to_string();
+                configured = ops::valid_telegram_token(tok) && ops::valid_telegram_chat_id(&chat);
+                break;
+            }
+        }
+    }
+    json!({"telegram_configured": configured,
+        "chat_id_set": !chat.is_empty(),
+        "events": ["login-lock","cert<14d","blocked","test"]})
 }
 
 fn core_tag_name(args: &Value) -> io::Result<(String, String, String)> {
@@ -1979,7 +2324,9 @@ mod tests {
             .all(|l| ["Exact", "Lossy", "Skipped"].contains(&l["fidelity"].as_str().unwrap())));
         // Idempotent replay returns same result, no re-execute.
         let resp2 = call(&mut core, "user.export", &os, &oc, "p3-o3", a.clone());
-        assert_eq!(resp["result"], resp2["result"]);
+        // Idem cache never stores export links (credentials).
+        assert_eq!(resp2["ok"], true);
+        assert!(resp2["result"].get("links").is_none(), "{resp2}");
         let mut a = base.clone();
         a["action"] = json!("revoke");
         a["confirm"] = json!(true);
@@ -2137,9 +2484,178 @@ mod tests {
         let _ = std::fs::remove_dir_all(&r);
     }
     #[test]
+    fn p6b_api_token_sub_fetch_alert() {
+        let r = fixture("p6b");
+        std::fs::write(r.join("etc/ddr/.env"), "LINK_IP=203.0.113.10\n").unwrap();
+        let mut core = Core::new(r.clone());
+        let now = 1_800_000_000;
+        let (ws, wc) = enroll(&mut core, Role::Owner, now);
+        let call = |core: &mut Core, op: &str, idem: &str, args: Value| {
+            core.handle(
+                &json!({"v":1,"op":op,"session":ws,"csrf":wc,"idem":idem,"args":args}),
+                None,
+                now,
+            )
+        };
+        // Create viewer-scope token, shown once, hash only stored.
+        let resp = call(
+            &mut core,
+            "api_token.create",
+            "t1",
+            json!({"name":"ci","scope":"viewer","days":30}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let token = resp["result"]["token"].as_str().unwrap().to_string();
+        assert_eq!(token.len(), 64);
+        let id = resp["result"]["id"].as_str().unwrap().to_string();
+        let state = std::fs::read_to_string(r.join(STATE_REL)).unwrap();
+        assert!(!state.contains(&token), "api token stored clear");
+        // Bearer read ok, write denied by scope, last_used stamped.
+        let resp = core.handle(
+            &json!({"v":1,"op":"status.read","bearer":token,"args":{}}),
+            None,
+            now,
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let resp = core.handle(
+            &json!({"v":1,"op":"user.disable","bearer":token,"idem":"t2",
+            "args":{"core":"xray","tag":"vless-in","name":"alice"}}),
+            None,
+            now,
+        );
+        assert_eq!(resp["ok"], false, "viewer token wrote: {resp}");
+        let resp = call(&mut core, "api_token.list", "", json!({}));
+        assert_eq!(resp["result"]["tokens"][0]["last_used"], now, "{resp}");
+        assert!(!resp.to_string().contains("hash"), "{resp}");
+        // Wrong + expired + revoked all denied.
+        let resp = core.handle(
+            &json!({"v":1,"op":"status.read","bearer":"wrong","args":{}}),
+            None,
+            now,
+        );
+        assert_eq!(resp["ok"], false);
+        let resp = core.handle(
+            &json!({"v":1,"op":"status.read","bearer":token,"args":{}}),
+            None,
+            now + 31 * 86400,
+        );
+        assert_eq!(resp["ok"], false, "expired token accepted");
+        // Rotate: old dead, new works.
+        let resp = call(
+            &mut core,
+            "api_token.rotate",
+            "t3",
+            json!({"id":id,"confirm":true}),
+        );
+        let token2 = resp["result"]["token"].as_str().unwrap().to_string();
+        let resp = core.handle(
+            &json!({"v":1,"op":"status.read","bearer":token,"args":{}}),
+            None,
+            now,
+        );
+        assert_eq!(resp["ok"], false, "old token after rotate");
+        let resp = core.handle(
+            &json!({"v":1,"op":"status.read","bearer":token2,"args":{}}),
+            None,
+            now,
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let resp = call(
+            &mut core,
+            "api_token.revoke",
+            "t4",
+            json!({"id":id,"confirm":true}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let resp = core.handle(
+            &json!({"v":1,"op":"status.read","bearer":token2,"args":{}}),
+            None,
+            now,
+        );
+        assert_eq!(resp["ok"], false, "revoked token accepted");
+        // Unblock alice (fixture is quota-blocked), then sub.
+        let mut reg = users::load_registry(&r, "xray", "vless-in")
+            .unwrap()
+            .unwrap();
+        reg["users"][0]["blocked"] = json!("");
+        users::write_registry(&r, &reg).unwrap();
+        // Subscription: rotate sub_token, fetch 3 formats, revoke dead.
+        let resp = call(
+            &mut core,
+            "user.sub_token",
+            "s1",
+            json!({"core":"xray","tag":"vless-in","name":"alice","action":"rotate","confirm":true}),
+        );
+        let sub = resp["result"]["extra"]["sub_token"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        for fmt in ["raw", "clash", "json"] {
+            let resp = core.handle(
+                &json!({"v":1,"op":"sub.fetch",
+                "args":{"token":sub,"format":fmt}}),
+                None,
+                now,
+            );
+            assert_eq!(resp["ok"], true, "{fmt}: {resp}");
+            assert!(!resp["result"]["body"].as_str().unwrap().is_empty());
+        }
+        // Wrong sub token denied; revoke kills it.
+        let resp = core.handle(
+            &json!({"v":1,"op":"sub.fetch",
+            "args":{"token":"0".repeat(48),"format":"raw"}}),
+            None,
+            now,
+        );
+        assert_eq!(resp["ok"], false);
+        let resp = call(
+            &mut core,
+            "user.sub_token",
+            "s2",
+            json!({"core":"xray","tag":"vless-in","name":"alice","action":"revoke","confirm":true}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        let resp = core.handle(
+            &json!({"v":1,"op":"sub.fetch",
+            "args":{"token":sub,"format":"raw"}}),
+            None,
+            now,
+        );
+        assert_eq!(resp["ok"], false, "revoked sub token accepted");
+        // Alert: set config 0600, status never echoes token.
+        let resp = call(
+            &mut core,
+            "alert.set",
+            "a1",
+            json!({"telegram_token":"123456:ABC-DEF1234","chat_id":"12345","confirm":true}),
+        );
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert!(!resp.to_string().contains("ABC-DEF"), "{resp}");
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(r.join("etc/ddr/.notify.json"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o600);
+        let resp = call(&mut core, "alert.read", "", json!({}));
+        assert_eq!(resp["result"]["telegram_configured"], true, "{resp}");
+        core.executor = Some(Box::new(crate::apply::RecordExecutor::new()));
+        let resp = call(&mut core, "alert.test", "a2", json!({}));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert!(resp.to_string().contains("sent"), "alert not sent: {resp}");
+        let audit = std::fs::read_to_string(r.join(AUDIT_REL)).unwrap();
+        assert!(
+            !audit.contains(&sub) && !audit.contains(&token2),
+            "token in audit"
+        );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
     fn p6a_ops_registry_and_token_hash() {
         // Every dispatchable op has exactly one registry row.
-        assert_eq!(OPS.len(), 15);
+        assert_eq!(OPS.len(), 23);
         for (i, (name, _)) in OPS.iter().enumerate() {
             assert!(OPS[..i].iter().all(|(n, _)| n != name), "dup {name}");
             assert_eq!(op_role(name), Some(OPS[i].1));

@@ -94,6 +94,8 @@ struct Request {
     content_type: Option<String>,
     csrf_header: Option<String>,
     cookie: Option<String>,
+    authorization: Option<String>,
+    user_agent: Option<String>,
     body: Vec<u8>,
 }
 
@@ -127,6 +129,7 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
         502 => "Bad Gateway",
         _ => "Error",
@@ -253,6 +256,8 @@ fn parse_request(
     let mut content_type = None;
     let mut csrf_header = None;
     let mut cookie = None;
+    let mut authorization = None;
+    let mut user_agent = None;
     let mut content_length: Option<usize> = None;
     let mut count = 0usize;
     for line in lines {
@@ -289,6 +294,8 @@ fn parse_request(
             "content-type" => content_type = Some(value.to_string()),
             "x-aui-csrf" => csrf_header = Some(value.to_string()),
             "cookie" => cookie = Some(value.to_string()),
+            "authorization" => authorization = Some(value.to_string()),
+            "user-agent" => user_agent = Some(value.to_string()),
             "content-length" => {
                 if content_length.is_some() {
                     return Err(400); // duplicate CL
@@ -349,6 +356,8 @@ fn parse_request(
         content_type,
         csrf_header,
         cookie,
+        authorization,
+        user_agent,
         body,
     })
 }
@@ -432,20 +441,26 @@ fn rpc_timeout(cfg: &WebConfig, req: Value, secs: u64) -> Result<Value, u16> {
 }
 
 fn rpc_read(cfg: &WebConfig, req: &Request, op: &str) -> Response {
-    let (Some(session), Some(csrf)) = (
-        cookie_value(&req.cookie, "a-ui-session"),
-        req.csrf_header.clone().filter(|s| !s.is_empty()),
-    ) else {
-        return Response::err(401, "login required");
+    let req_rpc = if let Some(token) = bearer(req) {
+        json!({"v":1,"op":op,"bearer":token,"args":{}})
+    } else {
+        let (Some(session), Some(csrf)) = (
+            cookie_value(&req.cookie, "a-ui-session"),
+            req.csrf_header.clone().filter(|s| !s.is_empty()),
+        ) else {
+            return Response::err(401, "login required");
+        };
+        json!({"v":1,"op":op,"session":session,"csrf":csrf,"args":{}})
     };
-    match rpc(
-        cfg,
-        json!({"v":1,"op":op,"session":session,"csrf":csrf,"args":{}}),
-    ) {
+    match rpc(cfg, req_rpc) {
         Ok(v) if v["ok"] == true => Response::json(200, v["result"].clone()),
         Ok(v) => {
             let e = v["error"].as_str().unwrap_or("");
-            if e.contains("session") || e.contains("csrf") || e.contains("needs") {
+            if e.contains("session")
+                || e.contains("csrf")
+                || e.contains("needs")
+                || e.contains("bad api token")
+            {
                 Response::err(401, "session invalid or expired")
             } else {
                 Response::err(502, "core error")
@@ -469,7 +484,98 @@ fn check_post_guard(cfg: &WebConfig, req: &Request) -> Result<(), u16> {
     }
 }
 
+fn bearer(req: &Request) -> Option<String> {
+    req.authorization
+        .as_deref()
+        .and_then(|a| a.strip_prefix("Bearer "))
+        .filter(|t| !t.is_empty() && t.len() <= 256)
+        .map(str::to_string)
+}
+
+/// Subscription rate limit: 30/min per token hash, in-memory.
+fn sub_rate_ok(token: &str) -> bool {
+    use std::sync::Mutex;
+    static BUCKETS: Mutex<Vec<(String, i64, u32)>> = Mutex::new(Vec::new());
+    let now = crate::bootstrap_guard::now_epoch();
+    let key = crate::aui::hash_token(token);
+    let mut map = BUCKETS.lock().unwrap_or_else(|e| e.into_inner());
+    map.retain(|(_, ts, _)| now - *ts < 60);
+    if let Some(e) = map.iter_mut().find(|(k, _, _)| *k == key) {
+        e.2 += 1;
+        return e.2 <= 30;
+    }
+    if map.len() >= 1024 {
+        return false;
+    }
+    map.push((key, now, 1));
+    true
+}
+
+/// P6b public subscription: GET /sub/<token>[?format=raw|clash|json]
+/// UA dispatch when no format: clash/mihomo -> clash,
+/// sing-box -> json, else raw base64. Separate from the
+/// panel random path; token is the credential. Response
+/// carries no-store + no-referrer via SECURITY_HEADERS.
+fn sub_route(cfg: &WebConfig, req: &Request) -> Response {
+    let token = req.path.trim_start_matches("/sub/").trim_end_matches('/');
+    if token.is_empty() || token.contains('/') || token.len() > 256 {
+        return Response::err(404, "not found");
+    }
+    if !sub_rate_ok(token) {
+        return Response::err(429, "rate limited");
+    }
+    let mut format = "raw";
+    for pair in req.query.split('&') {
+        if let Some(v) = pair.strip_prefix("format=") {
+            format = match v {
+                "clash" => "clash",
+                "json" | "sing-box" => "json",
+                _ => "raw",
+            };
+        }
+    }
+    if !req.query.contains("format=") {
+        let ua = req
+            .user_agent
+            .clone()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        if ua.contains("clash") || ua.contains("mihomo") {
+            format = "clash";
+        } else if ua.contains("sing-box") || ua.contains("singbox") {
+            format = "json";
+        }
+    }
+    match rpc(
+        cfg,
+        json!({"v":1,"op":"sub.fetch","args":{"token":token,"format":format}}),
+    ) {
+        Ok(v) if v["ok"] == true => Response {
+            status: 200,
+            content_type: match v["result"]["content_type"].as_str() {
+                Some("text/yaml; charset=utf-8") => "text/yaml; charset=utf-8",
+                Some("application/json") => "application/json",
+                _ => "text/plain; charset=utf-8",
+            },
+            body: v["result"]["body"]
+                .as_str()
+                .unwrap_or("")
+                .as_bytes()
+                .to_vec(),
+            extra_headers: vec![
+                "Cache-Control: no-store".into(),
+                "Referrer-Policy: no-referrer".into(),
+            ],
+        },
+        Ok(_) => Response::err(403, "subscription unavailable"),
+        Err(status) => Response::err(status, "core unavailable"),
+    }
+}
+
 fn route(cfg: &WebConfig, req: &Request) -> Response {
+    if req.method == "GET" && req.path.starts_with("/sub/") {
+        return sub_route(cfg, req);
+    }
     // Remote requests must carry the random path prefix;
     // anything else gets a bare 404 with no panel fingerprint
     // (empty body, no assets, no login page to scan).
@@ -523,6 +629,8 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
         ("GET", "/api/users") => rpc_read(cfg, req, "users.list"),
         ("GET", "/api/certs") => rpc_read(cfg, req, "certs.read"),
         ("GET", "/api/stats") => rpc_read(cfg, req, "stats.read"),
+        ("GET", "/api/tokens") => rpc_read(cfg, req, "api_token.list"),
+        ("GET", "/api/alert") => rpc_read(cfg, req, "alert.read"),
         ("POST", "/api/login") => {
             if let Err(status) = check_post_guard(cfg, req) {
                 return Response::err(status, "origin or content-type rejected");
@@ -563,14 +671,29 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
         }
 
         ("POST", "/api/op") => {
-            if let Err(status) = check_post_guard(cfg, req) {
+            // Bearer auth is not ambient: Origin not required,
+            // JSON content type still enforced.
+            let guard = if bearer(req).is_some() {
+                match &req.content_type {
+                    Some(ct) if ct.to_ascii_lowercase().starts_with("application/json") => Ok(()),
+                    _ => Err(403),
+                }
+            } else {
+                check_post_guard(cfg, req)
+            };
+            if let Err(status) = guard {
                 return Response::err(status, "origin or content-type rejected");
             }
-            let (Some(session), Some(csrf)) = (
-                cookie_value(&req.cookie, "a-ui-session"),
-                req.csrf_header.clone().filter(|s| !s.is_empty()),
-            ) else {
-                return Response::err(401, "login required");
+            let auth = if let Some(token) = bearer(req) {
+                json!({"bearer": token})
+            } else {
+                let (Some(session), Some(csrf)) = (
+                    cookie_value(&req.cookie, "a-ui-session"),
+                    req.csrf_header.clone().filter(|s| !s.is_empty()),
+                ) else {
+                    return Response::err(401, "login required");
+                };
+                json!({"session": session, "csrf": csrf})
             };
             let Ok(body) = serde_json::from_slice::<Value>(&req.body) else {
                 return Response::err(400, "bad json");
@@ -588,16 +711,24 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
                     | "user.sub_token"
                     | "user.export"
                     | "user.kick"
+                    | "api_token.create"
+                    | "api_token.rotate"
+                    | "api_token.revoke"
+                    | "alert.set"
+                    | "alert.test"
+                    | "alert.check"
             ) {
                 return Response::err(400, "op not allowed");
             }
             let args = body.get("args").cloned().unwrap_or_else(|| json!({}));
             let idem = body.get("idem").and_then(|v| v.as_str()).unwrap_or("");
-            match rpc_timeout(
-                cfg,
-                json!({"v":1,"op":op,"session":session,"csrf":csrf,"idem":idem,"args":args}),
-                30,
-            ) {
+            let mut req_rpc = json!({"v":1,"op":op,"idem":idem,"args":args});
+            if let (Some(dst), Some(src)) = (req_rpc.as_object_mut(), auth.as_object()) {
+                for (k, v) in src {
+                    dst.insert(k.clone(), v.clone());
+                }
+            }
+            match rpc_timeout(cfg, req_rpc, 30) {
                 Ok(v) if v["ok"] == true => Response::json(200, v["result"].clone()),
                 Ok(v) => {
                     let e = v["error"].as_str().unwrap_or("core error").to_string();
@@ -995,6 +1126,113 @@ mod tests {
         );
         assert!(resp.contains("400"), "{resp}");
         assert!(!app_js().contains("innerHTML"));
+    }
+
+    #[test]
+    fn p6b_bearer_and_sub_route() {
+        let (root, port, _token) = fixture();
+        // Owner enroll, create api token + sub token via core.
+        let now = crate::bootstrap_guard::now_epoch();
+        let enroll = aui::create_enroll(&root, aui::Role::Owner, now).unwrap();
+        let (session, csrf) = login(port, &enroll);
+        let post_op = |body: String| {
+            raw(
+                port,
+                format!(
+                    "POST /api/op HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+                 Origin: http://127.0.0.1:{port}\r\nContent-Type: application/json\r\n\
+                 Cookie: a-ui-session={session}\r\nX-AUI-CSRF: {csrf}\r\n\
+                 Content-Length: {}\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
+            )
+        };
+        let resp = post_op(
+            json!({"op":"api_token.create","idem":"w1",
+            "args":{"name":"ci","scope":"viewer","days":30}})
+            .to_string(),
+        );
+        assert!(resp.contains("200"), "{resp}");
+        let token = resp
+            .split("\"token\":\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        // Bearer read without cookie/origin.
+        let resp = raw(
+            port,
+            format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer {token}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("200"), "{resp}");
+        // Wrong bearer denied.
+        let resp = raw(
+            port,
+            format!(
+                "GET /api/status HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             Authorization: Bearer wrong\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("401"), "{resp}");
+        // Sub route: unblock alice, rotate, fetch raw+clash UA.
+        let mut reg = crate::users::load_registry(&root, "xray", "vless-in")
+            .unwrap()
+            .unwrap();
+        reg["users"][0]["blocked"] = json!("");
+        crate::users::write_registry(&root, &reg).unwrap();
+        std::fs::write(root.join("etc/ddr/.env"), "LINK_IP=203.0.113.10\n").unwrap();
+        let resp = post_op(
+            json!({"op":"user.sub_token","idem":"w2",
+            "args":{"core":"xray","tag":"vless-in","name":"alice",
+                    "action":"rotate","confirm":true}})
+            .to_string(),
+        );
+        assert!(resp.contains("200"), "{resp}");
+        let sub = resp
+            .split("\"sub_token\":\"")
+            .nth(1)
+            .unwrap()
+            .split('"')
+            .next()
+            .unwrap()
+            .to_string();
+        let resp = raw(
+            port,
+            format!("GET /sub/{sub} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n").as_bytes(),
+        );
+        assert!(resp.contains("200") && resp.contains("no-store"), "{resp}");
+        let resp = raw(
+            port,
+            format!(
+                "GET /sub/{sub} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\
+             User-Agent: clash-verge\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("text/yaml"), "{resp}");
+        let resp = raw(
+            port,
+            format!("GET /sub/{sub}?format=json HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n")
+                .as_bytes(),
+        );
+        assert!(resp.contains("application/json"), "{resp}");
+        let resp = raw(
+            port,
+            format!(
+                "GET /sub/{} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n",
+                "0".repeat(48)
+            )
+            .as_bytes(),
+        );
+        assert!(resp.contains("403"), "{resp}");
     }
 
     #[test]

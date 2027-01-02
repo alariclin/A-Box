@@ -192,6 +192,12 @@ fn main() {
         fs::write(out_dir.join(format!("{name}.lz")), lzss(min.as_bytes()))
             .unwrap_or_else(|e| fail(format!("write {name}.lz: {e}")));
     }
+    // Panel icon (256px WebP, already compressed): copy raw,
+    // LZSS would only grow it.
+    let icon = manifest_dir.join("src/aui_assets/icon.webp");
+    println!("cargo:rerun-if-changed={}", icon.display());
+    fs::copy(&icon, out_dir.join("icon.webp"))
+        .unwrap_or_else(|e| fail(format!("copy icon.webp: {e}")));
 }
 
 /// LZSS: flag byte per 8 items (1=literal), match = 12-bit

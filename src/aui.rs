@@ -732,15 +732,14 @@ impl Core {
         } else {
             source_notes.push("online unknown (offline)".into());
         }
+        // Capability codes [traffic,quota,online,kick,ip,hwid]:
+        // e=enforced(-soft for quota) o=observed u=unsupported.
         let cap = |core: &str| -> Value {
-            // Static JSON: json! expansion here cost kilobytes.
-            serde_json::from_str(match core {
-                // [traffic,quota,online,kick,ip,hwid,source]
-                "xray" => r#"["observed","enforced-soft","observed","unsupported","observed","unsupported"]"#,
-                "hy2" => r#"["observed","enforced-soft","observed","enforced","observed","unsupported"]"#,
-                _ => r#"["unsupported","unsupported","unsupported","unsupported","unsupported","unsupported"]"#,
+            json!(match core {
+                "xray" => "oeouou",
+                "hy2" => "oeoeou",
+                _ => "uuuuuu",
             })
-            .unwrap_or_default()
         };
         let mut out = Vec::new();
         for reg in &regs {
@@ -1813,10 +1812,10 @@ mod tests {
         assert!(!resp.to_string().contains("bobpw"), "secret leaked: {resp}");
         let us = resp["result"]["users"].as_array().unwrap();
         let by = |core: &str| us.iter().find(|u| u["core"] == core).unwrap().clone();
-        assert_eq!(by("sing-box")["capability"][0], "unsupported");
-        assert_eq!(by("sing-box")["capability"][1], "unsupported");
-        assert_eq!(by("hy2")["capability"][1], "enforced-soft");
-        assert_eq!(by("xray")["capability"][3], "unsupported");
+        assert_eq!(by("sing-box")["capability"], "uuuuuu");
+
+        assert_eq!(by("hy2")["capability"], "oeoeou");
+        assert_eq!(by("xray")["capability"], "oeouou");
         assert_eq!(by("hy2")["online"], Value::Null);
         let (os, oc) = enroll(&mut core, Role::Operator, now);
         let kick = json!({"core":"hy2","tag":"hy2-in","name":"bob","confirm":true});

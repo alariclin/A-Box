@@ -7,9 +7,17 @@
 <link rel="stylesheet" href="/app.css">
 </head>
 <body>
-<header>
-<h1>A-UI</h1>
-<div class="bar">
+<div class="shell">
+<aside class="side">
+<div class="logo">A-UI</div>
+<nav id="nav">
+<button data-sec="sec-overview" class="on"></button>
+<button data-sec="sec-users"></button>
+<button data-sec="sec-stats"></button>
+<button data-sec="sec-certs"></button>
+<button data-sec="sec-cap"></button>
+</nav>
+<div class="side-foot">
 <select id="lang" aria-label="language">
 <option value="zh">中文</option>
 <option value="zh-tw">繁體中文</option>
@@ -20,33 +28,39 @@
 </select>
 <button id="logout" hidden></button>
 </div>
-</header>
+</aside>
+<div class="wrap">
+<header class="top"><h1 id="page-title">A-UI</h1><span id="role" class="tag blue"></span></header>
 <main>
-<section id="login" hidden>
+<section id="login" class="card login" hidden>
 <h2 id="login-title"></h2>
 <p id="login-note" class="muted"></p>
 <input id="token" type="password" autocomplete="off">
-<button id="login-btn"></button>
+<button id="login-btn" class="primary"></button>
 <p id="login-err" class="bad"></p>
 </section>
 <div id="panel" hidden>
-<section><h2 id="h-overview"></h2><div id="overview"></div>
+<section id="sec-overview" class="card"><h2 id="h-overview"></h2><div id="overview"></div>
 <p id="soft-note" class="muted"></p></section>
-<section><h2 id="h-users"></h2><div id="users" class="scroll"></div>
+<section id="sec-users" class="card"><h2 id="h-users"></h2><div id="users" class="scroll"></div>
 <div id="addbox" hidden>
 <input id="a-name" autocomplete="off">
 <input id="a-core" value="xray"><input id="a-tag" autocomplete="off">
 <input id="a-proto" value="vless"><input id="a-quota" type="number" min="0" step="any">
-<button id="add-btn"></button></div>
+<button id="add-btn" class="primary"></button></div>
 <p id="msg"></p></section>
-<section id="confirmbox" hidden><h2 id="h-preview"></h2><div id="diff"></div>
-<button id="confirm-btn"></button> <button id="cancel-btn"></button></section>
-<section id="exportbox" hidden><h2 id="h-export"></h2><div id="export"></div>
+<section id="confirmbox" class="card" hidden><h2 id="h-preview"></h2><div id="diff"></div>
+<button id="confirm-btn" class="primary"></button> <button id="cancel-btn"></button></section>
+<section id="exportbox" class="card" hidden><h2 id="h-export"></h2><div id="export"></div>
 <button id="export-close"></button></section>
-<section><h2 id="h-certs"></h2><div id="certs"></div></section>
-<section><h2 id="h-cap"></h2><div id="cap"></div></section>
+<section id="sec-stats" class="card"><h2 id="h-stats"></h2><div id="stats" class="scroll"></div>
+<p id="stats-note" class="muted"></p></section>
+<section id="sec-certs" class="card"><h2 id="h-certs"></h2><div id="certs" class="scroll"></div></section>
+<section id="sec-cap" class="card"><h2 id="h-cap"></h2><div id="cap" class="scroll"></div></section>
 </div>
 </main>
+</div>
+</div>
 <script src="/app.js"></script>
 </body>
 </html>

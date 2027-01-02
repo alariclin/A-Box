@@ -1151,6 +1151,10 @@ fn validate_guard_argv(base: &str, argv: &[&str]) -> io::Result<()> {
                     && !args[6].is_empty()
                     && !args[6].starts_with('-'))
                 || (args.len() == 5
+                    && args[..3] == ["api", "statsonlineiplist", "--server"]
+                    && api_server(args[3])
+                    && args[4] == "-all")
+                || (args.len() == 5
                     && args[..3] == ["api", "rmi", "--server"]
                     && api_server(args[3])
                     && !args[4].is_empty()

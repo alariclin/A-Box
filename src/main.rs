@@ -13049,6 +13049,9 @@ fn phase5_cmd(cmd: &str, args: &[String], g: &Global) -> i32 {
                         // CLI (unit passes --live + env); without
                         // it they stay would-run records.
                         if live_allowed(g) {
+                            core.executor = Some(Box::new(apply::RealExecutor::with_timeout(
+                                std::time::Duration::from_secs(15),
+                            )));
                             let root = g.root.clone();
                             core.refresh = Box::new(move |notes| {
                                 // Panel semantics: mutation+restart

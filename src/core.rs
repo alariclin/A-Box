@@ -2817,7 +2817,8 @@ pub fn xray_config(spec: &DeploySpec, secrets: &Secrets) -> io::Result<Value> {
         "stats": {},
         "policy": {
             "levels": {"0": {"statsUserUplink": true,
-                             "statsUserDownlink": true}},
+                             "statsUserDownlink": true,
+                             "statsUserOnline": true}},
             "system": {"statsInboundUplink": true,
                        "statsInboundDownlink": true}
         },

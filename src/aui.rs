@@ -356,6 +356,9 @@ pub struct Core {
     pub refresh: NotesFn,
     /// Restart a changed core unit after user writes.
     pub restart: RestartFn,
+    /// Live executor for stats/online/kick (P4). None = offline:
+    /// online unknown, kick refused (never guess).
+    pub executor: Option<Box<dyn crate::apply::Executor + Send>>,
 }
 
 impl Core {
@@ -375,6 +378,7 @@ impl Core {
                 notes.push(format!("would restart {unit}"));
                 Ok(())
             }),
+            executor: None,
         }
     }
 
@@ -465,10 +469,11 @@ impl Core {
         let role = self.session_role(&state, session, csrf, now)?;
         self.touch_session(&mut state, session, now);
         let need = match op {
-            "status.read" | "users.list" | "certs.read" | "auth.logout" => Role::Viewer,
-            "user.add" | "user.disable" | "user.enable" | "user.set_limit" | "user.export" => {
-                Role::Operator
+            "status.read" | "users.list" | "certs.read" | "stats.read" | "auth.logout" => {
+                Role::Viewer
             }
+            "user.add" | "user.disable" | "user.enable" | "user.set_limit" | "user.export"
+            | "user.kick" => Role::Operator,
             "user.remove" | "user.reset_credential" | "user.sub_token" | "service.action" => {
                 Role::Owner
             }
@@ -625,6 +630,7 @@ impl Core {
                             "window": u.get("window"),
                             "used_up": u.get("used_up"),
                             "used_down": u.get("used_down"),
+                            "period": u.get("period"),
                             "sub_active": u.get("sub_token_hash").and_then(|v| v.as_str()).is_some_and(|h| !h.is_empty()),
                         }));
                     }
@@ -651,6 +657,8 @@ impl Core {
                 }
                 Ok(json!({"certs": out}))
             }
+            "stats.read" => self.op_stats(),
+            "user.kick" => self.op_kick(args),
             "user.add"
             | "user.remove"
             | "user.disable"
@@ -677,6 +685,132 @@ impl Core {
             }
             _ => Err(invalid(format!("unknown op {op}"))),
         }
+    }
+
+    /// P4 stats/online (read-only). Labels are per-core truth
+    /// from the 2027-01-02 probes: sing-box per-user traffic/
+    /// quota/online unsupported (no with_v2ray_api in official
+    /// build, clash_api has no user field; not enabled), IP
+    /// observed-only, HWID unsupported everywhere.
+    fn op_stats(&mut self) -> io::Result<Value> {
+        let root = self.root.clone();
+        let regs = users::list_registries(&root)?;
+        let (mut xray_on, mut hy2_on) = (None, None);
+        let mut source_notes: Vec<String> = Vec::new();
+        if let Some(exec) = self.executor.as_deref_mut() {
+            if regs.iter().any(|r| r["core"] == "xray") {
+                match bootstrap_guard::xray_online_snapshot(&root, exec) {
+                    Ok(m) => xray_on = Some(m),
+                    Err(e) => source_notes.push(format!("xray online: {e}")),
+                }
+            }
+            if regs.iter().any(|r| r["core"] == "hy2") {
+                match bootstrap_guard::hy2_online_snapshot(&root, exec) {
+                    Ok(m) => hy2_on = Some(m),
+                    Err(e) => source_notes.push(format!("hy2 online: {e}")),
+                }
+            }
+        } else {
+            source_notes.push("online unknown: core offline".into());
+        }
+        let cap = |core: &str| -> Value {
+            // Static JSON: json! expansion here cost kilobytes.
+            serde_json::from_str(match core {
+                "xray" => r#"{"traffic":"observed","quota":"enforced-soft","online":"observed","kick":"unsupported","ip":"observed","hwid":"unsupported","source":"xray statsquery+online IPs"}"#,
+                "hy2" => r#"{"traffic":"observed","quota":"enforced-soft","online":"observed","kick":"enforced","ip":"observed","hwid":"unsupported","source":"hy2 /traffic+/online"}"#,
+                _ => r#"{"traffic":"unsupported","quota":"unsupported","online":"unsupported","kick":"unsupported","ip":"unsupported","hwid":"unsupported","source":"sing-box: no per-user API"}"#,
+            })
+            .unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        for reg in &regs {
+            let core = reg["core"].as_str().unwrap_or("");
+            for u in reg["users"].as_array().cloned().unwrap_or_default() {
+                let name = u["name"].as_str().unwrap_or("");
+                let email = u["email"].as_str().unwrap_or("");
+                let login = u["login"]
+                    .as_str()
+                    .filter(|l| !l.is_empty())
+                    .unwrap_or(name);
+                let (online, ips): (Value, Vec<String>) = match core {
+                    "xray" => match &xray_on {
+                        Some(m) => {
+                            let ips = m.get(email).cloned().unwrap_or_default();
+                            (json!(ips.len()), ips)
+                        }
+                        None => (Value::Null, Vec::new()),
+                    },
+                    "hy2" => match &hy2_on {
+                        Some(m) => (json!(m.get(login).copied().unwrap_or(0)), Vec::new()),
+                        None => (Value::Null, Vec::new()),
+                    },
+                    _ => (Value::Null, Vec::new()),
+                };
+                // Clone registry row, strip credentials, add stats.
+                let mut o = u.clone();
+                if let Some(m) = o.as_object_mut() {
+                    for k in ["secret", "uuid", "login", "email", "flow", "sub_token_hash"] {
+                        m.remove(k);
+                    }
+                }
+                o["core"] = json!(core);
+                o["tag"] = reg["tag"].clone();
+                o["ip_alert"] = json!(ips.len() > 3);
+                o["online"] = online;
+                o["ips"] = json!(ips);
+                o["capability"] = cap(core);
+                out.push(o);
+            }
+        }
+        Ok(json!({
+            "users": out,
+            "refresh_secs": 300,
+            "enforcement": "soft: blocked within ~5 min via guard (blocked+sync+restart), not instant",
+            "source_notes": source_notes,
+        }))
+    }
+
+    /// Manual Hy2 kick (operator + confirm + audit via write
+    /// path). Refuses offline/unknown: offline kick poisons.
+    fn op_kick(&mut self, args: &Value) -> io::Result<Value> {
+        check_args(args, &["core", "tag", "name", "confirm"])?;
+        if args.get("confirm").and_then(|v| v.as_bool()) != Some(true) {
+            return Err(invalid("user.kick needs confirm=true"));
+        }
+        let (core, tag, name) = core_tag_name(args)?;
+        if core != "hy2" {
+            return Err(invalid(
+                "kick is hy2-only; xray rmu removes credential (use disable)",
+            ));
+        }
+        let root = self.root.clone();
+        let reg = users::load_registry(&root, &core, &tag)?
+            .ok_or_else(|| invalid(format!("no registry {core}/{tag}")))?;
+        let user = reg["users"]
+            .as_array()
+            .and_then(|a| {
+                a.iter()
+                    .find(|u| u.get("name").and_then(|v| v.as_str()) == Some(&name))
+            })
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::NotFound, format!("user {name} not found"))
+            })?;
+        let login = user["login"]
+            .as_str()
+            .filter(|l| !l.is_empty())
+            .unwrap_or(&name)
+            .to_string();
+        let Some(exec) = self.executor.as_deref_mut() else {
+            return Err(denied("kick refused: offline, online unknown"));
+        };
+        let online = bootstrap_guard::hy2_online_snapshot(&root, exec)?;
+        if online.get(&login).copied().unwrap_or(0) <= 0 {
+            return Err(denied(format!("kick refused: {login} offline")));
+        }
+        bootstrap_guard::hy2_kick(&root, exec, &login)?;
+        Ok(
+            json!({"notes": [format!("hy2 kick {login} sent (one connection, delayed; may reconnect)")]}),
+        )
     }
 
     fn op_user_write(&mut self, op: &str, args: &Value) -> io::Result<Value> {
@@ -1632,6 +1766,76 @@ mod tests {
             !text.contains("alicepw") && !text.contains("sub_token_hash"),
             "{text}"
         );
+        let _ = std::fs::remove_dir_all(&r);
+    }
+
+    #[test]
+    fn p4_stats_labels_and_kick_only_online() {
+        let r = fixture("p4");
+        for reg in [
+            json!({"core":"hy2","tag":"hy2-in","protocol":"hysteria2","users":[
+                {"name":"bob","login":"bob","secret":"bobpw","uuid":"22222222-2222-4222-8222-222222222222",
+                 "email":"hy2-in/bob","quota_gb":2.0,"used_up":100,"used_down":200,"period":"2027-01"}]}),
+            json!({"core":"sing-box","tag":"sb-in","protocol":"vless","users":[
+                {"name":"carol","uuid":"33333333-3333-4333-8333-333333333333",
+                 "email":"sb-in/carol","quota_gb":2.0,"used_up":0,"used_down":0,"period":"2027-01"}]}),
+        ] {
+            users::write_registry(&r, &reg).unwrap();
+        }
+        let mut core = Core::new(r.clone());
+        let now = 1_800_000_000;
+        let call = |core: &mut Core, op: &str, sess: &str, csrf: &str, idem: &str, args: Value| {
+            core.handle(
+                &json!({"v":1,"op":op,"session":sess,"csrf":csrf,"idem":idem,"args":args}),
+                None,
+                now,
+            )
+        };
+        let (vs, vc) = enroll(&mut core, Role::Viewer, now);
+        let resp = call(&mut core, "stats.read", &vs, &vc, "", json!({}));
+        assert_eq!(resp["ok"], true, "{resp}");
+        assert!(!resp.to_string().contains("bobpw"), "secret leaked: {resp}");
+        let us = resp["result"]["users"].as_array().unwrap();
+        let by = |core: &str| us.iter().find(|u| u["core"] == core).unwrap().clone();
+        assert_eq!(by("sing-box")["capability"]["traffic"], "unsupported");
+        assert_eq!(by("sing-box")["capability"]["quota"], "unsupported");
+        assert_eq!(by("hy2")["capability"]["quota"], "enforced-soft");
+        assert_eq!(by("xray")["capability"]["kick"], "unsupported");
+        assert_eq!(by("hy2")["online"], Value::Null);
+        assert_eq!(resp["result"]["refresh_secs"], 300);
+        let (os, oc) = enroll(&mut core, Role::Operator, now);
+        let kick = json!({"core":"hy2","tag":"hy2-in","name":"bob","confirm":true});
+        assert_eq!(
+            call(&mut core, "user.kick", &vs, &vc, "p4-k0", kick.clone())["ok"],
+            false
+        );
+        let resp = call(&mut core, "user.kick", &os, &oc, "p4-k1", kick.clone());
+        assert_eq!(resp["ok"], false, "{resp}");
+        assert!(
+            resp["error"].as_str().unwrap().contains("offline"),
+            "{resp}"
+        );
+        core.executor = Some(Box::new(
+            crate::apply::RecordExecutor::new().respond("curl", r#"{"bob":1}"#),
+        ));
+        let resp = call(&mut core, "stats.read", &vs, &vc, "", json!({}));
+        let us = resp["result"]["users"].as_array().unwrap();
+        assert_eq!(
+            us.iter().find(|u| u["core"] == "hy2").unwrap()["online"],
+            1,
+            "{resp}"
+        );
+        let resp = call(&mut core, "user.kick", &os, &oc, "p4-k2", kick);
+        assert_eq!(resp["ok"], true, "{resp}");
+        let resp = call(
+            &mut core,
+            "user.kick",
+            &os,
+            &oc,
+            "p4-k3",
+            json!({"core":"xray","tag":"vless-in","name":"alice","confirm":true}),
+        );
+        assert_eq!(resp["ok"], false, "{resp}");
         let _ = std::fs::remove_dir_all(&r);
     }
 }

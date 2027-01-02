@@ -158,12 +158,27 @@ fn main() {
         // Strip per-line indentation (outside any string literal
         // in these assets) before compressing.
         let text = String::from_utf8_lossy(&data);
-        let min: String = text
+        let mut min: String = text
             .lines()
             .map(|l| l.trim())
             .filter(|l| !l.is_empty())
             .collect::<Vec<_>>()
             .join("\n");
+        // CSS/HTML only: punctuation-adjacent spaces carry no
+        // meaning there (JS strings could contain them).
+        if name != "app.js" {
+            for (from, to) in [
+                (" {", "{"),
+                ("{ ", "{"),
+                (" }", "}"),
+                ("; ", ";"),
+                (": ", ":"),
+                (", ", ","),
+                ("> <", "><"),
+            ] {
+                min = min.replace(from, to);
+            }
+        }
         fs::write(out_dir.join(format!("{name}.lz")), lzss(min.as_bytes()))
             .unwrap_or_else(|e| fail(format!("write {name}.lz: {e}")));
     }

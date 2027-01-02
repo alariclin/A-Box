@@ -443,6 +443,7 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
         ("GET", "/api/status") => rpc_read(cfg, req, "status.read"),
         ("GET", "/api/users") => rpc_read(cfg, req, "users.list"),
         ("GET", "/api/certs") => rpc_read(cfg, req, "certs.read"),
+        ("GET", "/api/stats") => rpc_read(cfg, req, "stats.read"),
         ("POST", "/api/login") => {
             if let Err(status) = check_post_guard(req) {
                 return Response::err(status, "origin or content-type rejected");
@@ -503,6 +504,7 @@ fn route(cfg: &WebConfig, req: &Request) -> Response {
                     | "user.reset_credential"
                     | "user.sub_token"
                     | "user.export"
+                    | "user.kick"
             ) {
                 return Response::err(400, "op not allowed");
             }
@@ -569,7 +571,7 @@ fn handle_conn(mut stream: TcpStream, cfg: &WebConfig) {
     let _ = stream.shutdown(std::net::Shutdown::Both);
 }
 
-// ---------- embedded frontend (E pure white/grey) ----------
+// ---------- embedded frontend (P4 blue-black, 3x-ui layout) ----------
 // Assets live plain in src/aui_assets/, LZSS-compressed by
 // build.rs (aarch64 size gate); inflate is the mirror decoder.
 
